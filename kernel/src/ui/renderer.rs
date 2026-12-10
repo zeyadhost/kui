@@ -16,7 +16,7 @@ use crate::gfx::win95::{
     draw_bevel_raised, draw_bevel_sunken, draw_bevel_thin_sunken, draw_button, draw_groupbox,
     Win95Palette,
 };
-const WINDOW_GAP: i32 = 5;
+const WINDOW_GAP: i32 = 8;
 
 fn graph(fb: &mut Framebuffer, r: Rect, p: &Win95Palette) {
     draw_bevel_sunken(fb, r, p);
@@ -160,17 +160,35 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
         }
         "Card" => {
             let children = node.children_arg(0);
-            let pad = 10;
+            let title = node.str_arg(1).unwrap_or("");
+            let top_pad = if title.is_empty() { 10 } else { 18 };
+            let bot_pad = 10;
             let est_h = estimate_height(node, bounds.w).min(bounds.h);
-            draw_groupbox(ctx.fb, r(est_h), "", &p);
+            draw_groupbox(ctx.fb, r(est_h), title, &p);
             let inner = Rect::new(
-                bounds.x + pad,
-                bounds.y + pad,
-                bounds.w - pad * 2,
-                est_h - pad * 2,
+                bounds.x + 10,
+                bounds.y + top_pad,
+                bounds.w - 20,
+                (est_h - top_pad - bot_pad).max(0),
             );
             let used = render_vertical_children(ctx, children, inner, 8);
-            (used + pad * 2).max(est_h)
+            (used + top_pad + bot_pad).max(est_h)
+        }
+        "GroupBox" => {
+            let title = node.display_arg(0);
+            let children = node.children_arg(1);
+            let top_pad = 18;
+            let bot_pad = 10;
+            let est_h = estimate_height(node, bounds.w).min(bounds.h);
+            draw_groupbox(ctx.fb, r(est_h), &title, &p);
+            let inner = Rect::new(
+                bounds.x + 10,
+                bounds.y + top_pad,
+                bounds.w - 20,
+                (est_h - top_pad - bot_pad).max(0),
+            );
+            let used = render_vertical_children(ctx, children, inner, 8);
+            (used + top_pad + bot_pad).max(est_h)
         }
         "Header" | "CardHeader" => {
             let title = node.display_arg(0);
@@ -340,8 +358,8 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
         }
         "Button" => {
             let label = node.display_arg(0);
-            let variant = node.str_arg(2).unwrap_or("primary");
-            let bh = 28;
+            let variant = node.str_arg(2).unwrap_or("secondary");
+            let bh = 26;
             let bw = button_width(&label, bounds.w);
             let rect = Rect::new(bounds.x, bounds.y, bw, bh);
             let hovered = rect.contains(ctx.mouse_x, ctx.mouse_y);
@@ -440,9 +458,9 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                 }
             }
             ctx.fb.draw_text_clipped(
-                bounds.x + sw_w + 10,
-                bounds.y + 6,
-                bounds.w - sw_w - 10,
+                bounds.x + sw_w + 8,
+                bounds.y,
+                bounds.w - sw_w - 8,
                 &label,
                 ctx.theme.text,
                 false,
@@ -453,7 +471,7 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                     kind: HitKind::ToggleVar(var_name, !checked),
                 });
             }
-            26
+            22
         }
         "BarChart" => {
             let labels = extract_str_array(node.args.first());
@@ -587,24 +605,41 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                 .get(&group_key)
                 .cloned()
                 .unwrap_or_else(|| items[0].display_arg(0));
-            draw_bevel_raised(
-                ctx.fb,
-                Rect::new(bounds.x, bounds.y + 22, bounds.w, bounds.h - 22),
-                &p,
-            );
-            let mut tx = bounds.x;
+            let tab_h = 24;
+            let page_y = bounds.y + tab_h - 2;
+            let active_item = items
+                .iter()
+                .find(|it| it.display_arg(0) == active_val)
+                .or_else(|| items.first());
+            let content_est = active_item.map_or(40, |it| match it.args.get(2) {
+                Some(UiProp::Node(child)) => estimate_height(child, bounds.w - 20),
+                _ => column_height(it.children_arg(2), bounds.w - 20, 8),
+            });
+            let page_h = (content_est + 22)
+                .min(bounds.h - (tab_h - 2))
+                .max(40);
+            draw_bevel_raised(ctx.fb, Rect::new(bounds.x, page_y, bounds.w, page_h), &p);
+            let mut tx = bounds.x + 2;
             for item in items {
                 let val = item.display_arg(0);
                 let trig = item.display_arg(1);
-                let tw = ((trig.len() as i32) * 8 + 20).max(60);
+                let tw = ((trig.len() as i32) * CHAR_W + 22).max(68);
                 let is_active = val == active_val;
-                let r = Rect::new(tx, bounds.y, tw, 24);
+                let top = if is_active { bounds.y } else { bounds.y + 2 };
+                let r = Rect::new(tx, top, tw, tab_h - (top - bounds.y));
                 draw_bevel_raised(ctx.fb, r, &p);
                 if is_active {
-                    ctx.fb.fill_rect(r.x + 2, r.y + r.h - 2, r.w - 4, 2, p.face);
+                    ctx.fb
+                        .fill_rect(r.x + 2, page_y, r.w - 4, 3, p.face);
                 }
-                ctx.fb
-                    .draw_text_clipped(r.x + 8, r.y + 8, r.w - 16, &trig, p.text, false);
+                ctx.fb.draw_text_clipped(
+                    r.x + 10,
+                    r.y + (r.h - CHAR_H) / 2,
+                    r.w - 16,
+                    &trig,
+                    p.text,
+                    is_active,
+                );
                 ctx.hits.push(HitTarget {
                     rect: r,
                     kind: HitKind::TabSelect {
@@ -612,24 +647,23 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                         value: val,
                     },
                 });
-                tx += tw + 6;
+                tx += tw + 2;
             }
-            let mut used = 30;
-            if let Some(active_item) = items.iter().find(|it| it.display_arg(0) == active_val) {
+            if let Some(active_item) = active_item {
                 let content_bounds = Rect::new(
-                    bounds.x + 4,
-                    bounds.y + 30,
-                    bounds.w - 8,
-                    (bounds.h - 30).max(0),
+                    bounds.x + 10,
+                    page_y + 10,
+                    (bounds.w - 20).max(0),
+                    (page_h - 18).max(0),
                 );
                 if let Some(UiProp::Node(child)) = active_item.args.get(2) {
-                    used += render_node(ctx, child, content_bounds);
+                    render_node(ctx, child, content_bounds);
                 } else {
                     let children = active_item.children_arg(2);
-                    used += render_vertical_children(ctx, children, content_bounds, 8);
+                    render_vertical_children(ctx, children, content_bounds, 8);
                 }
             }
-            used
+            (tab_h - 2) + page_h
         }
         "Canvas" => {
             let mod_name = node.display_arg(0);
@@ -744,7 +778,7 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                 .fill_rect(bounds.x + 2, bounds.y + 2, bounds.w - 4, h - 4, p.field_bg);
             ctx.fb.draw_text_clipped(
                 bounds.x + 8,
-                bounds.y + 9,
+                bounds.y + (h - CHAR_H) / 2,
                 bounds.w - 16,
                 &shown,
                 ctx.theme.text,
@@ -819,8 +853,8 @@ fn render_row_children(
 }
 
 fn button_width(label: &str, width: i32) -> i32 {
-    (label.chars().count() as i32 * CHAR_W + 24)
-        .max(76)
+    (label.chars().count() as i32 * CHAR_W + 22)
+        .max(68)
         .min(width)
 }
 
@@ -834,7 +868,7 @@ fn button_rows(
         let w = button_width(&btn.display_arg(0), width);
         if x > 0 && x + w > width {
             x = 0;
-            y += 34;
+            y += 32;
         }
         visit(btn, x, y, w);
         x += w + 8;
@@ -842,7 +876,7 @@ fn button_rows(
     if children.is_empty() {
         0
     } else {
-        y + 30
+        y + 28
     }
 }
 
@@ -878,7 +912,15 @@ pub fn estimate_height(node: &UiNode, width: i32) -> i32 {
     let children = node.children_arg(0);
     match node.kind.as_str() {
         "Window" => column_height(node.children_arg(3), width, WINDOW_GAP),
-        "Card" => 20 + column_height(children, width - 20, 8),
+        "Card" => {
+            let pad = if node.str_arg(1).unwrap_or("").is_empty() {
+                20
+            } else {
+                28
+            };
+            pad + column_height(children, width - 20, 8)
+        }
+        "GroupBox" => 28 + column_height(node.children_arg(1), width - 20, 8),
         "Stack" | "Column" if node.str_arg(1) != Some("row") => column_height(children, width, 8),
         "Row" | "Stack" | "Column" => row_height(children, width),
         "Header" | "CardHeader" => {
@@ -905,11 +947,12 @@ pub fn estimate_height(node: &UiNode, width: i32) -> i32 {
         }
         "Divider" => 8,
         "Progress" => 32,
-        "Button" | "Input" => 30,
+        "Button" => 28,
+        "Input" => 30,
         "Buttons" if node.str_arg(1) == Some("column") => column_height(children, width, 6),
         "Buttons" => button_rows(children, width, |_, _, _, _| {}),
         "Slider" => 34,
-        "Toggle" | "Switch" => 26,
+        "Toggle" | "Switch" => 22,
         "BarChart" => node.num_arg(5).unwrap_or(110.0).clamp(60.0, 180.0) as i32 + 4,
         "Sparkline" => 58,
         "Table" => children
@@ -922,11 +965,11 @@ pub fn estimate_height(node: &UiNode, width: i32) -> i32 {
         "Tabs" => children
             .iter()
             .map(|item| match item.args.get(2) {
-                Some(UiProp::Node(child)) => estimate_height(child, width - 8),
-                _ => column_height(item.children_arg(2), width - 8, 8),
+                Some(UiProp::Node(child)) => estimate_height(child, width - 20),
+                _ => column_height(item.children_arg(2), width - 20, 8),
             })
             .max()
-            .map_or(0, |h| 30 + h),
+            .map_or(0, |h| 44 + h),
         "FormControl" => {
             16 + match node.args.get(1) {
                 Some(UiProp::Node(input)) => estimate_height(input, width),

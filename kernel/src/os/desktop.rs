@@ -19,23 +19,23 @@ use crate::ui::renderer::{estimate_height, render_node, HitTarget, RenderCtx};
 
 const DEMOS: [(&str, &str, IconKind); 4] = [
     (
-        "PC-Speaker Synth",
-        "Install a PC speaker synth driver and build a playable keyboard",
+        "Synth",
+        "Build a clean PC speaker synthesizer with piano keys and a note duration slider",
         IconKind::Synth,
     ),
     (
-        "Plasma Shader",
-        "Load an animated plasma KuiVm shader in a Canvas with a speed slider",
+        "Plasma",
+        "Build a plasma shader window with a Canvas and a speed slider",
         IconKind::Shader,
     ),
     (
-        "Kernel Inspector",
-        "Open a kernel inspector with live memory, IRQ and PCI information",
+        "Hardware",
+        "Build a hardware monitor with memory graph, PCI device list, and timer rate controls",
         IconKind::Computer,
     ),
     (
-        "Classic Dark",
-        "Apply a dark classic desktop theme with silver windows and navy title bars",
+        "Theme",
+        "Switch the desktop to a slate dark classic theme with a button to restore teal",
         IconKind::Theme,
     ),
 ];
@@ -46,6 +46,7 @@ pub(super) struct WindowView {
     pub pin: Option<Rect>,
     pub hits: Vec<HitTarget>,
     pub run_request: Option<String>,
+    pub cancel_run: bool,
 }
 
 pub(super) fn app_icon(name: &str) -> IconKind {
@@ -62,7 +63,7 @@ pub(super) fn app_icon(name: &str) -> IconKind {
         IconKind::Shader
     } else if ["theme", "palette"].iter().any(|key| name.contains(key)) {
         IconKind::Theme
-    } else if ["kernel", "inspector", "monitor"]
+    } else if ["kernel", "system", "hardware", "inspector", "monitor", "about"]
         .iter()
         .any(|key| name.contains(key))
     {
@@ -83,7 +84,8 @@ fn window_icon(kind: WindowKind, title: &str, name: Option<&str>) -> IconKind {
     }
 }
 
-fn status_text(fb: &mut Framebuffer, r: Rect, label: &str, pal: &Win95Palette) {
+fn status_pane(fb: &mut Framebuffer, r: Rect, label: &str, pal: &Win95Palette) {
+    draw_bevel_thin_sunken(fb, r, pal);
     fb.draw_text_clipped(
         r.x + 5,
         r.y + (r.h - CHAR_H) / 2,
@@ -120,6 +122,8 @@ impl KuiOs {
         let mut hits = Vec::new();
         let mut pin = None;
         let mut run_request = None;
+        let mut cancel_run = false;
+        let grip_space = if win.restore_rect.is_some() { 0 } else { 16 };
         let press = self
             .pressed
             .filter(|(w, _, _)| *w == id && pointed)
@@ -129,37 +133,64 @@ impl KuiOs {
             WindowKind::Monitor => {
                 self.draw_console(fb, chrome.body);
                 fb.set_clip(None);
-                status_text(fb, status, &format!("{}  |  /dev/ai0", self.hud_status), &p);
-            }
-            WindowKind::Run => {
-                run_request = self.draw_prompt(fb, chrome.body, mouse, press);
-                fb.set_clip(None);
-                status_text(
+                let right_w = 88;
+                let left = Rect::new(
+                    status.x,
+                    status.y,
+                    (status.w - right_w - grip_space - 4).max(40),
+                    status.h,
+                );
+                let right = Rect::new(left.x + left.w + 3, status.y, right_w, status.h);
+                status_pane(fb, left, &self.hud_status, &p);
+                status_pane(
                     fb,
-                    status,
-                    if self.stream_target.is_some() {
-                        "Waiting for OpenUI..."
-                    } else {
-                        "Enter to run  |  /dev/ai0"
-                    },
+                    right,
+                    &format!("{} lines", self.hud_lines.len()),
                     &p,
                 );
             }
+            WindowKind::Run => {
+                let (req, cancel) = self.draw_prompt(fb, chrome.body, mouse, press);
+                run_request = req;
+                cancel_run = cancel;
+                fb.set_clip(None);
+                let right_w = 104;
+                let left = Rect::new(
+                    status.x,
+                    status.y,
+                    (status.w - right_w - grip_space - 4).max(40),
+                    status.h,
+                );
+                let right = Rect::new(left.x + left.w + 3, status.y, right_w, status.h);
+                status_pane(
+                    fb,
+                    left,
+                    if self.stream_target.is_some() {
+                        "Building..."
+                    } else if self.ai_linked {
+                        "Gateway connected"
+                    } else {
+                        "Waiting for bridge"
+                    },
+                    &p,
+                );
+                status_pane(fb, right, "Press Enter", &p);
+            }
             WindowKind::OpenUi => {
                 let streaming = win.streaming;
-                let grip_space = if win.restore_rect.is_some() { 0 } else { 16 };
                 let pinned = win.pinned_name.is_some();
+                let is_system = win.pinned_name.as_deref() == Some(KERNEL_APP);
                 let body = Rect::new(
-                    chrome.body.x + 3,
-                    chrome.body.y + 2,
-                    chrome.body.w - 6,
-                    chrome.body.h - 4,
+                    chrome.body.x + 5,
+                    chrome.body.y + 4,
+                    chrome.body.w - 10,
+                    chrome.body.h - 8,
                 );
                 let result = self.windows[index].evaluate(&mut self.state);
                 if let Some(root) = &result.root {
                     let win = &self.windows[index];
                     if win.fit_content && !streaming && win.restore_rect.is_none() {
-                        let height = estimate_height(root, body.w) + win.rect.h - body.h;
+                        let height = estimate_height(root, body.w) + win.rect.h - body.h + 4;
                         let fitted = Rect::new(win.rect.x, win.rect.y, win.rect.w, height.max(96));
                         self.windows[index].rect = if win.auto_place {
                             self.place_app(fitted)
@@ -186,39 +217,70 @@ impl KuiOs {
                         body.x,
                         body.y + 4,
                         body.w,
-                        "Waiting for OpenUI Lang...",
+                        "Building window...",
                         p.muted,
                         false,
                     );
                 }
                 fb.set_clip(None);
-                let button = Rect::new(
-                    status.x + status.w - 60 - grip_space,
-                    status.y + (status.h - 16) / 2,
-                    58,
-                    16,
-                );
-                status_text(
-                    fb,
-                    Rect::new(status.x, status.y, button.x - status.x - 2, status.h),
-                    if streaming {
-                        "Streaming from /dev/ai0..."
-                    } else {
-                        "OpenUI Lang 1.0  |  Ring-0"
-                    },
-                    &p,
-                );
-                draw_button(
-                    fb,
-                    button,
-                    if pinned { "Pinned" } else { "Pin" },
-                    &p,
-                    pinned,
-                    false,
-                    false,
-                );
-                if !pinned && !streaming {
-                    pin = Some(button);
+                if is_system {
+                    let (used_kb, _) = crate::mm::allocator::heap_stats_kb();
+                    let right_w = 112;
+                    let left = Rect::new(
+                        status.x,
+                        status.y,
+                        (status.w - right_w - grip_space - 4).max(40),
+                        status.h,
+                    );
+                    let right = Rect::new(left.x + left.w + 3, status.y, right_w, status.h);
+                    status_pane(
+                        fb,
+                        left,
+                        &format!(
+                            "{} drivers, {} modules",
+                            self.state.drivers.len(),
+                            self.state.modules.len()
+                        ),
+                        &p,
+                    );
+                    status_pane(fb, right, &format!("{} KB heap", used_kb), &p);
+                } else {
+                    let button = Rect::new(
+                        status.x + status.w - 64 - grip_space,
+                        status.y + (status.h - 16) / 2,
+                        62,
+                        16,
+                    );
+                    let left = Rect::new(
+                        status.x,
+                        status.y,
+                        (button.x - status.x - 4).max(40),
+                        status.h,
+                    );
+                    status_pane(
+                        fb,
+                        left,
+                        if streaming {
+                            "Streaming..."
+                        } else if pinned {
+                            "Saved to desktop"
+                        } else {
+                            "Ready"
+                        },
+                        &p,
+                    );
+                    draw_button(
+                        fb,
+                        button,
+                        if pinned { "Saved" } else { "Save" },
+                        &p,
+                        pinned,
+                        false,
+                        false,
+                    );
+                    if !pinned && !streaming {
+                        pin = Some(button);
+                    }
                 }
             }
         }
@@ -228,14 +290,15 @@ impl KuiOs {
             pin,
             hits,
             run_request,
+            cancel_run,
         }
     }
 
     pub(super) fn desktop_icons(&mut self, fb: &mut Framebuffer, mouse: MouseState, click: bool) {
         let mut entries = vec![
-            (String::from("My Kernel"), IconKind::Computer),
-            ("Run kui".into(), IconKind::RunPrompt),
-            ("OpenUI Log".into(), IconKind::Console),
+            (String::from("System"), IconKind::Computer),
+            ("Run".into(), IconKind::RunPrompt),
+            ("OpenUI".into(), IconKind::Console),
         ];
         for name in self.apps() {
             if name != KERNEL_APP {
@@ -315,18 +378,28 @@ impl KuiOs {
         r: Rect,
         mouse: MouseState,
         press: Option<(i32, i32)>,
-    ) -> Option<String> {
+    ) -> (Option<String>, bool) {
         let p = self.state.theme;
-        let margin = 8;
-        let gap = 6;
-        let content = Rect::new(
-            r.x + margin,
-            r.y + ((r.h - 60) / 2).max(0),
-            r.w - margin * 2,
-            60,
+        let pad = 10;
+        let x0 = r.x + pad;
+        let w = r.w - pad * 2;
+        let mut y = r.y + 8;
+
+        // Authentic Win95 Run dialog header: 32x32 icon + calm 1-line prompt
+        draw_icon_32(fb, x0, y, IconKind::RunPrompt);
+        fb.draw_text_clipped(
+            x0 + 42,
+            y + 8,
+            w - 42,
+            "Type what you want kui to build or change.",
+            p.text,
+            false,
         );
-        let run = Rect::new(content.x + content.w - 70, content.y, 70, 27);
-        let input = Rect::new(content.x, content.y, content.w - run.w - gap, 27);
+        y += 40;
+
+        // "Open:" label + sunken white text box
+        fb.draw_text(x0, y + 5, "Open:", p.text, false);
+        let input = Rect::new(x0 + 48, y, w - 48, 25);
         draw_bevel_sunken(fb, input, &p);
         fb.fill_rect(
             input.x + 2,
@@ -336,43 +409,62 @@ impl KuiOs {
             p.field_bg,
         );
         let mut shown = self.prompt_input.clone();
+        let placeholder = shown.is_empty() && !self.prompt_focused;
         if self.prompt_focused {
             if pic_pit::uptime_ms() / 400 % 2 == 0 {
                 shown.push('_');
             }
         } else if shown.is_empty() {
-            shown = "Type a request or choose a preset".into();
+            shown = "e.g. a synth, a plasma shader, a clock".into();
         }
         let cells = ((input.w - 10) / CHAR_W).max(0) as usize;
         let skip = shown.chars().count().saturating_sub(cells);
         fb.draw_text_clipped(
-            input.x + 5,
+            input.x + 6,
             input.y + (input.h - CHAR_H) / 2,
-            input.w - 10,
+            input.w - 12,
             &shown.chars().skip(skip).collect::<String>(),
-            p.text,
+            if placeholder { p.muted } else { p.text },
             false,
         );
+        y += 33;
+
         let hit =
-            |r: Rect| r.contains(mouse.x, mouse.y) && press.is_some_and(|(x, y)| r.contains(x, y));
-        draw_button(fb, run, "Run", &p, hit(run) && mouse.left, true, true);
-        let mut request = if hit(run) && !mouse.left {
-            Some(self.prompt_input.clone())
-        } else {
-            None
-        };
-        let available = content.w - 3 * gap;
-        for (i, (label, prompt, _)) in DEMOS.iter().enumerate() {
-            let i = i as i32;
-            let x = available * i / 4;
-            let w = available * (i + 1) / 4 - x;
-            let btn = Rect::new(content.x + x + i * gap, content.y + 34, w, 26);
-            draw_button(fb, btn, label, &p, hit(btn) && mouse.left, false, false);
-            if hit(btn) && !mouse.left {
-                request = Some((*prompt).into());
+            |rect: Rect| rect.contains(mouse.x, mouse.y) && press.is_some_and(|(px, py)| rect.contains(px, py));
+        let mut request = None;
+
+        // Bottom row: subtle quick-launch buttons on the left, classic OK / Cancel on the right
+        let cancel_btn = Rect::new(x0 + w - 72, y + 2, 72, 24);
+        let ok_btn = Rect::new(cancel_btn.x - 78, y + 2, 72, 24);
+        draw_button(fb, ok_btn, "OK", &p, hit(ok_btn) && mouse.left, true, false);
+        draw_button(
+            fb,
+            cancel_btn,
+            "Cancel",
+            &p,
+            hit(cancel_btn) && mouse.left,
+            false,
+            false,
+        );
+        if hit(ok_btn) && !mouse.left {
+            request = Some(self.prompt_input.clone());
+        }
+        let cancel = hit(cancel_btn) && !mouse.left;
+
+        let quick_w = (ok_btn.x - x0 - 12).max(0);
+        let gap = 5;
+        let each = (quick_w - gap * 3) / 4;
+        if each >= 48 {
+            for (i, (label, prompt, _)) in DEMOS.iter().enumerate() {
+                let bx = x0 + i as i32 * (each + gap);
+                let btn = Rect::new(bx, y + 2, each, 24);
+                draw_button(fb, btn, label, &p, hit(btn) && mouse.left, false, false);
+                if hit(btn) && !mouse.left {
+                    request = Some((*prompt).into());
+                }
             }
         }
-        request
+        (request, cancel)
     }
 
     pub(super) fn taskbar(&mut self, fb: &mut Framebuffer, m: MouseState, click: bool) {
@@ -506,11 +598,11 @@ impl KuiOs {
                 .map(|(label, _, icon)| ((*label).into(), *icon))
                 .collect(),
             Menu::Start => vec![
-                ("Run kui...".into(), IconKind::RunPrompt),
-                ("Installed Apps  >".into(), IconKind::Folder),
-                ("Quick Demos  >".into(), IconKind::App),
-                ("OpenUI Stream Monitor".into(), IconKind::Console),
-                ("System Information".into(), IconKind::Computer),
+                ("Run...".into(), IconKind::RunPrompt),
+                ("Apps  >".into(), IconKind::Folder),
+                ("Examples  >".into(), IconKind::App),
+                ("OpenUI Stream".into(), IconKind::Console),
+                ("About kui".into(), IconKind::Computer),
             ],
         };
         let h = (entries.len() as i32 * 27 + 6).max(60);

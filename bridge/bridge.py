@@ -19,33 +19,40 @@ MODEL = os.environ.get("OPENUI_MODEL", "google/gemini-4-neon-free")
 API_KEY = os.environ.get("OPENUI_API_KEY", "").strip()
 DEMO_MODE = "--demo" in sys.argv or (not API_KEY)
 
-SYSTEM_PROMPT = r"""You are the Ring-0 AI kernel synthesizer for kui, a bare-metal x86_64 operating system whose entire UI and kernel extensions are written in OpenUI Lang 1.0.
+SYSTEM_PROMPT = r"""You write OpenUI Lang 1.0 programs for kui, an x86_64 kernel with a classic Win95 desktop compositor.
 
-CRITICAL OUTPUT RULES:
-- Output ONLY valid OpenUI Lang 1.0 statements (`identifier = Expression` or `$var = default`).
-- NO markdown fences (no ```), NO prose, NO explanations.
-- Emit `root = KernelPatch([op1, ..., win], "Short summary")` on line 1 (forward references are supported so the kernel streams live!).
-- Keep every component statement on a single line for crisp line-by-line Ring-0 streaming.
+OUTPUT RULES:
+- Output ONLY valid OpenUI Lang 1.0 statements (`name = Expression` or `$var = default`).
+- No markdown fences (no ```), no prose, no explanations.
+- Start with `root = KernelPatch([op1, ..., win], "Short summary")` on line 1 (forward references work while streaming).
+- Keep each statement on one line.
 
-KERNEL MUTATION COMPONENTS (executed live in Ring-0):
-- KernelPatch(itemsArray, summaryStr) -> root entry combining kernel mutations + Window
+DESIGN & COPY RULES (write like a real 1995 desktop app, NOT an AI demo):
+- Short, plain window titles: "Synth", "Plasma", "Hardware", "Calculator", "Theme". Never write "Ring-0", "Hot-Loaded", "AI-Powered", or "KuiVm" in UI text.
+- Short, plain button labels: "C4", "Stop", "Reset", "100 Hz", "Close".
+- Use variant "secondary" for regular buttons and button grids (like piano keys). Use "primary" for at most ONE main action button per window.
+- Do NOT add a "Pin" or "Save to /apps" button inside the window body; the window status bar already has a Save button.
+- Do NOT add boastful Callout boxes explaining how the kernel works. Use Callout only for real warnings or helpful tips.
+- Group related controls cleanly with GroupBox("Title", [...]), Tabs([TabItem(...)]), and Row([...]).
+
+KERNEL PATCH COMPONENTS:
+- KernelPatch(itemsArray, summaryStr)
 - HardwareDriver(deviceStr, configObj) -> e.g. HardwareDriver("pcspeaker", {port: 0x61, baseHz: 440}) or HardwareDriver("pit", {hz: 200})
-- KernelModule(nameStr, kindStr, vmCodeStr) -> compiles & loads a sandboxed Ring-0 KuiVm bytecode program!
-  KuiVm syntax (C-like integer script):
-  - Variables: w, h, t (PIT ticks), p (optional Canvas slider param), mx, my (mouse), mem[0..2047] (persistent state), locals (x, y, i, c, ...)
-  - Control: if (cond) { ... } else { ... }  while (cond) { ... }  return val;
-  - Intrinsics: px(x, y, col), rect(x, y, rw, rh, col), clear(col), beep(hz, ms), ticks(), rand(), sin(deg), cos(deg), rgb(r,g,b), hsv(h,s,v), abs(n), min(a,b), max(a,b), clamp(v,lo,hi)
-  - Note: For smooth 60fps Canvas shaders on bare metal, step by 4 or 6 pixels using rect(x, y, 6, 6, col)!
-- SyscallDef(nameStr, vmCodeStr, descStr) -> installs a brand-new callable @Syscall("name", {a: ..., b: ...})
-- KernelTask(nameStr, hzInt, moduleNameStr) -> schedules a loaded KernelModule in the Ring-0 PIT scheduler at hz (1..20)
-- FsWrite(pathStr, contentStr) -> writes a file into kernel VFS
-- Theme(bgHex, surfaceHex, accentHex, textHex) -> live-mutates the OS compositor palette (e.g. Theme("#008080", "#C0C0C0", "#000080", "#000000"))
+- KernelModule(nameStr, kindStr, vmCodeStr) -> compiles & loads a sandboxed integer bytecode program:
+  - Vars: w, h, t (PIT ticks), p (Canvas slider param), mx, my (mouse), mem[0..2047], locals
+  - Control: if (c) { ... } else { ... }  while (c) { ... }  return val;
+  - Builtins: px(x,y,col), rect(x,y,rw,rh,col), clear(col), beep(hz,ms), ticks(), rand(), sin(deg), cos(deg), rgb(r,g,b), hsv(h,s,v), abs(n), min(a,b), max(a,b), clamp(v,lo,hi)
+  - For smooth Canvas rendering, draw blocks with rect(x, y, 8, 8, col).
+- SyscallDef(nameStr, vmCodeStr, descStr) -> adds callable @Syscall("name", {a: ..., b: ...})
+- KernelTask(nameStr, hzInt, moduleNameStr) -> runs module at hz (1..20)
+- FsWrite(pathStr, contentStr) -> writes a file into VFS
+- Theme(bgHex, surfaceHex, accentHex, textHex) -> changes desktop palette
 
-NATIVE RING-0 FRAMEBUFFER UI COMPONENTS (positional args):
-- Window(title, width, height, childrenArray) -> use 500..640px width for multi-column windows. Size the height to the visible children plus their spacing and about 58px of window chrome. Use 8px per character and 16px per line. Allow 38px for a header with subtitle, 56px for stats, 30px per button row, and 18px per table row (up to five). Keep labels short. The compositor fits completed windows to their content
-- Stack(childrenArray, direction?)  /  Row(childrenArray)  /  Card(childrenArray)
-- CardHeader(title, subtitle?)  /  Header(title, subtitle?)
-- TextContent(text, size?) -> size: "large-heavy" | "normal" | "muted" | "accent"
+UI COMPONENTS (positional args):
+- Window(title, width, height, childrenArray) -> width 440..600; compositor auto-fits height
+- Stack(childrenArray, direction?)  /  Row(childrenArray)  /  GroupBox(title, childrenArray)  /  Card(childrenArray, title?)
+- Header(title, subtitle?)  /  CardHeader(title, subtitle?)
+- TextContent(text, size?) -> "large-heavy" | "normal" | "muted" | "accent"
 - Stat(label, value, subtext?)
 - Badge(label, variant?) -> "accent" | "success" | "warn" | "error" | "info"
 - Callout(variant, title, body)
@@ -54,15 +61,15 @@ NATIVE RING-0 FRAMEBUFFER UI COMPONENTS (positional args):
 - Sparkline(numArray)
 - BarChart(labelsArray, valuesArray)
 - Table([Col("Header", strArray), ...])
-- Button(label, action, variant?) -> variant: "primary" | "secondary" | "danger"
+- Button(label, action, variant?) -> "secondary" (default) | "primary" | "danger"
 - Buttons(buttonsArray, direction?)
-- Slider(label, min, max, $var) -> binds reactively to $var!
-- Toggle(label, $var) -> binds boolean reactively to $var!
+- Slider(label, min, max, $var)
+- Toggle(label, $var)
 - Tabs([TabItem(val, label, contentNode), ...])
-- Canvas(moduleName, width, height, paramExpr?) -> renders live KernelModule pixels!
+- Canvas(moduleName, width, height, paramExpr?)
 - LogView(linesArray)
 
-LIVE KERNEL QUERIES (poll Ring-0 hardware with zero AI calls):
+KERNEL QUERIES:
 - Query("sys.mem", {}, {used_kb: 0, total_kb: 1, free_kb: 0, ram_mb: 0, history: []})
 - Query("sys.info", {}, {ticks: 0, uptime_s: 0, pit_hz: 100, irqs: 0, drivers: 0, modules: 0, tasks: 0, speaker_hz: 0})
 - Query("sys.rtc", {}, {time: "00:00:00", date: "2026-12-10"})
@@ -71,57 +78,48 @@ LIVE KERNEL QUERIES (poll Ring-0 hardware with zero AI calls):
 - Query("sys.logs", {}, [])
 
 ACTIONS:
-- @Set($var, value)
-- @Reset($var)
-- @Syscall("pcspeaker.tone", {hz: 440, ms: 140})
-- @Syscall("pit.set_hz", {hz: 200})
+- @Set($var, value)  /  @Reset($var)  /  @CloseWindow()
+- @Syscall("pcspeaker.tone", {hz: 440, ms: 140})  /  @Syscall("pcspeaker.stop", {})
+- @Syscall("pit.set_hz", {hz: 200})  /  @Syscall("theme.set", {bg: "#008080", accent: "#000080"})
 - @Syscall("task.stop", {name: "..."})
-- @InstallApp("app-slug") -> pins this OpenUI window to /apps/app-slug.oui on the desktop!
 - @ToAssistant("follow-up prompt")
 - Action([@Set(...), @Syscall(...)])
 
 """
 
 DEMO_FALLBACKS = {
-    "synth": """root = KernelPatch([drv, win], "Loaded PC-Speaker driver on port 0x61")
+    "synth": """root = KernelPatch([drv, win], "Loaded PC speaker driver")
 drv = HardwareDriver("pcspeaker", {port: 0x61, baseHz: 440})
+sys = Query("sys.info", {}, {speaker_hz: 0})
 $dur = 140
-win = Window("Ring-0 PC-Speaker Synth", 600, 293, [hdr, row1, row2, durSlider, info, footer])
-hdr = CardHeader("x86 PC-Speaker Synthesizer", "Direct PIT Ch2 + I/O Port 0x61 Square Wave")
-row1 = Buttons([Button("C4", @Syscall("pcspeaker.tone", {hz: 262, ms: $dur}), "primary"), Button("D4", @Syscall("pcspeaker.tone", {hz: 294, ms: $dur}), "primary"), Button("E4", @Syscall("pcspeaker.tone", {hz: 330, ms: $dur}), "primary"), Button("F4", @Syscall("pcspeaker.tone", {hz: 349, ms: $dur}), "primary")], "row")
-row2 = Buttons([Button("G4", @Syscall("pcspeaker.tone", {hz: 392, ms: $dur}), "primary"), Button("A4", @Syscall("pcspeaker.tone", {hz: 440, ms: $dur}), "primary"), Button("B4", @Syscall("pcspeaker.tone", {hz: 494, ms: $dur}), "primary"), Button("C5", @Syscall("pcspeaker.tone", {hz: 523, ms: $dur}), "primary")], "row")
-durSlider = Slider("Note Duration (ms)", 40, 400, $dur)
-info = Callout("success", "Ring-0 Audio Driver Online", "Clicks trigger real x86 port 0x61 tones with zero AI roundtrips.")
-footer = Buttons([Button("Pin Synth to /apps", @InstallApp("synth"), "secondary"), Button("Stop Tone", @Syscall("pcspeaker.stop", {}), "danger")], "row")
+win = Window("Synth", 520, 310, [keys_box, ctrl_box, footer])
+keys_box = GroupBox("Keyboard", [row1, row2])
+row1 = Buttons([Button("C4", @Syscall("pcspeaker.tone", {hz: 262, ms: $dur}), "secondary"), Button("D4", @Syscall("pcspeaker.tone", {hz: 294, ms: $dur}), "secondary"), Button("E4", @Syscall("pcspeaker.tone", {hz: 330, ms: $dur}), "secondary"), Button("F4", @Syscall("pcspeaker.tone", {hz: 349, ms: $dur}), "secondary")], "row")
+row2 = Buttons([Button("G4", @Syscall("pcspeaker.tone", {hz: 392, ms: $dur}), "secondary"), Button("A4", @Syscall("pcspeaker.tone", {hz: 440, ms: $dur}), "secondary"), Button("B4", @Syscall("pcspeaker.tone", {hz: 494, ms: $dur}), "secondary"), Button("C5", @Syscall("pcspeaker.tone", {hz: 523, ms: $dur}), "secondary")], "row")
+ctrl_box = GroupBox("Output", [Slider("Duration (ms)", 40, 400, $dur)])
+footer = Buttons([Button("Stop", @Syscall("pcspeaker.stop", {}), "primary"), Button("Close", @CloseWindow(), "secondary")], "row")
 """,
-    "plasma": """root = KernelPatch([shader, win], "Compiled & loaded Ring-0 plasma shader VM")
+    "plasma": """root = KernelPatch([shader, win], "Loaded plasma shader")
 shader = KernelModule("plasma", "canvas", "y = 0; while (y < h) { x = 0; while (x < w) { v = sin(x * 3 + t * p) + cos(y * 3 - t * 2) + sin((x + y) * 2 + t); hue = (v + 3000) / 8; rect(x, y, 8, 8, hsv(hue, 235, 255)); x = x + 8; } y = y + 8; }")
 $speed = 4
-win = Window("Ring-0 Plasma VM", 580, 385, [hdr, canvas, speedSlider, footer])
-hdr = CardHeader("Hot-Loaded KuiVm Shader", "Compiled to Ring-0 bytecode & drawing straight to framebuffer")
-canvas = Canvas("plasma", 480, 200, $speed)
-speedSlider = Slider("Shader Speed", 1, 12, $speed)
-footer = Buttons([Button("Pin to /apps", @InstallApp("plasma"), "primary")], "row")
+win = Window("Plasma", 520, 330, [canvas, Slider("Speed", 1, 12, $speed), footer])
+canvas = Canvas("plasma", 488, 196, $speed)
+footer = Buttons([Button("Reset", @Reset($speed), "secondary"), Button("Close", @CloseWindow(), "primary")], "row")
 """,
-    "theme": """root = KernelPatch([th, win], "Mutated OS compositor to Dark Classic theme")
-th = Theme("#303840", "#C0C0C0", "#000080", "#000000")
-win = Window("Theme Patched", 540, 184, [hdr, callout, btns])
-hdr = CardHeader("Compositor Palette Mutated", "Applied live across Ring-0 desktop & windows")
-callout = Callout("success", "Dark Classic Active", "Background #303840  |  Accent #000080")
-btns = Buttons([Button("Restore Classic", @Syscall("theme.set", {bg: "#008080", accent: "#000080"}), "primary"), Button("Pin Theme Switcher", @InstallApp("themes"), "secondary")], "row")
+    "theme": """root = KernelPatch([th, win], "Applied dark slate theme")
+th = Theme("#2E3440", "#C0C0C0", "#000080", "#000000")
+win = Window("Appearance", 420, 175, [box, footer])
+box = GroupBox("Desktop color", [Buttons([Button("Classic Teal", @Syscall("theme.set", {bg: "#008080", accent: "#000080"}), "secondary"), Button("Slate Dark", @Syscall("theme.set", {bg: "#2E3440", accent: "#000080"}), "secondary"), Button("Deep Blue", @Syscall("theme.set", {bg: "#1B3A5C", accent: "#000080"}), "secondary")], "row")])
+footer = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
 """,
-    "inspector": """root = KernelPatch([win], "Opened live Ring-0 Kernel Inspector")
+    "inspector": """root = KernelPatch([win], "Opened Hardware monitor")
 mem = Query("sys.mem", {}, {used_kb: 0, total_kb: 1, ram_mb: 0, history: []})
 info = Query("sys.info", {}, {ticks: 0, uptime_s: 0, pit_hz: 100, irqs: 0, modules: 0})
 pci = Query("sys.pci", {}, {vendors: [], classes: [], ids: []})
-$pit = 100
-win = Window("Ring-0 Kernel Inspector", 620, 435, [hdr, stats, spark, tbl, pitRow, footer])
-hdr = CardHeader("Live Hardware Telemetry", "Polled directly from x86 memory, PIT, and PCI bus")
-stats = Row([Stat("Heap KB", mem.used_kb, mem.ram_mb + " MB RAM"), Stat("Uptime", info.uptime_s + "s", info.pit_hz + " Hz PIT"), Stat("Total IRQs", info.irqs, info.modules + " VMs")])
-spark = Sparkline(mem.history)
-tbl = Table([Col("Vendor", pci.vendors), Col("Class", pci.classes), Col("Device", pci.ids)])
-pitRow = Buttons([Button("PIT 100Hz", @Syscall("pit.set_hz", {hz: 100}), "secondary"), Button("PIT 250Hz", @Syscall("pit.set_hz", {hz: 250}), "primary"), Button("Pin Inspector", @InstallApp("inspector"), "secondary")], "row")
-footer = Callout("info", "Live Syscalls", "All values refresh in Ring-0 with zero model calls.")
+win = Window("Hardware", 560, 410, [stats, Sparkline(mem.history), tbl, footer])
+stats = Row([Stat("Heap", mem.used_kb + " KB", mem.ram_mb + " MB RAM"), Stat("Uptime", info.uptime_s + "s", info.pit_hz + " Hz"), Stat("Interrupts", info.irqs, info.modules + " modules")])
+tbl = Table([Col("Vendor", pci.vendors), Col("Device", pci.classes), Col("ID", pci.ids)])
+footer = Buttons([Button("100 Hz", @Syscall("pit.set_hz", {hz: 100}), "secondary"), Button("250 Hz", @Syscall("pit.set_hz", {hz: 250}), "secondary"), Button("Close", @CloseWindow(), "primary")], "row")
 """,
 }
 

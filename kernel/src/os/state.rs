@@ -15,21 +15,18 @@ use openui_core::parser::StreamingParser;
 use openui_core::vm::{HostCall, KuiVm};
 use openui_core::Value;
 
-const WELCOME_OUI: &str = r#"root = Window("My Kernel", 580, 420, [hdr, row1, prog, spark, pci_tbl, btns])
-hdr = CardHeader("My Kernel", "System resources and installed PCI hardware")
-mem = Query("sys.mem", {}, {used_kb: 0, total_kb: 1, ram_mb: 0})
-sys = Query("sys.info", {}, {ticks: 0, irqs: 0, drivers: 0, modules: 0})
+const WELCOME_OUI: &str = r#"root = Window("System", 540, 390, [tabs])
+mem = Query("sys.mem", {}, {used_kb: 0, total_kb: 1, ram_mb: 0, history: []})
+sys = Query("sys.info", {}, {ticks: 0, uptime_s: 0, pit_hz: 100, irqs: 0, drivers: 0, modules: 0})
 pci = Query("sys.pci", {}, {vendors: [], classes: [], ids: []})
-row1 = Row([s1, s2, s3])
-s1 = Stat("Heap Used", mem.used_kb + " KB", mem.ram_mb + " MB RAM")
-s2 = Stat("IRQ Ticks", sys.ticks, sys.irqs + " IRQs")
-s3 = Stat("Ring-0 Mods", sys.modules, sys.drivers + " drivers")
-prog = Progress("Kernel Heap Allocation", mem.used_kb, mem.total_kb)
-spark = Sparkline(mem.history)
-pci_tbl = Table([Col("Vendor", pci.vendors), Col("Class", pci.classes), Col("PCI ID", pci.ids)])
-btns = Buttons([b1, b2], "row")
-b1 = Button("Test PC Speaker", @Syscall("pcspeaker.tone", {hz: 523, ms: 120}), "primary")
-b2 = Button("Ask AI: Synth Driver", @ToAssistant("Add a PC speaker synthesizer driver to the kernel and build a playable keyboard window with notes C4 D4 E4 F4 G4 A4 B4 C5 and a pin button"), "secondary")
+tabs = Tabs([tab_ov, tab_hw])
+tab_ov = TabItem("overview", "General", Stack([stats, mem_box, actions]))
+stats = Row([Stat("Memory", mem.used_kb + " KB", mem.ram_mb + " MB total"), Stat("Uptime", sys.uptime_s + "s", sys.pit_hz + " Hz timer"), Stat("Loaded", sys.drivers + " drv", sys.modules + " modules")])
+mem_box = GroupBox("Heap usage", [Progress("Allocated", mem.used_kb, mem.total_kb), Sparkline(mem.history)])
+actions = Buttons([Button("Beep", @Syscall("pcspeaker.tone", {hz: 523, ms: 110}), "secondary"), Button("Open Synth", @ToAssistant("Build a clean PC speaker synthesizer with piano keys and a note duration slider"), "primary")], "row")
+tab_hw = TabItem("hardware", "Hardware", Stack([pci_tbl, timer_box]))
+pci_tbl = Table([Col("Vendor", pci.vendors), Col("Device", pci.classes), Col("ID", pci.ids)])
+timer_box = GroupBox("System timer", [Buttons([Button("100 Hz", @Syscall("pit.set_hz", {hz: 100}), "secondary"), Button("250 Hz", @Syscall("pit.set_hz", {hz: 250}), "secondary")], "row")])
 "#;
 
 struct ScheduledTask {
@@ -161,10 +158,10 @@ impl KernelState {
             heap_history: vec![12.0; 24],
         };
         state.vfs.insert(
-            "/apps/kernel-monitor.oui".to_string(),
+            "/apps/system.oui".to_string(),
             WELCOME_OUI.to_string(),
         );
-        state.log("kui Ring-0 OpenUI Kernel initialized".to_string());
+        state.log("kui booted".to_string());
 
         state
     }

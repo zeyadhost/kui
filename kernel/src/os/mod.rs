@@ -25,7 +25,7 @@ use desktop::WindowView;
 use state::{KernelState, OsWindow, WindowKind};
 
 const TASKBAR_HEIGHT: i32 = 30;
-const KERNEL_APP: &str = "kernel-monitor";
+const KERNEL_APP: &str = "system";
 
 #[derive(Clone, Copy)]
 enum Menu {
@@ -88,12 +88,12 @@ impl KuiOs {
             prompt_focused: false,
             prompt_input: String::new(),
             hud_lines: vec![
-                "// OpenUI Lang 1.0  |  /dev/ai0".into(),
-                "root = Window(\"My Kernel\", ...)".into(),
+                "// OpenUI Lang stream".into(),
+                "root = Window(\"System\", 540, 390, [tabs])".into(),
                 "mem = Query(\"sys.mem\", {}, ...)".into(),
                 "pci = Query(\"sys.pci\", {}, ...)".into(),
             ],
-            hud_status: "Ready".into(),
+            hud_status: "Idle".into(),
             ai_linked: false,
             stream_target: None,
             in_stream: false,
@@ -169,10 +169,10 @@ impl KuiOs {
             return;
         }
         let (title, rect) = match kind {
-            WindowKind::Run => ("Run kui", Rect::new(112, 462, 640, 144)),
+            WindowKind::Run => ("Run", Rect::new(116, 434, 540, 174)),
             WindowKind::Monitor => (
-                "OpenUI Stream Monitor",
-                Rect::new(self.area.w - 412, 24, 400, 274),
+                "OpenUI",
+                Rect::new(self.area.w - 416, 24, 400, 290),
             ),
             WindowKind::OpenUi => return,
         };
@@ -271,9 +271,9 @@ impl KuiOs {
             self.focus(id);
         } else if let Some(source) = self.state.vfs.get(&format!("/apps/{}.oui", name)).cloned() {
             let rect = if name == KERNEL_APP {
-                Rect::new(112, 24, 580, 420)
+                Rect::new(116, 24, 540, 390)
             } else {
-                Rect::new(160, 56, 560, 220)
+                Rect::new(160, 56, 540, 220)
             };
             self.launch(name, &source, rect, Some(name));
         }
@@ -288,12 +288,12 @@ impl KuiOs {
     }
 
     fn system_info(&mut self) {
-        const SOURCE: &str = r#"root = Window("System Information", 500, 222, [hdr, stats, clock])
-hdr = Header("kui", "x86_64 bare-metal kernel  /  OpenUI Lang 1.0")
+        const SOURCE: &str = r#"root = Window("About kui", 420, 210, [hdr, stats, foot])
+hdr = Header("kui", "x86_64 kernel with OpenUI Lang compositor")
 info = Query("sys.info", {}, {})
 mem = Query("sys.mem", {}, {})
-stats = Row([Stat("Physical memory", mem.ram_mb + " MB"), Stat("Drivers", info.drivers), Stat("VM modules", info.modules)])
-clock = Stat("System uptime", info.uptime_s + " seconds", info.pit_hz + " Hz PIT")
+stats = Row([Stat("Memory", mem.ram_mb + " MB"), Stat("Drivers", info.drivers), Stat("Modules", info.modules)])
+foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
 "#;
         if let Some(id) = self
             .windows
@@ -303,12 +303,7 @@ clock = Stat("System uptime", info.uptime_s + " seconds", info.pit_hz + " Hz PIT
         {
             self.focus(id);
         } else {
-            self.launch(
-                "System Information",
-                SOURCE,
-                Rect::new(160, 56, 500, 222),
-                None,
-            );
+            self.launch("About kui", SOURCE, Rect::new(180, 80, 420, 210), None);
         }
     }
 
@@ -320,12 +315,12 @@ clock = Stat("System uptime", info.uptime_s + " seconds", info.pit_hz + " Hz PIT
         self.prompt_input.clear();
         self.open_shell(WindowKind::Monitor);
         self.hud_lines.clear();
-        self.hud_lines.push(format!("/ {}", prompt));
-        self.hud_status = "Waiting for /dev/ai0".into();
+        self.hud_lines.push(format!("> {}", prompt));
+        self.hud_status = "Waiting...".into();
         let mut win = self.create_window(
             WindowKind::OpenUi,
-            "Streaming OpenUI...",
-            Rect::new(160, 56, 560, 124),
+            "Loading...",
+            Rect::new(160, 56, 540, 124),
         );
         win.streaming = true;
         self.stream_target = Some(win.id);
@@ -394,12 +389,12 @@ clock = Stat("System uptime", info.uptime_s + " seconds", info.pit_hz + " Hz PIT
             "KUI_PONG" => {}
             "KUI_BEGIN" => {
                 self.in_stream = true;
-                self.hud_status = "Streaming".into();
+                self.hud_status = "Streaming...".into();
             }
             "KUI_END" => {
                 self.in_stream = false;
                 if !self.hud_status.starts_with("Error") {
-                    self.hud_status = "Applied".into();
+                    self.hud_status = "Done".into();
                 }
                 if let Some(id) = self.stream_target.take() {
                     if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
@@ -555,6 +550,7 @@ clock = Stat("System uptime", info.uptime_s + " seconds", info.pit_hz + " Hz PIT
             pin,
             hits,
             run_request,
+            cancel_run,
         } = view;
         let over = |r: Rect| r.contains(m.x, m.y);
         if down {
@@ -586,6 +582,10 @@ clock = Stat("System uptime", info.uptime_s + " seconds", info.pit_hz + " Hz PIT
             }
         }
         if up {
+            if cancel_run {
+                self.close(id);
+                return;
+            }
             if let Some(request) = run_request {
                 self.send_prompt(&request);
                 return;

@@ -1,61 +1,50 @@
 # kui
 
-**kui** (*kernel UI*) is a bare-metal x86_64 operating system kernel where **OpenUI Lang 1.0** is both the native Ring-0 UI runtime and the live kernel-patching format.
+`kui` is a small x86_64 kernel written in Rust that draws its desktop directly to a linear framebuffer using OpenUI Lang 1.0.
 
-No Linux. No browser. No Electron. No DOM. Boot it in QEMU (UEFI or BIOS), prompt the OS, and watch OpenUI Lang stream directly over `/dev/ai0` (COM1 UART) to draw native Windows 95-style framebuffer windows, wire live hardware queries/syscalls, enable hardware drivers, and hot-load sandboxed Ring-0 `KuiVm` bytecode modules.
+When you type a request into the Run window, the kernel sends it over COM1 (`0x3F8`) to a host bridge talking to OpenUI Gateway. The streamed OpenUI Lang response creates windows, wires controls to kernel queries and syscalls (memory stats, PCI devices, PIT timer, PC speaker), changes the palette, or compiles and loads small bytecode modules into the kernel VM. Saved apps live in `/apps/*.oui` and reopen locally without calling the model again.
 
-Built for [Burn The Chat](https://www.burnthechat.com/) (Track 03 · Wildcard).
+Built for [Burn The Chat](https://www.burnthechat.com/) (Wildcard track).
 
-## Architecture
+## Running it
 
-```text
-  OpenUI Gateway (https://api.thesys.dev/v1 · google/gemini-4-neon-free)
-       │  SSE OpenUI Lang 1.0 stream
-       ▼
-  bridge/bridge.py  ──(UNIX socket ↔ COM1 0x3F8 /dev/ai0)──►  kui-kernel (Ring 0 x86_64)
-                                                               ├── openui-core (no_std parser, $state, KuiVm)
-                                                               ├── arch/       (GDT, IDT, 8259 PIC, 8254 PIT)
-                                                               ├── drivers/    (COM1, PS/2 kbd+mouse, PCI, RTC, PC speaker)
-                                                               ├── gfx/        (1280×720 framebuffer, 8×16 font, Win95 chrome & icons)
-                                                               ├── ui/         (OpenUI Lang 1.0 native Win95 widget renderer)
-                                                               └── os/         (compositor, Start menu, taskbar, VFS /apps/*.oui)
-```
+You need Rust with the `x86_64-unknown-none` target, QEMU, `xorriso`, Python 3, and OVMF (optional, for UEFI boot).
 
-## Quick Start
-
-### Prerequisites
-- Rust (`rustup target add x86_64-unknown-none`)
-- `qemu-system-x86_64`, `edk2-ovmf` (optional, UEFI), `xorriso`, `python3`
-
-### Run with OpenUI Gateway (free `google/gemini-4-neon-free`)
 ```bash
-export OPENUI_API_KEY="your-openui-gateway-key"
-make run
+rustup target add x86_64-unknown-none
 ```
 
-### Run offline demo mode (no API key required)
+With an OpenUI Gateway key (uses `google/gemini-4-neon-free` on `https://api.thesys.dev/v1` by default):
+
+```bash
+OPENUI_API_KEY="your-key" make run
+```
+
+Without a key (streams local OpenUI Lang examples over the same serial protocol):
+
 ```bash
 make demo
 ```
 
-### Run unit tests
+To run the parser, evaluator, and VM tests on the host:
+
 ```bash
 make test
 ```
 
-## Repository Layout
+## Layout
 
-- `openui-core/` — Host-testable `no_std` + `alloc` OpenUI Lang 1.0 streaming parser, reactive evaluator, and Ring-0 `KuiVm` bytecode compiler/VM.
-- `kernel/` — Bare-metal x86_64 Limine kernel (`kui-kernel`).
-  - `src/arch/` — 64-bit GDT/IDT/ISR stubs, PIC, PIT, port I/O.
-  - `src/drivers/` — UART COM1, PS/2 keyboard & mouse, PCI bus scan, CMOS RTC, PC speaker (`0x42`/`0x43`/`0x61`).
-  - `src/mm/` — Limine HHDM physical memory + Ring-0 heap allocator.
-  - `src/gfx/` — Double-buffered clipped framebuffer, crisp 8×16 bitmap font, native 16×16 & 32×32 Win95 pixel icons, 3D bevel chrome.
-  - `src/ui/` — OpenUI Lang 1.0 native Win95 widget renderer.
-  - `src/os/` — Desktop compositor, Start menu, taskbar, system tray, VFS `/apps/*.oui`, and `/dev/ai0` stream bridge.
-- `bridge/` — Zero-dependency Python bridge between QEMU's COM1 socket and OpenUI Gateway.
-- `scripts/` — ISO builder (`build-iso.sh`, auto-fetches Limine v9 binaries) and QEMU launcher (`run.sh`).
+- `openui-core/` is a `no_std` crate containing the streaming OpenUI Lang 1.0 parser, reactive `$state` evaluator, and the sandboxed `KuiVm` bytecode engine.
+- `kernel/` is the Limine x86_64 kernel:
+  - `src/arch/` handles GDT/IDT/ISR stubs, 8259 PIC, 8254 PIT, and port I/O.
+  - `src/drivers/` drives COM1 UART, PS/2 keyboard and mouse, PCI bus enumeration, CMOS RTC, and the PC speaker (`0x42`/`0x43`/`0x61`).
+  - `src/mm/` sets up the heap from Limine's memory map and HHDM.
+  - `src/gfx/` draws the 1280x720 framebuffer, 8x16 bitmap font, 16x16 and 32x32 icons, and Win95-style window chrome.
+  - `src/ui/` maps OpenUI Lang nodes to native framebuffer widgets.
+  - `src/os/` runs the window manager, taskbar, Start menu, Run dialog, stream console, and in-memory `/apps` store.
+- `bridge/bridge.py` connects QEMU's COM1 UNIX socket to OpenUI Gateway using only the Python standard library.
+- `scripts/` builds the bootable UEFI/BIOS ISO (fetching Limine v9 binaries automatically) and starts QEMU.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
