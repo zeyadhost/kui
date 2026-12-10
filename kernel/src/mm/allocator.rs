@@ -1,0 +1,51 @@
+use core::sync::atomic::{AtomicUsize, Ordering};
+use limine::memory_map::EntryType;
+use limine::response::{HhdmResponse, MemoryMapResponse};
+use linked_list_allocator::LockedHeap;
+
+#[global_allocator]
+pub static ALLOCATOR: LockedHeap = LockedHeap::empty();
+
+static TOTAL_USABLE_KB: AtomicUsize = AtomicUsize::new(0);
+static HEAP_TOTAL_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+pub fn init(memmap: &MemoryMapResponse, hhdm: &HhdmResponse) -> (usize, usize) {
+    let hhdm_offset = hhdm.offset();
+    let mut total_usable: u64 = 0;
+    let mut best_base: u64 = 0;
+    let mut best_len: u64 = 0;
+
+    for entry in memmap.entries() {
+        if entry.entry_type == EntryType::USABLE {
+            total_usable = total_usable.saturating_add(entry.length);
+            if entry.length > best_len {
+                best_base = entry.base;
+                best_len = entry.length;
+            }
+        }
+    }
+
+    // Reserve up to 64 MiB for the Ring-0 heap (plenty for 1280x720 backbuffer + apps + VM)
+    let heap_size = (best_len as usize).min(64 * 1024 * 1024);
+    let heap_virt = (best_base + hhdm_offset) as *mut u8;
+
+    unsafe {
+        ALLOCATOR.lock().init(heap_virt, heap_size);
+    }
+
+    TOTAL_USABLE_KB.store((total_usable / 1024) as usize, Ordering::Relaxed);
+    HEAP_TOTAL_BYTES.store(heap_size, Ordering::Relaxed);
+
+    ((total_usable / 1024) as usize, heap_size / 1024)
+}
+
+pub fn total_ram_kb() -> usize {
+    TOTAL_USABLE_KB.load(Ordering::Relaxed)
+}
+
+pub fn heap_stats_kb() -> (usize, usize) {
+    let lock = ALLOCATOR.lock();
+    let used = lock.used() / 1024;
+    let total = HEAP_TOTAL_BYTES.load(Ordering::Relaxed) / 1024;
+    (used, total)
+}

@@ -1,0 +1,672 @@
+//! Desktop event loop, window lifecycle, and the line-framed /dev/ai0 connection.
+
+mod desktop;
+mod state;
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::arch::pic_pit;
+use crate::drivers::{
+    pci::PciDevice,
+    pcspeaker,
+    ps2::{self, KeyEvent, MouseState},
+    serial,
+};
+use crate::gfx::{icons::IconKind, win95::draw_desktop, Framebuffer, Rect};
+use crate::mm::allocator;
+use crate::ui::renderer::{HitKind, HitTarget};
+use openui_core::Value;
+
+use desktop::WindowView;
+use state::{KernelState, OsWindow, WindowKind};
+
+const TASKBAR_HEIGHT: i32 = 30;
+const KERNEL_APP: &str = "kernel-monitor";
+
+#[derive(Clone, Copy)]
+enum Menu {
+    Start,
+    Apps,
+    Demos,
+}
+
+struct SliderDrag {
+    id: usize,
+    variable: String,
+    min: f64,
+    max: f64,
+    x: i32,
+    width: i32,
+}
+
+impl SliderDrag {
+    fn value(&self, x: i32) -> Value {
+        let fraction = (f64::from(x - self.x) / f64::from(self.width.max(1))).clamp(0.0, 1.0);
+        Value::Num(self.min + fraction * (self.max - self.min))
+    }
+}
+
+pub struct KuiOs {
+    state: KernelState,
+    area: Rect,
+    windows: Vec<OsWindow>, // back to front
+    next_id: usize,
+    menu: Option<Menu>,
+    pinned_icons: BTreeMap<String, IconKind>,
+    active_tabs: BTreeMap<String, String>,
+    prompt_focused: bool,
+    prompt_input: String,
+    hud_lines: Vec<String>,
+    hud_status: String,
+    ai_linked: bool,
+    stream_target: Option<usize>,
+    in_stream: bool,
+    rx_line: Vec<u8>,
+    prev_left: bool,
+    pressed: Option<(usize, i32, i32)>,
+    dragging_win: Option<(usize, i32, i32)>,
+    dragging_slider: Option<SliderDrag>,
+    last_ping_tick: u64,
+    last_rx_tick: u64,
+    last_sample_tick: u64,
+}
+
+impl KuiOs {
+    pub fn new(pci_devices: Vec<PciDevice>, width: i32, height: i32) -> Self {
+        let mut os = Self {
+            state: KernelState::new(pci_devices),
+            area: Rect::new(0, 0, width, (height - TASKBAR_HEIGHT).max(1)),
+            windows: Vec::new(),
+            next_id: 1,
+            menu: None,
+            pinned_icons: BTreeMap::new(),
+            active_tabs: BTreeMap::new(),
+            prompt_focused: false,
+            prompt_input: String::new(),
+            hud_lines: vec![
+                "// OpenUI Lang 1.0  |  /dev/ai0".into(),
+                "root = Window(\"My Kernel\", ...)".into(),
+                "mem = Query(\"sys.mem\", {}, ...)".into(),
+                "pci = Query(\"sys.pci\", {}, ...)".into(),
+            ],
+            hud_status: "Ready".into(),
+            ai_linked: false,
+            stream_target: None,
+            in_stream: false,
+            rx_line: Vec::new(),
+            prev_left: false,
+            pressed: None,
+            dragging_win: None,
+            dragging_slider: None,
+            last_ping_tick: 0,
+            last_rx_tick: 0,
+            last_sample_tick: 0,
+        };
+        os.open_shell(WindowKind::Monitor);
+        os.open_shell(WindowKind::Run);
+        os.open_app(KERNEL_APP);
+        crate::serial_println!("KUI_HELLO");
+        os
+    }
+
+    fn create_window(&mut self, kind: WindowKind, title: &str, rect: Rect) -> OsWindow {
+        let id = self.next_id;
+        self.next_id += 1;
+        OsWindow::new(id, kind, title, self.fit_rect(rect))
+    }
+
+    fn fit_rect(&self, mut rect: Rect) -> Rect {
+        rect.w = rect.w.min(self.area.w);
+        rect.h = rect.h.min(self.area.h);
+        rect.x = rect.x.clamp(0, self.area.w - rect.w);
+        rect.y = rect.y.clamp(0, self.area.h - rect.h);
+        rect
+    }
+
+    /// Keep the Run dialog accessible when there is room above it or to its right.
+    fn place_app(&self, rect: Rect) -> Rect {
+        let mut r = self.fit_rect(rect);
+        if let Some(run) = self
+            .windows
+            .iter()
+            .find(|w| w.kind == WindowKind::Run && !w.minimized)
+        {
+            let dialog = run.rect;
+            if r.intersect(dialog).is_some() {
+                if r.h + 6 <= dialog.y {
+                    r.y = dialog.y - r.h - 6;
+                } else if r.w + 6 <= self.area.w - dialog.x - dialog.w {
+                    r.x = dialog.x + dialog.w + 6;
+                } else if r.h <= dialog.y {
+                    r.y = 0;
+                }
+            }
+        }
+        r
+    }
+
+    fn launch(&mut self, title: &str, source: &str, rect: Rect, app: Option<&str>) {
+        let mut win = self.create_window(WindowKind::OpenUi, title, rect);
+        win.raw_source = source.into();
+        win.pinned_name = app.map(String::from);
+        win.parser.push_chunk(source);
+        win.parser.finish();
+        let result = win.evaluate(&mut self.state);
+        win.read_window_spec(&result, self.area);
+        win.rect = self.place_app(win.rect);
+        win.fit_content = true;
+        self.windows.push(win);
+        self.prompt_focused = false;
+    }
+
+    fn open_shell(&mut self, kind: WindowKind) {
+        if let Some(id) = self.windows.iter().find(|w| w.kind == kind).map(|w| w.id) {
+            self.focus(id);
+            return;
+        }
+        let (title, rect) = match kind {
+            WindowKind::Run => ("Run kui", Rect::new(112, 462, 640, 144)),
+            WindowKind::Monitor => (
+                "OpenUI Stream Monitor",
+                Rect::new(self.area.w - 412, 24, 400, 274),
+            ),
+            WindowKind::OpenUi => return,
+        };
+        let window = self.create_window(kind, title, rect);
+        self.windows.push(window);
+        self.prompt_focused = kind == WindowKind::Run;
+    }
+
+    fn active_id(&self) -> Option<usize> {
+        self.windows
+            .iter()
+            .rev()
+            .find(|w| !w.minimized)
+            .map(|w| w.id)
+    }
+
+    fn focus(&mut self, id: usize) {
+        if let Some(i) = self.windows.iter().position(|w| w.id == id) {
+            let mut win = self.windows.remove(i);
+            win.minimized = false;
+            self.prompt_focused = win.kind == WindowKind::Run;
+            self.windows.push(win);
+        }
+    }
+
+    fn sync_focus(&mut self) {
+        self.prompt_focused = self
+            .windows
+            .iter()
+            .rev()
+            .find(|w| !w.minimized)
+            .is_some_and(|w| w.kind == WindowKind::Run);
+    }
+
+    fn minimize(&mut self, id: usize) {
+        if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+            win.minimized = true;
+            self.sync_focus();
+        }
+    }
+
+    fn maximize_or_restore(&mut self, id: usize) {
+        if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+            if let Some(normal) = win.restore_rect.take() {
+                win.rect = normal;
+            } else {
+                win.restore_rect = Some(win.rect);
+                win.rect = self.area;
+            }
+        }
+    }
+
+    fn close(&mut self, id: usize) {
+        self.windows.retain(|w| w.id != id);
+        let prefix = format!("w{}_", id);
+        self.active_tabs.retain(|key, _| !key.starts_with(&prefix));
+        self.dragging_win = None;
+        self.dragging_slider = None;
+        self.pressed = None;
+        self.sync_focus();
+    }
+
+    fn pin_window(&mut self, id: usize, name: Option<String>) {
+        let Some(w) = self.windows.iter_mut().find(|w| w.id == id) else {
+            return;
+        };
+        if w.streaming || w.kind != WindowKind::OpenUi {
+            return;
+        }
+        let slug = name.unwrap_or_else(|| {
+            w.title
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect()
+        });
+        let path = format!("/apps/{}.oui", slug);
+        self.state.vfs.insert(path.clone(), w.raw_source.clone());
+        let icon = match desktop::app_icon(&w.title) {
+            IconKind::App => desktop::app_icon(&slug),
+            icon => icon,
+        };
+        self.pinned_icons.insert(slug.clone(), icon);
+        w.pinned_name = Some(slug);
+        self.state.log(format!("[VFS] Installed {}", path));
+        pcspeaker::play_tone(880, 70);
+    }
+
+    fn open_app(&mut self, name: &str) {
+        if let Some(id) = self
+            .windows
+            .iter()
+            .find(|w| w.pinned_name.as_deref() == Some(name))
+            .map(|w| w.id)
+        {
+            self.focus(id);
+        } else if let Some(source) = self.state.vfs.get(&format!("/apps/{}.oui", name)).cloned() {
+            let rect = if name == KERNEL_APP {
+                Rect::new(112, 24, 580, 420)
+            } else {
+                Rect::new(160, 56, 560, 220)
+            };
+            self.launch(name, &source, rect, Some(name));
+        }
+    }
+
+    fn apps(&self) -> Vec<String> {
+        self.state
+            .vfs
+            .keys()
+            .filter_map(|s| Some(s.strip_prefix("/apps/")?.strip_suffix(".oui")?.into()))
+            .collect()
+    }
+
+    fn system_info(&mut self) {
+        const SOURCE: &str = r#"root = Window("System Information", 500, 222, [hdr, stats, clock])
+hdr = Header("kui", "x86_64 bare-metal kernel  /  OpenUI Lang 1.0")
+info = Query("sys.info", {}, {})
+mem = Query("sys.mem", {}, {})
+stats = Row([Stat("Physical memory", mem.ram_mb + " MB"), Stat("Drivers", info.drivers), Stat("VM modules", info.modules)])
+clock = Stat("System uptime", info.uptime_s + " seconds", info.pit_hz + " Hz PIT")
+"#;
+        if let Some(id) = self
+            .windows
+            .iter()
+            .find(|w| w.raw_source == SOURCE)
+            .map(|w| w.id)
+        {
+            self.focus(id);
+        } else {
+            self.launch(
+                "System Information",
+                SOURCE,
+                Rect::new(160, 56, 500, 222),
+                None,
+            );
+        }
+    }
+
+    fn send_prompt(&mut self, prompt: &str) {
+        let prompt = prompt.trim();
+        if prompt.is_empty() || self.stream_target.is_some() {
+            return;
+        }
+        self.prompt_input.clear();
+        self.open_shell(WindowKind::Monitor);
+        self.hud_lines.clear();
+        self.hud_lines.push(format!("/ {}", prompt));
+        self.hud_status = "Waiting for /dev/ai0".into();
+        let mut win = self.create_window(
+            WindowKind::OpenUi,
+            "Streaming OpenUI...",
+            Rect::new(160, 56, 560, 124),
+        );
+        win.streaming = true;
+        self.stream_target = Some(win.id);
+        self.windows.push(win);
+        self.prompt_focused = false;
+        let ctx = format!(
+            "drivers=[{}];modules=[{}];apps=[{}]",
+            self.state.drivers.join(","),
+            self.state
+                .modules
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(","),
+            self.state.vfs.keys().cloned().collect::<Vec<_>>().join(",")
+        );
+        crate::serial_println!("KUI_PROMPT:{}|||{}", prompt.replace(['\r', '\n'], " "), ctx);
+        self.state
+            .log(format!("[AI] Sent prompt -> /dev/ai0: {}", prompt));
+    }
+
+    pub fn tick(&mut self) {
+        let now = pic_pit::ticks();
+        let hz = u64::from(pic_pit::pit_hz().max(1));
+        if now.saturating_sub(self.last_ping_tick) >= 2 * hz {
+            self.last_ping_tick = now;
+            crate::serial_println!("KUI_PING");
+            if now.saturating_sub(self.last_rx_tick) > 8 * hz && !self.in_stream {
+                self.ai_linked = false;
+            }
+        }
+        if now.saturating_sub(self.last_sample_tick) >= (hz / 4).max(1) {
+            self.last_sample_tick = now;
+            let (used, _) = allocator::heap_stats_kb();
+            if self.state.heap_history.len() >= 24 {
+                self.state.heap_history.remove(0);
+            }
+            self.state.heap_history.push(used as f64);
+        }
+        self.poll_serial();
+        self.state.run_tasks(now);
+        while let Some(key) = ps2::pop_key() {
+            self.handle_key(key);
+        }
+    }
+
+    fn poll_serial(&mut self) {
+        for _ in 0..2048 {
+            match serial::pop_byte() {
+                None => break,
+                Some(b'\r') => {}
+                Some(b'\n') => {
+                    let mut bytes = core::mem::take(&mut self.rx_line);
+                    self.handle_serial_line(&String::from_utf8_lossy(&bytes));
+                    bytes.clear();
+                    self.rx_line = bytes;
+                }
+                Some(b) if self.rx_line.len() < 4096 => self.rx_line.push(b),
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_serial_line(&mut self, line: &str) {
+        match line {
+            "KUI_PONG" => {}
+            "KUI_BEGIN" => {
+                self.in_stream = true;
+                self.hud_status = "Streaming".into();
+            }
+            "KUI_END" => {
+                self.in_stream = false;
+                if !self.hud_status.starts_with("Error") {
+                    self.hud_status = "Applied".into();
+                }
+                if let Some(id) = self.stream_target.take() {
+                    if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+                        win.parser.finish();
+                        win.streaming = false;
+                        let result = win.evaluate(&mut self.state);
+                        win.read_window_spec(&result, self.area);
+                        win.fit_content = true;
+                        if let Some(summary) = result.summary {
+                            self.state.log(format!("[PATCH] {}", summary));
+                        }
+                        if result.root.is_none() {
+                            self.close(id);
+                        }
+                    }
+                }
+            }
+            _ if line.starts_with("KUI_ERR:") => {
+                let message = &line["KUI_ERR:".len()..];
+                self.in_stream = false;
+                self.hud_status = format!("Error: {}", message);
+                self.state.log(format!("[AI ERR] {}", message));
+            }
+            _ => {
+                let Some(raw) = line.strip_prefix("OUI:").filter(|_| self.in_stream) else {
+                    return;
+                };
+                if raw.trim().is_empty() || raw.trim().starts_with("```") {
+                    return;
+                }
+                if self.hud_lines.len() >= 18 {
+                    self.hud_lines.remove(1);
+                }
+                self.hud_lines.push(raw.to_string());
+                if let Some(win) = self
+                    .windows
+                    .iter_mut()
+                    .find(|w| Some(w.id) == self.stream_target)
+                {
+                    let start = win.raw_source.len();
+                    win.raw_source.push_str(raw);
+                    win.raw_source.push('\n');
+                    if !win.parser.push_chunk(&win.raw_source[start..]).is_empty() {
+                        let result = win.evaluate(&mut self.state);
+                        win.read_window_spec(&result, self.area);
+                    }
+                }
+            }
+        }
+        self.ai_linked = true;
+        self.last_rx_tick = pic_pit::ticks();
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) {
+        match key {
+            KeyEvent::F2 => {
+                if let Some(id) = self
+                    .windows
+                    .iter()
+                    .find(|w| w.kind == WindowKind::Monitor && !w.minimized)
+                    .map(|w| w.id)
+                {
+                    self.close(id);
+                } else {
+                    self.open_shell(WindowKind::Monitor);
+                }
+            }
+            KeyEvent::Escape => {
+                self.prompt_focused = false;
+                self.menu = None;
+            }
+            KeyEvent::Char('/') | KeyEvent::Tab if !self.prompt_focused => {
+                self.open_shell(WindowKind::Run)
+            }
+            KeyEvent::Enter if self.prompt_focused => self.send_prompt(&self.prompt_input.clone()),
+            KeyEvent::Backspace if self.prompt_focused => {
+                self.prompt_input.pop();
+            }
+            KeyEvent::Char(c) if self.prompt_focused && self.prompt_input.len() < 180 => {
+                self.prompt_input.push(c)
+            }
+            _ => {}
+        }
+    }
+
+    fn drag(&mut self, m: MouseState) {
+        if let Some((id, dx, dy)) = self.dragging_win {
+            if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+                w.rect.x = (m.x - dx).clamp(0, (self.area.w - w.rect.w).max(0));
+                w.rect.y = (m.y - dy).clamp(0, (self.area.h - w.rect.h).max(0));
+                w.auto_place = false;
+            }
+        }
+        if let Some(slider) = &self.dragging_slider {
+            if let Some(w) = self.windows.iter_mut().find(|w| w.id == slider.id) {
+                w.runtime.set_var(&slider.variable, slider.value(m.x));
+            }
+        }
+    }
+
+    fn dispatch_widget(&mut self, id: usize, hit: HitKind, x: i32) {
+        let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
+            return;
+        };
+        match hit {
+            HitKind::Action(actions) => {
+                for action in
+                    win.runtime
+                        .run_actions(&actions, &win.parser.program, &mut self.state)
+                {
+                    let arg = action.args.first().map(Value::to_display_string);
+                    match action.name.as_str() {
+                        "ToAssistant" => {
+                            if let Some(prompt) = arg {
+                                self.send_prompt(&prompt);
+                            }
+                        }
+                        "InstallApp" | "PinApp" => self.pin_window(id, arg),
+                        "CloseWindow" => self.close(id),
+                        _ => {}
+                    }
+                }
+            }
+            HitKind::ToggleVar(name, value) => win.runtime.set_var(&name, Value::Bool(value)),
+            HitKind::SliderVar {
+                var_name,
+                min,
+                max,
+                track_x,
+                track_w,
+            } => {
+                let slider = SliderDrag {
+                    id,
+                    variable: var_name,
+                    min,
+                    max,
+                    x: track_x,
+                    width: track_w,
+                };
+                win.runtime.set_var(&slider.variable, slider.value(x));
+                self.dragging_slider = Some(slider);
+            }
+            HitKind::TabSelect { tab_group, value } => {
+                self.active_tabs.insert(tab_group, value);
+            }
+        }
+    }
+
+    fn window_input(&mut self, view: WindowView, m: MouseState, down: bool, up: bool) {
+        let WindowView {
+            id,
+            chrome,
+            pin,
+            hits,
+            run_request,
+        } = view;
+        let over = |r: Rect| r.contains(m.x, m.y);
+        if down {
+            self.focus(id);
+            if over(chrome.btn_min) {
+                self.minimize(id);
+                return;
+            }
+            if over(chrome.btn_max) {
+                self.maximize_or_restore(id);
+                return;
+            }
+            if over(chrome.btn_close) {
+                self.close(id);
+                return;
+            }
+            if pin.is_some_and(over) {
+                self.pin_window(id, None);
+                return;
+            }
+            if over(chrome.titlebar) {
+                if let Some(w) = self.windows.last().filter(|w| w.restore_rect.is_none()) {
+                    self.dragging_win = Some((id, m.x - w.rect.x, m.y - w.rect.y));
+                }
+                return;
+            }
+            if over(chrome.body) {
+                self.pressed = Some((id, m.x, m.y));
+            }
+        }
+        if up {
+            if let Some(request) = run_request {
+                self.send_prompt(&request);
+                return;
+            }
+        }
+        for HitTarget { rect, kind } in hits.into_iter().rev() {
+            if over(rect) {
+                let activate = match &kind {
+                    HitKind::Action(_) => {
+                        up && self
+                            .pressed
+                            .is_some_and(|(wid, x, y)| wid == id && rect.contains(x, y))
+                    }
+                    _ => down,
+                };
+                if activate {
+                    self.dispatch_widget(id, kind, m.x);
+                }
+                break;
+            }
+        }
+    }
+
+    pub fn render_and_interact(&mut self, fb: &mut Framebuffer) {
+        let mouse = ps2::mouse_state();
+        let down = mouse.left && !self.prev_left;
+        let up = !mouse.left && self.prev_left;
+        self.prev_left = mouse.left;
+        if mouse.left || up {
+            self.drag(mouse);
+        }
+        // Streaming Window statements can change dimensions between frames.
+        if let Some(i) = self
+            .stream_target
+            .and_then(|id| self.windows.iter().position(|w| w.id == id))
+        {
+            let w = &self.windows[i];
+            if w.restore_rect.is_none() {
+                self.windows[i].rect = if w.auto_place {
+                    self.place_app(w.rect)
+                } else {
+                    self.fit_rect(w.rect)
+                };
+            }
+        }
+        draw_desktop(fb, &self.state.theme);
+        let target = self
+            .windows
+            .iter()
+            .rev()
+            .find(|w| !w.minimized && w.rect.contains(mouse.x, mouse.y))
+            .map(|w| w.id);
+        let desktop_input = mouse.y < self.area.h && self.menu.is_none();
+        self.desktop_icons(fb, mouse, down && desktop_input && target.is_none());
+        let active = self.active_id();
+        let mut input = None;
+        for i in 0..self.windows.len() {
+            if self.windows[i].minimized {
+                continue;
+            }
+            let id = self.windows[i].id;
+            let view = self.draw_window(
+                fb,
+                i,
+                mouse,
+                active == Some(id),
+                desktop_input && target == Some(id),
+            );
+            if (down || up) && desktop_input && target == Some(id) {
+                input = Some(view);
+            }
+        }
+        if let Some(view) = input {
+            self.window_input(view, mouse, down, up);
+        }
+        if up {
+            self.pressed = None;
+            self.dragging_win = None;
+            self.dragging_slider = None;
+        }
+        self.taskbar(fb, mouse, down);
+        fb.draw_cursor(mouse.x, mouse.y);
+    }
+}
