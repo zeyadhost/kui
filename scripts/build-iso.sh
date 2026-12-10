@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+if [ ! -d "limine" ] || [ ! -f "limine/BOOTX64.EFI" ]; then
+  echo "==> Cloning Limine v9 binary bootloader..."
+  rm -rf limine
+  git clone --depth=1 --branch=v9.x-binary https://github.com/limine-bootloader/limine.git limine
+fi
+
+echo "==> Building kui bare-metal x86_64 kernel..."
+(cd kernel && cargo build --release)
+
+KERNEL_ELF="kernel/target/x86_64-unknown-none/release/kui-kernel"
+ISO_ROOT="build/iso_root"
+OUT_ISO="build/kui.iso"
+
+rm -rf "$ISO_ROOT"
+mkdir -p "$ISO_ROOT/boot/limine" "$ISO_ROOT/EFI/BOOT"
+
+cp "$KERNEL_ELF" "$ISO_ROOT/boot/kui-kernel"
+cp kernel/limine.conf "$ISO_ROOT/boot/limine/limine.conf"
+cp limine/limine-bios.sys "$ISO_ROOT/boot/limine/"
+cp limine/limine-bios-cd.bin "$ISO_ROOT/boot/limine/"
+cp limine/limine-uefi-cd.bin "$ISO_ROOT/boot/limine/"
+cp limine/BOOTX64.EFI "$ISO_ROOT/EFI/BOOT/"
+
+echo "==> Creating bootable UEFI + BIOS ISO ($OUT_ISO)..."
+xorriso -as mkisofs \
+  -R -r -J \
+  -b boot/limine/limine-bios-cd.bin \
+  -no-emul-boot -boot-load-size 4 -boot-info-table \
+  --efi-boot boot/limine/limine-uefi-cd.bin \
+  -efi-boot-part --efi-boot-image --protective-msdos-label \
+  "$ISO_ROOT" -o "$OUT_ISO" >/dev/null 2>&1
+
+echo "==> Built $OUT_ISO ($(du -h "$OUT_ISO" | cut -f1))"
