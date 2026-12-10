@@ -1,0 +1,16 @@
+# Build artifacts
+/target/
+/kernel/target/
+/build/
+*.iso
+*.ppm
+
+# Limine binaries (auto-downloaded by scripts/build-iso.sh)
+/limine/
+
+# Editor / OS
+.DS_Store
+*.swp
+__pycache__/
+*.pyc
+.env

@@ -1,0 +1,4 @@
+[workspace]
+resolver = "2"
+members = ["openui-core"]
+exclude = ["kernel"]

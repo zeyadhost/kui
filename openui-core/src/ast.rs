@@ -1,0 +1,111 @@
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionExpr {
+    pub name: String,
+    pub args: Vec<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Ident(String),
+    Var(String),
+    Array(Vec<Expr>),
+    Object(Vec<(String, Expr)>),
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
+    Action(ActionExpr),
+    Member {
+        object: Box<Expr>,
+        field: String,
+    },
+    Index {
+        object: Box<Expr>,
+        index: Box<Expr>,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        op: BinaryOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Ternary {
+        cond: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Statement {
+    pub name: String,
+    pub is_var: bool,
+    pub expr: Expr,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Program {
+    pub statements: Vec<Statement>,
+}
+
+impl Program {
+    pub fn upsert(&mut self, stmt: Statement) {
+        if let Some(existing) = self
+            .statements
+            .iter_mut()
+            .find(|s| s.name == stmt.name && s.is_var == stmt.is_var)
+        {
+            existing.expr = stmt.expr;
+        } else {
+            self.statements.push(stmt);
+        }
+    }
+
+    pub fn find(&self, name: &str) -> Option<&Statement> {
+        self.statements.iter().find(|s| !s.is_var && s.name == name)
+    }
+
+    pub fn root_name(&self) -> Option<&str> {
+        if let Some(s) = self.find("root") {
+            return Some(s.name.as_str());
+        }
+        self.statements
+            .iter()
+            .find(|s| !s.is_var)
+            .map(|s| s.name.as_str())
+    }
+}
