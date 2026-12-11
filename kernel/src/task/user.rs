@@ -18,7 +18,7 @@ pub(super) enum Program<'a> {
     Counter,
     Heartbeat,
     Stopwatch,
-    Linux(&'a [u8]),
+    Linux { bytes: &'a [u8], argv: &'a [&'a str] },
 }
 
 // All branches and calls stay inside the copied image. Each decimal routine
@@ -162,11 +162,19 @@ impl AddressSpace {
     // The hardware checks U/S and Present at every level. Use the same checks
     // before copying through the supervisor direct map; SMAP can stay enabled.
     pub(super) fn translate_user(&self, addr: u64) -> Option<u64> {
+        self.translate(addr, false)
+    }
+
+    fn translate(&self, addr: u64, writable: bool) -> Option<u64> {
+        if addr >= USER_END {
+            return None;
+        }
+        let required = paging::PTE_USER | paging::PTE_PRESENT
+            | if writable { paging::PTE_WRITABLE } else { 0 };
         let mut phys = self.0;
         for shift in [39, 30, 21, 12] {
             let index = ((addr >> shift) & 511) as usize;
             let entry = unsafe { phys_to_virt(phys).cast::<u64>().add(index).read_volatile() };
-            let required = paging::PTE_USER | paging::PTE_PRESENT;
             if entry & required != required || (shift != 12 && entry & paging::PTE_HUGE != 0) {
                 return None;
             }
@@ -211,8 +219,8 @@ impl UserImage {
             return None;
         }
         let space = AddressSpace(paging::create_user_address_space()?);
-        let (rip, rsp) = if let Program::Linux(bytes) = program {
-            super::elf::load_elf(&space, bytes)?
+        let (rip, rsp) = if let Program::Linux { bytes, argv } = program {
+            super::elf::load_elf(&space, bytes, argv)?
         } else {
             Self::load_builtin(&space, program)?;
             (CODE, STACK + PAGE_SIZE - 32)
@@ -233,7 +241,7 @@ impl UserImage {
             Program::Counter => (addr_of!(kui_counter_start), addr_of!(kui_counter_end)),
             Program::Heartbeat => (addr_of!(kui_heartbeat_start), addr_of!(kui_heartbeat_end)),
             Program::Stopwatch => (addr_of!(kui_stopwatch_start), addr_of!(kui_stopwatch_end)),
-            Program::Linux(_) => return None,
+            Program::Linux { .. } => return None,
         };
         let len = (end as usize).checked_sub(start as usize)?;
         if len == 0 || len > pmm::PAGE_SIZE {
@@ -273,6 +281,30 @@ impl UserImage {
             va += n as u64;
         }
         true
+    }
+
+    pub(super) fn copy_to_user(&self, addr: u64, src: &[u8]) -> Option<()> {
+        if src.is_empty() {
+            return Some(());
+        }
+        let end = addr.checked_add(src.len() as u64)?;
+        if end > USER_END {
+            return None;
+        }
+        // Validate all pages before writing any bytes to the process.
+        for va in ((addr & !(PAGE_SIZE - 1))..end).step_by(PAGE_SIZE as usize) {
+            self.space.translate(va, true)?;
+        }
+        let mut va = addr;
+        let mut rest = src;
+        while !rest.is_empty() {
+            let pa = self.space.translate(va, true)?;
+            let len = rest.len().min((PAGE_SIZE - (va & (PAGE_SIZE - 1))) as usize);
+            unsafe { copy_nonoverlapping(rest.as_ptr(), phys_to_virt(pa), len) };
+            rest = &rest[len..];
+            va += len as u64;
+        }
+        Some(())
     }
 }
 

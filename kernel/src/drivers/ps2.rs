@@ -14,6 +14,14 @@ pub enum KeyEvent {
     Down,
     Left,
     Right,
+    Home,
+    End,
+    Delete,
+    SelectLeft,
+    SelectRight,
+    SelectHome,
+    SelectEnd,
+    SelectAll,
     F1,
     F2,
     F3,
@@ -34,8 +42,8 @@ struct InputState {
     keys: [Option<KeyEvent>; 128],
     k_head: usize,
     k_tail: usize,
-    shift: bool,
-    ctrl: bool,
+    shift: u8,
+    ctrl: u8,
     extended: bool,
     super_held: u8,
     super_tap: bool,
@@ -56,8 +64,8 @@ impl InputState {
             keys: [None; 128],
             k_head: 0,
             k_tail: 0,
-            shift: false,
-            ctrl: false,
+            shift: 0,
+            ctrl: 0,
             extended: false,
             super_held: 0,
             super_tap: false,
@@ -263,12 +271,20 @@ fn keyboard_byte(scancode: u8) {
             st.super_tap = false;
             return;
         }
-        match scancode {
-            0x48 => st.push_key(KeyEvent::Up),
-            0x50 => st.push_key(KeyEvent::Down),
-            0x4B => st.push_key(KeyEvent::Left),
-            0x4D => st.push_key(KeyEvent::Right),
-            _ => {}
+        let key = match scancode {
+            0x1D => { st.ctrl |= 2; None }
+            0x9D => { st.ctrl &= !2; None }
+            0x47 => Some(if st.shift != 0 { KeyEvent::SelectHome } else { KeyEvent::Home }),
+            0x48 => Some(KeyEvent::Up),
+            0x4B => Some(if st.shift != 0 { KeyEvent::SelectLeft } else { KeyEvent::Left }),
+            0x4D => Some(if st.shift != 0 { KeyEvent::SelectRight } else { KeyEvent::Right }),
+            0x4F => Some(if st.shift != 0 { KeyEvent::SelectEnd } else { KeyEvent::End }),
+            0x50 => Some(KeyEvent::Down),
+            0x53 => Some(KeyEvent::Delete),
+            _ => None,
+        };
+        if let Some(key) = key {
+            st.push_key(key);
         }
         return;
     }
@@ -277,21 +293,14 @@ fn keyboard_byte(scancode: u8) {
         st.super_tap = false;
     }
 
-    match scancode {
+    match scancode & 0x7f {
         0x2A | 0x36 => {
-            st.shift = true;
-            return;
-        }
-        0xAA | 0xB6 => {
-            st.shift = false;
+            let bit = if scancode & 0x7f == 0x2A { 1 } else { 2 };
+            if scancode & 0x80 == 0 { st.shift |= bit; } else { st.shift &= !bit; }
             return;
         }
         0x1D => {
-            st.ctrl = true;
-            return;
-        }
-        0x9D => {
-            st.ctrl = false;
+            if scancode & 0x80 == 0 { st.ctrl |= 1; } else { st.ctrl &= !1; }
             return;
         }
         _ => {}
@@ -303,6 +312,7 @@ fn keyboard_byte(scancode: u8) {
     }
 
     let ev = match scancode {
+        0x1E if st.ctrl != 0 => Some(KeyEvent::SelectAll),
         0x01 => Some(KeyEvent::Escape),
         0x0E => Some(KeyEvent::Backspace),
         0x0F => Some(KeyEvent::Tab),
@@ -311,7 +321,7 @@ fn keyboard_byte(scancode: u8) {
         0x3C => Some(KeyEvent::F2),
         0x3D => Some(KeyEvent::F3),
         0x3F => Some(KeyEvent::F5),
-        _ => scancode_to_char(scancode, st.shift).map(KeyEvent::Char),
+        _ => scancode_to_char(scancode, st.shift != 0).map(KeyEvent::Char),
     };
     if let Some(e) = ev {
         st.push_key(e);
@@ -399,6 +409,7 @@ pub(super) fn usb_key(usage: u8, modifiers: u8) {
     use KeyEvent::*;
     let shift = modifiers & 0x22 != 0;
     let key = match usage {
+        0x04 if modifiers & 0x11 != 0 => SelectAll,
         0x04..=0x1D => Char(char::from(if shift { b'A' } else { b'a' } + usage - 4)),
         0x1E..=0x27 => Char(scancode_to_char(usage - 0x1C, shift).unwrap()),
         0x28 | 0x58 => Enter,
@@ -424,8 +435,11 @@ pub(super) fn usb_key(usage: u8, modifiers: u8) {
         0x3B => F2,
         0x3C => F3,
         0x3E => F5,
-        0x4F => Right,
-        0x50 => Left,
+        0x4A => if shift { SelectHome } else { Home },
+        0x4C => Delete,
+        0x4D => if shift { SelectEnd } else { End },
+        0x4F => if shift { SelectRight } else { Right },
+        0x50 => if shift { SelectLeft } else { Left },
         0x51 => Down,
         0x52 => Up,
         _ => return,

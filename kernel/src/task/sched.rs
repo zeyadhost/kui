@@ -14,6 +14,7 @@ const MAX_TASKS: usize = 16;
 const QUANTUM: u8 = 2;
 const MAX_WRITE: usize = 128;
 const LINUX_CAPTURE_BYTES: usize = 1024;
+pub const LINUX_INPUT_BYTES: usize = 180;
 const STOPWATCH_QUEUE: usize = 8;
 
 struct Stopwatch {
@@ -61,10 +62,26 @@ struct TaskSlot {
     image: Option<UserImage>,
     stopwatch: Option<Stopwatch>,
     linux: bool,
+    stdin: Vec<u8>,
+    stdin_offset: usize,
     exit_code: Option<u8>,
+    fault: Option<u8>,
 }
 
 impl TaskSlot {
+    fn read_stdin(&mut self, ptr: u64, count: u64) -> u64 {
+        let remaining = &self.stdin[self.stdin_offset..];
+        let len = count.min(remaining.len() as u64) as usize;
+        if len == 0 {
+            return 0;
+        }
+        if self.image.as_ref().and_then(|image| image.copy_to_user(ptr, &remaining[..len])).is_none() {
+            return (-14i64) as u64; // EFAULT
+        }
+        self.stdin_offset += len;
+        len as u64
+    }
+
     fn write(&mut self, ptr: u64, len: u64) -> u64 {
         if len > MAX_WRITE as u64 {
             return (-22i64) as u64; // EINVAL
@@ -123,11 +140,11 @@ static LINUX_ABI: AtomicBool = AtomicBool::new(false);
 impl Scheduler {
     fn spawn(&mut self, name: &str, program: Program<'_>) -> Option<u32> {
         self.reap();
-        let linux = matches!(program, Program::Linux(_));
+        let linux = matches!(program, Program::Linux { .. });
         let index = self
             .tasks
             .iter()
-            .position(|t| t.state == TaskState::Exited && (!t.linux || linux))
+            .position(|t| t.state == TaskState::Exited && (!t.linux || (linux && t.name == name)))
             .unwrap_or(self.tasks.len());
         if index >= MAX_TASKS {
             return None;
@@ -158,7 +175,10 @@ impl Scheduler {
             image: Some(image),
             stopwatch,
             linux,
+            stdin: Vec::new(),
+            stdin_offset: 0,
             exit_code: None,
+            fault: None,
         };
         if index == self.tasks.len() {
             self.tasks.push(task);
@@ -228,7 +248,10 @@ pub fn init() {
             image: None,
             stopwatch: None,
             linux: false,
+            stdin: Vec::new(),
+            stdin_offset: 0,
             exit_code: None,
+            fault: None,
         });
         gdt_idt::set_tss_rsp0(kernel_stack_top);
         LINUX_ABI.store(gdt_idt::init_syscall(), Ordering::Release);
@@ -251,18 +274,42 @@ pub fn spawn_user_worker(name: &str) -> Option<u32> {
     gdt_idt::without_interrupts(|| SCHED.lock().spawn(name, Program::Heartbeat))
 }
 
-pub fn run_linux(bytes: &[u8]) -> Option<u32> {
-    if !LINUX_ABI.load(Ordering::Acquire) {
+pub fn run_linux(bytes: &[u8], argv: &[&str], input: &[u8]) -> Option<u32> {
+    if !LINUX_ABI.load(Ordering::Acquire) || input.len() > LINUX_INPUT_BYTES {
         return None;
     }
-    gdt_idt::without_interrupts(|| SCHED.lock().spawn("linux-demo", Program::Linux(bytes)))
+    let name = *argv.first()?;
+    let mut stdin = Vec::new();
+    stdin.try_reserve_exact(input.len()).ok()?;
+    stdin.extend_from_slice(input);
+    gdt_idt::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        let pid = sched.spawn(name, Program::Linux { bytes, argv })?;
+        sched.tasks.iter_mut().find(|task| task.pid == pid)?.stdin = stdin;
+        Some(pid)
+    })
 }
 
-pub fn linux_snapshot() -> Option<(u32, &'static str, Option<u8>, String)> {
+pub struct LinuxSnapshot {
+    pub pid: u32,
+    pub state: &'static str,
+    pub exit: Option<u8>,
+    pub fault: Option<u8>,
+    pub output: String,
+}
+
+pub fn linux_snapshot(name: &str) -> Option<LinuxSnapshot> {
     gdt_idt::without_interrupts(|| {
         let sched = SCHED.lock();
-        let task = sched.tasks.iter().filter(|task| task.linux).max_by_key(|task| task.pid)?;
-        Some((task.pid, task.state.as_str(), task.exit_code, task.last_msg.clone()))
+        let task = sched.tasks.iter().filter(|task| task.linux && task.name == name)
+            .max_by_key(|task| task.pid)?;
+        Some(LinuxSnapshot {
+            pid: task.pid,
+            state: task.state.as_str(),
+            exit: task.exit_code,
+            fault: task.fault,
+            output: task.last_msg.clone(),
+        })
     })
 }
 
@@ -414,6 +461,8 @@ pub(crate) fn on_timer_tick(frame_rsp: u64) -> u64 {
 pub(crate) fn kill_current_and_switch(frame_rsp: u64, vector: u8) -> u64 {
     let mut sched = SCHED.lock();
     sched.reap();
+    let current = sched.current;
+    sched.tasks[current].fault = Some(vector);
     let task = &sched.tasks[sched.current];
     if let Some(clock) = &task.stopwatch {
         sched.stopwatch_fault = Some(StopwatchFault {
@@ -483,6 +532,8 @@ pub(crate) fn on_linux_syscall(frame_rsp: u64) -> u64 {
     task.syscalls += 1;
     SYSCALLS.fetch_add(1, Ordering::Relaxed);
     frame.rax = match frame.rax {
+        0 if frame.rdi == 0 => task.read_stdin(frame.rsi, frame.rdx),
+        0 => (-9i64) as u64,
         1 if matches!(frame.rdi, 1 | 2) => task.write(frame.rsi, frame.rdx.min(MAX_WRITE as u64)),
         1 => (-9i64) as u64,
         39 => u64::from(task.pid),

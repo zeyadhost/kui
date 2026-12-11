@@ -1,10 +1,13 @@
-.PHONY: test build iso run demo clean
+.PHONY: test build icons iso run demo clean
 
 test:
 	cargo test
 
 build:
 	cd kernel && cargo build --release
+
+icons:
+	python3 scripts/pack-icons.py
 
 iso:
 	./scripts/build-iso.sh

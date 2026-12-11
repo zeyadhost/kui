@@ -27,6 +27,18 @@ else
   as --64 -o build/linux-demo.o scripts/linux-demo.S
   ld -m elf_x86_64 -static -o "$ISO_ROOT/boot/linux-demo.elf" build/linux-demo.o
 fi
+cc -Os -mgeneral-regs-only -fno-builtin -fno-stack-protector -fno-pie \
+  -fno-asynchronous-unwind-tables -nostdlib -static -no-pie -Wl,-z,separate-code \
+  -o "$ISO_ROOT/boot/linux-text.elf" scripts/linux-text.c
+cp assets/icons/kui-icons.rgba "$ISO_ROOT/boot/"
+mkdir -p "$ISO_ROOT/icon-source/assets" "$ISO_ROOT/icon-source/scripts"
+cp -r assets/icons "$ISO_ROOT/icon-source/assets/"
+cp assets/logo.svg "$ISO_ROOT/icon-source/assets/"
+cp scripts/pack-icons.py "$ISO_ROOT/icon-source/scripts/"
+cp LICENSE Makefile "$ISO_ROOT/icon-source/"
+mkdir -p "$ISO_ROOT/font-source/assets/fonts/compact-ui" "$ISO_ROOT/font-source/scripts"
+cp assets/fonts/compact-ui/{OFL.txt,README.md} "$ISO_ROOT/font-source/assets/fonts/compact-ui/"
+cp scripts/pack-ui-font.py "$ISO_ROOT/font-source/scripts/"
 cp kernel/limine.conf "$ISO_ROOT/boot/limine/limine.conf"
 cp limine/limine-bios.sys "$ISO_ROOT/boot/limine/"
 cp limine/limine-bios-cd.bin "$ISO_ROOT/boot/limine/"

@@ -1,40 +1,47 @@
-//! Win95 shell painting. Hit tests use the rectangles returned by the chrome and controls.
+//! Desktop shell painting. Hit tests use the same rectangles as the painted controls.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use openui_core::apps::{STOPWATCH_ID, WATCH_ID};
+use openui_core::apps::{LINUX_TOOL_ID, STOPWATCH_ID, WATCH_ID};
 use openui_core::system_change::SystemChange;
 
 use super::launcher::DEMOS;
-use super::{state::WindowKind, KuiOs, ThemeChoice, KERNEL_APP, TASKBAR_HEIGHT};
+use super::{state::WindowKind, KuiOs, KERNEL_APP};
 use crate::arch::pic_pit;
 use crate::drivers::{battery, pcspeaker, ps2::MouseState, rtc};
+use crate::gfx::controls::{compact, dialog_actions, trailing_action, ButtonRole, ControlInput, ControlStyle};
 use crate::gfx::font::{CHAR_H, CHAR_W};
 use crate::gfx::icons::{self, draw_icon_16, draw_icon_32, IconKind};
 use crate::gfx::win95::{
-    draw_bevel_sunken, draw_bevel_thin_sunken, draw_button, draw_window_frame,
-    Win95Palette, WindowChromeRects,
+    draw_resize_grip, draw_window_frame,
+    CaptionInput, ChromeStyle, Win95Palette, WindowChromeRects, WindowFooter,
 };
 use crate::gfx::{Framebuffer, Rect};
-use crate::ui::renderer::{estimate_height, render_node, HitTarget, RenderCtx};
+use crate::ui::text_edit::paint_field;
+use crate::ui::renderer::{estimate_height, render_node, HitKind, HitTarget, RenderCtx};
 
 pub(super) struct WindowView {
     pub id: usize,
     pub chrome: WindowChromeRects,
-    pub pin: Option<Rect>,
     pub hits: Vec<HitTarget>,
-    pub run_request: Option<String>,
-    pub cancel_run: bool,
-    pub theme_choice: Option<ThemeChoice>,
-    pub confirm_power: bool,
 }
 
 pub(super) fn app_icon(name: &str) -> IconKind {
     let name = name.to_ascii_lowercase();
-    if ["synth", "audio", "speaker", "mixer"]
+    if name.contains("linux") || name == "text tools" {
+        IconKind::Linux
+    } else if name.contains("event") {
+        IconKind::Events
+    } else if ["stopwatch", "rescue"].iter().any(|key| name.contains(key)) {
+        IconKind::Stopwatch
+    } else if ["network", "offline"].iter().any(|key| name.contains(key)) {
+        IconKind::Watch
+    } else if ["terminal", "console"].iter().any(|key| name.contains(key)) {
+        IconKind::Console
+    } else if ["synth", "audio", "speaker", "mixer"]
         .iter()
         .any(|key| name.contains(key))
     {
@@ -46,7 +53,7 @@ pub(super) fn app_icon(name: &str) -> IconKind {
         IconKind::Shader
     } else if ["theme", "palette"].iter().any(|key| name.contains(key)) {
         IconKind::Theme
-    } else if ["kernel", "system", "hardware", "inspector", "monitor", "about", "network"]
+    } else if ["kernel", "system", "hardware", "inspector", "monitor", "about"]
         .iter()
         .any(|key| name.contains(key))
     {
@@ -59,10 +66,13 @@ pub(super) fn app_icon(name: &str) -> IconKind {
 fn window_icon(kind: WindowKind, title: &str, name: Option<&str>) -> IconKind {
     match kind {
         WindowKind::Run => IconKind::RunPrompt,
-        WindowKind::Monitor => IconKind::Console,
+        WindowKind::System => IconKind::Computer,
+        WindowKind::Monitor => IconKind::OpenUi,
         WindowKind::ThemePreview | WindowKind::SetupPreview => IconKind::Theme,
         WindowKind::About => IconKind::KuiLogo,
-        WindowKind::Power(_) | WindowKind::Gateway | WindowKind::ControlPreview => IconKind::Computer,
+        WindowKind::Power(_) => IconKind::Power,
+        WindowKind::Gateway => IconKind::Gateway,
+        WindowKind::ControlPreview => IconKind::Computer,
         WindowKind::OpenUi | WindowKind::AppPreview => match app_icon(title) {
             IconKind::App => name.map_or(IconKind::App, app_icon),
             icon => icon,
@@ -70,8 +80,24 @@ fn window_icon(kind: WindowKind, title: &str, name: Option<&str>) -> IconKind {
     }
 }
 
-fn status_pane(fb: &mut Framebuffer, r: Rect, label: &str, pal: &Win95Palette) {
-    draw_bevel_thin_sunken(fb, r, pal);
+fn status_pane(fb: &mut Framebuffer, r: Rect, label: &str, style: ChromeStyle, pal: &Win95Palette) {
+    if style == ChromeStyle::Classic {
+        style.draw_inset(fb, r, pal);
+    }
+    pane_label(fb, r, label, pal);
+}
+
+fn counter_pane(fb: &mut Framebuffer, r: Rect, label: &str, style: ChromeStyle, pal: &Win95Palette) {
+    if style == ChromeStyle::Classic {
+        status_pane(fb, r, label, style, pal);
+    } else {
+        let width = (r.w - 10).max(0);
+        let x = r.x + 5 + width - fb.text_width(label, false).min(width);
+        fb.draw_text_clipped(x, r.y + (r.h - CHAR_H) / 2, width, label, pal.text, false);
+    }
+}
+
+fn pane_label(fb: &mut Framebuffer, r: Rect, label: &str, pal: &Win95Palette) {
     fb.draw_text_clipped(
         r.x + 5,
         r.y + (r.h - CHAR_H) / 2,
@@ -82,27 +108,39 @@ fn status_pane(fb: &mut Framebuffer, r: Rect, label: &str, pal: &Win95Palette) {
     );
 }
 
-fn draw_preview_buttons(
-    fb: &mut Framebuffer,
-    keep: Rect,
-    revert: Rect,
-    mouse: MouseState,
-    press: Option<(i32, i32)>,
-    palette: &Win95Palette,
-) -> Option<ThemeChoice> {
-    let hit = |r: Rect| {
-        r.contains(mouse.x, mouse.y) && press.is_some_and(|(x, y)| r.contains(x, y))
-    };
-    draw_button(fb, keep, "Keep", palette, mouse.left && hit(keep), true, false);
-    draw_button(fb, revert, "Revert", palette, mouse.left && hit(revert), false, false);
-    if mouse.left {
-        None
-    } else if hit(keep) {
-        Some(ThemeChoice::Keep)
-    } else if hit(revert) {
-        Some(ThemeChoice::Revert)
-    } else {
-        None
+pub(super) struct NativeControls<'a> {
+    pub style: ControlStyle,
+    pub(super) input: ControlInput<'a>,
+    hits: Vec<HitTarget>,
+}
+
+impl NativeControls<'_> {
+    pub(super) fn add(&mut self, fb: &Framebuffer, rect: Rect, key: &str, kind: HitKind) {
+        let visible = fb.clip().map_or(Some(rect), |clip| rect.intersect(clip));
+        if let Some(rect) = visible {
+            self.hits.push(HitTarget { key: key.into(), rect, kind });
+        }
+    }
+
+    pub(super) fn button(
+        &mut self,
+        fb: &mut Framebuffer,
+        rect: Rect,
+        label: &str,
+        key: &str,
+        role: ButtonRole,
+        action: Option<HitKind>,
+    ) {
+        let state = self.input.state(fb, rect, key, action.is_none());
+        self.style.button(fb, rect, label, role, state);
+        if let Some(action) = action {
+            self.add(fb, rect, key, action);
+        }
+    }
+
+    fn preview(&mut self, fb: &mut Framebuffer, keep: Rect, revert: Rect) {
+        self.button(fb, keep, "Keep", "@keep", ButtonRole::Primary, Some(HitKind::PreviewChoice(true)));
+        self.button(fb, revert, "Revert", "@revert", ButtonRole::Normal, Some(HitKind::PreviewChoice(false)));
     }
 }
 
@@ -115,9 +153,16 @@ impl KuiOs {
         active: bool,
         pointed: bool,
     ) -> WindowView {
-        let p = self.palette();
+        let base = self.palette();
+        let style = self.chrome_style;
+        let controls = ControlStyle::new(style, base);
+        let p = controls.palette;
+        let chrome_p = style.palette(base);
         let win = &self.shell.windows[index];
         let id = win.id;
+        let press = self.shell.pressed
+            .filter(|(w, _, _)| *w == id && pointed)
+            .map(|(_, x, y)| (x, y));
         let chrome = draw_window_frame(
             fb,
             win.rect,
@@ -126,30 +171,47 @@ impl KuiOs {
             active,
             win.restore_rect.is_some(),
             win.streaming,
-            win.kind != WindowKind::About,
-            &p,
+            match win.kind {
+                WindowKind::About => WindowFooter::None,
+                WindowKind::Run if controls.is_compact() => WindowFooter::ResizeOnly,
+                _ => WindowFooter::Status,
+            },
+            style,
+            &base,
+            CaptionInput {
+                pointer: pointed.then_some((mouse.x, mouse.y)),
+                press: press.filter(|_| mouse.left),
+                button_down: mouse.left,
+            },
         );
         let status = chrome.statusbar;
-        let mut hits = Vec::new();
-        let mut pin = None;
-        let mut run_request = None;
-        let mut cancel_run = false;
-        let mut theme_choice = None;
-        let mut confirm_power = false;
-        let grip_space = if win.restore_rect.is_some() { 0 } else { 16 };
-        let press = self
-            .shell.pressed
-            .filter(|(w, _, _)| *w == id && pointed)
-            .map(|(_, x, y)| (x, y));
+        let status_button_h = if controls.is_compact() { 18 } else { 16 };
+        let pointer = pointed.then_some((mouse.x, mouse.y));
+        let focus = self.shell.control_focus.as_ref()
+            .filter(|(window, _)| *window == id && active && self.shell.menu.is_none())
+            .map(|(_, key)| key.as_str());
+        let mut native = NativeControls {
+            style: controls,
+            input: ControlInput { pointer, press, down: mouse.left, focus },
+            hits: Vec::new(),
+        };
+        let grip_space = chrome.resize_grip.map_or(0, |rect| rect.w);
         fb.set_clip(Some(chrome.body));
         match win.kind {
-            WindowKind::About => self.draw_about(fb, chrome.body),
-            WindowKind::Gateway => self.draw_gateway_setup(fb, chrome.body),
+            WindowKind::System => {
+                self.shell.inspector.draw_system(fb, chrome.body, &self.state, &mut native);
+                fb.set_clip(None);
+                let pane = Rect::new(status.x, status.y, status.w - grip_space, status.h);
+                status_pane(fb, pane, &format!("{} drivers   {} VM modules", self.state.drivers.len(),
+                    self.state.modules.len()), style, &chrome_p);
+            }
+            WindowKind::About => self.draw_about(fb, chrome.body, controls),
+            WindowKind::Gateway => self.draw_gateway_setup(fb, chrome.body, &p),
             WindowKind::Power(action) => {
-                (confirm_power, cancel_run) = self.draw_power_dialog(fb, chrome.body, action, mouse, press);
+                self.draw_power_dialog(fb, chrome.body, action, &mut native);
             }
             WindowKind::Monitor => {
-                self.draw_console(fb, chrome.body);
+                self.draw_console(fb, chrome.body, controls);
                 fb.set_clip(None);
                 let right_w = 88;
                 let left = Rect::new(
@@ -159,42 +221,44 @@ impl KuiOs {
                     status.h,
                 );
                 let right = Rect::new(left.x + left.w + 3, status.y, right_w, status.h);
-                status_pane(fb, left, &self.shell.hud_status, &p);
-                status_pane(
+                status_pane(fb, left, &self.shell.hud_status, style, &chrome_p);
+                counter_pane(
                     fb,
                     right,
                     &format!("{} lines", self.shell.hud_lines.len()),
-                    &p,
+                    style,
+                    &chrome_p,
                 );
             }
             WindowKind::Run => {
-                let (req, cancel) = self.draw_prompt(fb, chrome.body, mouse, press);
-                run_request = req;
-                cancel_run = cancel;
-                fb.set_clip(None);
-                let right_w = 104;
-                let left = Rect::new(
-                    status.x,
-                    status.y,
-                    (status.w - right_w - grip_space - 4).max(40),
-                    status.h,
-                );
-                let right = Rect::new(left.x + left.w + 3, status.y, right_w, status.h);
-                status_pane(
-                    fb,
-                    left,
-                    if self.shell.stream_target.is_some() {
-                        "Building..."
-                    } else if self.ai_linked {
-                        "Bridge connected"
-                    } else if !self.serial_present {
-                        "No serial bridge"
-                    } else {
-                        "Waiting for bridge"
-                    },
-                    &p,
-                );
-                status_pane(fb, right, "Press Enter", &p);
+                self.draw_prompt(fb, chrome.body, active, &mut native);
+                if !controls.is_compact() {
+                    fb.set_clip(None);
+                    let right_w = 104;
+                    let left = Rect::new(
+                        status.x,
+                        status.y,
+                        (status.w - right_w - grip_space - 4).max(40),
+                        status.h,
+                    );
+                    let right = Rect::new(left.x + left.w + 3, status.y, right_w, status.h);
+                    status_pane(
+                        fb,
+                        left,
+                        if self.shell.stream_target.is_some() {
+                            "Building..."
+                        } else if self.ai_linked {
+                            "Bridge connected"
+                        } else if !self.serial_present {
+                            "No serial bridge"
+                        } else {
+                            "Waiting for bridge"
+                        },
+                        style,
+                        &chrome_p,
+                    );
+                    status_pane(fb, right, "Press Enter", style, &chrome_p);
+                }
             }
             WindowKind::ThemePreview => {
                 let body = chrome.body;
@@ -204,12 +268,12 @@ impl KuiOs {
                     fb.draw_text_clipped(body.x + 54, body.y + 30, body.w - 66, "Keep these desktop colors?", p.text, false);
                     let revert = Rect::new(body.x + body.w - 88, body.y + body.h - 36, 76, 24);
                     let keep = Rect::new(revert.x - 82, revert.y, 76, 24);
-                    theme_choice = draw_preview_buttons(fb, keep, revert, mouse, press, &p);
+                    native.preview(fb, keep, revert);
                 } else {
                     fb.draw_text_clipped(body.x + 12, body.y + 12, body.w - 24, "Reading theme...", p.text, false);
                 }
                 fb.set_clip(None);
-                status_pane(fb, status, if win.streaming { "Streaming..." } else { "Enter to keep  |  Esc to revert" }, &p);
+                status_pane(fb, status, if win.streaming { "Streaming..." } else { "Enter to keep  |  Esc to revert" }, style, &chrome_p);
             }
             WindowKind::SetupPreview => {
                 let body = chrome.body;
@@ -226,13 +290,13 @@ impl KuiOs {
                     fb.draw_text_clipped(x, body.y + 85, width, &format!("Taskbar  {}", preview.widget_line), p.text, false);
                     let revert = Rect::new(body.x + body.w - 88, body.y + body.h - 31, 76, 24);
                     let keep = Rect::new(revert.x - 82, revert.y, 76, 24);
-                    theme_choice = draw_preview_buttons(fb, keep, revert, mouse, press, &p);
+                    native.preview(fb, keep, revert);
                 } else {
                     fb.draw_text_clipped(body.x + 12, body.y + 12, body.w - 24, "Reading setup...", p.text, false);
                 }
                 fb.set_clip(None);
                 let label = if win.streaming { "Streaming..." } else { "Enter to keep  |  Esc to revert" };
-                status_pane(fb, status, label, &p);
+                status_pane(fb, status, label, style, &chrome_p);
             }
             WindowKind::ControlPreview => {
                 let body = chrome.body;
@@ -248,29 +312,33 @@ impl KuiOs {
                     fb.draw_text_clipped(body.x + 54, body.y + 19, body.w - 66, &label, p.text, true);
                     let revert = Rect::new(body.x + body.w - 88, body.y + body.h - 36, 76, 24);
                     let keep = Rect::new(revert.x - 82, revert.y, 76, 24);
-                    theme_choice = draw_preview_buttons(fb, keep, revert, mouse, press, &p);
+                    native.preview(fb, keep, revert);
                 }
                 fb.set_clip(None);
                 let label = if win.streaming { "Reading proposal..." } else { "Enter to keep  |  Esc to revert" };
-                status_pane(fb, status, label, &p);
+                status_pane(fb, status, label, style, &chrome_p);
             }
             WindowKind::OpenUi if win.widget_preview.is_some() => {
                 let body = chrome.body;
                 let pane = Rect::new(body.x + 12, body.y + 12, body.w - 24, 25);
+                if controls.is_compact() {
+                    controls.well(fb, pane, p.light);
+                }
                 status_pane(
                     fb,
                     pane,
                     win.widget_preview.as_deref().unwrap_or_default(),
+                    style,
                     &p,
                 );
                 fb.set_clip(None);
-                status_pane(fb, status, "Applies when the reply is complete", &p);
+                status_pane(fb, status, "Applies when the reply is complete", style, &chrome_p);
             }
             WindowKind::AppPreview if win.streaming => {
                 let body = chrome.body;
                 fb.draw_text_clipped(body.x + 12, body.y + 12, body.w - 24, "Reading app...", p.text, false);
                 fb.set_clip(None);
-                status_pane(fb, status, "Streaming...", &p);
+                status_pane(fb, status, "Streaming...", style, &chrome_p);
             }
             WindowKind::OpenUi | WindowKind::AppPreview => {
                 let streaming = win.streaming;
@@ -279,18 +347,27 @@ impl KuiOs {
                 let installed = win.installed_id.is_some();
                 let watching = win.installed_id.as_deref() == Some(WATCH_ID);
                 let stopwatch = win.installed_id.as_deref() == Some(STOPWATCH_ID);
+                let linux_tool = win.installed_id.as_deref() == Some(LINUX_TOOL_ID);
                 let is_system = win.pinned_name.as_deref() == Some(KERNEL_APP);
-                let body = Rect::new(
+                let mut body = Rect::new(
                     chrome.body.x + 5,
                     chrome.body.y + 4,
                     chrome.body.w - 10,
                     chrome.body.h - 8,
                 );
+                let save = if controls.is_compact() && !preview && !installed && !is_system && !streaming {
+                    let y = body.y + body.h - compact::ACTION_HEIGHT;
+                    let row = Rect::new(body.x, y, body.w, compact::ACTION_HEIGHT);
+                    body.h = (body.h - compact::ACTION_HEIGHT - compact::ACTION_GAP).max(0);
+                    Some(trailing_action(row))
+                } else {
+                    None
+                };
                 let result = self.shell.windows[index].evaluate(&mut self.state);
                 if let Some(root) = &result.root {
                     let win = &self.shell.windows[index];
                     if win.fit_content && !streaming && win.restore_rect.is_none() {
-                        let height = estimate_height(root, body.w) + win.rect.h - body.h + 4;
+                        let height = estimate_height(root, body.w, fb.text_face()) + win.rect.h - body.h + 4;
                         let fitted = Rect::new(win.rect.x, win.rect.y, win.rect.w, height.max(96));
                         self.shell.windows[index].rect = if win.auto_place {
                             self.place_app(fitted)
@@ -301,15 +378,18 @@ impl KuiOs {
                     }
                     let mut ctx = RenderCtx {
                         fb,
-                        theme: p,
-                        pressed: press.filter(|_| mouse.left),
+                        controls,
+                        input: native.input,
                         mouse_x: mouse.x,
                         mouse_y: mouse.y,
-                        hits: &mut hits,
+                        hits: &mut native.hits,
                         modules: &mut self.state.modules,
                         active_tabs: &self.shell.active_tabs,
                         ticks: pic_pit::ticks() as u32,
                         window_id: id,
+                        focused_text: self.shell.text_focus.as_ref()
+                            .filter(|(window, _)| *window == id && active && self.shell.menu.is_none())
+                            .map(|(_, name)| (name.as_str(), &self.shell.text_edit)),
                     };
                     render_node(&mut ctx, root, body);
                 } else {
@@ -322,13 +402,17 @@ impl KuiOs {
                         false,
                     );
                 }
+                if let Some(button) = save {
+                    native.button(fb, button, if pinned { "Saved" } else { "Save" }, "@save",
+                        ButtonRole::Normal, (!pinned).then_some(HitKind::Pin));
+                }
                 fb.set_clip(None);
                 if preview {
-                    let revert = Rect::new(status.x + status.w - 66 - grip_space, status.y + (status.h - 16) / 2, 62, 16);
+                    let revert = Rect::new(status.x + status.w - 66 - grip_space, status.y + (status.h - status_button_h) / 2, 62, status_button_h);
                     let keep = Rect::new(revert.x - 66, revert.y, revert.w, revert.h);
                     let left = Rect::new(status.x, status.y, keep.x - status.x - 4, status.h);
-                    status_pane(fb, left, "Enter to keep  |  Esc to revert", &p);
-                    theme_choice = draw_preview_buttons(fb, keep, revert, mouse, press, &p);
+                    status_pane(fb, left, "Enter to keep  |  Esc to revert", style, &chrome_p);
+                    native.preview(fb, keep, revert);
                 } else if is_system {
                     let (used_kb, _) = crate::mm::allocator::heap_stats_kb();
                     let right_w = 112;
@@ -347,77 +431,65 @@ impl KuiOs {
                             self.state.drivers.len(),
                             self.state.modules.len()
                         ),
-                        &p,
+                        style,
+                        &chrome_p,
                     );
-                    status_pane(fb, right, &format!("{} KB heap", used_kb), &p);
+                    counter_pane(fb, right, &format!("{} KB heap", used_kb), style, &chrome_p);
                 } else if installed {
                     let pane = Rect::new(status.x, status.y, status.w - grip_space, status.h);
                     let label = if watching {
                         "Recording link changes"
                     } else if stopwatch {
                         "Native stopwatch"
+                    } else if linux_tool {
+                        "Runs locally in Ring 3"
                     } else {
                         "Settings saved on release"
                     };
-                    status_pane(fb, pane, label, &p);
+                    status_pane(fb, pane, label, style, &chrome_p);
                 } else {
-                    let button = Rect::new(
+                    let classic_button = Rect::new(
                         status.x + status.w - 64 - grip_space,
-                        status.y + (status.h - 16) / 2,
+                        status.y + (status.h - status_button_h) / 2,
                         62,
-                        16,
+                        status_button_h,
                     );
-                    let left = Rect::new(
-                        status.x,
-                        status.y,
-                        (button.x - status.x - 4).max(40),
-                        status.h,
-                    );
-                    status_pane(
-                        fb,
-                        left,
-                        if streaming {
-                            "Streaming..."
-                        } else if pinned {
-                            "Saved to desktop"
-                        } else {
-                            "Ready"
-                        },
-                        &p,
-                    );
-                    draw_button(
-                        fb,
-                        button,
-                        if pinned { "Saved" } else { "Save" },
-                        &p,
-                        pinned,
-                        false,
-                        false,
-                    );
-                    if !pinned && !streaming {
-                        pin = Some(button);
+                    let text_width = if controls.is_compact() {
+                        status.w - grip_space
+                    } else {
+                        (classic_button.x - status.x - 4).max(40)
+                    };
+                    let pane = Rect::new(status.x, status.y, text_width, status.h);
+                    let label = if streaming {
+                        "Streaming..."
+                    } else if pinned {
+                        "Saved to desktop"
+                    } else {
+                        "Ready"
+                    };
+                    status_pane(fb, pane, label, style, &chrome_p);
+                    if !controls.is_compact() {
+                        controls.button(fb, classic_button, if pinned { "Saved" } else { "Save" }, ButtonRole::Normal,
+                            crate::gfx::controls::ControlState { pressed: pinned, ..Default::default() });
+                        if !pinned && !streaming {
+                            native.add(fb, classic_button, "@save", HitKind::Pin);
+                        }
                     }
                 }
             }
         }
         fb.set_clip(None);
-        WindowView {
-            id,
-            chrome,
-            pin,
-            hits,
-            run_request,
-            cancel_run,
-            theme_choice,
-            confirm_power,
+        if let Some(grip) = chrome.resize_grip {
+            draw_resize_grip(fb, grip, style, &chrome_p);
         }
+        WindowView { id, chrome, hits: native.hits }
     }
 
     pub(super) fn desktop_icons(&mut self, fb: &mut Framebuffer, mouse: MouseState, click: bool) {
         let mut entries = vec![
             (String::from(KERNEL_APP), String::from("System"), IconKind::Computer),
             ("run".into(), "Run".into(), IconKind::RunPrompt),
-            ("openui".into(), "OpenUI".into(), IconKind::Console),
+            ("openui".into(), "OpenUI".into(), IconKind::OpenUi),
         ];
         for name in self.apps() {
             if name != KERNEL_APP {
@@ -435,23 +507,32 @@ impl KuiOs {
             let x = 4 + i as i32 / rows * 100;
             let y = 10 + i as i32 % rows * 76;
             draw_icon_32(fb, x + 32, y, icon);
-            let mut chars = label.chars();
+            let mut remaining = label.as_str();
             for line in 0..2 {
-                let remaining = chars.as_str();
-                let width = if remaining.is_ascii() && remaining.len() > 12 {
-                    remaining[..=12].rfind(' ').filter(|index| *index != 0).unwrap_or(12)
-                } else {
-                    12
-                };
-                let text: String = chars.by_ref().take(width).collect();
-                chars = chars.as_str().trim_start().chars();
-                if text.is_empty() {
+                if remaining.is_empty() {
                     break;
                 }
-                let tx = x + (96 - text.chars().count() as i32 * CHAR_W) / 2;
+                let width = if self.chrome_style == ChromeStyle::Compact {
+                    let fit = fb.text_face().fitting_prefix(remaining, 94, false);
+                    if fit < remaining.len() {
+                        remaining[..fit].rfind(' ').filter(|&n| n > 0).unwrap_or(fit)
+                    } else {
+                        fit
+                    }
+                } else {
+                    let first = remaining.char_indices().nth(12).map_or(remaining.len(), |(i, _)| i);
+                    if remaining.is_ascii() && remaining.len() > 12 {
+                        remaining[..=first].rfind(' ').filter(|&n| n > 0).unwrap_or(first)
+                    } else {
+                        first
+                    }
+                };
+                let (text, rest) = remaining.split_at(width);
+                remaining = rest.trim_start();
+                let tx = x + (96 - fb.text_width(text, false)) / 2;
                 let ty = y + 35 + line * CHAR_H;
-                fb.draw_text(tx + 1, ty + 1, &text, 0, false);
-                fb.draw_text(tx, ty, &text, 0xFFFFFF, false);
+                fb.draw_text(tx + 1, ty + 1, text, 0, false);
+                fb.draw_text(tx, ty, text, 0xFFFFFF, false);
             }
             if click && Rect::new(x, y, 96, 68).contains(mouse.x, mouse.y) {
                 match i {
@@ -464,10 +545,13 @@ impl KuiOs {
         }
     }
 
-    fn draw_console(&self, fb: &mut Framebuffer, r: Rect) {
-        let p = self.palette();
-        draw_bevel_sunken(fb, r, &p);
-        fb.fill_rect(r.x + 2, r.y + 2, r.w - 4, r.h - 4, 0);
+    fn draw_console(&self, fb: &mut Framebuffer, r: Rect, style: ControlStyle) {
+        style.well(fb, r, if style.is_compact() { 0x252D33 } else { 0 });
+        let (patch, driver, module, expr, window, normal) = if style.is_compact() {
+            (0xE9D9A2, 0xE2B48E, 0x9FD3CE, 0xA5CCA9, 0xB4C5DD, 0xDAE3E7)
+        } else {
+            (0xFFFF55, 0xFFAA55, 0x55FFFF, 0x55FF55, 0xAAAAFF, 0xC0C0C0)
+        };
         let rows = ((r.h - 8) / CHAR_H).max(0) as usize;
         for (i, line) in self
             .shell.hud_lines
@@ -476,19 +560,19 @@ impl KuiOs {
             .enumerate()
         {
             let color = if line.contains("KernelPatch") {
-                0xffff55
+                patch
             } else if line.contains("HardwareDriver") {
-                0xffaa55
+                driver
             } else if line.contains("KernelModule") {
-                0x55ffff
+                module
             } else if line.trim_start().starts_with('$') {
-                0x55ff55
+                expr
             } else if line.contains("Window") {
-                0xaaaaff
+                window
             } else {
-                0xc0c0c0
+                normal
             };
-            fb.draw_text_clipped(
+            fb.draw_mono_text_clipped(
                 r.x + 6,
                 r.y + 4 + i as i32 * CHAR_H,
                 r.w - 12,
@@ -503,16 +587,16 @@ impl KuiOs {
         &self,
         fb: &mut Framebuffer,
         r: Rect,
-        mouse: MouseState,
-        press: Option<(i32, i32)>,
-    ) -> (Option<String>, bool) {
-        let p = self.palette();
-        let pad = 10;
+        active: bool,
+        controls: &mut NativeControls<'_>,
+    ) {
+        let style = controls.style;
+        let p = style.palette;
+        let pad = compact::DIALOG_PAD;
         let x0 = r.x + pad;
         let w = r.w - pad * 2;
         let mut y = r.y + 8;
 
-        // Authentic Win95 Run dialog header: 32x32 icon + calm 1-line prompt
         draw_icon_32(fb, x0, y, IconKind::RunPrompt);
         fb.draw_text_clipped(
             x0 + 42,
@@ -524,94 +608,80 @@ impl KuiOs {
         );
         y += 40;
 
-        // "Open:" label + sunken white text box
         fb.draw_text(x0, y + 5, "Open:", p.text, false);
         let input = Rect::new(x0 + 48, y, w - 48, 25);
-        draw_bevel_sunken(fb, input, &p);
-        fb.fill_rect(
-            input.x + 2,
-            input.y + 2,
-            input.w - 4,
-            input.h - 4,
-            p.field_bg,
+        let mut state = controls.input.state(fb, input, "@input", false);
+        let editing = active && self.shell.prompt_focused
+            && (!style.is_compact() || self.shell.menu.is_none());
+        state.focused |= editing;
+        style.field(fb, input, state);
+        let placeholder = self.shell.prompt_input.is_empty() && !editing;
+        let shown = if placeholder {
+            "e.g. a synth, a plasma shader, a clock"
+        } else {
+            &self.shell.prompt_input
+        };
+        let caret_on = pic_pit::uptime_ms() / 400 % 2 == 0;
+        let view = paint_field(
+            fb, input, shown, if placeholder { p.muted } else { p.text },
+            (p.accent, p.field_bg), editing.then_some(&self.shell.prompt_edit), caret_on,
         );
-        let mut shown = self.shell.prompt_input.clone();
-        let placeholder = shown.is_empty() && !self.shell.prompt_focused;
-        if self.shell.prompt_focused {
-            if pic_pit::uptime_ms() / 400 % 2 == 0 {
-                shown.push('_');
+        controls.add(fb, input, "@input", HitKind::RunInput(view));
+        let [submit, cancel] = if style.is_compact() {
+            if let Some(feedback) = self.shell.run_feedback {
+                fb.draw_text_clipped(x0, input.y + input.h + 3, w, feedback, p.muted, false);
             }
-        } else if shown.is_empty() {
-            shown = "e.g. a synth, a plasma shader, a clock".into();
-        }
-        let cells = ((input.w - 10) / CHAR_W).max(0) as usize;
-        let skip = shown.chars().count().saturating_sub(cells);
-        fb.draw_text_clipped(
-            input.x + 6,
-            input.y + (input.h - CHAR_H) / 2,
-            input.w - 12,
-            &shown.chars().skip(skip).collect::<String>(),
-            if placeholder { p.muted } else { p.text },
-            false,
-        );
-        y += 33;
+            let y = (r.y + r.h - compact::ACTION_HEIGHT)
+                .max(input.y + input.h + CHAR_H + 5);
+            dialog_actions(Rect::new(x0, y, w, compact::ACTION_HEIGHT))
+        } else {
+            let cancel = Rect::new(x0 + w - 72, y + 35, 72, 24);
+            [Rect::new(cancel.x - 78, cancel.y, 72, 24), cancel]
+        };
 
-        let hit =
-            |rect: Rect| rect.contains(mouse.x, mouse.y) && press.is_some_and(|(px, py)| rect.contains(px, py));
-        let mut request = None;
-
-        // Bottom row: subtle quick-launch buttons on the left, classic OK / Cancel on the right
-        let cancel_btn = Rect::new(x0 + w - 72, y + 2, 72, 24);
-        let ok_btn = Rect::new(cancel_btn.x - 78, y + 2, 72, 24);
-        draw_button(fb, ok_btn, "OK", &p, hit(ok_btn) && mouse.left, true, false);
-        draw_button(
-            fb,
-            cancel_btn,
-            "Cancel",
-            &p,
-            hit(cancel_btn) && mouse.left,
-            false,
-            false,
-        );
-        if hit(ok_btn) && !mouse.left {
-            request = Some(self.shell.prompt_input.clone());
-        }
-        let cancel = hit(cancel_btn) && !mouse.left;
-
-        let quick_w = (ok_btn.x - x0 - 12).max(0);
+        let quick_w = (submit.x - x0 - 12).max(0);
         let gap = 5;
         let each = (quick_w - gap * 3) / 4;
-        if each >= 48 {
-            for (i, (label, prompt, _)) in DEMOS.iter().take(4).enumerate() {
-                let bx = x0 + i as i32 * (each + gap);
-                let btn = Rect::new(bx, y + 2, each, 24);
-                draw_button(fb, btn, label, &p, hit(btn) && mouse.left, false, false);
-                if hit(btn) && !mouse.left {
-                    request = Some((*prompt).into());
-                }
+        let demos = &DEMOS[..4];
+        let quick_fit = if style.is_compact() {
+            demos.iter().all(|(label, _, _)| fb.text_width(label, false) + 12 <= each)
+        } else {
+            each >= 48
+        };
+        if quick_fit {
+            for (i, (label, _, _)) in demos.iter().enumerate() {
+                let rect = Rect::new(x0 + i as i32 * (each + gap), submit.y, each, submit.h);
+                controls.button(fb, rect, label, label, ButtonRole::Normal, Some(HitKind::RunExample(i)));
             }
         }
-        (request, cancel)
+        let can_submit = !style.is_compact() || !self.shell.prompt_input.trim().is_empty();
+        controls.button(fb, submit, if style.is_compact() { "Run" } else { "OK" }, "submit", ButtonRole::Primary, can_submit.then_some(HitKind::RunSubmit));
+        controls.button(fb, cancel, "Cancel", "cancel", ButtonRole::Normal, Some(HitKind::Close));
     }
 
-    pub(super) fn taskbar(&mut self, fb: &mut Framebuffer, m: MouseState, click: bool) {
-        let p = self.palette();
+    pub(super) fn taskbar(&mut self, fb: &mut Framebuffer, m: MouseState, down: bool, up: bool) {
+        let style = self.chrome_style;
+        let compact = style == ChromeStyle::Compact;
+        let p = style.palette(self.palette());
         let y = self.area.h;
-        fb.fill_rect(0, y, fb.width, TASKBAR_HEIGHT, p.face);
-        fb.fill_rect(0, y, fb.width, 1, p.highlight);
-        let start = Rect::new(3, y + 4, 82, 23);
+        let row_y = y + 4;
+        let row_h = style.task_height();
+        fb.fill_rect(0, y, fb.width, style.taskbar_height(), p.face);
+        fb.fill_rect(0, y, fb.width, 1, if compact { p.shadow } else { p.highlight });
+        let start = Rect::new(3, row_y, 82, row_h);
         let pressed = self.shell.menu.is_some();
-        draw_button(fb, start, "", &p, pressed, false, false);
-        let offset = i32::from(pressed);
+        style.draw_task_button(fb, start, &p, pressed, !m.left && start.contains(m.x, m.y), false);
+        let offset = i32::from(pressed && !compact);
+        let start_y = start.y + (start.h - CHAR_H) / 2 + offset;
         draw_icon_16(
             fb,
             start.x + 6 + offset,
-            start.y + 3 + offset,
+            start_y,
             IconKind::KuiLogo,
         );
         fb.draw_text(
             start.x + 29 + offset,
-            start.y + 3 + offset,
+            start_y,
             "Start",
             p.text,
             true,
@@ -620,7 +690,7 @@ impl KuiOs {
         // 6px end margins and gutters, three icons, a two-tone etched rule, and eight clock digits.
         let battery = battery::reading();
         let tray_width = 6 * 6 + 3 * 16 + 2 + 8 * CHAR_W + if battery.is_some() { 48 } else { 0 };
-        let tray = Rect::new(fb.width - tray_width - 3, y + 4, tray_width, 23);
+        let tray = Rect::new(fb.width - tray_width - 3, row_y, tray_width, row_h);
         let tab_x = start.x + start.w + 5;
         let watch_width = if self.state.installed_apps.get(WATCH_ID).is_some() {
             124.min((tray.x - tab_x - 96).max(0))
@@ -630,9 +700,10 @@ impl KuiOs {
         let widgets_end = tray.x - watch_width;
         let mut watch_clicked = false;
         if watch_width > 10 {
-            let pane = Rect::new(widgets_end, y + 4, watch_width - 4, 23);
-            status_pane(fb, pane, &format!("Link: {}", self.state.watch_status()), &p);
-            watch_clicked = click && self.shell.menu.is_none() && pane.contains(m.x, m.y);
+            let pane = Rect::new(widgets_end, row_y, watch_width - 4, row_h);
+            style.draw_inset(fb, pane, &p);
+            pane_label(fb, pane, &format!("Link: {}", self.state.watch_status()), &p);
+            watch_clicked = down && self.shell.menu.is_none() && pane.contains(m.x, m.y);
         }
         let widgets = self.state.widgets.entries();
         let widget_space = (widgets_end - tab_x - 96).max(0);
@@ -640,26 +711,27 @@ impl KuiOs {
         let widget_width = (widget_space / shown.max(1) as i32).min(184);
         let widget_x = widgets_end - shown as i32 * widget_width;
         for (i, widget) in widgets.iter().take(shown).enumerate() {
-            let pane = Rect::new(widget_x + i as i32 * widget_width, y + 4, widget_width - 4, 23);
-            status_pane(
-                fb,
-                pane,
-                &format!("{}: {}", widget.label(), widget.value),
-                &p,
-            );
+            let pane = Rect::new(widget_x + i as i32 * widget_width, row_y, widget_width - 4, row_h);
+            style.draw_inset(fb, pane, &p);
+            pane_label(fb, pane, &format!("{}: {}", widget.label(), widget.value), &p);
         }
         let mut ids: Vec<_> = self.shell.windows.iter().map(|w| w.id).collect();
         ids.sort_unstable();
         let active = self.active_id();
-        let width = ((widget_x - tab_x - 3) / ids.len().max(1) as i32).clamp(1, 156);
+        let width = ((widget_x - tab_x - 3).max(0) / ids.len().max(1) as i32).min(156);
         for (i, id) in ids.into_iter().enumerate() {
-            let r = Rect::new(tab_x + i as i32 * width, y + 4, width - 2, 23);
+            let r = Rect::new(tab_x + i as i32 * width, row_y, (width - 2).max(0), row_h);
+            if r.w == 0 {
+                break;
+            }
             let Some(win) = self.shell.windows.iter().find(|w| w.id == id) else {
                 continue;
             };
             let selected = active == Some(id);
-            draw_button(fb, r, "", &p, selected, false, false);
-            if selected {
+            let over = r.contains(m.x, m.y);
+            let held = m.left && over && self.shell.pressed_task == Some(id);
+            let fill = style.draw_task_button(fb, r, &p, selected, over && !m.left, held);
+            if selected && !compact {
                 for yy in (r.y + 3..r.y + r.h - 3).step_by(2) {
                     for xx in (r.x + 3 + (yy / 2 % 2)..r.x + r.w - 3).step_by(2) {
                         fb.put_pixel(xx, yy, p.light);
@@ -667,21 +739,32 @@ impl KuiOs {
                 }
             }
             let icon = window_icon(win.kind, &win.title, win.pinned_name.as_deref());
-            let label_x = if r.w >= 34 {
-                draw_icon_16(fb, r.x + 4, r.y + 3, icon);
-                r.x + 23
-            } else {
-                r.x + 4
-            };
-            fb.draw_text_clipped(
-                label_x,
-                r.y + 4,
-                r.x + r.w - label_x - 4,
-                &win.title,
-                p.text,
-                selected,
-            );
-            if click && r.contains(m.x, m.y) {
+            let icon_only = compact && r.w < 44;
+            let mut label_x = r.x + 4;
+            if r.w >= 34 || (icon_only && r.w >= 18) {
+                let icon_x = if icon_only { r.x + (r.w - 16) / 2 } else { r.x + 4 };
+                let icon_y = r.y + (r.h - 16) / 2;
+                draw_icon_16(fb, icon_x, icon_y, icon);
+                if compact && win.minimized {
+                    fb.fill_rect_alpha(icon_x, icon_y, 16, 16, fill, 96);
+                }
+                label_x = r.x + 23;
+            }
+            if !icon_only {
+                let label_y = if compact { r.y + (r.h - CHAR_H) / 2 } else { r.y + 4 };
+                fb.draw_text_clipped(
+                    label_x,
+                    label_y,
+                    r.x + r.w - label_x - 4 - i32::from(selected),
+                    &win.title,
+                    if compact && win.minimized { p.muted } else { p.text },
+                    selected,
+                );
+            }
+            if down && over {
+                self.shell.pressed_task = Some(id);
+                self.shell.menu = None;
+            } else if up && over && self.shell.pressed_task == Some(id) {
                 if selected {
                     self.minimize(id);
                 } else {
@@ -690,14 +773,17 @@ impl KuiOs {
                 self.shell.menu = None;
             }
         }
-        self.draw_tray(fb, tray, m, click, battery);
+        if up {
+            self.shell.pressed_task = None;
+        }
+        self.draw_tray(fb, tray, m, down, battery, &p);
         if watch_clicked {
             self.open_installed_app(WATCH_ID);
         }
-        if click && start.contains(m.x, m.y) {
+        if down && start.contains(m.x, m.y) {
             self.toggle_start();
         } else if self.shell.menu.is_some() {
-            self.draw_start_menu(fb, m, click);
+            self.draw_start_menu(fb, m, down);
         }
     }
 
@@ -708,9 +794,9 @@ impl KuiOs {
         mouse: MouseState,
         click: bool,
         battery: Option<battery::Battery>,
+        p: &Win95Palette,
     ) {
-        let p = self.palette();
-        draw_bevel_thin_sunken(fb, tray, &p);
+        self.chrome_style.draw_inset(fb, tray, p);
         let x = tray.x + 6;
         let y = tray.y + (tray.h - 16) / 2;
         let speaker = Rect::new(x + 22, y, 16, 16);
@@ -731,7 +817,9 @@ impl KuiOs {
         );
         icons::draw_tray_meter(fb, x + 44, y, self.state.modules.len().min(4));
         fb.fill_rect(x + 66, y, 1, 16, p.shadow);
-        fb.fill_rect(x + 67, y, 1, 16, p.highlight);
+        if self.chrome_style == ChromeStyle::Classic {
+            fb.fill_rect(x + 67, y, 1, 16, p.highlight);
+        }
         let mut text_x = x + 74;
         let text_y = tray.y + (tray.h - CHAR_H) / 2;
         if let Some(battery) = battery {
@@ -744,13 +832,9 @@ impl KuiOs {
             text_x += 48;
         }
         let t = rtc::read_time();
-        fb.draw_text(
-            text_x,
-            text_y,
-            &format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second),
-            p.text,
-            false,
-        );
+        let clock = format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second);
+        let clock_x = text_x + 8 * CHAR_W - fb.text_width(&clock, false);
+        fb.draw_text(clock_x, text_y, &clock, p.text, false);
     }
 
 }

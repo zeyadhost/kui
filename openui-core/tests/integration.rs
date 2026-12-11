@@ -49,6 +49,21 @@ fn desktop_rules_survive_a_snapshot_and_reject_invalid_arguments() {
 }
 
 #[test]
+fn linux_text_panel_restores_only_the_approved_commands() {
+    let source = r#"root = DesktopApp("linux-tool", 0, LinuxTool("My Filters", [Tool("Reverse", "reverse"), Tool("Word count", "words")]))"#;
+    let mut apps = AppRegistry::default();
+    apps.apply(AppCommand::parse(source).unwrap()).unwrap();
+    let saved = AppRegistry::decode_snapshot(&apps.encode_snapshot()).unwrap();
+    let panel = saved.get("linux-tool").unwrap().layout().window_source();
+    assert!(panel.contains(r#"TextField("Standard input", $input)"#));
+    assert!(panel.contains(r#"@RunLinuxText("reverse", $input)"#));
+    assert!(panel.contains(r#"@RunLinuxText("words", $input)"#));
+    assert!(!panel.contains(r#"@RunLinuxText("uppercase", $input)"#));
+    assert!(AppCommand::parse(&source.replace(r#""words""#, r#""arbitrary""#)).is_err());
+    assert!(AppCommand::parse(&source.replace(r#""words""#, r#""reverse""#)).is_err());
+}
+
+#[test]
 fn desktop_app_keeps_settings_when_revised_rebooted_and_undone() {
     let install = r#"root = DesktopApp("room-mixer", 0, Mixer("Room Mixer", [Fader("level", "Output Level", 0, 100, 25)]))"#;
     let update = r#"root = DesktopApp("room-mixer", 1, Mixer("Room Mixer", [Fader("level", "Output Level", 0, 100, 25), Fader("balance", "Balance", -100, 100, 0), Fader("test", "Test", -100, 100, -20)]))"#;

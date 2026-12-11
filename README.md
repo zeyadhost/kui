@@ -13,7 +13,7 @@ Built for the Wildcard track at [Burn The Chat](https://www.burnthechat.com/).
 
 ## Running it
 
-Install Rust with the `x86_64-unknown-none` target, QEMU, `xorriso`, Python 3, and GNU binutils. You can add OVMF for UEFI boot.
+Install Rust with the `x86_64-unknown-none` target, QEMU, `xorriso`, Python 3, GNU binutils, and a C compiler. You can add OVMF for UEFI boot.
 
 ```bash
 rustup target add x86_64-unknown-none
@@ -38,6 +38,14 @@ Set the key on the QEMU host. The gateway bridge owns the connection and uses th
 ### Start menu
 
 Click **Start** or tap either **Super** key. Use the arrow keys and Enter to open an item, and Escape to go back. **About kui** shows the CPU, RAM, display, active timer, battery reading, and touchpad status. **Power** offers **Shut down**, **Restart**, and **Restart desktop**. Confirm a machine power action with its button or press **Y**.
+
+The ISO loads the Papirus desktop and tray artwork from a separate boot module.
+`make icons` exports the 16 px and 32 px PNG pack. [Icon sources and licenses](assets/icons/README.md)
+
+Compact is the default desktop. Choose **kui (Classic desktop)** in Limine for
+the original chrome, controls, and bitmap font, or add `chrome=classic` to an
+existing kui boot entry's command line. See [DESIGN.md](DESIGN.md) for the
+desktop conventions and [CHANGELOG.md](CHANGELOG.md) for user-visible changes.
 
 ### Taskbar widgets
 
@@ -117,7 +125,15 @@ Both rules stay on the desktop state disk. With the gateway connected, ask “If
 
 Enter `/linux` to run the bundled Linux x86-64 ELF in Ring 3. The window shows up to 1 KiB of captured output and the exit status. The example builds with GNU `as` and `ld` and runs unchanged on Linux.
 
-To boot with your own executable, use `KUI_LINUX_ELF=/absolute/path/to/program ./scripts/run.sh --no-bridge`. Bring a small, static, non-PIE `ET_EXEC` binary with loadable segments on separate pages. The current ABI provides `write` to stdout or stderr, `getpid`, `exit`, and `exit_group`. Floating-point and SIMD context switching, dynamic linking, libc startup, and a Linux filesystem ABI are still ahead.
+Enter `/linux tools` in `make demo` and choose **Keep**. Type into **Standard input**, then choose **Count words**, **Uppercase**, or **Reverse**. Each button passes an argument and your text to the same static Linux ELF and shows its output, PID, and exit status. The panel stays installed when the bridge shuts down or kui reboots.
+
+With a live gateway, ask “Make a Linux text panel with Uppercase and Word count.” OpenUI chooses and labels the controls. kui validates the reply before it offers **Keep**.
+
+To boot with your own executable, use `KUI_LINUX_ELF=/absolute/path/to/program ./scripts/run.sh --no-bridge`. Bring a small, static, non-PIE `ET_EXEC` binary with loadable segments on separate pages. The ABI supports startup arguments, `read` from a bounded stdin buffer, `write` to stdout or stderr, `getpid`, `exit`, and `exit_group`. This is a first step for freestanding Linux CLI programs. Floating-point and SIMD context switching, dynamic linking, libc startup, and a Linux filesystem ABI are still ahead.
+
+To give that executable a stdin panel, start with `KUI_LINUX_ELF` set and run `make demo`. Enter `/linux program` and keep the preview, or ask the live gateway for a panel for your boot-loaded ELF. The generated control runs the file you supplied at boot.
+
+[Wildcard demo runbook](docs/wildcard-demo.md)
 
 ### Review OpenUI system changes
 
@@ -156,4 +172,6 @@ The taskbar shows battery percentage when kui recognizes the Dell Latitude 5450 
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+kui source is [MIT-licensed](LICENSE). Bundled Papirus artwork uses
+[GPL-3.0](assets/icons/papirus/LICENSE). The Inter glyph atlases use
+the [SIL Open Font License 1.1](assets/fonts/compact-ui/OFL.txt).

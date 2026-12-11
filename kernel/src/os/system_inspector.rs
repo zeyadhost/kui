@@ -1,0 +1,1194 @@
+//! Compact System inspector. Data comes from the running kernel and desktop registry.
+
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+use openui_core::{eval::KernelHost, Value};
+
+use crate::{
+    arch::{pic_pit, smp},
+    drivers::{ac97, ps2::KeyEvent, xhci},
+    gfx::{
+        controls::{compact, compact_tab_rects, ButtonRole, ControlState, ControlStyle},
+        lighten, Framebuffer, Rect,
+    },
+    mm::allocator,
+    net, task,
+    ui::renderer::HitKind,
+};
+
+use super::{desktop::NativeControls, state::KernelState, KuiOs};
+
+pub(super) const MIN_HEIGHT: i32 = 370;
+pub(super) const WINDOW_HEIGHT: i32 = 426;
+pub(super) const WINDOW_WIDTH: i32 = 600;
+const TABLE_KEY: &str = "@system-table";
+const PAGE_LABELS: [&str; 5] = ["General", "Processes", "Network", "Hardware", "Widgets"];
+const COL_PAD: i32 = 8;
+const NARROW_COL_PAD: i32 = 5;
+const INSET: i32 = 10;
+const DETAIL_HEIGHT: i32 = 36;
+const WIDGET_DETAIL_HEIGHT: i32 = 52;
+const ROW_GUTTER: i32 = 8;
+
+#[derive(Clone, Debug)]
+pub(crate) enum InspectorTarget {
+    Tab(usize),
+    Table,
+    Row(String),
+    Page(isize),
+    PlayChord,
+    OpenSynth,
+    Spawn,
+    Ping,
+    Timer(u32),
+    Report,
+    AddWidget,
+    UndoWidget,
+}
+
+impl InspectorTarget {
+    pub(crate) fn takes_tab_focus(&self) -> bool {
+        !matches!(self, Self::Row(_) | Self::Page(_))
+    }
+
+    pub(crate) fn on_release(&self) -> bool {
+        !matches!(self, Self::Tab(_) | Self::Table | Self::Row(_))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Inspector {
+    page: usize,
+    processes: ListState,
+    hardware: ListState,
+    widgets: ListState,
+    process_note: Option<String>,
+    ping_note: Option<([u8; 4], [u8; 4], Option<u32>)>,
+}
+
+#[derive(Default)]
+struct ListState {
+    keys: Vec<String>,
+    selected: Option<String>,
+    first: usize,
+    visible: usize,
+}
+
+impl ListState {
+    fn refresh(&mut self, rows: &[Row], visible: usize) {
+        if self.keys.len() != rows.len()
+            || self.keys.iter().zip(rows).any(|(key, row)| *key != row.key)
+        {
+            if let Some(anchor) = self.keys.get(self.first) {
+                self.first = rows
+                    .iter()
+                    .position(|row| row.key == *anchor)
+                    .unwrap_or(self.first);
+            }
+            self.keys = rows.iter().map(|row| row.key.clone()).collect();
+            if self
+                .selected
+                .as_ref()
+                .is_some_and(|key| !self.keys.contains(key))
+            {
+                self.selected = None;
+            }
+        }
+        self.visible = visible;
+        self.first = self.first.min(self.last_page());
+    }
+
+    fn last_page(&self) -> usize {
+        self.keys.len().saturating_sub(self.visible)
+    }
+
+    fn scroll(&mut self, pages: isize) {
+        self.first = self
+            .first
+            .saturating_add_signed(pages * self.visible.max(1) as isize)
+            .min(self.last_page());
+    }
+
+    fn key(&mut self, key: KeyEvent) -> bool {
+        let current = self
+            .selected
+            .as_ref()
+            .and_then(|key| self.keys.iter().position(|id| id == key));
+        let last = self.keys.len().saturating_sub(1);
+        let index = match key {
+            KeyEvent::Up => current.map_or(self.first, |i| i.saturating_sub(1)),
+            KeyEvent::Down => current.map_or(self.first, |i| (i + 1).min(last)),
+            KeyEvent::Home => 0,
+            KeyEvent::End => last,
+            _ => return false,
+        };
+        if let Some(key) = self.keys.get(index) {
+            self.selected = Some(key.clone());
+            if self.visible != 0 {
+                if index < self.first {
+                    self.first = index;
+                } else if index >= self.first + self.visible {
+                    self.first = index + 1 - self.visible;
+                }
+            }
+        }
+        true
+    }
+}
+
+impl Inspector {
+    fn list(&mut self) -> Option<&mut ListState> {
+        match self.page {
+            1 => Some(&mut self.processes),
+            3 => Some(&mut self.hardware),
+            4 => Some(&mut self.widgets),
+            _ => None,
+        }
+    }
+}
+
+struct Row {
+    key: String,
+    cells: Vec<String>,
+}
+
+struct Column {
+    label: &'static str,
+    weight: i32,
+    minimum: i32,
+    right: bool,
+}
+
+impl Column {
+    const fn text(label: &'static str, weight: i32, minimum: i32) -> Self {
+        Self {
+            label,
+            weight,
+            minimum,
+            right: false,
+        }
+    }
+
+    const fn count(label: &'static str, minimum: i32) -> Self {
+        Self {
+            label,
+            weight: 0,
+            minimum,
+            right: true,
+        }
+    }
+}
+
+fn title(fb: &mut Framebuffer, style: ControlStyle, bounds: Rect, y: i32, text: &str) {
+    fb.draw_text_clipped(bounds.x, y, bounds.w, text, style.palette.text, true);
+}
+
+fn line(fb: &mut Framebuffer, style: ControlStyle, bounds: Rect, y: i32, text: &str) {
+    fb.draw_text_clipped(bounds.x, y, bounds.w, text, style.palette.muted, false);
+}
+
+fn properties(
+    fb: &mut Framebuffer,
+    style: ControlStyle,
+    bounds: Rect,
+    y: i32,
+    rows: &[(&str, String)],
+) {
+    let gap = 9;
+    let label_width = rows
+        .iter()
+        .map(|(label, _)| fb.text_width(label, false))
+        .max()
+        .unwrap_or(0)
+        .min(bounds.w / 2);
+    let row_h = fb.text_face().line_height() + 3;
+    for (i, (label, value)) in rows.iter().enumerate() {
+        let y = y + i as i32 * row_h;
+        fb.draw_text_clipped(bounds.x, y, label_width, label, style.palette.muted, false);
+        fb.draw_text_clipped(
+            bounds.x + label_width + gap,
+            y,
+            bounds.w - label_width - gap,
+            value,
+            style.palette.text,
+            false,
+        );
+    }
+}
+
+fn actions(
+    fb: &mut Framebuffer,
+    controls: &mut NativeControls<'_>,
+    bounds: Rect,
+    buttons: &[(&str, &str, Option<InspectorTarget>)],
+) {
+    let gap = compact::ACTION_GAP;
+    let total_gap = gap * buttons.len().saturating_sub(1) as i32;
+    let available = (bounds.w - total_gap).max(0);
+    let widths: Vec<_> = buttons
+        .iter()
+        .map(|(label, _, _)| (fb.text_width(label, false) + 20).max(66))
+        .collect();
+    let natural = widths.iter().sum::<i32>();
+    let mut x = bounds.x;
+    let mut remaining = available.min(natural);
+    let mut preferred = natural;
+    for ((label, key, action), width) in buttons.iter().zip(widths) {
+        let button_w = remaining * width / preferred;
+        remaining -= button_w;
+        preferred -= width;
+        let rect = Rect::new(x, bounds.y, button_w, compact::ACTION_HEIGHT);
+        controls.button(
+            fb,
+            rect,
+            label,
+            key,
+            ButtonRole::Normal,
+            action.clone().map(HitKind::Inspector),
+        );
+        x += button_w + gap;
+    }
+}
+
+fn draw_table(
+    fb: &mut Framebuffer,
+    controls: &mut NativeControls<'_>,
+    bounds: Rect,
+    list: &mut ListState,
+    columns: &[Column],
+    rows: &[Row],
+) {
+    let style = controls.style;
+    let p = style.palette;
+    let row_h = fb.text_face().line_height() + 2 * compact::CELL_PAD_Y;
+    let nav_h = compact::ACTION_HEIGHT;
+    let count_h = row_h + nav_h;
+    let visible = ((bounds.h - count_h - 2) / row_h).max(0) as usize;
+    list.refresh(rows, visible);
+    let table = Rect::new(
+        bounds.x,
+        bounds.y,
+        bounds.w,
+        (1 + row_h * (1 + visible as i32)).min(bounds.h).max(0),
+    );
+    let header = Rect::new(table.x + 1, table.y + 1, table.w - 2, row_h);
+    let focused = controls.input.focus == Some(TABLE_KEY);
+    style.well(fb, table, p.field_bg);
+    if focused {
+        fb.stroke_rect(table.x, table.y, table.w, table.h, p.accent);
+    }
+    if !rows.is_empty() {
+        controls.add(
+            fb,
+            table,
+            TABLE_KEY,
+            HitKind::Inspector(InspectorTarget::Table),
+        );
+    }
+
+    let available = header.w.max(0);
+    let pad = if available < 360 {
+        NARROW_COL_PAD
+    } else {
+        COL_PAD
+    };
+    let mut base = Vec::new();
+    for (i, column) in columns.iter().enumerate() {
+        let label = fb.text_width(column.label, true);
+        let content = if column.right {
+            rows.iter()
+                .map(|row| fb.text_width(&row.cells[i], false) + 2 * pad)
+                .max()
+                .unwrap_or(0)
+                .min(available / 4)
+        } else {
+            0
+        };
+        base.push(
+            (column.minimum - 2 * (COL_PAD - pad))
+                .max(label + 2 * pad)
+                .max(content),
+        );
+    }
+    let minimum = base.iter().sum::<i32>();
+    let extra = (available - minimum).max(0);
+    let weight = columns
+        .iter()
+        .map(|column| column.weight)
+        .sum::<i32>()
+        .max(1);
+    let mut x = header.x;
+    let mut cells = Vec::with_capacity(columns.len());
+    for (i, (&base, column)) in base.iter().zip(columns).enumerate() {
+        let last = i + 1 == columns.len();
+        let w = if last {
+            header.x + available - x
+        } else if minimum > available {
+            base * available / minimum
+        } else {
+            base + extra * column.weight / weight
+        };
+        let cell = Rect::new(x, header.y, w, row_h);
+        style.table_header(fb, cell, last);
+        table_label(fb, cell, column.label, column.right, p.text, true, pad);
+        cells.push(cell);
+        x += w;
+    }
+
+    for (i, row) in rows.iter().enumerate().skip(list.first).take(visible) {
+        let y = header.y + row_h * (1 + (i - list.first) as i32);
+        let r = Rect::new(header.x, y, header.w, row_h);
+        let selected = list.selected.as_ref() == Some(&row.key);
+        let state = controls.input.state(fb, r, TABLE_KEY, false);
+        let fill = if selected {
+            style.selection()
+        } else if state.hovered {
+            p.light
+        } else if i % 2 == 1 {
+            lighten(p.field_bg, -8)
+        } else {
+            p.field_bg
+        };
+        fb.fill_rect(r.x, r.y, r.w, r.h, fill);
+        if selected {
+            style.focus(
+                fb,
+                r,
+                ControlState {
+                    focused,
+                    ..Default::default()
+                },
+            );
+        }
+        for ((cell, column), value) in cells.iter().zip(columns).zip(&row.cells) {
+            table_label(
+                fb,
+                Rect::new(cell.x, y, cell.w, row_h),
+                value,
+                column.right,
+                p.text,
+                false,
+                pad,
+            );
+        }
+        controls.add(
+            fb,
+            r,
+            TABLE_KEY,
+            HitKind::Inspector(InspectorTarget::Row(row.key.clone())),
+        );
+    }
+
+    let footer = Rect::new(bounds.x, table.y + table.h + 2, bounds.w, nav_h);
+    let button_w = 52.min(footer.w / 4).max(0);
+    let next = Rect::new(footer.x + footer.w - button_w, footer.y, button_w, footer.h);
+    let previous = Rect::new(next.x - button_w - 4, footer.y, button_w, footer.h);
+    let caption = if rows.is_empty() {
+        String::from("No entries")
+    } else if visible == 0 {
+        format!("{} entries", rows.len())
+    } else {
+        format!(
+            "{}-{} of {}",
+            list.first + 1,
+            (list.first + visible).min(rows.len()),
+            rows.len()
+        )
+    };
+    line(
+        fb,
+        style,
+        Rect::new(
+            footer.x,
+            footer.y,
+            (previous.x - footer.x - 5).max(0),
+            footer.h,
+        ),
+        fb.text_face().center_line(footer.y, footer.h),
+        &caption,
+    );
+    if list.last_page() != 0 && visible != 0 {
+        for (rect, name, direction, enabled) in [
+            (previous, "Prev", -1, list.first != 0),
+            (next, "Next", 1, list.first < list.last_page()),
+        ] {
+            controls.button(
+                fb,
+                rect,
+                name,
+                "@system-page",
+                ButtonRole::Normal,
+                enabled.then_some(HitKind::Inspector(InspectorTarget::Page(direction))),
+            );
+        }
+    }
+}
+
+fn table_label(
+    fb: &mut Framebuffer,
+    cell: Rect,
+    value: &str,
+    right: bool,
+    color: u32,
+    bold: bool,
+    pad: i32,
+) {
+    let width = (cell.w - 2 * pad).max(0);
+    let offset = if right {
+        width - fb.text_width(value, bold).min(width)
+    } else {
+        0
+    };
+    fb.draw_text_clipped(
+        cell.x + pad + offset,
+        fb.text_face().center_line(cell.y, cell.h),
+        width - offset,
+        value,
+        color,
+        bold,
+    );
+}
+
+fn detail(fb: &mut Framebuffer, style: ControlStyle, bounds: Rect, label: &str, description: &str) {
+    style.rule(fb, bounds.x, bounds.y, bounds.w);
+    title(fb, style, bounds, bounds.y + 3, label);
+    line(fb, style, bounds, bounds.y + 19, description);
+}
+
+impl Inspector {
+    pub(super) fn draw_system(
+        &mut self,
+        fb: &mut Framebuffer,
+        body: Rect,
+        state: &KernelState,
+        controls: &mut NativeControls<'_>,
+    ) {
+        let style = controls.style;
+        let tabs = Rect::new(body.x + 5, body.y + 4, body.w - 10, compact::TAB_HEIGHT);
+        let pane = Rect::new(tabs.x, tabs.y + tabs.h, tabs.w, body.h - tabs.h - 7);
+        style.panel(fb, pane);
+        let page = self.page;
+        let text_width = PAGE_LABELS
+            .iter()
+            .map(|label| fb.text_width(label, false))
+            .sum::<i32>();
+        let minimum_fits = PAGE_LABELS
+            .iter()
+            .map(|label| {
+                (fb.text_width(label, false) + 2 * compact::TAB_LABEL_PAD)
+                    .max(compact::TAB_MIN_WIDTH)
+            })
+            .sum::<i32>()
+            <= tabs.w;
+        let pad = ((tabs.w - text_width) / (2 * PAGE_LABELS.len() as i32))
+            .clamp(2, compact::TAB_LABEL_PAD);
+        let minimum = if minimum_fits {
+            compact::TAB_MIN_WIDTH
+        } else {
+            0
+        };
+        let rects = compact_tab_rects(tabs, fb.text_face(), PAGE_LABELS.into_iter(), pad, minimum);
+        for (i, (label, rect)) in PAGE_LABELS.iter().zip(rects).enumerate() {
+            let key = format!("@system-tab-{i}");
+            let state = controls.input.state(fb, rect, &key, false);
+            style.compact_tab(
+                fb,
+                rect,
+                label,
+                page == i,
+                i + 1 == PAGE_LABELS.len(),
+                state,
+                pad,
+            );
+            controls.add(fb, rect, &key, HitKind::Inspector(InspectorTarget::Tab(i)));
+        }
+        let content = Rect::new(
+            pane.x + INSET,
+            pane.y + INSET,
+            pane.w - 2 * INSET,
+            pane.h - 2 * INSET,
+        );
+        let footer = Rect::new(
+            content.x,
+            content.y + content.h - compact::ACTION_HEIGHT,
+            content.w,
+            compact::ACTION_HEIGHT,
+        );
+        let previous = fb.clip();
+        let Some(clip) = previous.map_or(Some(pane), |clip| clip.intersect(pane)) else {
+            return;
+        };
+        fb.set_clip(Some(clip));
+        match page {
+            0 => self.draw_system_general(fb, content, footer, state, controls),
+            1 => self.draw_system_processes(fb, content, footer, controls),
+            2 => self.draw_system_network(fb, content, footer, controls),
+            3 => self.draw_system_hardware(fb, content, footer, state, controls),
+            4 => self.draw_system_widgets(fb, content, footer, state, controls),
+            _ => unreachable!(),
+        }
+        fb.set_clip(previous);
+    }
+
+    fn draw_system_general(
+        &self,
+        fb: &mut Framebuffer,
+        r: Rect,
+        footer: Rect,
+        state: &KernelState,
+        controls: &mut NativeControls<'_>,
+    ) {
+        let style = controls.style;
+        let cpu = smp::info();
+        let (used, capacity) = allocator::heap_stats_kb();
+        let audio = if ac97::info().present {
+            "AC97 PCM"
+        } else {
+            "PC speaker"
+        };
+        title(fb, style, r, r.y, "System overview");
+        properties(
+            fb,
+            style,
+            r,
+            r.y + 22,
+            &[
+                (
+                    "Usable memory",
+                    format!("{} MiB", allocator::total_ram_kb() / 1024),
+                ),
+                (
+                    "Processors",
+                    format!("{} of {} online", cpu.online_cpus, cpu.total_cpus),
+                ),
+                (
+                    "Timer",
+                    format!("{} Hz   {}", pic_pit::timer_hz(), pic_pit::timer_driver()),
+                ),
+                ("Audio", String::from(audio)),
+            ],
+        );
+        let y = r.y + 109;
+        style.rule(fb, r.x, y, r.w);
+        title(fb, style, r, y + 8, "Kernel heap");
+        line(
+            fb,
+            style,
+            r,
+            y + 27,
+            &format!(
+                "{:.2} MiB allocated / {} MiB capacity",
+                used as f64 / 1024.0,
+                capacity / 1024
+            ),
+        );
+        let history = state.heap_samples();
+        let graph_y = y + 51;
+        let axis = 58;
+        let h = (r.y + r.h - graph_y - 62).clamp(36, 82);
+        let graph = Rect::new(r.x + axis, graph_y, r.w - axis, h);
+        if graph.w > 4 && history.len() >= 2 {
+            let min = history
+                .iter()
+                .copied()
+                .fold(f64::MAX, f64::min)
+                .min(used as f64);
+            let max = history
+                .iter()
+                .copied()
+                .fold(0.0_f64, f64::max)
+                .max(used as f64);
+            let low = (min as i32 / 256 * 256).max(0);
+            let high = ((max as i32 + 255) / 256 * 256).max(low + 256);
+            style.well(fb, graph, style.palette.field_bg);
+            for y in [graph.y + 3, graph.y + graph.h / 2, graph.y + graph.h - 4] {
+                fb.fill_rect(graph.x + 1, y, graph.w - 2, 1, style.palette.light);
+            }
+            for (value, y) in [(high, graph.y), (low, graph.y + graph.h - 16)] {
+                let label = format!("{:.2} MiB", f64::from(value) / 1024.0);
+                line(fb, style, Rect::new(r.x, y, axis - 4, 16), y, &label);
+            }
+            let plot = Rect::new(graph.x + 3, graph.y + 3, graph.w - 7, graph.h - 7);
+            style.plot_samples(
+                fb,
+                plot,
+                history,
+                f64::from(low),
+                f64::from(high),
+                style.palette.accent,
+            );
+            line(
+                fb,
+                style,
+                graph,
+                graph.y + graph.h + 4,
+                "Recent samples (oldest to newest)",
+            );
+        } else {
+            line(fb, style, r, graph_y, "Collecting heap samples...");
+        }
+        actions(
+            fb,
+            controls,
+            footer,
+            &[
+                (
+                    "Play Chord",
+                    "@system-chord",
+                    Some(InspectorTarget::PlayChord),
+                ),
+                (
+                    "Open Synth",
+                    "@system-synth",
+                    Some(InspectorTarget::OpenSynth),
+                ),
+            ],
+        );
+    }
+
+    fn draw_system_processes(
+        &mut self,
+        fb: &mut Framebuffer,
+        r: Rect,
+        footer: Rect,
+        controls: &mut NativeControls<'_>,
+    ) {
+        let style = controls.style;
+        let processes = task::snapshot();
+        title(fb, style, r, r.y, "Processes");
+        line(
+            fb,
+            style,
+            r,
+            r.y + 19,
+            &format!(
+                "{} context switches    {} int 0x80 calls",
+                task::context_switches(),
+                task::total_syscalls()
+            ),
+        );
+        let rows: Vec<_> = processes
+            .iter()
+            .map(|proc| Row {
+                key: proc.pid.to_string(),
+                cells: vec![
+                    proc.pid.to_string(),
+                    proc.name.clone(),
+                    format!("Ring {}", proc.ring),
+                    proc.ticks.to_string(),
+                    proc.syscalls.to_string(),
+                ],
+            })
+            .collect();
+        let d = footer.y - DETAIL_HEIGHT - ROW_GUTTER;
+        draw_table(
+            fb,
+            controls,
+            Rect::new(r.x, r.y + 40, r.w, d - r.y - 44),
+            &mut self.processes,
+            &[
+                Column::count("PID", 38),
+                Column::text("Name", 1, 48),
+                Column::text("Ring", 0, fb.text_width("Ring 3", false) + 2 * COL_PAD + 2),
+                Column::count("Ticks", 62),
+                Column::count("Syscalls", 69),
+            ],
+            &rows,
+        );
+        let selected = self
+            .processes
+            .selected
+            .as_ref()
+            .and_then(|key| processes.iter().find(|proc| proc.pid.to_string() == *key));
+        let details = Rect::new(r.x, d, r.w, DETAIL_HEIGHT);
+        if let Some(proc) = selected {
+            detail(
+                fb,
+                style,
+                details,
+                &proc.name,
+                &format!("PID {}   Ring {}   {}", proc.pid, proc.ring, proc.state),
+            );
+        } else {
+            detail(
+                fb,
+                style,
+                details,
+                "Process details",
+                self.process_note
+                    .as_deref()
+                    .unwrap_or("Select a row to inspect the process."),
+            );
+        }
+        actions(
+            fb,
+            controls,
+            footer,
+            &[(
+                "Spawn User Task",
+                "@system-spawn",
+                Some(InspectorTarget::Spawn),
+            )],
+        );
+    }
+
+    fn draw_system_network(
+        &mut self,
+        fb: &mut Framebuffer,
+        r: Rect,
+        footer: Rect,
+        controls: &mut NativeControls<'_>,
+    ) {
+        let style = controls.style;
+        let st = net::stats();
+        let connected = st.present && st.link_up;
+        title(fb, style, r, r.y, "Ethernet connection");
+        let state = if !st.present {
+            "Adapter unavailable"
+        } else if !st.link_up {
+            "Disconnected"
+        } else if st.ip == [0; 4] {
+            "Link up, no IPv4 address"
+        } else {
+            "Connected"
+        };
+        let address = |ip| {
+            if connected && ip != [0; 4] {
+                net::format_ipv4(ip)
+            } else {
+                String::from("Unavailable")
+            }
+        };
+        let mac = if st.present {
+            net::format_mac(st.mac)
+        } else {
+            String::from("Unavailable")
+        };
+        let ping_enabled = connected && st.ip != [0; 4] && st.gateway != [0; 4];
+        if !ping_enabled {
+            self.ping_note = None;
+        }
+        let tested_gateway = self
+            .ping_note
+            .filter(|(ip, gateway, _)| *ip == st.ip && *gateway == st.gateway);
+        let ping = if !ping_enabled {
+            String::from("Unavailable")
+        } else if let Some((_, _, result)) = tested_gateway {
+            result.map_or_else(|| "Timed out".into(), |ms| format!("{ms} ms"))
+        } else if st.last_ping_ip == st.gateway {
+            st.last_ping_ms
+                .map_or_else(|| "Not tested".into(), |ms| format!("{ms} ms"))
+        } else {
+            "Not tested".into()
+        };
+        properties(
+            fb,
+            style,
+            r,
+            r.y + 22,
+            &[
+                ("Link", state.into()),
+                (
+                    "Adapter",
+                    if st.present {
+                        "Intel e1000"
+                    } else {
+                        "Unavailable"
+                    }
+                    .into(),
+                ),
+                ("MAC address", mac),
+                ("IPv4 address", address(st.ip)),
+                ("Gateway", address(st.gateway)),
+                ("Gateway ping", ping),
+            ],
+        );
+        let y = r.y + 147;
+        style.rule(fb, r.x, y, r.w);
+        title(fb, style, r, y + 9, "Traffic counters");
+        if st.present {
+            properties(
+                fb,
+                style,
+                r,
+                y + 30,
+                &[
+                    ("Received", format!("{} packets", st.rx_packets)),
+                    ("Transmitted", format!("{} packets", st.tx_packets)),
+                    ("ARP cache", format!("{} entries", st.arp_entries)),
+                ],
+            );
+        } else {
+            line(
+                fb,
+                style,
+                r,
+                y + 30,
+                "Counters unavailable without an adapter.",
+            );
+        }
+        actions(
+            fb,
+            controls,
+            footer,
+            &[(
+                "Ping Gateway",
+                "@system-ping",
+                ping_enabled.then_some(InspectorTarget::Ping),
+            )],
+        );
+    }
+
+    fn draw_system_hardware(
+        &mut self,
+        fb: &mut Framebuffer,
+        r: Rect,
+        footer: Rect,
+        state: &KernelState,
+        controls: &mut NativeControls<'_>,
+    ) {
+        let style = controls.style;
+        let usb = xhci::info();
+        title(fb, style, r, r.y, "PCI devices");
+        let bus = if usb.present {
+            format!(
+                "USB xHCI   {} of {} ports connected",
+                usb.connected_ports, usb.max_ports
+            )
+        } else {
+            "USB xHCI unavailable".into()
+        };
+        line(fb, style, r, r.y + 19, &bus);
+        let devices = state.pci_devices();
+        let rows: Vec<_> = devices
+            .iter()
+            .map(|device| Row {
+                key: format!("{:02x}:{:02x}.{}", device.bus, device.slot, device.func),
+                cells: vec![
+                    device.class_name().into(),
+                    device.vendor_name().into(),
+                    format!("{:04x}:{:04x}", device.vendor_id, device.device_id),
+                ],
+            })
+            .collect();
+        let d = footer.y - DETAIL_HEIGHT - ROW_GUTTER;
+        draw_table(
+            fb,
+            controls,
+            Rect::new(r.x, r.y + 40, r.w, d - r.y - 44),
+            &mut self.hardware,
+            &[
+                Column::text("Device", 3, 70),
+                Column::text("Vendor", 2, 66),
+                Column::text("PCI ID", 0, 92),
+            ],
+            &rows,
+        );
+        let details = Rect::new(r.x, d, r.w, DETAIL_HEIGHT);
+        let selected = self
+            .hardware
+            .selected
+            .as_ref()
+            .and_then(|key| rows.iter().position(|row| row.key == *key));
+        if let Some(i) = selected {
+            let dev = &devices[i];
+            detail(
+                fb,
+                style,
+                details,
+                &format!("{}   {}", dev.class_name(), rows[i].key),
+                &format!(
+                    "{}   {}   Class {:02x}:{:02x}   IRQ {}",
+                    dev.vendor_name(),
+                    rows[i].cells[2],
+                    dev.class_code,
+                    dev.subclass,
+                    dev.irq_line
+                ),
+            );
+        } else {
+            detail(
+                fb,
+                style,
+                details,
+                "Device details",
+                &format!("Select a device. Timer at {} Hz.", pic_pit::timer_hz()),
+            );
+        }
+        let hz = pic_pit::timer_hz();
+        actions(
+            fb,
+            controls,
+            footer,
+            &[
+                (
+                    "100 Hz",
+                    "@system-timer-100",
+                    (hz != 100).then_some(InspectorTarget::Timer(100)),
+                ),
+                (
+                    "250 Hz",
+                    "@system-timer-250",
+                    (hz != 250).then_some(InspectorTarget::Timer(250)),
+                ),
+                (
+                    "Hardware Report",
+                    "@system-report",
+                    Some(InspectorTarget::Report),
+                ),
+            ],
+        );
+    }
+
+    fn draw_system_widgets(
+        &mut self,
+        fb: &mut Framebuffer,
+        r: Rect,
+        footer: Rect,
+        state: &KernelState,
+        controls: &mut NativeControls<'_>,
+    ) {
+        let style = controls.style;
+        let entries = state.widgets.entries();
+        title(fb, style, r, r.y, "Taskbar widgets");
+        let mut can_undo = false;
+        if entries.is_empty() {
+            self.widgets.refresh(&[], 0);
+            style.rule(fb, r.x, r.y + 23, r.w);
+            title(fb, style, r, r.y + 39, "No widgets installed");
+            line(fb, style, r, r.y + 58, "Add Widget requests a live meter.");
+            line(
+                fb,
+                style,
+                r,
+                r.y + 76,
+                "Keep the preview to add it to the taskbar.",
+            );
+        } else {
+            let rows: Vec<_> = entries
+                .iter()
+                .map(|widget| Row {
+                    key: widget.id.clone(),
+                    cells: vec![
+                        widget.label().into(),
+                        if widget.value == "--" {
+                            "Unavailable".into()
+                        } else {
+                            widget.value.clone()
+                        },
+                        if widget.value == "--" {
+                            "No reading".into()
+                        } else {
+                            "Installed".into()
+                        },
+                    ],
+                })
+                .collect();
+            let d = footer.y - WIDGET_DETAIL_HEIGHT - ROW_GUTTER;
+            draw_table(
+                fb,
+                controls,
+                Rect::new(r.x, r.y + 23, r.w, d - r.y - 27),
+                &mut self.widgets,
+                &[
+                    Column::text("Widget", 2, 54),
+                    Column::text("Value", 3, 52),
+                    Column::text("State", 0, 88),
+                ],
+                &rows,
+            );
+            let details = Rect::new(r.x, d, r.w, WIDGET_DETAIL_HEIGHT);
+            if let Some(widget) = entries
+                .iter()
+                .find(|w| Some(&w.id) == self.widgets.selected.as_ref())
+            {
+                can_undo = state.widgets.undo_command(&widget.id).is_ok();
+                detail(
+                    fb,
+                    style,
+                    details,
+                    widget.label(),
+                    &format!("{}   Revision {}", widget.id, widget.revision),
+                );
+                line(
+                    fb,
+                    style,
+                    details,
+                    d + 35,
+                    if widget.value == "--" {
+                        "Current value unavailable"
+                    } else {
+                        &widget.value
+                    },
+                );
+            } else {
+                detail(
+                    fb,
+                    style,
+                    details,
+                    "Widget details",
+                    "Select a widget to see its ID and revision.",
+                );
+            }
+        }
+        actions(
+            fb,
+            controls,
+            footer,
+            &[
+                (
+                    "Add Widget",
+                    "@system-widget-add",
+                    Some(InspectorTarget::AddWidget),
+                ),
+                (
+                    "Undo Selected",
+                    "@system-widget-undo",
+                    can_undo.then_some(InspectorTarget::UndoWidget),
+                ),
+            ],
+        );
+    }
+}
+
+impl KuiOs {
+    pub(super) fn inspector_key(
+        &mut self,
+        id: usize,
+        target: &InspectorTarget,
+        key: KeyEvent,
+    ) -> bool {
+        match target {
+            InspectorTarget::Tab(current) if matches!(key, KeyEvent::Left | KeyEvent::Right) => {
+                let n = PAGE_LABELS.len();
+                let next = (current + if key == KeyEvent::Right { 1 } else { n - 1 }) % n;
+                self.inspector_action(id, InspectorTarget::Tab(next));
+                true
+            }
+            InspectorTarget::Table => self
+                .shell
+                .inspector
+                .list()
+                .is_some_and(|list| list.key(key)),
+            _ => false,
+        }
+    }
+
+    pub(super) fn inspector_action(&mut self, id: usize, target: InspectorTarget) {
+        let inspector = &mut self.shell.inspector;
+        match target {
+            InspectorTarget::Tab(page) => {
+                inspector.page = page;
+                self.shell.control_focus = Some((id, format!("@system-tab-{page}")));
+            }
+            InspectorTarget::Table => {}
+            InspectorTarget::Row(key) => {
+                if let Some(list) = inspector.list() {
+                    list.selected = Some(key);
+                }
+                self.shell.control_focus = Some((id, TABLE_KEY.into()));
+            }
+            InspectorTarget::Page(direction) => {
+                if let Some(list) = inspector.list() {
+                    list.scroll(direction);
+                }
+                self.shell.control_focus = Some((id, TABLE_KEY.into()));
+            }
+            InspectorTarget::PlayChord => {
+                self.state.syscall("audio.play", &Value::object_from(vec![
+                    ("hz", Value::Num(523.0)), ("ms", Value::Num(220.0)), ("wave", Value::Num(3.0)),
+                ]));
+            }
+            InspectorTarget::OpenSynth => self.send_prompt(
+                "Build a clean stereo synthesizer with piano keys, waveform selector, and note duration slider"),
+            InspectorTarget::Spawn => {
+                let result = self.state.syscall("proc.spawn", &Value::object_from(vec![
+                    ("name", Value::Str("worker".into())),
+                ]));
+                inspector.process_note = Some(match result {
+                    Value::Num(pid) => format!("Started worker (PID {}).", pid as u32),
+                    _ => "Unable to start a worker.".into(),
+                });
+            }
+            InspectorTarget::Ping => {
+                let st = net::stats();
+                if st.present && st.link_up && st.ip != [0; 4] && st.gateway != [0; 4] {
+                    let result = self.state.syscall("net.ping", &Value::object_from(vec![
+                        ("ip", Value::Str(net::format_ipv4(st.gateway))),
+                    ]));
+                    let ms = match result { Value::Num(ms) => Some(ms as u32), _ => None };
+                    inspector.ping_note = Some((st.ip, st.gateway, ms));
+                }
+            }
+            InspectorTarget::Timer(rate) => {
+                self.state.syscall("pit.set_hz", &Value::object_from(vec![("hz", Value::Num(f64::from(rate)))]));
+            }
+            InspectorTarget::Report => self.open_hardware_report(),
+            InspectorTarget::AddWidget => self.send_prompt("widget memory"),
+            InspectorTarget::UndoWidget => {
+                if let Some(id) = &inspector.widgets.selected {
+                    let result = self.state.widgets.undo_command(id).and_then(|command| self.state.apply_widget(command));
+                    self.report_widget(result);
+                }
+            }
+        }
+    }
+
+    fn open_hardware_report(&mut self) {
+        let devices = self.state.pci_devices();
+        let selected = self
+            .shell
+            .inspector
+            .hardware
+            .selected
+            .as_ref()
+            .and_then(|key| {
+                devices
+                    .iter()
+                    .find(|dev| format!("{:02x}:{:02x}.{}", dev.bus, dev.slot, dev.func) == *key)
+            });
+        let device = selected.map_or_else(
+            || "No PCI device selected".into(),
+            |dev| {
+                format!(
+                    "{} / {} / {:04x}:{:04x} / {:02x}:{:02x}.{}",
+                    dev.class_name(),
+                    dev.vendor_name(),
+                    dev.vendor_id,
+                    dev.device_id,
+                    dev.bus,
+                    dev.slot,
+                    dev.func
+                )
+            },
+        );
+        let cpu = smp::info();
+        let usb = xhci::info();
+        let usb_summary = if usb.present {
+            format!(
+                "USB xHCI: {} of {} ports connected",
+                usb.connected_ports, usb.max_ports
+            )
+        } else {
+            "USB xHCI unavailable".into()
+        };
+        let source = format!(
+            "root = Window(\"Hardware Report\", 490, 244, [head, cpu, memory, pci, usb, selection])\n\
+             head = Header(\"Hardware Report\", \"Local snapshot\")\n\
+             cpu = TextContent({:?}, \"normal\")\n\
+             memory = TextContent({:?}, \"normal\")\n\
+             pci = TextContent({:?}, \"normal\")\n\
+             usb = TextContent({usb_summary:?}, \"normal\")\n\
+             selection = TextContent({device:?}, \"normal\")",
+            format!("{} of {} processors online, {} Hz timer", cpu.online_cpus, cpu.total_cpus, pic_pit::timer_hz()),
+            format!("{} MiB usable memory", allocator::total_ram_kb() / 1024),
+            format!("{} PCI devices, {} drivers, {} VM modules", devices.len(), self.state.drivers.len(), self.state.modules.len()),
+        );
+        let rect = self.center_window(490, 244);
+        self.launch("Hardware Report", &source, rect, None);
+    }
+}

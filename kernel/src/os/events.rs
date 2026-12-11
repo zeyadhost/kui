@@ -38,7 +38,7 @@ impl EventRecorder {
 
     pub fn query(&self, filter: &str, limit: usize) -> Value {
         let limit = limit.clamp(1, CAPACITY);
-        let mut lines: Vec<_> = self
+        let (mut lines, mut levels): (Vec<_>, Vec<_>) = self
             .entries
             .iter()
             .rev()
@@ -75,18 +75,28 @@ impl EventRecorder {
                         "Hypervisor disconnected virtual cable".into()
                     }
                 };
-                Some(Value::Str(format!(
+                let level = match event {
+                    DesktopEvent::ProcessFault(..) => "fault",
+                    DesktopEvent::ProcessRecovered(..) => "recovery",
+                    DesktopEvent::ShellRestart(..) => "restart",
+                    _ => "",
+                };
+                Some((Value::Str(format!(
                     "{:5}.{:03}  {message}",
                     ms / 1000,
                     ms % 1000
-                )))
+                )), Value::Str(level.into())))
             })
             .take(limit)
-            .collect();
+            .unzip();
         if lines.is_empty() {
             lines.push(Value::Str("No matching events".into()));
         }
         lines.resize_with(limit, || Value::Str(alloc::string::String::new()));
-        Value::object_from(alloc::vec![("lines", Value::Array(lines))])
+        levels.resize_with(limit, || Value::Str(alloc::string::String::new()));
+        Value::object_from(alloc::vec![
+            ("lines", Value::Array(lines)),
+            ("levels", Value::Array(levels)),
+        ])
     }
 }

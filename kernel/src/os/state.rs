@@ -12,7 +12,7 @@ use crate::gfx::{win95::Win95Palette, Rect};
 use crate::mm::allocator;
 use crate::net;
 use crate::task;
-use openui_core::apps::{AppRegistry, LinkEvent, LinkTracker, MAX_LINK_EVENTS, MIXER_ID, STOPWATCH_ID, WATCH_ID};
+use openui_core::apps::{AppRegistry, LinkEvent, LinkTracker, LinuxMode, MAX_LINK_EVENTS, MIXER_ID, STOPWATCH_ID, WATCH_ID};
 use openui_core::desktop_setup::DesktopSetup;
 use openui_core::eval::{EvalResult, KernelHost, KernelMutation, Runtime};
 use openui_core::parser::StreamingParser;
@@ -28,7 +28,7 @@ const EVENT_VIEW: &str = r#"root = Window("Event Recorder", 520, 330, [filters, 
 $filter = "all"
 filters = Buttons([Button("All", @Set($filter, "all")), Button("Shell", @Set($filter, "shell")), Button("Network", @Set($filter, "network")), Button("Processes", @Set($filter, "process"))], "row")
 events = Query("sys.events", {filter: $filter, limit: 10}, {lines: []})
-log = LogView(events.lines, "Uptime     Event (latest first)")
+log = LogView(events.lines, "Uptime     Event (latest first)", events.levels)
 "#;
 
 const LINUX_VIEW: &str = r#"root = Window("Linux Program", 520, 210, [status, log])
@@ -79,6 +79,7 @@ struct ScheduledTask {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum WindowKind {
     OpenUi,
+    System,
     Run,
     Monitor,
     ThemePreview,
@@ -193,7 +194,9 @@ pub(super) struct KernelState {
     pub events: EventRecorder,
     event_link: LinkTracker,
     linux_image: Option<&'static [u8]>,
-    linux_pid: Option<u32>,
+    linux_text_image: Option<&'static [u8]>,
+    linux_active: Option<(u32, &'static str)>,
+    linux_text_mode: Option<LinuxMode>,
     last_recovery: Option<(u64, String)>,
     pub link_tracker: LinkTracker,
     watch_save_pending: bool,
@@ -202,13 +205,31 @@ pub(super) struct KernelState {
     pub theme_history: ThemeHistory,
     pub theme: Win95Palette,
     kernel_log: Vec<String>,
-    pub heap_history: Vec<f64>,
+    heap_history: Vec<f64>,
+    heap_sample_count: usize,
 }
 
 impl KernelState {
+    pub(super) fn pci_devices(&self) -> &[PciDevice] {
+        &self.pci_devices
+    }
+
+    pub(super) fn record_heap_sample(&mut self, used_kib: usize) {
+        if self.heap_history.len() >= 24 {
+            self.heap_history.remove(0);
+        }
+        self.heap_history.push(used_kib as f64);
+        self.heap_sample_count = (self.heap_sample_count + 1).min(self.heap_history.len());
+    }
+
+    pub(super) fn heap_samples(&self) -> &[f64] {
+        &self.heap_history[self.heap_history.len() - self.heap_sample_count..]
+    }
+
     pub fn new(
         pci_devices: Vec<PciDevice>,
         linux_image: Option<&'static [u8]>,
+        linux_text_image: Option<&'static [u8]>,
         ps2_ports: crate::drivers::ps2::Ports,
         serial_present: bool,
     ) -> Self {
@@ -250,7 +271,9 @@ impl KernelState {
             events: EventRecorder::default(),
             event_link: LinkTracker::default(),
             linux_image,
-            linux_pid: None,
+            linux_text_image,
+            linux_active: None,
+            linux_text_mode: None,
             last_recovery: None,
             link_tracker: LinkTracker::default(),
             watch_save_pending: false,
@@ -260,6 +283,7 @@ impl KernelState {
             theme: Win95Palette::default(),
             kernel_log: Vec::new(),
             heap_history: vec![12.0; 24],
+            heap_sample_count: 0,
         };
         state.vfs.insert(
             "/apps/system.oui".to_string(),
@@ -576,27 +600,66 @@ impl KernelState {
     }
 
     pub fn run_linux(&mut self) -> Result<(), &'static str> {
-        if self.linux_pid.is_some() {
+        self.sample_linux();
+        if self.linux_active.is_some_and(|(_, name)| name == "linux-demo") {
             return Ok(());
         }
         let image = self.linux_image.ok_or("No Linux executable on the boot image")?;
-        let pid = task::run_linux(image).ok_or("Could not launch this static x86-64 ELF")?;
-        self.linux_pid = Some(pid);
-        self.events.push(DesktopEvent::ProcessStarted(pid));
+        let pid = self.launch_linux(image, &["linux-demo"], b"")?;
         self.log(format!("[LINUX] Started ELF as Ring-3 PID {pid}"));
         Ok(())
     }
 
+    pub fn run_linux_text(&mut self, mode: LinuxMode, input: &str) -> Result<(), &'static str> {
+        if input.len() > task::LINUX_INPUT_BYTES {
+            return Err("Linux input exceeds 180 bytes");
+        }
+        let pid = if mode == LinuxMode::Program {
+            let image = self.linux_image.ok_or("No Linux executable on the boot image")?;
+            self.launch_linux(image, &["linux-program"], input.as_bytes())?
+        } else {
+            let image = self.linux_text_image.ok_or("No Linux text utility on the boot image")?;
+            self.launch_linux(image, &["linux-text", mode.arg()], input.as_bytes())?
+        };
+        self.linux_text_mode = Some(mode);
+        let command = if mode == LinuxMode::Program {
+            "linux-program".into()
+        } else {
+            format!("linux-text {}", mode.arg())
+        };
+        self.log(format!("[LINUX] Started {command} as Ring-3 PID {pid}"));
+        Ok(())
+    }
+
+    fn launch_linux(
+        &mut self,
+        image: &[u8],
+        argv: &[&'static str],
+        input: &[u8],
+    ) -> Result<u32, &'static str> {
+        self.sample_linux();
+        if self.linux_active.is_some() {
+            return Err("Another Linux program is running");
+        }
+        let pid = task::run_linux(image, argv, input).ok_or("Could not launch this static x86-64 ELF")?;
+        self.linux_active = Some((pid, argv[0]));
+        self.events.push(DesktopEvent::ProcessStarted(pid));
+        Ok(pid)
+    }
+
     pub fn sample_linux(&mut self) {
-        let Some(pid) = self.linux_pid else { return; };
-        if let Some((_, "exited", status, _)) = task::linux_snapshot().filter(|result| result.0 == pid) {
-            self.linux_pid = None;
+        let Some((pid, name)) = self.linux_active else { return; };
+        let Some(result) = task::linux_snapshot(name).filter(|result| result.pid == pid && result.state == "exited") else {
+            return;
+        };
+        self.linux_active = None;
+        if let Some(vector) = result.fault {
+            self.events.push(DesktopEvent::ProcessFault(pid, vector));
+            self.log(format!("[LINUX] PID {pid} faulted (vector {vector})"));
+        } else {
             self.events.push(DesktopEvent::ProcessStopped(pid));
-            if let Some(code) = status {
-                self.log(format!("[LINUX] PID {pid} exited with status {code}"));
-            } else {
-                self.log(format!("[LINUX] PID {pid} stopped before exit"));
-            }
+            let status = result.exit.map_or_else(|| "stopped before exit".into(), |code| format!("exited with status {code}"));
+            self.log(format!("[LINUX] PID {pid} {status}"));
         }
     }
 
@@ -772,18 +835,38 @@ impl KernelHost for KernelState {
                 &args.get_field("filter").to_display_string(),
                 args.get_field("limit").as_i64().clamp(1, 64) as usize,
             )),
-            "sys.linux" => {
-                let (status, lines) = if let Some((pid, state, exit, output)) = task::linux_snapshot() {
-                    let status = match exit {
-                        Some(code) => format!("PID {pid}: exit {code}"),
-                        None => format!("PID {pid}: {state}"),
+            "sys.linux" | "sys.linux-text" => {
+                let (program, command, empty) = if name == "sys.linux" {
+                    ("linux-demo", String::new(), "Use /linux to start")
+                } else if self.linux_text_mode == Some(LinuxMode::Program) {
+                    ("linux-program", "Boot-loaded ELF".into(), "")
+                } else {
+                    ("linux-text", self.linux_text_mode.map_or_else(String::new, |mode| format!("linux-text {}", mode.arg())), "Enter text and choose a command")
+                };
+                let (status, lines) = if let Some(result) = task::linux_snapshot(program) {
+                    let pid = result.pid;
+                    let status = match (result.exit, result.fault) {
+                        (Some(code), _) => format!("PID {pid}: exit {code}"),
+                        (_, Some(vector)) => format!("PID {pid}: fault {vector}"),
+                        _ => format!("PID {pid}: {}", result.state),
                     };
-                    let lines = output.lines().map(|line| Value::Str(line.into())).collect();
+                    let lines = if name == "sys.linux-text" {
+                        result.output.lines().flat_map(|line| {
+                            let mut breaks = line.char_indices().step_by(58).map(|(index, _)| index).peekable();
+                            core::iter::from_fn(move || {
+                                let start = breaks.next()?;
+                                let end = breaks.peek().copied().unwrap_or(line.len());
+                                Some(Value::Str(line[start..end].into()))
+                            })
+                        }).collect()
+                    } else {
+                        result.output.lines().map(|line| Value::Str(line.into())).collect()
+                    };
                     (status, lines)
                 } else {
-                    ("Use /linux to start".into(), Vec::new())
+                    (empty.into(), Vec::new())
                 };
-                Some(Value::object_from(vec![("status", Value::Str(status)), ("lines", Value::Array(lines))]))
+                Some(Value::object_from(vec![("status", Value::Str(status)), ("command", Value::Str(command)), ("lines", Value::Array(lines))]))
             }
             "sys.stopwatch" => {
                 let (pid, ms, running) = task::stopwatch_snapshot().unwrap_or_default();

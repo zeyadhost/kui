@@ -1,17 +1,18 @@
 use alloc::{format, string::String};
 use core::arch::x86_64::__cpuid;
 
-use super::{KuiOs, WindowKind};
+use super::{desktop::NativeControls, KuiOs, WindowKind};
 use crate::{
     arch::{pic_pit, smp},
-    drivers::{battery, power, ps2::MouseState, touchpad},
+    drivers::{battery, power, touchpad},
     gfx::{
-        font::CHAR_W,
+        controls::{ButtonRole, ControlStyle},
         icons::{draw_icon_32, IconKind},
-        win95::{draw_bevel_sunken, draw_button},
+        win95::Win95Palette,
         Framebuffer, Rect,
     },
     mm::allocator,
+    ui::renderer::HitKind,
 };
 
 impl KuiOs {
@@ -38,8 +39,8 @@ impl KuiOs {
         }
     }
 
-    pub(super) fn draw_about(&self, fb: &mut Framebuffer, body: Rect) {
-        let p = self.palette();
+    pub(super) fn draw_about(&self, fb: &mut Framebuffer, body: Rect, style: ControlStyle) {
+        let p = style.palette;
         fb.fill_rect(body.x, body.y, body.w, body.h, p.face);
         if body.w < 120 || body.h < 120 {
             return;
@@ -53,15 +54,13 @@ impl KuiOs {
             sheet_w,
             sheet_h,
         );
-        draw_bevel_sunken(fb, sheet, &p);
-
         let paper = Rect::new(sheet.x + 2, sheet.y + 2, sheet.w - 4, sheet.h - 4);
         let (paper_bg, ink, secondary, qualifier, heavy_rule, hairline) = if is_dark(p.face) {
             (p.field_bg, p.text, p.muted, p.muted, p.highlight, p.shadow)
         } else {
             (0xF7F6F1, 0x1A1E24, 0x595F68, 0x6E747D, 0x1E242B, 0xDFDCD2)
         };
-        fb.fill_rect(paper.x, paper.y, paper.w, paper.h, paper_bg);
+        style.well(fb, sheet, paper_bg);
 
         let pad = 22;
         let left_x = paper.x + pad;
@@ -75,14 +74,14 @@ impl KuiOs {
         draw_icon_32(fb, left_x - 2, py + 21, IconKind::KuiLogo);
         fb.draw_text_scaled(value_x - 1, py + 14, "kui", ink, 2);
         let version = concat!("v", env!("CARGO_PKG_VERSION"));
-        let ver_x = right_x - version.len() as i32 * CHAR_W;
+        let ver_x = right_x - fb.text_width(version, false);
         if ver_x >= value_x + 56 {
             fb.draw_text(ver_x, py + 26, version, ink, false);
         }
         fb.draw_text_clipped(value_x, py + 44, value_w, "Rust kernel", secondary, false);
         let arch = "x86-64";
-        let arch_x = right_x - arch.len() as i32 * CHAR_W;
-        if arch_x >= value_x + 12 * CHAR_W {
+        let arch_x = right_x - fb.text_width(arch, false);
+        if arch_x >= value_x + fb.text_width("Rust kernel ", false) {
             fb.draw_text(arch_x, py + 44, arch, secondary, false);
         }
 
@@ -143,8 +142,8 @@ impl KuiOs {
             let ry = py + 130 + i as i32 * 29;
             fb.draw_text(left_x, ry, label, secondary, false);
             let value_color = if *available { ink } else { secondary };
-            let detail_w = detail.len() as i32 * CHAR_W;
-            let val_w = value.len() as i32 * CHAR_W;
+            let detail_w = fb.text_width(detail, false);
+            let val_w = fb.text_width(value, false);
             let show_detail = !detail.is_empty() && value_w >= val_w + detail_w + 16;
             let max_val_w = if show_detail {
                 value_w - detail_w - 12
@@ -161,8 +160,7 @@ impl KuiOs {
         }
     }
 
-    pub(super) fn draw_gateway_setup(&self, fb: &mut Framebuffer, body: Rect) {
-        let p = self.palette();
+    pub(super) fn draw_gateway_setup(&self, fb: &mut Framebuffer, body: Rect, p: &Win95Palette) {
         let (x, y) = (body.x + 17, body.y + 13);
         let bridge = if self.ai_linked {
             "Serial bridge connected"
@@ -183,14 +181,12 @@ impl KuiOs {
             "Bare-metal OpenUI needs a COM1 bridge.",
         ];
         for (row, line) in lines.iter().enumerate() {
-            fb.draw_text_clipped(
-                x,
-                y + 24 + row as i32 * 18,
-                body.w - 34,
-                line,
-                p.text,
-                false,
-            );
+            let y = y + 24 + row as i32 * 18;
+            if (3..=5).contains(&row) {
+                fb.draw_mono_text_clipped(x, y, body.w - 34, line, p.text, false);
+            } else {
+                fb.draw_text_clipped(x, y, body.w - 34, line, p.text, false);
+            }
         }
     }
 
@@ -199,10 +195,9 @@ impl KuiOs {
         fb: &mut Framebuffer,
         body: Rect,
         action: power::Action,
-        mouse: MouseState,
-        press: Option<(i32, i32)>,
-    ) -> (bool, bool) {
-        let p = self.palette();
+        controls: &mut NativeControls<'_>,
+    ) {
+        let p = controls.style.palette;
         let enabled = action.available();
         let text = if let Some(error) = self.shell.power_error {
             error
@@ -226,30 +221,9 @@ impl KuiOs {
         }
         let confirm = Rect::new(body.x + body.w - 249, body.y + body.h - 32, 114, 25);
         let cancel = Rect::new(body.x + body.w - 126, confirm.y, 112, 25);
-        let hit =
-            |r: Rect| r.contains(mouse.x, mouse.y) && press.is_some_and(|(x, y)| r.contains(x, y));
-        draw_button(
-            fb,
-            confirm,
-            action.label(),
-            &p,
-            enabled && hit(confirm) && mouse.left,
-            false,
-            !enabled,
-        );
-        draw_button(
-            fb,
-            cancel,
-            "Cancel",
-            &p,
-            hit(cancel) && mouse.left,
-            true,
-            false,
-        );
-        (
-            enabled && hit(confirm) && !mouse.left,
-            hit(cancel) && !mouse.left,
-        )
+        controls.button(fb, confirm, action.label(), "confirm", ButtonRole::Destructive,
+            enabled.then_some(HitKind::ConfirmPower));
+        controls.button(fb, cancel, "Cancel", "cancel", ButtonRole::Primary, Some(HitKind::Close));
     }
 }
 

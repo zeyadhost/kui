@@ -15,6 +15,7 @@ mod snapshot;
 pub const WATCH_ID: &str = "network-watch";
 pub const MIXER_ID: &str = "room-mixer";
 pub const STOPWATCH_ID: &str = "stopwatch";
+pub const LINUX_TOOL_ID: &str = "linux-tool";
 pub const MAX_APP_SOURCE: usize = 1024;
 const MAX_APPS: usize = 4;
 const MAX_UNDO: usize = 4;
@@ -35,6 +36,35 @@ pub struct Fader {
     pub default: i32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinuxMode {
+    Words,
+    Uppercase,
+    Reverse,
+    Program,
+}
+
+impl LinuxMode {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "words" => Some(Self::Words),
+            "uppercase" => Some(Self::Uppercase),
+            "reverse" => Some(Self::Reverse),
+            "program" => Some(Self::Program),
+            _ => None,
+        }
+    }
+
+    pub fn arg(self) -> &'static str {
+        match self {
+            Self::Words => "words",
+            Self::Uppercase => "uppercase",
+            Self::Reverse => "reverse",
+            Self::Program => "program",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum AppLayout {
     Mixer {
@@ -52,6 +82,10 @@ pub enum AppLayout {
         buttons: [String; 3],
         recover: bool,
     },
+    LinuxTool {
+        title: String,
+        actions: Vec<(String, LinuxMode)>,
+    },
 }
 
 impl AppLayout {
@@ -59,14 +93,15 @@ impl AppLayout {
         match self {
             Self::Mixer { title, .. }
             | Self::NetworkWatch { title, .. }
-            | Self::Stopwatch { title, .. } => title,
+            | Self::Stopwatch { title, .. }
+            | Self::LinuxTool { title, .. } => title,
         }
     }
 
     pub fn faders(&self) -> &[Fader] {
         match self {
             Self::Mixer { faders, .. } => faders,
-            Self::NetworkWatch { .. } | Self::Stopwatch { .. } => &[],
+            Self::NetworkWatch { .. } | Self::Stopwatch { .. } | Self::LinuxTool { .. } => &[],
         }
     }
 
@@ -84,6 +119,20 @@ impl AppLayout {
     /// Render only built-in controls and local actions. The model describes the layout.
     pub fn window_source(&self) -> String {
         match self {
+            Self::LinuxTool { title, actions } => {
+                let buttons = actions.iter().map(|(label, mode)| {
+                    format!("Button({label:?}, @RunLinuxText({:?}, $input))", mode.arg())
+                }).collect::<Vec<_>>().join(", ");
+                format!(
+                    "root = Window({title:?}, 550, 350, [input, buttons, status, log])\n\
+                     $input = \"\"\n\
+                     input = TextField(\"Standard input\", $input)\n\
+                     buttons = Buttons([{buttons}], \"row\")\n\
+                     app = Query(\"sys.linux-text\", {{}}, {{}})\n\
+                     status = Stat(\"Linux x86-64\", app.status, app.command)\n\
+                     log = LogView(app.lines, \"Program output\")\n"
+                )
+            }
             Self::Mixer { title, faders } => {
                 let mut source =
                     format!("root = Window({:?}, 460, 260, [controls, footer])\n", title);
@@ -190,6 +239,28 @@ impl AppCommand {
             return Err("Use a lowercase app ID and a non-negative revision".into());
         }
         let layout = match (id.as_str(), name.as_str(), args.as_slice()) {
+            (LINUX_TOOL_ID, "LinuxTool", [Expr::Str(title), Expr::Array(items)])
+                if valid_label(title) && (1..=3).contains(&items.len()) =>
+            {
+                let mut actions = Vec::new();
+                for item in items {
+                    let Expr::Call { name, args } = item else {
+                        return Err("Use Tool(label, mode) for each Linux control".into());
+                    };
+                    let [Expr::Str(label), Expr::Str(mode)] = args.as_slice() else {
+                        return Err("Use Tool(label, mode) for each Linux control".into());
+                    };
+                    let mode = LinuxMode::parse(mode)
+                        .ok_or("Choose words, uppercase, reverse, or program")?;
+                    if name != "Tool" || !valid_label(label)
+                        || actions.iter().any(|(_, existing)| *existing == mode)
+                    {
+                        return Err("Use unique Linux controls with short labels".into());
+                    }
+                    actions.push((label.clone(), mode));
+                }
+                AppLayout::LinuxTool { title: title.clone(), actions }
+            }
             (WATCH_ID, "NetworkWatch", [Expr::Str(title), Expr::Bool(downtime), rest @ ..])
                 if valid_label(title) =>
             {
@@ -227,7 +298,7 @@ impl AppCommand {
                 }
             }
             (id, "Mixer", [Expr::Str(title), Expr::Array(items)])
-                if !matches!(id, WATCH_ID | STOPWATCH_ID) && valid_label(title) =>
+                if !matches!(id, WATCH_ID | STOPWATCH_ID | LINUX_TOOL_ID) && valid_label(title) =>
             {
                 if !(1..=MAX_FADERS).contains(&items.len()) {
                     return Err("Use one to three faders".into());
@@ -247,7 +318,7 @@ impl AppCommand {
             }
             _ => {
                 return Err(
-                    "Use Mixer, NetworkWatch, or Stopwatch with the documented arguments".into(),
+                    "Use Mixer, NetworkWatch, Stopwatch, or LinuxTool with the documented arguments".into(),
                 )
             }
         };

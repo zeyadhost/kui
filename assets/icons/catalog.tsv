@@ -1,0 +1,23 @@
+# Logical icon name	16 px Papirus source	32 px Papirus source
+kui-logo	../logo.svg	../logo.svg
+computer	apps/gnome-system-monitor.svg	apps/gnome-system-monitor.svg
+run	apps/xfce4-appfinder.svg	apps/xfce4-appfinder.svg
+terminal	apps/utilities-terminal.svg	apps/utilities-terminal.svg
+synth	apps/multimedia-volume-control.svg	apps/multimedia-volume-control.svg
+shader	mimetypes/image-x-generic.svg	mimetypes/image-x-generic.svg
+folder	places/folder-cyan.svg	places/folder-cyan.svg
+application	mimetypes/application-x-executable.svg	mimetypes/application-x-executable.svg
+theme	apps/preferences-desktop-color.svg	apps/preferences-desktop-color.svg
+information	actions/dialog-information.svg	status/dialog-information.svg
+openui	apps/preferences-system-windows.svg	apps/preferences-system-windows.svg
+event-recorder	mimetypes/text-x-log.svg	mimetypes/text-x-log.svg
+linux-program	devices/cpu.svg	devices/cpu.svg
+network-watch	devices/network-wired.svg	devices/network-wired.svg
+stopwatch	apps/alarm-clock.svg	apps/alarm-clock.svg
+power	apps/system-shutdown.svg	apps/system-shutdown.svg
+gateway	devices/network-server.svg	devices/network-server.svg
+bridge-connected	panel/network-wired.svg	devices/network-wired.svg
+bridge-disconnected	panel/network-wired-disconnected.svg	status/network-wired-disconnected.svg
+speaker	actions/audio-volume-high.svg	status/audio-volume-high.svg
+speaker-muted	actions/audio-volume-muted.svg	status/audio-volume-muted.svg
+activity	apps/utilities-system-monitor.svg	apps/utilities-system-monitor.svg

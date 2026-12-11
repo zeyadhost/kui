@@ -1,0 +1,124 @@
+//! Small grayscale UI atlases with pixel advances and baseline-relative masks.
+
+use super::font::{CHAR_H, CHAR_W};
+
+const REGULAR: &[u8] = include_bytes!("../../../assets/fonts/compact-ui/regular.atlas");
+const SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/compact-ui/semibold.atlas");
+const HEADER: usize = 4;
+const RECORD: usize = 9;
+const ASCII_COUNT: usize = 95;
+const _: () = assert!(REGULAR[3] as i32 == CHAR_H && SEMIBOLD[3] as i32 == CHAR_H);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextFace {
+    #[default]
+    Bitmap,
+    Compact,
+}
+
+pub(super) struct Glyph {
+    pub pixels: &'static [u8],
+    pub width: i32,
+    pub height: i32,
+    pub left: i32,
+    pub top: i32,
+    pub advance: i32,
+}
+
+fn number(bytes: &[u8]) -> usize {
+    usize::from(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn record(atlas: &[u8], index: usize) -> &[u8] {
+    let start = HEADER + index * RECORD;
+    &atlas[start..start + RECORD]
+}
+
+fn glyph_record(atlas: &[u8], ch: char) -> &[u8] {
+    let code = ch as usize;
+    if (' '..='~').contains(&ch) {
+        return record(atlas, code - usize::from(b' '));
+    }
+    for index in ASCII_COUNT..number(atlas) {
+        let candidate = record(atlas, index);
+        if number(candidate) == code {
+            return candidate;
+        }
+    }
+    record(atlas, usize::from(b'?' - b' '))
+}
+
+fn atlas(semibold: bool) -> &'static [u8] {
+    if semibold {
+        SEMIBOLD
+    } else {
+        REGULAR
+    }
+}
+
+pub(super) fn glyph(ch: char, semibold: bool) -> Glyph {
+    let atlas = atlas(semibold);
+    let record = glyph_record(atlas, ch);
+    let start = HEADER + number(atlas) * RECORD + number(&record[2..]);
+    let width = usize::from(record[4]);
+    let height = usize::from(record[5]);
+    Glyph {
+        pixels: &atlas[start..start + width * height],
+        width: width as i32,
+        height: height as i32,
+        left: i32::from(record[6] as i8),
+        top: i32::from(atlas[2]) + i32::from(record[7] as i8),
+        advance: i32::from(record[8]),
+    }
+}
+
+impl TextFace {
+    pub fn line_height(self) -> i32 {
+        match self {
+            Self::Bitmap => CHAR_H,
+            Self::Compact => i32::from(REGULAR[3]),
+        }
+    }
+
+    pub fn center_line(self, y: i32, height: i32) -> i32 {
+        y + (height - self.line_height()) / 2
+    }
+
+    pub fn advance(self, ch: char, semibold: bool) -> i32 {
+        match self {
+            Self::Bitmap => CHAR_W,
+            Self::Compact => i32::from(glyph_record(atlas(semibold), ch)[8]),
+        }
+    }
+
+    pub fn measure(self, text: &str, semibold: bool) -> i32 {
+        text.chars()
+            .take_while(|&ch| ch != '\n')
+            .map(|ch| self.advance(ch, semibold))
+            .sum()
+    }
+
+    pub fn fitting_prefix(self, text: &str, width: i32, semibold: bool) -> usize {
+        let mut used = 0;
+        for (index, ch) in text.char_indices() {
+            used += self.advance(ch, semibold);
+            if ch == '\n' || used > width {
+                return index;
+            }
+        }
+        text.len()
+    }
+
+    /// Return the UTF-8 boundary closest to the pointer in the unscrolled line.
+    pub fn index_at(self, text: &str, x: i32) -> usize {
+        let mut start = 0;
+        for (index, ch) in text.char_indices() {
+            let advance = self.advance(ch, false);
+            if x - start < (advance + 1) / 2 {
+                return index;
+            }
+            start += advance;
+        }
+        text.len()
+    }
+}

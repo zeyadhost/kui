@@ -10,28 +10,37 @@ use openui_core::Value;
 use crate::gfx::{lighten, Framebuffer, Rect};
 
 use crate::drivers::pcspeaker;
-use crate::gfx::font::{CHAR_H, CHAR_W};
+use crate::gfx::font::CHAR_H;
+use crate::gfx::typography::TextFace;
+use crate::ui::text_edit::{paint_field, FieldView, TextEdit};
 use crate::gfx::icons::{draw_icon_16, IconKind};
-use crate::gfx::win95::{
-    draw_bevel_raised, draw_bevel_sunken, draw_bevel_thin_sunken, draw_button, draw_groupbox,
-    Win95Palette,
-};
+use crate::gfx::controls::{compact, compact_tab_rects, ButtonRole, ControlInput, ControlState, ControlStyle};
+
 const WINDOW_GAP: i32 = 8;
 
-fn graph(fb: &mut Framebuffer, r: Rect, p: &Win95Palette) {
-    draw_bevel_sunken(fb, r, p);
-    fb.fill_rect(r.x + 2, r.y + 2, r.w - 4, r.h - 4, 0);
+fn graph(fb: &mut Framebuffer, r: Rect, controls: ControlStyle) {
+    controls.well(fb, r, if controls.is_compact() { 0x252D33 } else { 0 });
+    let grid = if controls.is_compact() { 0x3F5257 } else { 0x004000 };
     for x in (r.x + 3..r.x + r.w - 2).step_by(16) {
-        fb.fill_rect(x, r.y + 2, 1, r.h - 4, 0x004000);
+        fb.fill_rect(x, r.y + 2, 1, r.h - 4, grid);
     }
     for y in (r.y + 3..r.y + r.h - 2).step_by(12) {
-        fb.fill_rect(r.x + 2, y, r.w - 4, 1, 0x004000);
+        fb.fill_rect(r.x + 2, y, r.w - 4, 1, grid);
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum HitKind {
+    Inspector(crate::os::system_inspector::InspectorTarget),
+    RunInput(FieldView),
+    RunSubmit,
+    RunExample(usize),
+    Close,
+    Pin,
+    PreviewChoice(bool),
+    ConfirmPower,
     Action(Vec<ResolvedAction>),
+    TextVar(String, FieldView),
     ToggleVar(String, bool),
     SliderVar {
         var_name: String,
@@ -48,14 +57,15 @@ pub enum HitKind {
 
 #[derive(Debug, Clone)]
 pub struct HitTarget {
+    pub key: String,
     pub rect: Rect,
     pub kind: HitKind,
 }
 
 pub struct RenderCtx<'a> {
     pub fb: &'a mut Framebuffer,
-    pub theme: Win95Palette,
-    pub pressed: Option<(i32, i32)>,
+    pub controls: ControlStyle,
+    pub input: ControlInput<'a>,
     pub mouse_x: i32,
     pub mouse_y: i32,
     pub hits: &'a mut Vec<HitTarget>,
@@ -63,6 +73,14 @@ pub struct RenderCtx<'a> {
     pub active_tabs: &'a BTreeMap<String, String>,
     pub ticks: u32,
     pub window_id: usize,
+    pub focused_text: Option<(&'a str, &'a TextEdit)>,
+}
+
+impl RenderCtx<'_> {
+    fn control_key(&self, id: &str) -> String {
+        // A program can reuse the same node more than once in a window.
+        format!("{}:{}", id, self.hits.len())
+    }
 }
 
 struct CanvasHost<'a> {
@@ -133,7 +151,9 @@ pub fn render_node(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
 }
 
 fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 {
-    let p = ctx.theme;
+    let style = ctx.controls;
+    let face = ctx.fb.text_face();
+    let p = style.palette;
     let r = |h| Rect::new(bounds.x, bounds.y, bounds.w, h);
     if bounds.w <= 8 || bounds.h <= 4 {
         return 0;
@@ -163,8 +183,8 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
             let title = node.str_arg(1).unwrap_or("");
             let top_pad = if title.is_empty() { 10 } else { 18 };
             let bot_pad = 10;
-            let est_h = estimate_height(node, bounds.w).min(bounds.h);
-            draw_groupbox(ctx.fb, r(est_h), title, &p);
+            let est_h = estimate_height(node, bounds.w, face).min(bounds.h);
+            style.group(ctx.fb, r(est_h), title);
             let inner = Rect::new(
                 bounds.x + 10,
                 bounds.y + top_pad,
@@ -179,8 +199,8 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
             let children = node.children_arg(1);
             let top_pad = 18;
             let bot_pad = 10;
-            let est_h = estimate_height(node, bounds.w).min(bounds.h);
-            draw_groupbox(ctx.fb, r(est_h), &title, &p);
+            let est_h = estimate_height(node, bounds.w, face).min(bounds.h);
+            style.group(ctx.fb, r(est_h), &title);
             let inner = Rect::new(
                 bounds.x + 10,
                 bounds.y + top_pad,
@@ -194,19 +214,16 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
             let title = node.display_arg(0);
             let sub = node.display_arg(1);
             ctx.fb
-                .draw_text_clipped(bounds.x, bounds.y, bounds.w, &title, ctx.theme.text, true);
+                .draw_text_clipped(bounds.x, bounds.y, bounds.w, &title, p.text, true);
             let rule = if sub.is_empty() { 18 } else { 36 };
-            ctx.fb
-                .fill_rect(bounds.x, bounds.y + rule, bounds.w, 1, p.shadow);
-            ctx.fb
-                .fill_rect(bounds.x, bounds.y + rule + 1, bounds.w, 1, p.highlight);
+            style.rule(ctx.fb, bounds.x, bounds.y + rule, bounds.w);
             if !sub.is_empty() {
                 ctx.fb.draw_text_clipped(
                     bounds.x,
                     bounds.y + 20,
                     bounds.w,
                     &sub,
-                    ctx.theme.muted,
+                    p.muted,
                     false,
                 );
                 38
@@ -218,14 +235,13 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
             let text = node.display_arg(0);
             let size = node.str_arg(1).unwrap_or("normal");
             let (scale, color, line_h) = match size {
-                "large-heavy" | "large" | "title" => (2, ctx.theme.text, 20),
-                "muted" | "small" => (1, ctx.theme.muted, 16),
-                "accent" => (1, ctx.theme.accent, 16),
-                _ => (1, ctx.theme.text, 16),
+                "large-heavy" | "large" | "title" => (2, p.text, 20),
+                "muted" | "small" => (1, p.muted, 16),
+                "accent" => (1, p.accent, 16),
+                _ => (1, p.text, 16),
             };
-            let max_chars = (bounds.w / CHAR_W).max(1) as usize;
             let mut cy = bounds.y;
-            for line in wrap_text(&text, max_chars).into_iter().take(6) {
+            for line in wrap_text(&text, bounds.w, face, scale == 2).into_iter().take(6) {
                 if cy + line_h > bounds.y + bounds.h {
                     break;
                 }
@@ -240,15 +256,17 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
             let val = node.display_arg(1);
             let sub = node.display_arg(2);
             let h = 56.min(bounds.h);
-            draw_bevel_sunken(ctx.fb, r(h), &p);
-            ctx.fb
-                .fill_rect(bounds.x + 2, bounds.y + 2, bounds.w - 4, h - 4, p.field_bg);
+            if style.is_compact() {
+                style.rule(ctx.fb, bounds.x, bounds.y + h - 1, bounds.w);
+            } else {
+                style.well(ctx.fb, r(h), p.field_bg);
+            }
             ctx.fb.draw_text_clipped(
                 bounds.x + 10,
                 bounds.y + 3,
                 bounds.w - 20,
                 &label,
-                ctx.theme.muted,
+                p.muted,
                 false,
             );
             ctx.fb.draw_text_clipped(
@@ -256,7 +274,7 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                 bounds.y + 22,
                 bounds.w - 20,
                 &val,
-                ctx.theme.accent,
+                p.accent,
                 true,
             );
             if !sub.is_empty() {
@@ -265,7 +283,7 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                     bounds.y + 37,
                     bounds.w - 20,
                     &sub,
-                    ctx.theme.ok,
+                    p.ok,
                     false,
                 );
             }
@@ -275,15 +293,15 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
             let label = node.display_arg(0);
             let variant = node.str_arg(1).unwrap_or("accent");
             let col = match variant {
-                "success" | "ok" => ctx.theme.ok,
-                "warn" | "warning" => ctx.theme.warn,
-                "error" | "danger" => ctx.theme.err,
+                "success" | "ok" => p.ok,
+                "warn" | "warning" => p.warn,
+                "error" | "danger" => p.err,
                 "info" => 0x38BDF8,
-                _ => ctx.theme.accent,
+                _ => p.accent,
             };
-            let bw = ((label.len() as i32) * 8 + 16).min(bounds.w);
+            let bw = (face.measure(&label, false) + 16).min(bounds.w);
             let bh = 20;
-            draw_bevel_raised(ctx.fb, Rect::new(bounds.x, bounds.y, bw, bh), &p);
+            style.panel(ctx.fb, Rect::new(bounds.x, bounds.y, bw, bh));
             ctx.fb.fill_circle(bounds.x + 7, bounds.y + 10, 3, col);
             ctx.fb
                 .draw_text_clipped(bounds.x + 14, bounds.y + 2, bw - 16, &label, p.text, false);
@@ -294,18 +312,21 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
             let title = node.display_arg(1);
             let body = node.display_arg(2);
             let bar_col = match variant {
-                "success" | "ok" => ctx.theme.ok,
-                "warn" | "warning" => ctx.theme.warn,
-                "error" | "danger" => ctx.theme.err,
-                _ => ctx.theme.accent,
+                "success" | "ok" => p.ok,
+                "warn" | "warning" => p.warn,
+                "error" | "danger" => p.err,
+                _ => p.accent,
             };
             let text_x = bounds.x + 32;
             let text_width = bounds.w - 38;
-            let lines = wrap_text(&body, (text_width / CHAR_W).max(1) as usize);
+            let lines = wrap_text(&body, text_width, face, false);
             let h = (12 + CHAR_H * (1 + lines.len() as i32)).min(bounds.h);
-            draw_bevel_sunken(ctx.fb, r(h), &p);
-            ctx.fb
-                .fill_rect(bounds.x + 2, bounds.y + 3, 3, h - 6, bar_col);
+            if style.is_compact() {
+                style.well(ctx.fb, r(h), p.light);
+            } else {
+                style.well(ctx.fb, r(h), p.face);
+            }
+            ctx.fb.fill_rect(bounds.x + 2, bounds.y + 3, 3, h - 6, bar_col);
             draw_icon_16(ctx.fb, bounds.x + 10, bounds.y + 6, IconKind::Info);
             ctx.fb
                 .draw_text_clipped(text_x, bounds.y + 5, text_width, &title, p.text, true);
@@ -322,10 +343,7 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
             h
         }
         "Divider" => {
-            ctx.fb
-                .fill_rect(bounds.x, bounds.y + 3, bounds.w, 1, p.shadow);
-            ctx.fb
-                .fill_rect(bounds.x, bounds.y + 4, bounds.w, 1, p.highlight);
+            style.rule(ctx.fb, bounds.x, bounds.y + 3, bounds.w);
             8
         }
         "Progress" => {
@@ -339,41 +357,53 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                 bounds.y,
                 bounds.w,
                 &pct_text,
-                ctx.theme.text,
+                p.text,
                 false,
             );
             let trough = Rect::new(bounds.x, bounds.y + 17, bounds.w, 13);
-            draw_bevel_sunken(ctx.fb, trough, &p);
-            let fill = ((bounds.w - 4) as f64 * pct) as i32;
-            for x in (0..fill).step_by(10) {
-                ctx.fb.fill_rect(
-                    bounds.x + 2 + x,
-                    trough.y + 2,
-                    (fill - x).min(8),
-                    9,
-                    p.accent,
-                );
-            }
+            style.progress(ctx.fb, trough, pct);
             32
+        }
+        "TextField" => {
+            let rect = Rect::new(bounds.x, bounds.y + 20, bounds.w, 26);
+            let label = node.display_arg(0);
+            ctx.fb.draw_text_clipped(bounds.x, bounds.y, bounds.w, &label, p.text, false);
+            let value = node.display_arg(1);
+            let variable = node.var_name_arg(1);
+            let key = ctx.control_key(&node.id);
+            let edit = ctx.focused_text
+                .filter(|(name, _)| variable == Some(*name) && ctx.input.focus == Some(&key))
+                .map(|(_, edit)| edit);
+            let mut state = ctx.input.state(ctx.fb, rect, &key, variable.is_none());
+            state.focused |= edit.is_some();
+            style.field(ctx.fb, rect, state);
+            let view = paint_field(
+                ctx.fb, rect, &value, style.ink(state.disabled), (p.accent, p.field_bg), edit, true,
+            );
+            if let Some(name) = variable {
+                ctx.hits.push(HitTarget { key, rect, kind: HitKind::TextVar(name.into(), view) });
+            }
+            48
         }
         "Button" => {
             let label = node.display_arg(0);
             let variant = node.str_arg(2).unwrap_or("secondary");
             let bh = 26;
-            let bw = button_width(&label, bounds.w);
+            let bw = button_width(node, bounds.w, face);
             let rect = Rect::new(bounds.x, bounds.y, bw, bh);
-            let hovered = rect.contains(ctx.mouse_x, ctx.mouse_y);
-            draw_button(
-                ctx.fb,
-                rect,
-                &label,
-                &p,
-                hovered && ctx.pressed.map_or(false, |(x, y)| rect.contains(x, y)),
-                variant == "primary",
-                false,
-            );
-            if let Some(actions) = node.action_arg(1) {
+            let actions = node.action_arg(1);
+            let role = match variant {
+                "primary" => ButtonRole::Primary,
+                "danger" => ButtonRole::Destructive,
+                _ => ButtonRole::Normal,
+            };
+            let key = ctx.control_key(&node.id);
+            let disabled = style.is_compact() && actions.is_none_or(|a| a.is_empty());
+            let state = ctx.input.state(ctx.fb, rect, &key, disabled);
+            style.button(ctx.fb, rect, &label, role, state);
+            if let Some(actions) = actions.filter(|a| !a.is_empty()) {
                 ctx.hits.push(HitTarget {
+                    key,
                     rect,
                     kind: HitKind::Action(actions.to_vec()),
                 });
@@ -386,7 +416,7 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
             if dir == "column" {
                 render_vertical_children(ctx, children, bounds, 6)
             } else {
-                button_rows(children, bounds.w, |btn, x, y, w| {
+                button_rows(children, bounds.w, face, |btn, x, y, w| {
                     render_node(ctx, btn, Rect::new(bounds.x + x, bounds.y + y, w, 30));
                 })
             }
@@ -404,26 +434,26 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
             };
             let title = format!("{}: {}", label, val as i32);
             ctx.fb
-                .draw_text_clipped(bounds.x, bounds.y, bounds.w, &title, ctx.theme.text, false);
+                .draw_text_clipped(bounds.x, bounds.y, bounds.w, &title, p.text, false);
             let ty = bounds.y + 16;
             let tw = bounds.w.max(20);
             let groove = Rect::new(bounds.x + 4, ty + 6, tw - 8, 4);
-            draw_bevel_thin_sunken(ctx.fb, groove, &p);
-            for i in 0..=10 {
-                ctx.fb
-                    .fill_rect(groove.x + i * (groove.w - 1) / 10, ty + 14, 1, 3, p.shadow);
-            }
             let knob = bounds.x + ((tw - 10) as f64 * pct) as i32;
-            draw_bevel_raised(ctx.fb, Rect::new(knob, ty, 10, 15), &p);
-            if !var_name.is_empty() {
+            let compact = style.is_compact();
+            let rect = Rect::new(bounds.x, ty - 6, tw, if compact { 21 } else { 20 });
+            let key = ctx.control_key(&node.id);
+            let state = ctx.input.state(ctx.fb, rect, &key, var_name.is_empty() || max <= min);
+            style.slider(ctx.fb, groove, Rect::new(knob, ty, 10, 15), state);
+            if !var_name.is_empty() && (!style.is_compact() || max > min) {
                 ctx.hits.push(HitTarget {
-                    rect: Rect::new(bounds.x, ty - 6, tw, 20),
+                    key,
+                    rect,
                     kind: HitKind::SliderVar {
                         var_name,
                         min,
                         max,
-                        track_x: bounds.x,
-                        track_w: tw,
+                        track_x: bounds.x + if compact { 5 } else { 0 },
+                        track_w: tw - if compact { 10 } else { 0 },
                     },
                 });
             }
@@ -436,38 +466,22 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
             let sw_w = 14;
             let sw_h = 18;
             let box_r = Rect::new(bounds.x, bounds.y + 1, 14, 14);
-            draw_bevel_sunken(ctx.fb, box_r, &p);
-            ctx.fb
-                .fill_rect(box_r.x + 2, box_r.y + 2, 10, 10, p.field_bg);
-            if checked {
-                for dy in 0..2 {
-                    ctx.fb.draw_line(
-                        box_r.x + 3,
-                        box_r.y + 6 + dy,
-                        box_r.x + 6,
-                        box_r.y + 9 + dy,
-                        p.text,
-                    );
-                    ctx.fb.draw_line(
-                        box_r.x + 6,
-                        box_r.y + 9 + dy,
-                        box_r.x + 11,
-                        box_r.y + 4 + dy,
-                        p.text,
-                    );
-                }
-            }
+            let rect = Rect::new(bounds.x, bounds.y, bounds.w, sw_h);
+            let key = ctx.control_key(&node.id);
+            let state = ctx.input.state(ctx.fb, rect, &key, var_name.is_empty());
+            style.checkbox(ctx.fb, box_r, checked, state);
             ctx.fb.draw_text_clipped(
                 bounds.x + sw_w + 8,
                 bounds.y,
                 bounds.w - sw_w - 8,
                 &label,
-                ctx.theme.text,
+                style.ink(state.disabled),
                 false,
             );
             if !var_name.is_empty() {
                 ctx.hits.push(HitTarget {
-                    rect: Rect::new(bounds.x, bounds.y, bounds.w, sw_h),
+                    key,
+                    rect,
                     kind: HitKind::ToggleVar(var_name, !checked),
                 });
             }
@@ -478,7 +492,7 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
             let values = extract_num_array(node.args.get(1));
             let chart_h = node.num_arg(5).unwrap_or(110.0).clamp(60.0, 180.0) as i32;
             let h = chart_h.min(bounds.h);
-            graph(ctx.fb, r(h), &p);
+            graph(ctx.fb, r(h), style);
             let count = values.len().max(1);
             let max_v = values
                 .iter()
@@ -493,7 +507,12 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                 let bx = bounds.x + pad + (i as i32) * slot_w + 4;
                 let bh = ((val / max_v).clamp(0.0, 1.0) * usable_h as f64) as i32;
                 let by = bounds.y + h - 18 - bh;
-                let col = if i % 2 == 0 { 0x00FF00 } else { 0x00FFFF };
+                let col = match (style.is_compact(), i % 2) {
+                    (true, 0) => 0xA1BACA,
+                    (true, _) => 0x82B3A9,
+                    (false, 0) => 0x00FF00,
+                    (false, _) => 0x00FFFF,
+                };
                 ctx.fb.fill_rect(bx, by, bar_w, bh.max(2), col);
                 if let Some(lbl) = labels.get(i) {
                     ctx.fb
@@ -505,22 +524,16 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
         "Sparkline" => {
             let values = extract_num_array(node.args.first());
             let h = 54.min(bounds.h);
-            graph(ctx.fb, r(h), &p);
+            graph(ctx.fb, r(h), style);
             if values.len() >= 2 {
                 let min_v = values.iter().copied().fold(f64::MAX, f64::min);
                 let max_v = values.iter().copied().fold(f64::MIN, f64::max);
-                let span = (max_v - min_v).max(1.0);
                 let pad = 8;
-                let iw = (bounds.w - pad * 2).max(1);
                 let ih = (h - pad * 2).max(1);
-                for i in 0..values.len() - 1 {
-                    let x0 = bounds.x + pad + (i as i32) * iw / ((values.len() - 1) as i32);
-                    let x1 = bounds.x + pad + ((i + 1) as i32) * iw / ((values.len() - 1) as i32);
-                    let y0 = bounds.y + h - pad - (((values[i] - min_v) / span) * ih as f64) as i32;
-                    let y1 =
-                        bounds.y + h - pad - (((values[i + 1] - min_v) / span) * ih as f64) as i32;
-                    ctx.fb.draw_line(x0, y0, x1, y1, 0x00FF00);
-                }
+                let plot = Rect::new(bounds.x + pad, bounds.y + h - pad - ih,
+                    (bounds.w - pad * 2).max(1), ih);
+                style.plot_samples(ctx.fb, plot, &values, min_v, max_v,
+                    if style.is_compact() { 0x82B3A9 } else { 0x00FF00 });
             }
             h + 4
         }
@@ -530,7 +543,8 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                 return 0;
             }
             let num_cols = cols.len() as i32;
-            let col_w = ((bounds.w - 4) / num_cols).max(1);
+            let inset = if style.is_compact() { 1 } else { 2 };
+            let col_w = ((bounds.w - 2 * inset) / num_cols).max(1);
             let mut max_rows = 0usize;
             let mut col_data: Vec<(String, Vec<String>)> = Vec::new();
             for col in cols {
@@ -540,53 +554,56 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                 col_data.push((header, rows));
             }
             let shown_rows = max_rows.min(5);
-            let row_h = 18;
-            let total_h = (22 + (shown_rows as i32) * row_h + 6).min(bounds.h);
-            draw_bevel_sunken(ctx.fb, r(total_h), &p);
-            ctx.fb.fill_rect(
-                bounds.x + 2,
-                bounds.y + 2,
-                bounds.w - 4,
-                total_h - 4,
-                p.field_bg,
-            );
+            let row_h = table_row_height(face);
+            let total_h = table_height(shown_rows, face).min(bounds.h);
+            style.well(ctx.fb, r(total_h), p.field_bg);
             for (ci, (hdr, _)) in col_data.iter().enumerate() {
-                draw_bevel_raised(
-                    ctx.fb,
-                    Rect::new(bounds.x + 2 + ci as i32 * col_w, bounds.y + 2, col_w, 20),
-                    &p,
-                );
+                let x = bounds.x + inset + ci as i32 * col_w;
+                let last = ci + 1 == col_data.len();
+                let width = if last && style.is_compact() {
+                    (bounds.x + bounds.w - inset - x).max(0)
+                } else {
+                    col_w
+                };
+                let header_h = compact::TABLE_HEADER_END - inset;
+                style.table_header(ctx.fb, Rect::new(x, bounds.y + inset, width, header_h), last);
+                let text_y = if style.is_compact() {
+                    face.center_line(bounds.y + inset, header_h)
+                } else {
+                    bounds.y + 4
+                };
                 ctx.fb.draw_text_clipped(
-                    bounds.x + 8 + (ci as i32) * col_w,
-                    bounds.y + 4,
+                    bounds.x + 8 + (ci as i32) * col_w, text_y,
                     col_w - 10,
                     hdr,
-                    ctx.theme.accent,
+                    if style.is_compact() { p.text } else { p.accent },
                     false,
                 );
             }
+            let rows_y = bounds.y + if style.is_compact() { compact::TABLE_ROWS_Y } else { 24 };
             for ri in 0..shown_rows {
-                let ry = bounds.y + 24 + (ri as i32) * row_h;
+                let ry = rows_y + (ri as i32) * row_h;
                 if ry + row_h > bounds.y + total_h {
                     break;
                 }
                 if ri % 2 == 1 {
                     ctx.fb.fill_rect(
                         bounds.x + 1,
-                        ry - 2,
+                        if style.is_compact() { ry } else { ry - 2 },
                         bounds.w - 2,
                         row_h,
                         lighten(p.field_bg, -8),
                     );
                 }
+                let text_y = if style.is_compact() { face.center_line(ry, row_h) } else { ry + 2 };
                 for (ci, (_, rows)) in col_data.iter().enumerate() {
                     if let Some(cell) = rows.get(ri) {
                         ctx.fb.draw_text_clipped(
                             bounds.x + 8 + (ci as i32) * col_w,
-                            ry + 2,
+                            text_y,
                             col_w - 10,
                             cell,
-                            ctx.theme.text,
+                            p.text,
                             false,
                         );
                     }
@@ -600,70 +617,73 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                 return 0;
             }
             let group_key = format!("w{}_{}", ctx.window_id, node.id);
-            let active_val = ctx
-                .active_tabs
-                .get(&group_key)
-                .cloned()
-                .unwrap_or_else(|| items[0].display_arg(0));
-            let tab_h = 24;
-            let page_y = bounds.y + tab_h - 2;
-            let active_item = items
-                .iter()
-                .find(|it| it.display_arg(0) == active_val)
-                .or_else(|| items.first());
-            let content_est = active_item.map_or(40, |it| match it.args.get(2) {
-                Some(UiProp::Node(child)) => estimate_height(child, bounds.w - 20),
-                _ => column_height(it.children_arg(2), bounds.w - 20, 8),
-            });
-            let page_h = (content_est + 22)
-                .min(bounds.h - (tab_h - 2))
-                .max(40);
-            draw_bevel_raised(ctx.fb, Rect::new(bounds.x, page_y, bounds.w, page_h), &p);
-            let mut tx = bounds.x + 2;
-            for item in items {
-                let val = item.display_arg(0);
-                let trig = item.display_arg(1);
-                let tw = ((trig.len() as i32) * CHAR_W + 22).max(68);
-                let is_active = val == active_val;
-                let top = if is_active { bounds.y } else { bounds.y + 2 };
-                let r = Rect::new(tx, top, tw, tab_h - (top - bounds.y));
-                draw_bevel_raised(ctx.fb, r, &p);
-                if is_active {
-                    ctx.fb
-                        .fill_rect(r.x + 2, page_y, r.w - 4, 3, p.face);
+            let labels: Vec<_> = items.iter().map(|item| (item.display_arg(0), item.display_arg(1))).collect();
+            let selected_index = ctx.active_tabs.get(&group_key)
+                .and_then(|value| labels.iter().position(|(val, _)| val == value))
+                .unwrap_or(0);
+            let active_item = &items[selected_index];
+            let offset = if style.is_compact() { compact::TAB_HEIGHT } else { 22 };
+            let page_y = bounds.y + offset;
+            let page_width = bounds.w - 2 * compact::TAB_PAGE_INSET;
+            let content_est = match active_item.args.get(2) {
+                Some(UiProp::Node(child)) => estimate_height(child, page_width, face),
+                _ => column_height(active_item.children_arg(2), page_width, 8, face),
+            };
+            let natural_h = content_est + compact::TAB_PAGE_EXTRA;
+            let page_h = if style.is_compact() {
+                natural_h.max(40).min((bounds.h - offset).max(0))
+            } else {
+                natural_h.min(bounds.h - offset).max(40)
+            };
+            style.panel(ctx.fb, Rect::new(bounds.x, page_y, bounds.w, page_h));
+            let rects = if style.is_compact() {
+                compact_tab_rects(bounds, face, labels.iter().map(|(_, label)| label.as_str()),
+                    compact::TAB_LABEL_PAD, compact::TAB_MIN_WIDTH)
+            } else {
+                let mut x = bounds.x + 2;
+                labels.iter().enumerate().map(|(i, (_, label))| {
+                    let w = (face.measure(label, true) + 22).max(68);
+                    let offset = if i == selected_index { 0 } else { 2 };
+                    let rect = Rect::new(x, bounds.y + offset, w, 24 - offset);
+                    x += w + 2;
+                    rect
+                }).collect()
+            };
+            let last_index = rects.iter().rposition(|rect| rect.w > 0);
+            for (i, ((val, label), r)) in labels.into_iter().zip(rects).enumerate() {
+                if r.w <= 0 {
+                    continue;
                 }
-                ctx.fb.draw_text_clipped(
-                    r.x + 10,
-                    r.y + (r.h - CHAR_H) / 2,
-                    r.w - 16,
-                    &trig,
-                    p.text,
-                    is_active,
-                );
+                let is_active = i == selected_index;
+                let key = ctx.control_key(&format!("{}:{}", group_key, val));
+                let state = ctx.input.state(ctx.fb, r, &key, false);
+                if style.is_compact() {
+                    style.compact_tab(ctx.fb, r, &label, is_active, last_index == Some(i), state,
+                        compact::TAB_LABEL_PAD);
+                } else {
+                    style.classic_tab(ctx.fb, r, page_y, &label, is_active);
+                }
                 ctx.hits.push(HitTarget {
+                    key,
                     rect: r,
                     kind: HitKind::TabSelect {
                         tab_group: group_key.clone(),
                         value: val,
                     },
                 });
-                tx += tw + 2;
             }
-            if let Some(active_item) = active_item {
-                let content_bounds = Rect::new(
-                    bounds.x + 10,
-                    page_y + 10,
-                    (bounds.w - 20).max(0),
-                    (page_h - 18).max(0),
-                );
-                if let Some(UiProp::Node(child)) = active_item.args.get(2) {
-                    render_node(ctx, child, content_bounds);
-                } else {
-                    let children = active_item.children_arg(2);
-                    render_vertical_children(ctx, children, content_bounds, 8);
-                }
+            let content_bounds = Rect::new(
+                bounds.x + compact::TAB_PAGE_INSET,
+                page_y + compact::TAB_PAGE_INSET,
+                page_width.max(0),
+                (page_h - 18).max(0),
+            );
+            if let Some(UiProp::Node(child)) = active_item.args.get(2) {
+                render_node(ctx, child, content_bounds);
+            } else {
+                render_vertical_children(ctx, active_item.children_arg(2), content_bounds, 8);
             }
-            (tab_h - 2) + page_h
+            offset + page_h
         }
         "Canvas" => {
             let mod_name = node.display_arg(0);
@@ -708,35 +728,43 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                     cy + ch / 2 - 4,
                     cw - 20,
                     &format!("Waiting for Ring-0 module '{}'...", mod_name),
-                    ctx.theme.muted,
+                    p.muted,
                     false,
                 );
             }
             ctx.fb.stroke_rect(cx, cy, cw, ch, p.shadow);
-            ctx.fb.fill_rect(cx, cy + ch - 1, cw, 1, p.highlight);
-            ctx.fb.fill_rect(cx + cw - 1, cy, 1, ch, p.highlight);
+            if !style.is_compact() {
+                ctx.fb.fill_rect(cx, cy + ch - 1, cw, 1, p.highlight);
+                ctx.fb.fill_rect(cx + cw - 1, cy, 1, ch, p.highlight);
+            }
             ch + 6
         }
         "LogView" => {
             let lines = extract_str_array(node.args.first());
+            let levels = extract_str_array(node.args.get(2));
             let header = node.str_arg(1);
             let header_height = if header.is_some() { CHAR_H + 4 } else { 0 };
             let h = (lines.len().clamp(3, 10) as i32 * CHAR_H + header_height + 14).min(bounds.h);
-            draw_bevel_sunken(ctx.fb, r(h), &p);
-            ctx.fb
-                .fill_rect(bounds.x + 2, bounds.y + 2, bounds.w - 4, h - 4, 0);
+            style.well(ctx.fb, r(h), if style.is_compact() { 0x252D33 } else { 0 });
             if let Some(header) = header {
-                ctx.fb.draw_text_clipped(
+                ctx.fb.draw_mono_text_clipped(
                     bounds.x + 8, bounds.y + 7, bounds.w - 16, header, 0xC0C0C0, false,
                 );
             }
             for (i, line) in lines.iter().take(10).enumerate() {
-                ctx.fb.draw_text_clipped(
+                let color = match levels.get(i).map(String::as_str) {
+                    Some("fault") => 0xFF827A,
+                    Some("recovery") => 0x65D8CE,
+                    Some("restart") => 0xF5CB80,
+                    _ if style.is_compact() => 0xDAE3E7,
+                    _ => 0x00FF00,
+                };
+                ctx.fb.draw_mono_text_clipped(
                     bounds.x + 8,
                     bounds.y + 7 + header_height + i as i32 * CHAR_H,
                     bounds.w - 16,
                     line,
-                    0x00FF00,
+                    color,
                     false,
                 );
             }
@@ -764,7 +792,7 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
         "FormControl" => {
             let label = node.display_arg(0);
             ctx.fb
-                .draw_text_clipped(bounds.x, bounds.y, bounds.w, &label, ctx.theme.muted, false);
+                .draw_text_clipped(bounds.x, bounds.y, bounds.w, &label, p.muted, false);
             let mut used = 16;
             if let Some(UiProp::Node(input)) = node.args.get(1) {
                 used += render_node(
@@ -780,15 +808,13 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
             let val = node.display_arg(4);
             let shown = if val.is_empty() { placeholder } else { val };
             let h = 26;
-            draw_bevel_sunken(ctx.fb, r(h), &p);
-            ctx.fb
-                .fill_rect(bounds.x + 2, bounds.y + 2, bounds.w - 4, h - 4, p.field_bg);
+            style.field(ctx.fb, r(h), ControlState { disabled: true, ..ControlState::default() });
             ctx.fb.draw_text_clipped(
                 bounds.x + 8,
                 bounds.y + (h - CHAR_H) / 2,
                 bounds.w - 16,
                 &shown,
-                ctx.theme.text,
+                style.ink(true),
                 false,
             );
             h + 4
@@ -859,8 +885,9 @@ fn render_row_children(
     max_h
 }
 
-fn button_width(label: &str, width: i32) -> i32 {
-    (label.chars().count() as i32 * CHAR_W + 22)
+fn button_width(node: &UiNode, width: i32, face: TextFace) -> i32 {
+    let bold = matches!(node.str_arg(2), Some("primary" | "danger"));
+    (face.measure(&node.display_arg(0), bold) + 22)
         .max(68)
         .min(width)
 }
@@ -868,11 +895,12 @@ fn button_width(label: &str, width: i32) -> i32 {
 fn button_rows(
     children: &[UiNode],
     width: i32,
+    face: TextFace,
     mut visit: impl FnMut(&UiNode, i32, i32, i32),
 ) -> i32 {
     let (mut x, mut y) = (0, 0);
     for btn in children {
-        let w = button_width(&btn.display_arg(0), width);
+        let w = button_width(btn, width, face);
         if x > 0 && x + w > width {
             x = 0;
             y += 32;
@@ -887,21 +915,21 @@ fn button_rows(
     }
 }
 
-fn column_height(children: &[UiNode], width: i32, gap: i32) -> i32 {
+fn column_height(children: &[UiNode], width: i32, gap: i32, face: TextFace) -> i32 {
     children
         .iter()
-        .map(|n| estimate_height(n, width))
+        .map(|n| estimate_height(n, width, face))
         .filter(|h| *h > 0)
         .reduce(|a, b| a + gap + b)
         .unwrap_or(0)
 }
 
-fn row_height(children: &[UiNode], width: i32) -> i32 {
+fn row_height(children: &[UiNode], width: i32, face: TextFace) -> i32 {
     let count = children.len().max(1) as i32;
     let cell = ((width - 8 * (count - 1)) / count).max(32);
     children
         .iter()
-        .map(|n| estimate_height(n, cell))
+        .map(|n| estimate_height(n, cell, face))
         .max()
         .unwrap_or(0)
 }
@@ -914,22 +942,39 @@ fn array_len(prop: Option<&UiProp>) -> usize {
     }
 }
 
+fn table_row_height(face: TextFace) -> i32 {
+    if face == TextFace::Compact {
+        face.line_height() + 2 * compact::CELL_PAD_Y
+    } else {
+        18
+    }
+}
+
+fn table_height(rows: usize, face: TextFace) -> i32 {
+    let frame = if face == TextFace::Compact {
+        compact::TABLE_ROWS_Y + compact::TABLE_BOTTOM_PAD
+    } else {
+        28
+    };
+    frame + rows.min(5) as i32 * table_row_height(face)
+}
+
 /// Natural client height at the actual layout width, without running a canvas or dispatching actions.
-pub fn estimate_height(node: &UiNode, width: i32) -> i32 {
+pub fn estimate_height(node: &UiNode, width: i32, face: TextFace) -> i32 {
     let children = node.children_arg(0);
     match node.kind.as_str() {
-        "Window" => column_height(node.children_arg(3), width, WINDOW_GAP),
+        "Window" => column_height(node.children_arg(3), width, WINDOW_GAP, face),
         "Card" => {
             let pad = if node.str_arg(1).unwrap_or("").is_empty() {
                 20
             } else {
                 28
             };
-            pad + column_height(children, width - 20, 8)
+            pad + column_height(children, width - 20, 8, face)
         }
-        "GroupBox" => 28 + column_height(node.children_arg(1), width - 20, 8),
-        "Stack" | "Column" if node.str_arg(1) != Some("row") => column_height(children, width, 8),
-        "Row" | "Stack" | "Column" => row_height(children, width),
+        "GroupBox" => 28 + column_height(node.children_arg(1), width - 20, 8, face),
+        "Stack" | "Column" if node.str_arg(1) != Some("row") => column_height(children, width, 8, face),
+        "Row" | "Stack" | "Column" => row_height(children, width, face),
         "Header" | "CardHeader" => {
             if node.display_arg(1).is_empty() {
                 20
@@ -939,16 +984,19 @@ pub fn estimate_height(node: &UiNode, width: i32) -> i32 {
         }
         "Text" | "TextContent" => {
             let large = matches!(node.str_arg(1), Some("large-heavy" | "large" | "title"));
-            let lines = wrap_text(&node.display_arg(0), (width / CHAR_W).max(1) as usize);
+            let lines = wrap_text(&node.display_arg(0), width, face, large);
             lines.len().min(6) as i32 * if large { 20 } else { CHAR_H }
         }
         "Stat" => 56,
+        "TextField" => 48,
         "Badge" => 22,
         "Callout" => {
             12 + CHAR_H
                 * (1 + wrap_text(
                     &node.display_arg(2),
-                    ((width - 38) / CHAR_W).max(1) as usize,
+                    width - 38,
+                    face,
+                    false,
                 )
                 .len() as i32)
         }
@@ -956,8 +1004,8 @@ pub fn estimate_height(node: &UiNode, width: i32) -> i32 {
         "Progress" => 32,
         "Button" => 28,
         "Input" => 30,
-        "Buttons" if node.str_arg(1) == Some("column") => column_height(children, width, 6),
-        "Buttons" => button_rows(children, width, |_, _, _, _| {}),
+        "Buttons" if node.str_arg(1) == Some("column") => column_height(children, width, 6, face),
+        "Buttons" => button_rows(children, width, face, |_, _, _, _| {}),
         "Slider" => 34,
         "Toggle" | "Switch" => 22,
         "BarChart" => node.num_arg(5).unwrap_or(110.0).clamp(60.0, 180.0) as i32 + 4,
@@ -966,7 +1014,7 @@ pub fn estimate_height(node: &UiNode, width: i32) -> i32 {
             .iter()
             .map(|col| array_len(col.args.get(1)))
             .max()
-            .map_or(0, |rows| 32 + 18 * rows.min(5) as i32),
+            .map_or(0, |rows| table_height(rows, face) + 4),
         "Canvas" => node.num_arg(2).unwrap_or(160.0).clamp(1.0, 260.0) as i32 + 6,
         "LogView" => {
             let header_height = if node.str_arg(1).is_some() { CHAR_H + 4 } else { 0 };
@@ -975,22 +1023,25 @@ pub fn estimate_height(node: &UiNode, width: i32) -> i32 {
         "Tabs" => children
             .iter()
             .map(|item| match item.args.get(2) {
-                Some(UiProp::Node(child)) => estimate_height(child, width - 20),
-                _ => column_height(item.children_arg(2), width - 20, 8),
+                Some(UiProp::Node(child)) => estimate_height(child, width - 2 * compact::TAB_PAGE_INSET, face),
+                _ => column_height(item.children_arg(2), width - 2 * compact::TAB_PAGE_INSET, 8, face),
             })
             .max()
-            .map_or(0, |h| 44 + h),
+            .map_or(0, |h| {
+                let bar = if face == TextFace::Compact { compact::TAB_HEIGHT } else { 22 };
+                bar + compact::TAB_PAGE_EXTRA + h
+            }),
         "FormControl" => {
             16 + match node.args.get(1) {
-                Some(UiProp::Node(input)) => estimate_height(input, width),
+                Some(UiProp::Node(input)) => estimate_height(input, width, face),
                 _ => 0,
             }
         }
         "Form" => {
-            column_height(node.children_arg(2), width, 8)
+            column_height(node.children_arg(2), width, 8, face)
                 + 6
                 + match node.args.get(1) {
-                    Some(UiProp::Node(buttons)) => estimate_height(buttons, width),
+                    Some(UiProp::Node(buttons)) => estimate_height(buttons, width, face),
                     _ => 0,
                 }
         }
@@ -998,8 +1049,8 @@ pub fn estimate_height(node: &UiNode, width: i32) -> i32 {
             .args
             .iter()
             .map(|arg| match arg {
-                UiProp::Node(child) => estimate_height(child, width) + 6,
-                UiProp::Nodes(items) => column_height(items, width, 6) + 6,
+                UiProp::Node(child) => estimate_height(child, width, face) + 6,
+                UiProp::Nodes(items) => column_height(items, width, 6, face) + 6,
                 _ => 0,
             })
             .sum(),
@@ -1022,28 +1073,31 @@ fn extract_num_array(prop: Option<&UiProp>) -> Vec<f64> {
     }
 }
 
-fn wrap_text(text: &str, max_chars: usize) -> Vec<String> {
+fn wrap_text(text: &str, width: i32, face: TextFace, bold: bool) -> Vec<String> {
     let mut lines = Vec::new();
+    let space = face.advance(' ', bold);
+    let width = width.max(space);
     for paragraph in text.split('\n') {
         let mut line = String::new();
         let mut columns = 0;
         for word in paragraph.split_whitespace() {
             if columns > 0 {
-                if columns + 1 + word.chars().count() > max_chars {
+                if columns + space + face.measure(word, bold) > width {
                     lines.push(core::mem::take(&mut line));
                     columns = 0;
                 } else {
                     line.push(' ');
-                    columns += 1;
+                    columns += space;
                 }
             }
             for ch in word.chars() {
-                if columns == max_chars {
+                let advance = face.advance(ch, bold);
+                if columns > 0 && columns + advance > width {
                     lines.push(core::mem::take(&mut line));
                     columns = 0;
                 }
                 line.push(ch);
-                columns += 1;
+                columns += advance;
             }
         }
         lines.push(line);

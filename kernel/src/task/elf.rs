@@ -24,7 +24,7 @@ fn u64_at(input: &[u8], offset: usize) -> Option<u64> {
     ))
 }
 
-pub(super) fn load_elf(space: &AddressSpace, input: &[u8]) -> Option<(u64, u64)> {
+pub(super) fn load_elf(space: &AddressSpace, input: &[u8], argv: &[&str]) -> Option<(u64, u64)> {
     if !input.starts_with(b"\x7fELF\x02\x01\x01")
         || u16_at(input, 16)? != 2
         || u16_at(input, 18)? != 62
@@ -92,17 +92,35 @@ pub(super) fn load_elf(space: &AddressSpace, input: &[u8]) -> Option<(u64, u64)>
     if !valid_entry {
         return None;
     }
-    let stack = space.map_fresh(STACK, true, false)?;
-    // argc, argv[0], argv terminator, envp terminator, AT_PAGESZ, AT_NULL.
-    let name = b"linux-demo\0";
-    let name_offset = PAGE_SIZE - 32;
-    let frame_offset = name_offset - 8 * 8;
-    let initial = [1, STACK + name_offset, 0, 0, 6, PAGE_SIZE, 0, 0];
-    unsafe {
-        phys_to_virt(stack + name_offset).copy_from_nonoverlapping(name.as_ptr(), name.len());
-        phys_to_virt(stack + frame_offset)
-            .cast::<u64>()
-            .copy_from_nonoverlapping(initial.as_ptr(), initial.len());
+    Some((entry, linux_stack(space, argv)?))
+}
+
+fn linux_stack(space: &AddressSpace, argv: &[&str]) -> Option<u64> {
+    const MAX_ARGS: usize = 8;
+    if !(1..=MAX_ARGS).contains(&argv.len()) {
+        return None;
     }
-    Some((entry, STACK + frame_offset))
+    let stack = space.map_fresh(STACK, true, false)?;
+    let mut frame = [0; 1 + MAX_ARGS + 6];
+    let mut offset = PAGE_SIZE;
+    frame[0] = argv.len() as u64;
+    for (index, arg) in argv.iter().enumerate().rev() {
+        if arg.len() > 128 || arg.as_bytes().contains(&0) {
+            return None;
+        }
+        offset = offset.checked_sub(arg.len() as u64 + 1)?;
+        // Fresh frames are zeroed, so each string already has its terminator.
+        unsafe { phys_to_virt(stack + offset).copy_from_nonoverlapping(arg.as_ptr(), arg.len()) };
+        frame[index + 1] = STACK + offset;
+    }
+    let end = argv.len() + 1;
+    // argv and envp terminators, followed by AT_PAGESZ and AT_NULL.
+    frame[end..end + 6].copy_from_slice(&[0, 0, 6, PAGE_SIZE, 0, 0]);
+    let frame = &frame[..end + 6];
+    let frame_offset = offset.checked_sub(core::mem::size_of_val(frame) as u64)? & !15;
+    unsafe {
+        phys_to_virt(stack + frame_offset).cast::<u64>()
+            .copy_from_nonoverlapping(frame.as_ptr(), frame.len());
+    }
+    Some(STACK + frame_offset)
 }

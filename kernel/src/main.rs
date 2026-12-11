@@ -14,6 +14,7 @@ mod ui;
 
 use crate::arch::{gdt_idt, pic_pit, smp};
 use crate::drivers::{ac97, acpi, battery, pci, power, ps2, serial, touchpad, xhci};
+use crate::gfx::win95::ChromeStyle;
 use crate::gfx::Framebuffer;
 use crate::mm::allocator;
 use crate::os::KuiOs;
@@ -24,7 +25,7 @@ use core::fmt::{self, Write};
 use core::panic::PanicInfo;
 
 use limine::request::{
-    FramebufferRequest, HhdmRequest, MemoryMapRequest, ModuleRequest, MpRequest, RequestsEndMarker,
+    ExecutableFileRequest, FramebufferRequest, HhdmRequest, MemoryMapRequest, ModuleRequest, MpRequest, RequestsEndMarker,
     RequestsStartMarker, RsdpRequest,
 };
 use limine::BaseRevision;
@@ -59,16 +60,29 @@ static MODULE_REQUEST: ModuleRequest = ModuleRequest::new();
 
 #[used]
 #[link_section = ".requests"]
+static EXECUTABLE_FILE_REQUEST: ExecutableFileRequest = ExecutableFileRequest::new();
+
+fn chrome_style() -> ChromeStyle {
+    let classic = EXECUTABLE_FILE_REQUEST.get_response().is_some_and(|response| {
+        response.file().string().to_bytes()
+            .split(|byte| byte.is_ascii_whitespace())
+            .any(|argument| argument == b"chrome=classic")
+    });
+    if classic { ChromeStyle::Classic } else { ChromeStyle::Compact }
+}
+
+#[used]
+#[link_section = ".requests"]
 static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
 
-fn linux_executable() -> Option<&'static [u8]> {
+fn boot_asset(name: &[u8]) -> Option<&'static [u8]> {
     let file = MODULE_REQUEST
         .get_response()?
         .modules()
         .iter()
-        .find(|file| file.path().to_bytes().ends_with(b"/linux-demo.elf"))?;
+        .find(|file| file.path().to_bytes().rsplit(|byte| *byte == b'/').next() == Some(name))?;
     let len = usize::try_from(file.size()).ok()?;
-    if !(64..=2 * 1024 * 1024).contains(&len) || file.addr().is_null() {
+    if !(1..=2 * 1024 * 1024).contains(&len) || file.addr().is_null() {
         return None;
     }
     // The bootloader's module region is outside kui's frame pool.
@@ -217,13 +231,18 @@ pub extern "C" fn _start() -> ! {
     // DHCP and device timeouts use the timer verified above.
     net::init(&pci_devs);
     boot_log(&mut fb, &mut row, "desktop: initializing");
+    if let Some(icons) = boot_asset(b"kui-icons.rgba") {
+        gfx::icons::load_pack(icons);
+    }
     let mut desktop = KuiOs::new(
         pci_devs,
         fb.width,
         fb.height,
-        linux_executable(),
+        boot_asset(b"linux-demo.elf"),
+        boot_asset(b"linux-text.elf"),
         ps2_ports,
         serial_present,
+        chrome_style(),
     );
     desktop.render_and_interact(&mut fb);
     fb.present();

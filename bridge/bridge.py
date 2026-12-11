@@ -90,6 +90,16 @@ INSTALLED DESKTOP APPS:
   root = DesktopApp("stopwatch", 0, Stopwatch("Process Rescue", "Elapsed", "Start", "Pause", "Reset", true))
   The approved rule relaunches the faulted process from its most recent stopwatch report.
   Use /protect stopwatch for that rule, and /workspace offline for the offline workspace above.
+- For a front end for kui's Linux text utility, output one installed app:
+  root = DesktopApp("linux-tool", 0, LinuxTool("Text Tools", [Tool("Count words", "words"), Tool("Uppercase", "uppercase")]))
+  LinuxTool takes a title and one to three Tool(label, mode) controls. Valid modes are
+  "words", "uppercase", and "reverse". Pick and order only the controls the user requested.
+  The installed app already provides a writable stdin text field, process status, and stdout.
+  The button launches the bundled Linux ELF inside kui, without calling the gateway again.
+  If the user wants a panel for the ELF supplied through KUI_LINUX_ELF, use
+  Tool("Run program", "program"). It passes the field to that boot-loaded ELF's stdin.
+  The "program" control takes no arguments and cannot select a different binary.
+  Use ID "linux-tool" and its revision from installed=[id@revision] for updates.
 - Use short plain ASCII titles and labels. The desktop provides Keep and Revert and retains settings
   and history across edits. Ordinary temporary apps continue to use KernelPatch.
 
@@ -235,6 +245,15 @@ def demo_widget(prompt: str, os_ctx: str) -> str:
 
 
 def demo_app(prompt: str, os_ctx: str) -> str:
+    if prompt == "linux program":
+        revision = current_revision(os_ctx, "installed", "linux-tool")
+        return f'root = DesktopApp("linux-tool", {revision}, LinuxTool("Linux Input", [Tool("Run program", "program")]))'
+    if prompt == "linux tools":
+        revision = current_revision(os_ctx, "installed", "linux-tool")
+        return (
+            f'root = DesktopApp("linux-tool", {revision}, LinuxTool("Text Tools", '
+            '[Tool("Count words", "words"), Tool("Uppercase", "uppercase"), Tool("Reverse", "reverse")]))'
+        )
     if prompt in ("protect stopwatch", "if this stopwatch crashes, bring it back where it left off."):
         revision = current_revision(os_ctx, "installed", "stopwatch")
         return f'root = DesktopApp("stopwatch", {revision}, Stopwatch("Process Rescue", "Elapsed", "Start", "Pause", "Reset", true))'

@@ -1,9 +1,6 @@
-//! Authentic Windows 95 / 98 Classic visual toolkit for `kui`.
-//!
-//! Provides classic 3D beveled controls, etched groupboxes, active/inactive gradient
-//! window chrome with authentic `_`, `□`/`❐`, and `×` titlebar buttons, 20px recessed
-//! statusbars, and adaptive OpenUI palette generation.
+//! Classic application controls and the shared Classic and Compact desktop chrome.
 
+use crate::gfx::controls::{compact, ControlStyle};
 use crate::gfx::font::{CHAR_H, CHAR_W};
 use crate::gfx::icons::draw_icon_16;
 use crate::gfx::{lighten, Framebuffer, Rect};
@@ -11,7 +8,7 @@ use openui_core::themes::ThemeDefinition;
 
 pub use crate::gfx::icons::IconKind;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Win95Palette {
     pub desktop: u32,
     pub face: u32,
@@ -32,6 +29,78 @@ pub struct Win95Palette {
     pub ok: u32,
     pub warn: u32,
     pub err: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChromeStyle {
+    Classic,
+    Compact,
+}
+
+impl ChromeStyle {
+    pub fn taskbar_height(self) -> i32 {
+        match self {
+            Self::Classic => 30,
+            Self::Compact => compact::TASKBAR_HEIGHT,
+        }
+    }
+
+    pub fn task_height(self) -> i32 {
+        match self {
+            Self::Classic => 23,
+            Self::Compact => 28,
+        }
+    }
+
+    /// Only the shell's default chrome uses this palette. Explicit OpenUI themes
+    /// continue to supply their own colors without setting any frame metrics.
+    pub fn palette(self, base: Win95Palette) -> Win95Palette {
+        if self == Self::Compact && base == Win95Palette::default() {
+            compact::chrome_palette(base)
+        } else {
+            base
+        }
+    }
+
+    pub fn draw_inset(self, fb: &mut Framebuffer, rect: Rect, pal: &Win95Palette) {
+        match self {
+            Self::Classic => draw_bevel_thin_sunken(fb, rect, pal),
+            Self::Compact => {
+                fb.fill_rect(rect.x, rect.y, rect.w, rect.h, pal.face);
+                fb.stroke_rect(rect.x, rect.y, rect.w, rect.h, pal.shadow);
+            }
+        }
+    }
+
+    pub fn draw_task_button(
+        self,
+        fb: &mut Framebuffer,
+        rect: Rect,
+        pal: &Win95Palette,
+        selected: bool,
+        hovered: bool,
+        pressed: bool,
+    ) -> u32 {
+        if self == Self::Classic {
+            draw_button(fb, rect, "", pal, selected || pressed, false, false);
+            return pal.face;
+        }
+        let fill = if pressed {
+            mix_color(pal.face, pal.title_active_l, 96)
+        } else if selected {
+            mix_color(pal.face, pal.title_active_l, 65)
+        } else if hovered {
+            mix_color(pal.face, pal.light, 150)
+        } else {
+            pal.face
+        };
+        fb.fill_rect(rect.x, rect.y, rect.w, rect.h, fill);
+        fb.stroke_rect(rect.x, rect.y, rect.w, rect.h, pal.shadow);
+        if selected && rect.w > 2 {
+            fb.fill_rect(rect.x + 1, rect.y + rect.h - 3, rect.w - 2, 2, pal.title_active_l);
+        }
+        fill
+    }
 }
 
 impl Default for Win95Palette {
@@ -85,7 +154,7 @@ fn luma(color: u32) -> i32 {
 }
 
 #[inline]
-fn mix_color(a: u32, b: u32, t: i32) -> u32 {
+pub(super) fn mix_color(a: u32, b: u32, t: i32) -> u32 {
     let t = t.clamp(0, 255);
     let inv = 255 - t;
     let ar = ((a >> 16) & 0xFF) as i32;
@@ -199,6 +268,32 @@ pub struct WindowChromeRects {
     pub btn_min: Rect,
     pub btn_max: Rect,
     pub btn_close: Rect,
+    pub resize_grip: Option<Rect>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CaptionButton {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+impl WindowChromeRects {
+    pub fn caption_at(self, x: i32, y: i32) -> Option<CaptionButton> {
+        [
+            (self.btn_min, CaptionButton::Minimize),
+            (self.btn_max, CaptionButton::Maximize),
+            (self.btn_close, CaptionButton::Close),
+        ]
+        .into_iter()
+        .find_map(|(rect, button)| rect.contains(x, y).then_some(button))
+    }
+}
+
+pub struct CaptionInput {
+    pub pointer: Option<(i32, i32)>,
+    pub press: Option<(i32, i32)>,
+    pub button_down: bool,
 }
 
 /// Classic solid Windows 95 desktop backdrop — crisp teal, zero noisy grids or glow.
@@ -416,22 +511,62 @@ fn draw_title_btn_close(fb: &mut Framebuffer, r: Rect, pal: &Win95Palette) {
 
 /// Draws a subtle classic Windows 95 3-stripe diagonal resize grip in the bottom-right
 /// corner of a window statusbar.
-fn draw_statusbar_grip(fb: &mut Framebuffer, statusbar: Rect, pal: &Win95Palette) {
-    let rx = statusbar.x + statusbar.w - 3;
-    let ry = statusbar.y + statusbar.h - 3;
+pub fn draw_resize_grip(fb: &mut Framebuffer, rect: Rect, style: ChromeStyle, pal: &Win95Palette) {
+    let rx = rect.x + rect.w - 3;
+    let ry = rect.y + rect.h - 3;
     for step in [2i32, 5, 8] {
         for i in 0..=step {
             let px = rx - i;
             let py = ry - (step - i);
-            fb.put_pixel(px - 1, py - 1, pal.highlight);
+            if style == ChromeStyle::Classic {
+                fb.put_pixel(px - 1, py - 1, pal.highlight);
+            }
             fb.put_pixel(px, py, pal.shadow);
         }
     }
 }
 
-/// Draws a full authentic Windows 95 window frame with 3px raised border, 22px gradient
-/// titlebar, 16x16 pixel-art icon, bold title text, optional streaming activity LED,
-/// authentic 16x14 `_`, `□`/`❐`, `×` titlebar buttons, and a 20px recessed statusbar.
+fn draw_compact_caption(
+    fb: &mut Framebuffer,
+    rect: Rect,
+    button: CaptionButton,
+    restore: bool,
+    title: u32,
+    ink: u32,
+    input: &CaptionInput,
+) {
+    let mut background = title;
+    let held = input.press.is_some_and(|(x, y)| rect.contains(x, y));
+    if input.pointer.is_some_and(|(x, y)| rect.contains(x, y)) && (!input.button_down || held) {
+        background = mix_color(title, ink, if held { 56 } else { 30 });
+        fb.fill_rect(rect.x, rect.y, rect.w, rect.h, background);
+    }
+    let x = rect.x + (rect.w - 10) / 2;
+    let y = rect.y + (rect.h - 10) / 2;
+    match button {
+        CaptionButton::Minimize => fb.fill_rect(x, y + 7, 10, 2, ink),
+        CaptionButton::Maximize if restore => {
+            fb.stroke_rect(x + 3, y, 7, 7, ink);
+            fb.fill_rect(x, y + 3, 7, 7, background);
+            fb.stroke_rect(x, y + 3, 7, 7, ink);
+        }
+        CaptionButton::Maximize => fb.stroke_rect(x, y, 10, 10, ink),
+        CaptionButton::Close => {
+            for i in 0..10 {
+                fb.put_pixel(x + i, y + i, ink);
+                fb.put_pixel(x + 9 - i, y + i, ink);
+            }
+        }
+    }
+}
+
+pub enum WindowFooter {
+    Status,
+    ResizeOnly,
+    None,
+}
+
+/// Paint the frame and return the rectangles used for content and mouse input.
 pub fn draw_window_frame(
     fb: &mut Framebuffer,
     r: Rect,
@@ -440,82 +575,101 @@ pub fn draw_window_frame(
     active: bool,
     maximized: bool,
     streaming: bool,
-    show_status: bool,
+    footer: WindowFooter,
+    style: ChromeStyle,
     pal: &Win95Palette,
+    input: CaptionInput,
 ) -> WindowChromeRects {
-    // Window surface + authentic 3px raised outer frame (2px bevel + 1px face inset)
-    fb.fill_rect(r.x, r.y, r.w, r.h, pal.face);
-    draw_bevel_raised(fb, r, pal);
-
-    let titlebar = Rect::new(r.x + 3, r.y + 3, (r.w - 6).max(0), 22);
-    if active {
-        fb.fill_hgradient(
-            titlebar.x,
-            titlebar.y,
-            titlebar.w,
-            titlebar.h,
-            pal.title_active_l,
-            pal.title_active_r,
-        );
+    let compact = style == ChromeStyle::Compact;
+    let chrome = style.palette(*pal);
+    let content = ControlStyle::new(style, *pal).palette;
+    let (inset, title_h, body_gap) = if compact { (1, compact::TITLE_HEIGHT, 2) } else { (3, 22, 6) };
+    fb.fill_rect(r.x, r.y, r.w, r.h, content.face);
+    if compact {
+        fb.stroke_rect(r.x, r.y, r.w, r.h, chrome.dark_shadow);
+    } else {
+        draw_bevel_raised(fb, r, pal);
+    }
+    let titlebar = Rect::new(r.x + inset, r.y + inset, (r.w - 2 * inset).max(0), title_h);
+    let (title_left, title_right, text_col) = if active {
+        (chrome.title_active_l, chrome.title_active_r, chrome.title_text)
+    } else {
+        (chrome.title_inactive_l, chrome.title_inactive_r, chrome.title_inactive_text)
+    };
+    if compact {
+        fb.fill_rect(titlebar.x, titlebar.y, titlebar.w, titlebar.h, title_left);
     } else {
         fb.fill_hgradient(
             titlebar.x,
             titlebar.y,
             titlebar.w,
             titlebar.h,
-            pal.title_inactive_l,
-            pal.title_inactive_r,
+            title_left,
+            title_right,
         );
     }
 
-    // 16x16 pixel-art icon on left of titlebar
-    if titlebar.w >= 24 {
-        draw_icon_16(fb, titlebar.x + 3, titlebar.y + 3, icon);
-    }
-
-    // Authentic Win95 16x14 titlebar buttons: 2px gap between min/max, 4px gap before close
-    let btn_w = 16;
-    let btn_h = 14;
+    let (btn_w, btn_h, end_gap, max_gap, min_gap, title_offset) = if compact {
+        (compact::TITLE_HEIGHT, compact::TITLE_HEIGHT, 0, 0, 0, 28)
+    } else {
+        (16, 14, 3, 4, 2, 24)
+    };
     let btn_y = titlebar.y + (titlebar.h - btn_h) / 2;
-    let close_x = titlebar.x + titlebar.w - 3 - btn_w;
-    let max_x = close_x - 4 - btn_w;
-    let min_x = max_x - 2 - btn_w;
+    let close_x = titlebar.x + titlebar.w - end_gap - btn_w;
+    let max_x = close_x - max_gap - btn_w;
+    let min_x = max_x - min_gap - btn_w;
+    let buttons = min_x >= titlebar.x + title_offset;
+    let button_width = if buttons { btn_w } else { 0 };
+    let btn_close = Rect::new(close_x, btn_y, button_width, btn_h);
+    let btn_max = Rect::new(max_x, btn_y, button_width, btn_h);
+    let btn_min = Rect::new(min_x, btn_y, button_width, btn_h);
 
-    let btn_close = Rect::new(close_x, btn_y, btn_w, btn_h);
-    let btn_max = Rect::new(max_x, btn_y, btn_w, btn_h);
-    let btn_min = Rect::new(min_x, btn_y, btn_w, btn_h);
-
-    if titlebar.w >= 72 {
-        draw_title_btn_min(fb, btn_min, pal);
-        draw_title_btn_max(fb, btn_max, maximized, pal);
-        draw_title_btn_close(fb, btn_close, pal);
+    if titlebar.w >= title_offset {
+        let icon_x = titlebar.x + if compact { 6 } else { 3 };
+        draw_icon_16(fb, icon_x, titlebar.y + (titlebar.h - 16) / 2, icon);
+    }
+    if buttons {
+        if compact {
+            for (rect, button) in [
+                (btn_min, CaptionButton::Minimize),
+                (btn_max, CaptionButton::Maximize),
+                (btn_close, CaptionButton::Close),
+            ] {
+                draw_compact_caption(fb, rect, button, maximized, title_left, text_col, &input);
+            }
+        } else {
+            draw_title_btn_min(fb, btn_min, pal);
+            draw_title_btn_max(fb, btn_max, maximized, pal);
+            draw_title_btn_close(fb, btn_close, pal);
+        }
     }
 
     // Optional classic activity LED when an OpenUI stream is actively generating
-    let title_right = if streaming && min_x - (titlebar.x + 24) > 24 {
-        let led_x = min_x - 14;
-        let led_y = titlebar.y + 7;
+    let controls_x = if buttons { min_x } else { titlebar.x + titlebar.w };
+    let title_x = titlebar.x + title_offset;
+    let title_right = if streaming && controls_x - title_x > 24 {
+        let led_x = controls_x - 14;
+        let led_y = titlebar.y + (titlebar.h - 8) / 2;
         fb.stroke_rect(led_x, led_y, 8, 8, pal.dark_shadow);
         fb.fill_rect(led_x + 1, led_y + 1, 6, 6, 0x22E060);
         fb.put_pixel(led_x + 2, led_y + 2, 0xFFFFFF);
         led_x - 6
     } else {
-        min_x - 6
+        controls_x - 6
     };
 
     // Bold title text cleanly clipped before buttons
-    let title_x = titlebar.x + 24;
-    let title_w = (title_right - title_x).max(0);
     let title_y = titlebar.y + (titlebar.h - CHAR_H) / 2;
-    let text_col = if active {
-        pal.title_text
-    } else {
-        pal.title_inactive_text
-    };
-    fb.draw_text_clipped(title_x, title_y, title_w, title, text_col, true);
+    let bold = active || !compact;
+    let title_w = (title_right - title_x - i32::from(!compact && bold)).max(0);
+    fb.draw_text_clipped(title_x, title_y, title_w, title, text_col, bold);
 
     // Classic 20px recessed statusbar strip along the bottom inside the window frame
-    let status_h = if show_status && r.h >= 54 { 20 } else { 0 };
+    let status_h = if matches!(footer, WindowFooter::Status) && r.h >= 54 {
+        if compact { compact::STATUS_HEIGHT } else { 20 }
+    } else {
+        0
+    };
     let statusbar = Rect::new(
         r.x + 3,
         r.y + r.h - 3 - status_h,
@@ -523,19 +677,25 @@ pub fn draw_window_frame(
         status_h,
     );
     if statusbar.w >= 8 && statusbar.h >= 4 {
-        draw_bevel_thin_sunken(fb, statusbar, pal);
-        if !maximized && statusbar.w >= 40 {
-            draw_statusbar_grip(fb, statusbar, pal);
+        if compact {
+            fb.fill_rect(statusbar.x, statusbar.y, statusbar.w, statusbar.h, content.light);
+            fb.fill_rect(statusbar.x, statusbar.y, statusbar.w, 1, content.shadow);
+        } else {
+            style.draw_inset(fb, statusbar, &chrome);
         }
     }
-
-    // Body cleanly inset between titlebar and statusbar
-    let body_top = titlebar.y + titlebar.h + 6;
-    let body_bottom = if status_h > 0 {
-        statusbar.y - 4
-    } else {
-        r.y + r.h - 6
+    let grip_rect = match footer {
+        WindowFooter::Status if statusbar.w >= 40 && status_h > 0 => {
+            Some(Rect::new(statusbar.x + statusbar.w - 16, statusbar.y, 16, status_h))
+        }
+        WindowFooter::ResizeOnly => Some(Rect::new(r.x + r.w - 19, r.y + r.h - 19, 16, 16)),
+        _ => None,
     };
+    let resize_grip = grip_rect.filter(|_| !maximized && !streaming);
+
+    let body_top = titlebar.y + titlebar.h + body_gap;
+    let body_bottom = grip_rect.map_or(r.y + r.h - 6, |grip| grip.y - 4);
+    let body_bottom = if status_h > 0 { statusbar.y - 4 } else { body_bottom };
     let body = Rect::new(
         r.x + 9,
         body_top,
@@ -550,5 +710,6 @@ pub fn draw_window_frame(
         btn_min,
         btn_max,
         btn_close,
+        resize_grip,
     }
 }

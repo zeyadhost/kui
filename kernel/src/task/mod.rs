@@ -9,7 +9,7 @@ mod elf;
 pub use sched::{context_switches, init, kill_user, snapshot, spawn_user_worker, total_syscalls};
 pub use sched::{stopwatch_command, stopwatch_snapshot, stop_stopwatch};
 pub use sched::{resume_stopwatch, take_stopwatch_fault, test_stopwatch_fault};
-pub use sched::{run_linux, linux_snapshot};
+pub use sched::{run_linux, linux_snapshot, LINUX_INPUT_BYTES};
 
 const SYS_WRITE: u64 = 1;
 const SYS_YIELD: u64 = 2;

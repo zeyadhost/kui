@@ -1,12 +1,9 @@
-//! Hand-crafted authentic Windows 95 pixel-art icon library for `kui`.
-//!
-//! Provides true native 16x16 and 32x32 pixel-art icons (1px dark outlines,
-//! classic 16-color VGA + shading highlights/shadows, zero 2x upscaling) plus
-//! authentic 16x16 Windows 95 system tray icons (network link, speaker, meter).
+//! Boot-loadable desktop icons and the built-in fallback for standalone EFI boots.
 
 use crate::gfx::Framebuffer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum IconKind {
     KuiLogo,
     Computer,
@@ -18,6 +15,42 @@ pub enum IconKind {
     App,
     Theme,
     Info,
+    OpenUi,
+    Events,
+    Linux,
+    Watch,
+    Stopwatch,
+    Power,
+    Gateway,
+    LinkUp,
+    LinkDown,
+    Speaker,
+    Muted,
+    Activity,
+}
+
+const PACK_MAGIC: &[u8; 8] = b"KUIICON1";
+const PACK_ICONS: usize = IconKind::Activity as usize + 1;
+static ICON_PACK: spin::Once<&'static [u8]> = spin::Once::new();
+
+pub fn load_pack(bytes: &'static [u8]) {
+    if let Some(data) = bytes.strip_prefix(PACK_MAGIC) {
+        if data.len() == PACK_ICONS * (16 * 16 + 32 * 32) * 4 {
+            ICON_PACK.call_once(|| data);
+        }
+    }
+}
+
+fn draw_pack(fb: &mut Framebuffer, x: i32, y: i32, kind: IconKind, size: usize) -> bool {
+    let Some(data) = ICON_PACK.get() else { return false; };
+    let len = size * size * 4;
+    let base = if size == 32 { PACK_ICONS * 16 * 16 * 4 } else { 0 };
+    let start = base + kind as usize * len;
+    for (index, pixel) in data[start..start + len].chunks_exact(4).enumerate() {
+        let color = u32::from_be_bytes([0, pixel[0], pixel[1], pixel[2]]);
+        fb.blend_pixel(x + (index % size) as i32, y + (index / size) as i32, color, u32::from(pixel[3]));
+    }
+    true
 }
 
 #[inline]
@@ -634,8 +667,10 @@ const INFO_32: [&str; 32] = [
     "................................",
 ];
 
-/// Renders a hand-crafted native 16x16 Windows 95 pixel-art icon.
 pub fn draw_icon_16(fb: &mut Framebuffer, x: i32, y: i32, kind: IconKind) {
+    if draw_pack(fb, x, y, kind, 16) {
+        return;
+    }
     let sprite = match kind {
         IconKind::KuiLogo => &KUI_LOGO_16,
         IconKind::Computer => &COMPUTER_16,
@@ -647,13 +682,18 @@ pub fn draw_icon_16(fb: &mut Framebuffer, x: i32, y: i32, kind: IconKind) {
         IconKind::App => &APP_16,
         IconKind::Theme => &THEME_16,
         IconKind::Info => &INFO_16,
+        IconKind::OpenUi | IconKind::Events => &CONSOLE_16,
+        IconKind::Linux | IconKind::Stopwatch => &APP_16,
+        IconKind::Watch | IconKind::Power | IconKind::Gateway | IconKind::LinkUp | IconKind::LinkDown | IconKind::Activity => &COMPUTER_16,
+        IconKind::Speaker | IconKind::Muted => &SYNTH_16,
     };
     blit_sprite(fb, x, y, sprite);
 }
 
-/// Renders a hand-crafted true native 32x32 Windows 95 pixel-art desktop icon
-/// with crisp 1px dark outlines and classic VGA bevel shading (zero 2x upscaling).
 pub fn draw_icon_32(fb: &mut Framebuffer, x: i32, y: i32, kind: IconKind) {
+    if draw_pack(fb, x, y, kind, 32) {
+        return;
+    }
     let sprite = match kind {
         IconKind::KuiLogo => &KUI_LOGO_32,
         IconKind::Computer => &COMPUTER_32,
@@ -665,6 +705,10 @@ pub fn draw_icon_32(fb: &mut Framebuffer, x: i32, y: i32, kind: IconKind) {
         IconKind::App => &APP_32,
         IconKind::Theme => &THEME_32,
         IconKind::Info => &INFO_32,
+        IconKind::OpenUi | IconKind::Events => &CONSOLE_32,
+        IconKind::Linux | IconKind::Stopwatch => &APP_32,
+        IconKind::Watch | IconKind::Power | IconKind::Gateway | IconKind::LinkUp | IconKind::LinkDown | IconKind::Activity => &COMPUTER_32,
+        IconKind::Speaker | IconKind::Muted => &SYNTH_32,
     };
     blit_sprite(fb, x, y, sprite);
 }
@@ -676,6 +720,9 @@ pub fn draw_icon_32(fb: &mut Framebuffer, x: i32, y: i32, kind: IconKind) {
 /// Classic Windows 95 dual-monitor network / dial-up link system tray icon (16x16).
 /// Screens glow bright green (`#00E000`) when `connected`, or warm amber (`#E6A817`) when waiting.
 pub fn draw_tray_link(fb: &mut Framebuffer, x: i32, y: i32, connected: bool) {
+    if draw_pack(fb, x, y, if connected { IconKind::LinkUp } else { IconKind::LinkDown }, 16) {
+        return;
+    }
     // Two overlapping miniature CRT monitors connected by a dark cable.
     // '1' = screen highlight glint, '2' = main screen glow, '3' = lower screen shade.
     const TRAY_LINK: [&str; 16] = [
@@ -723,6 +770,12 @@ pub fn draw_tray_link(fb: &mut Framebuffer, x: i32, y: i32, connected: bool) {
 /// Shows crisp sound-wave arcs when `enabled` (brighter/vivid when `playing`),
 /// or a bold crimson diagonal mute slash when `!enabled`.
 pub fn draw_tray_speaker(fb: &mut Framebuffer, x: i32, y: i32, enabled: bool, playing: bool) {
+    if draw_pack(fb, x, y, if enabled { IconKind::Speaker } else { IconKind::Muted }, 16) {
+        if enabled && playing {
+            fb.fill_rect(x + 13, y + 13, 2, 2, 0x00885a);
+        }
+        return;
+    }
     // Base Win95 grey/gold speaker horn on left half (cols 1..=9).
     const SPEAKER_ACTIVE: [&str; 16] = [
         "................",
@@ -819,6 +872,12 @@ pub fn draw_tray_speaker(fb: &mut Framebuffer, x: i32, y: i32, enabled: bool, pl
 /// Classic Windows 95 Task-Manager-style recessed 14x14 activity meter tray icon (16x16).
 /// Renders a dark sunken scope box with 4 segmented glowing green bar-graph columns.
 pub fn draw_tray_meter(fb: &mut Framebuffer, x: i32, y: i32, level_0_to_4: usize) {
+    if draw_pack(fb, x, y, IconKind::Activity, 16) {
+        for col in 0..level_0_to_4.min(4) {
+            fb.fill_rect(x + 2 + 3 * col as i32, y + 13, 2, 2, 0x55db91);
+        }
+        return;
+    }
     let bx = x + 1;
     let by = y + 1;
     let bw = 14;

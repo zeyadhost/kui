@@ -1,7 +1,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::gfx::font;
+use crate::gfx::{font, typography::{self, TextFace}};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
@@ -44,6 +44,7 @@ pub struct Framebuffer {
     presented: Option<Vec<u32>>,
     cursor: Option<(i32, i32)>,
     clip: Option<Rect>,
+    text_face: TextFace,
 }
 
 impl Framebuffer {
@@ -58,6 +59,7 @@ impl Framebuffer {
             presented: None,
             cursor: None,
             clip: None,
+            text_face: TextFace::Bitmap,
         }
     }
 
@@ -304,8 +306,42 @@ impl Framebuffer {
         }
     }
 
-    /// Renders a crisp 8x16 bitmap glyph; when `bold` is true, overstrikes at `x + 1`.
+    pub fn set_text_face(&mut self, face: TextFace) {
+        self.text_face = face;
+    }
+
+    pub fn text_face(&self) -> TextFace {
+        self.text_face
+    }
+
+    pub fn text_width(&self, text: &str, semibold: bool) -> i32 {
+        self.text_face.measure(text, semibold)
+    }
+
     pub fn draw_char(&mut self, x: i32, y: i32, ch: char, color: u32, bold: bool) {
+        match self.text_face {
+            TextFace::Bitmap => self.draw_bitmap_char(x, y, ch, color, bold),
+            TextFace::Compact => { self.draw_atlas_glyph(x, y, ch, color, bold); }
+        }
+    }
+
+    fn draw_atlas_glyph(&mut self, x: i32, y: i32, ch: char, color: u32, semibold: bool) -> i32 {
+        let glyph = typography::glyph(ch, semibold);
+        let (cx0, cy0, cx1, cy1) = self.clip_bounds();
+        let left = x + glyph.left;
+        let top = y + glyph.top;
+        for py in top.max(cy0)..(top + glyph.height).min(cy1) {
+            let src = ((py - top) * glyph.width) as usize;
+            for px in left.max(cx0)..(left + glyph.width).min(cx1) {
+                let alpha = u32::from(glyph.pixels[src + (px - left) as usize]);
+                self.blend_pixel(px, py, color, alpha);
+            }
+        }
+        glyph.advance
+    }
+
+    /// Renders a crisp 8x16 bitmap glyph; when `bold` is true, overstrikes at `x + 1`.
+    fn draw_bitmap_char(&mut self, x: i32, y: i32, ch: char, color: u32, bold: bool) {
         let g = font::glyph_16(ch);
         let (cx0, cy0, cx1, cy1) = self.clip_bounds();
         let glyph_w = font::CHAR_W + if bold { 1 } else { 0 };
@@ -341,25 +377,56 @@ impl Framebuffer {
     }
 
     pub fn draw_text(&mut self, x: i32, y: i32, text: &str, color: u32, bold: bool) {
-        let mut cx = x;
-        for ch in text.chars() {
-            if ch == '\n' {
-                break;
-            }
-            self.draw_char(cx, y, ch, color, bold);
-            cx += font::CHAR_W;
+        let mut pen = x;
+        for ch in text.chars().take_while(|&ch| ch != '\n') {
+            pen += match self.text_face {
+                TextFace::Bitmap => {
+                    self.draw_bitmap_char(pen, y, ch, color, bold);
+                    font::CHAR_W
+                }
+                TextFace::Compact => self.draw_atlas_glyph(pen, y, ch, color, bold),
+            };
         }
     }
 
-    /// Draws single-line text clipped cleanly to `max_w` pixels, truncating with `".."` if needed.
+    /// Draw one line within a pixel budget and ellipsize clipped text.
     pub fn draw_text_clipped(
-        &mut self,
-        x: i32,
-        y: i32,
-        max_w: i32,
-        text: &str,
-        color: u32,
-        bold: bool,
+        &mut self, x: i32, y: i32, max_w: i32, text: &str, color: u32, bold: bool,
+    ) {
+        if self.text_face == TextFace::Bitmap {
+            self.draw_mono_text_clipped(x, y, max_w, text, color, bold);
+            return;
+        }
+        if max_w <= 0 {
+            return;
+        }
+
+        let previous = self.clip;
+        let line = Rect::new(x, y, max_w, font::CHAR_H);
+        let clip = previous.map_or(Some(line), |rect| rect.intersect(line));
+        if clip.is_none() {
+            return;
+        }
+        self.clip = clip;
+
+        let truncated = self.text_width(text, bold) > max_w;
+        let suffix = if truncated { self.text_face.advance('…', bold) } else { 0 };
+        let mut used = 0;
+        for ch in text.chars().take_while(|&ch| ch != '\n') {
+            if used + self.text_face.advance(ch, bold) + suffix > max_w {
+                break;
+            }
+            used += self.draw_atlas_glyph(x + used, y, ch, color, bold);
+        }
+        if truncated && suffix <= max_w {
+            self.draw_atlas_glyph(x + used, y, '…', color, bold);
+        }
+        self.clip = previous;
+    }
+
+    /// Draw single-line monospace text with the original bitmap clipping rules.
+    pub fn draw_mono_text_clipped(
+        &mut self, x: i32, y: i32, max_w: i32, text: &str, color: u32, bold: bool,
     ) {
         let max_chars = (max_w / font::CHAR_W).max(0) as usize;
         if max_chars == 0 {
@@ -370,21 +437,21 @@ impl Framebuffer {
         let mut cx = x;
         if total <= max_chars {
             for ch in line.chars() {
-                self.draw_char(cx, y, ch, color, bold);
+                self.draw_bitmap_char(cx, y, ch, color, bold);
                 cx += font::CHAR_W;
             }
         } else if max_chars <= 2 {
             for _ in 0..max_chars {
-                self.draw_char(cx, y, '.', color, bold);
+                self.draw_bitmap_char(cx, y, '.', color, bold);
                 cx += font::CHAR_W;
             }
         } else {
             for ch in line.chars().take(max_chars - 2) {
-                self.draw_char(cx, y, ch, color, bold);
+                self.draw_bitmap_char(cx, y, ch, color, bold);
                 cx += font::CHAR_W;
             }
-            self.draw_char(cx, y, '.', color, bold);
-            self.draw_char(cx + font::CHAR_W, y, '.', color, bold);
+            self.draw_bitmap_char(cx, y, '.', color, bold);
+            self.draw_bitmap_char(cx + font::CHAR_W, y, '.', color, bold);
         }
     }
 

@@ -7,11 +7,12 @@ use crate::drivers::{
 };
 use crate::gfx::{
     icons::{draw_icon_16, IconKind},
-    win95::draw_bevel_raised,
+    controls::ControlStyle,
+    win95::{draw_bevel_raised, ChromeStyle},
     Framebuffer, Rect,
 };
 
-pub(super) const DEMOS: [(&str, &str, IconKind); 10] = [
+pub(super) const DEMOS: [(&str, &str, IconKind); 11] = [
     (
         "Synth",
         "Build a clean PC speaker synthesizer with piano keys and a note duration slider",
@@ -33,10 +34,11 @@ pub(super) const DEMOS: [(&str, &str, IconKind); 10] = [
         IconKind::Theme,
     ),
     ("Room Mixer", "/room mixer", IconKind::Synth),
-    ("Network Watch", "/network watch", IconKind::Computer),
-    ("Stopwatch", "/stopwatch", IconKind::App),
-    ("Process Rescue", "/protect stopwatch", IconKind::App),
-    ("Offline Desk", "/workspace offline", IconKind::Computer),
+    ("Network Watch", "/network watch", IconKind::Watch),
+    ("Stopwatch", "/stopwatch", IconKind::Stopwatch),
+    ("Process Rescue", "/protect stopwatch", IconKind::Stopwatch),
+    ("Offline Desk", "/workspace offline", IconKind::Watch),
+    ("Linux Text Tools", "/linux tools", IconKind::Linux),
     ("Audio Workspace", "/setup audio", IconKind::Theme),
 ];
 
@@ -96,16 +98,16 @@ impl KuiOs {
 
     fn menu_entries(&self, page: Page) -> Vec<Entry> {
         use Action::{App, Prompt, RestartDesktop, Window};
-        use IconKind::{Computer, Console, Folder, KuiLogo, RunPrompt, Theme};
+        use IconKind::{Events, Folder, Gateway, KuiLogo, OpenUi, Power, RunPrompt, Theme};
         match page {
             Page::Start => {
                 let mut entries = vec![
                     Entry::new("Run...", RunPrompt, Window(WindowKind::Run)),
                     Entry::new("Apps", Folder, Action::Page(Page::Apps)),
                     Entry::new("Examples", IconKind::App, Action::Page(Page::Examples)),
-                    Entry::new("Event Recorder", Console, App("events".into())),
-                    Entry::new("OpenUI", Console, Window(WindowKind::Monitor)),
-                    Entry::new("Gateway setup", Computer, Window(WindowKind::Gateway)),
+                    Entry::new("Event Recorder", Events, App("events".into())),
+                    Entry::new("OpenUI", OpenUi, Window(WindowKind::Monitor)),
+                    Entry::new("Gateway setup", Gateway, Window(WindowKind::Gateway)),
                     Entry::new("About kui", KuiLogo, Window(WindowKind::About)),
                 ];
                 if self.state.has_setup_undo() {
@@ -115,7 +117,7 @@ impl KuiOs {
                         Prompt("/setup undo"),
                     ));
                 }
-                entries.push(Entry::new("Power", Computer, Action::Page(Page::Power)));
+                entries.push(Entry::new("Power", Power, Action::Page(Page::Power)));
                 entries
             }
             Page::Apps => self
@@ -142,15 +144,15 @@ impl KuiOs {
             Page::Power => vec![
                 Entry::new(
                     "Shut down",
-                    Computer,
+                    Power,
                     Window(WindowKind::Power(power::Action::Shutdown)),
                 ),
                 Entry::new(
                     "Restart",
-                    Computer,
+                    Power,
                     Window(WindowKind::Power(power::Action::Restart)),
                 ),
-                Entry::new("Restart desktop", Computer, RestartDesktop),
+                Entry::new("Restart desktop", Power, RestartDesktop),
             ],
         }
     }
@@ -217,7 +219,12 @@ impl KuiOs {
     pub(super) fn draw_start_menu(&mut self, fb: &mut Framebuffer, mouse: MouseState, click: bool) {
         let Some(menu) = self.shell.menu else { return };
         let entries = self.menu_entries(menu.page);
-        let palette = self.palette();
+        let style = self.chrome_style;
+        let palette = style.palette(self.palette());
+        let controls = ControlStyle::new(
+            style,
+            crate::gfx::win95::Win95Palette { accent: palette.title_active_l, ..palette },
+        );
         let available_rows =
             ((self.area.h - HEADER_HEIGHT - FOOTER_HEIGHT - 6) / ROW_HEIGHT).max(1) as usize;
         let split = menu.page == Page::Start && self.area.w >= 434 && available_rows >= 6;
@@ -242,7 +249,11 @@ impl KuiOs {
         let rect = Rect::new(3, (self.area.h - height).max(0), width, height);
         fb.set_clip(Some(rect));
         fb.fill_rect(rect.x, rect.y, rect.w, rect.h, palette.face);
-        draw_bevel_raised(fb, rect, &palette);
+        if style == ChromeStyle::Compact {
+            fb.stroke_rect(rect.x, rect.y, rect.w, rect.h, palette.dark_shadow);
+        } else {
+            draw_bevel_raised(fb, rect, &palette);
+        }
         let header = Rect::new(rect.x + 3, rect.y + 3, rect.w - 6, HEADER_HEIGHT);
         fb.fill_rect(
             header.x,
@@ -251,7 +262,9 @@ impl KuiOs {
             header.h,
             palette.title_active_l,
         );
-        fb.fill_rect(header.x, header.y + header.h - 2, header.w, 2, 0xb65839);
+        if style == ChromeStyle::Classic {
+            fb.fill_rect(header.x, header.y + header.h - 2, header.w, 2, 0xb65839);
+        }
         let icon = if menu.page == Page::Start {
             IconKind::KuiLogo
         } else {
@@ -312,13 +325,14 @@ impl KuiOs {
             let over = r.contains(mouse.x, mouse.y);
             let selected = menu.index == index;
             if selected {
-                fb.fill_rect(r.x + 3, r.y + 1, r.w - 6, r.h - 2, palette.title_active_l);
+                let color = if controls.is_compact() { controls.selection() } else { palette.title_active_l };
+                fb.fill_rect(r.x + 3, r.y + 1, r.w - 6, r.h - 2, color);
             } else if over {
                 let item = Rect::new(r.x + 3, r.y + 1, r.w - 6, r.h - 2);
                 fb.stroke_rect(item.x, item.y, item.w, item.h, palette.title_active_l);
             }
             draw_icon_16(fb, r.x + 9, r.y + 7, entry.icon);
-            let ink = if selected {
+            let ink = if selected && !controls.is_compact() {
                 palette.title_text
             } else {
                 palette.text
