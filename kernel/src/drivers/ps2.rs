@@ -88,43 +88,66 @@ impl InputState {
 
 static INPUT: Mutex<InputState> = Mutex::new(InputState::new());
 
-fn wait_write() {
-    unsafe {
-        for _ in 0..100_000 {
-            if (inb(0x64) & 0x02) == 0 {
-                return;
-            }
+fn wait_status(mask: u8, expected: u8) -> Option<()> {
+    for _ in 0..100_000 {
+        let status = unsafe { inb(0x64) };
+        if status == 0xFF {
+            return None;
+        }
+        if status & mask == expected {
+            return Some(());
         }
     }
+    None
 }
 
-fn wait_read() {
-    unsafe {
-        for _ in 0..100_000 {
-            if (inb(0x64) & 0x01) != 0 {
-                return;
-            }
+fn write_controller(port: u16, byte: u8) -> Option<()> {
+    wait_status(0x02, 0)?;
+    unsafe { outb(port, byte) };
+    Some(())
+}
+
+fn read_controller() -> Option<u8> {
+    wait_status(0x01, 0x01)?;
+    Some(unsafe { inb(0x60) })
+}
+
+fn drain_controller() -> Option<()> {
+    for _ in 0..64 {
+        let status = unsafe { inb(0x64) };
+        if status == 0xFF {
+            return None;
         }
+        if status & 0x01 == 0 {
+            return Some(());
+        }
+        unsafe { inb(0x60) };
     }
+    None
 }
 
-fn mouse_write(byte: u8) {
-    wait_write();
-    unsafe {
-        outb(0x64, 0xD4);
-    }
-    wait_write();
-    unsafe {
-        outb(0x60, byte);
-    }
+fn mouse_command(byte: u8) -> Option<()> {
+    write_controller(0x64, 0xD4)?;
+    write_controller(0x60, byte)?;
+    (read_controller()? == 0xFA).then_some(())
 }
 
-fn mouse_read() -> u8 {
-    wait_read();
-    unsafe { inb(0x60) }
+fn configure_controller() -> Option<()> {
+    drain_controller()?;
+    write_controller(0x64, 0xA8)?; // Enable the auxiliary port.
+    write_controller(0x64, 0x20)?; // Read the controller configuration.
+    let config = (read_controller()? | 0x03) & !0x20;
+    write_controller(0x64, 0x60)?;
+    write_controller(0x60, config)?;
+
+    // A missing mouse should not prevent use of the keyboard.
+    let _ = mouse_command(0xF6);
+    let _ = mouse_command(0xF4);
+    let _ = drain_controller();
+    Some(())
 }
 
-pub fn init(width: i32, height: i32) {
+pub fn init(width: i32, height: i32) -> bool {
     without_interrupts(|| {
         let mut st = INPUT.lock();
         st.max_x = (width - 1).max(1);
@@ -133,40 +156,7 @@ pub fn init(width: i32, height: i32) {
         st.mouse.y = height / 2;
     });
 
-    unsafe {
-        // Flush any stale bytes
-        while (inb(0x64) & 0x01) != 0 {
-            let _ = inb(0x60);
-        }
-
-        // Enable auxiliary mouse device
-        wait_write();
-        outb(0x64, 0xA8);
-
-        // Read controller config byte
-        wait_write();
-        outb(0x64, 0x20);
-        wait_read();
-        let mut status = inb(0x60);
-        // Enable IRQ1 (bit 0) and IRQ12 (bit 1), clear mouse clock disable (bit 5)
-        status |= 0x03;
-        status &= !0x20;
-        wait_write();
-        outb(0x64, 0x60);
-        wait_write();
-        outb(0x60, status);
-
-        // Mouse defaults + enable data reporting
-        mouse_write(0xF6);
-        let _ = mouse_read();
-        mouse_write(0xF4);
-        let _ = mouse_read();
-
-        // Flush again
-        while (inb(0x64) & 0x01) != 0 {
-            let _ = inb(0x60);
-        }
-    }
+    configure_controller().is_some()
 }
 
 pub fn on_keyboard_irq() {

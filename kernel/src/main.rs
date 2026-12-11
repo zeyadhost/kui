@@ -80,7 +80,7 @@ fn boot_log_line(fb: &mut Framebuffer, row: &mut i32, tag: &str, msg: &str, col:
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    serial::init();
+    let serial_present = serial::init();
     serial_println!("[kui] kui // x86_64 openui kernel");
 
     if !BASE_REVISION.is_supported() {
@@ -154,14 +154,15 @@ pub extern "C" fn _start() -> ! {
         0x22C55E,
     );
 
-    ps2::init(width as i32, height as i32);
+    let ps2_present = ps2::init(width as i32, height as i32);
     let pci_devs = pci::scan_bus0();
+    let input_status = if ps2_present { "PS/2 ready" } else { "PS/2 unavailable" };
     boot_log_line(
         &mut fb,
         &mut row,
         "[ OK ]",
         &format!(
-            "PS/2 input + PCI bus 0 ({} devices)",
+            "{input_status} | PCI bus 0 ({} devices)",
             pci_devs.len()
         ),
         0x22C55E,
@@ -200,12 +201,13 @@ pub extern "C" fn _start() -> ! {
     );
 
     let t = rtc::read_time();
+    let serial_status = if serial_present { "COM1 /dev/ai0 ready" } else { "COM1 unavailable" };
     boot_log_line(
         &mut fb,
         &mut row,
         "[ OK ]",
         &format!(
-            "CMOS RTC {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC | COM1 /dev/ai0 ready",
+            "CMOS RTC {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC | {serial_status}",
             t.year, t.month, t.day, t.hour, t.minute, t.second
         ),
         0x22C55E,
