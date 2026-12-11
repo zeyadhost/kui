@@ -1,3 +1,5 @@
+# https://github.com/PapirusDevelopmentTeam/papirus-icon-theme/tree/20260801
+# Papirus: papirus/LICENSE, papirus/AUTHORS. kui-logo: ../../LICENSE.
 # Logical icon name	16 px Papirus source	32 px Papirus source
 kui-logo	../logo.svg	../logo.svg
 computer	apps/gnome-system-monitor.svg	apps/gnome-system-monitor.svg

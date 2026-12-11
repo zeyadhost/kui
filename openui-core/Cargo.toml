@@ -6,3 +6,10 @@ description = "no_std streaming OpenUI Lang 1.0 parser, reactive evaluator, and 
 
 [dependencies]
 libm = "0.2"
+
+[dev-dependencies]
+spin = "0.9"
+
+[[test]]
+name = "framebuffer"
+path = "../tests/framebuffer.rs"

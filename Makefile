@@ -1,10 +1,14 @@
-.PHONY: test build icons iso run demo clean
+.PHONY: check test build icons iso run demo clean
+
+check: test build
+	python3 scripts/check-repo.py --self-test
+	python3 scripts/check-repo.py
 
 test:
-	cargo test
+	cargo test --locked
 
 build:
-	cd kernel && cargo build --release
+	cd kernel && cargo build --release --locked
 
 icons:
 	python3 scripts/pack-icons.py

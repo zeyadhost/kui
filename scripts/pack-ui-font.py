@@ -3,19 +3,18 @@
 
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import struct
 
 from PIL import Image, ImageFont, features, __version__ as pillow_version
 
-SOURCE_SHA256 = "4989b125924991b90d05b2d16e0e388c48f7d5bb8b30539bbf9c755278d0ccaf"
-PILLOW = "12.3.0"
-FREETYPE = "2.14.3"
 SIZE = 13
 BASELINE = 12
 CODEPOINTS = [*range(0x20, 0x7F), 0xB0, 0xB7, 0xD7,
               0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2026, 0x2212]
 ATLAS_DIR = Path(__file__).resolve().parents[1] / "assets/fonts/compact-ui"
+SOURCE = json.loads((ATLAS_DIR / "source.json").read_text())
 
 
 def pack(source, weight):
@@ -53,16 +52,16 @@ def pack(source, weight):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=f"Source: {SOURCE['source']}")
     parser.add_argument("source", type=Path, help="InterVariable.ttf from Inter v4.1")
     parser.add_argument("--out-dir", type=Path, default=ATLAS_DIR)
     parser.add_argument("--check", action="store_true", help="compare with existing atlases")
     args = parser.parse_args()
 
-    if hashlib.sha256(args.source.read_bytes()).hexdigest() != SOURCE_SHA256:
+    if hashlib.sha256(args.source.read_bytes()).hexdigest() != SOURCE["sha256"]:
         parser.error("source is not the pinned Inter v4.1 InterVariable.ttf")
-    if pillow_version != PILLOW or features.version("freetype2") != FREETYPE:
-        parser.error(f"reproducible builds require Pillow {PILLOW} with FreeType {FREETYPE}")
+    if pillow_version != SOURCE["pillow"] or features.version("freetype2") != SOURCE["freetype"]:
+        parser.error(f"reproducible builds require Pillow {SOURCE['pillow']} with FreeType {SOURCE['freetype']}")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     for name, weight in (("regular", 400), ("semibold", 600)):
