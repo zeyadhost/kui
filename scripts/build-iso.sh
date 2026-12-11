@@ -28,16 +28,17 @@ rm -rf "$ISO_ROOT"
 mkdir -p "$ISO_ROOT/boot/limine" "$ISO_ROOT/EFI/BOOT"
 
 cp "$KERNEL_ELF" "$ISO_ROOT/boot/kui-kernel"
+build_program() {
+  cc -Os -mgeneral-regs-only -fno-builtin -fno-stack-protector -fno-pie \
+    -fno-asynchronous-unwind-tables -nostdlib -static -no-pie -Wl,-z,separate-code \
+    -o "$ISO_ROOT/boot/$1.elf" "scripts/$1.c"
+}
 if [ -n "${KUI_LINUX_ELF:-}" ]; then
   cp -- "$KUI_LINUX_ELF" "$ISO_ROOT/boot/linux-demo.elf"
 else
-  as --64 -o "$ISO_ROOT/linux-demo.o" scripts/linux-demo.S
-  ld -m elf_x86_64 -static -o "$ISO_ROOT/boot/linux-demo.elf" "$ISO_ROOT/linux-demo.o"
-  rm "$ISO_ROOT/linux-demo.o"
+  build_program linux-demo
 fi
-cc -Os -mgeneral-regs-only -fno-builtin -fno-stack-protector -fno-pie \
-  -fno-asynchronous-unwind-tables -nostdlib -static -no-pie -Wl,-z,separate-code \
-  -o "$ISO_ROOT/boot/linux-text.elf" scripts/linux-text.c
+build_program linux-text
 cp assets/icons/kui-icons.rgba "$ISO_ROOT/boot/"
 mkdir -p "$ISO_ROOT/icon-source/assets" "$ISO_ROOT/icon-source/scripts"
 cp -r assets/icons "$ISO_ROOT/icon-source/assets/"
@@ -49,6 +50,8 @@ cp assets/fonts/compact-ui/{OFL.txt,source.json} "$ISO_ROOT/font-source/assets/f
 cp scripts/pack-ui-font.py "$ISO_ROOT/font-source/scripts/"
 cp kernel/limine.conf "$ISO_ROOT/boot/limine/limine.conf"
 if [[ ${KUI_SELFTEST:-0} == 1 ]]; then
+  build_program file-probe
+  sed -i '/module_path: .*linux-text.elf/a\    module_path: boot():/boot/file-probe.elf' "$ISO_ROOT/boot/limine/limine.conf"
   as --64 -o build/memory-probe.o scripts/memory-probe.S
   ld -m elf_x86_64 -static -o "$ISO_ROOT/boot/memory-probe.elf" build/memory-probe.o
   sed -i '/module_path: .*linux-text.elf/a\    module_path: boot():/boot/memory-probe.elf' "$ISO_ROOT/boot/limine/limine.conf"

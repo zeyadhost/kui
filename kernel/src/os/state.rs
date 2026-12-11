@@ -607,6 +607,19 @@ impl KernelState {
         }
     }
 
+    pub(super) fn run_linux_file(&mut self, path: &str, file: crate::vfs::File) -> Result<u32, &'static str> {
+        self.sample_linux();
+        if self.linux_active.is_some() {
+            return Err("Another Linux program is running");
+        }
+        let image = self.linux_image.ok_or("No Linux executable on the boot image")?;
+        let pid = task::run_linux_with_file(image, &["linux-file", path], b"", Some(file))
+            .ok_or("Could not launch this static x86-64 ELF")?;
+        self.linux_active = Some((pid, "linux-file"));
+        self.events.push(DesktopEvent::ProcessStarted(pid));
+        Ok(pid)
+    }
+
     pub fn run_linux(&mut self) -> Result<(), &'static str> {
         self.sample_linux();
         if self.linux_active.is_some_and(|(_, name)| name == "linux-demo") {

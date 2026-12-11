@@ -9,6 +9,7 @@ use crate::arch::{
     pic_pit,
 };
 use crate::mm::paging;
+use crate::vfs::{self, Files};
 
 // Bound interrupt-time round-robin scans. Grow storage only in spawn context.
 const MAX_TASKS: usize = 256;
@@ -63,6 +64,8 @@ struct TaskSlot {
     image: Option<UserImage>,
     stopwatch: Option<Stopwatch>,
     linux: bool,
+    files: Option<Files>,
+    private_output: bool,
     stdin: Vec<u8>,
     stdin_offset: usize,
     exit_code: Option<u8>,
@@ -70,17 +73,29 @@ struct TaskSlot {
 }
 
 impl TaskSlot {
-    fn read_stdin(&mut self, ptr: u64, count: u64) -> u64 {
-        let remaining = &self.stdin[self.stdin_offset..];
-        let len = count.min(remaining.len() as u64) as usize;
-        if len == 0 {
-            return 0;
+    fn read_fd(&mut self, fd: u64, ptr: u64, count: u64) -> Result<i64, i64> {
+        let mut input = &self.stdin[self.stdin_offset..];
+        let image = self.image.as_ref().ok_or(vfs::EFAULT)?;
+        let n = self.files.as_mut().ok_or(vfs::EBADF)?.read(fd, count, &mut input, |data| {
+            image.copy_to_user(ptr, data).is_some()
+        })?;
+        self.stdin_offset = self.stdin.len() - input.len();
+        Ok(n)
+    }
+
+    fn open_fd(&mut self, ptr: u64, flags: u64) -> Result<i64, i64> {
+        let image = self.image.as_ref().ok_or(vfs::EFAULT)?;
+        let mut path = [0u8; vfs::PATH_MAX];
+        for i in 0..path.len() {
+            let addr = ptr.checked_add(i as u64).ok_or(vfs::EFAULT)?;
+            if !image.copy_from_user(addr, &mut path[i..=i]) {
+                return Err(vfs::EFAULT);
+            }
+            if path[i] == 0 {
+                return self.files.as_mut().ok_or(vfs::EBADF)?.open(&path[..i], flags);
+            }
         }
-        if self.image.as_ref().and_then(|image| image.copy_to_user(ptr, &remaining[..len])).is_none() {
-            return (-14i64) as u64; // EFAULT
-        }
-        self.stdin_offset += len;
-        len as u64
+        Err(-36) // ENAMETOOLONG
     }
 
     fn write(&mut self, ptr: u64, len: u64) -> u64 {
@@ -184,6 +199,8 @@ impl Scheduler {
             image: Some(image),
             stopwatch,
             linux,
+            files: None,
+            private_output: false,
             stdin: Vec::new(),
             stdin_offset: 0,
             exit_code: None,
@@ -230,6 +247,7 @@ impl Scheduler {
     }
 
     fn exit(&mut self, frame_rsp: u64) -> u64 {
+        self.tasks[self.current].files = None;
         self.pending_reap = Some(self.current);
         self.switch(frame_rsp, TaskState::Exited)
     }
@@ -257,6 +275,8 @@ pub fn init() {
             image: None,
             stopwatch: None,
             linux: false,
+            files: None,
+            private_output: false,
             stdin: Vec::new(),
             stdin_offset: 0,
             exit_code: None,
@@ -284,6 +304,10 @@ pub fn spawn_user_worker(name: &str) -> Option<u32> {
 }
 
 pub fn run_linux(bytes: &[u8], argv: &[&str], input: &[u8]) -> Option<u32> {
+    run_linux_with_file(bytes, argv, input, None)
+}
+
+pub fn run_linux_with_file(bytes: &[u8], argv: &[&str], input: &[u8], file: Option<vfs::File>) -> Option<u32> {
     if !LINUX_ABI.load(Ordering::Acquire) || input.len() > LINUX_INPUT_BYTES {
         return None;
     }
@@ -294,7 +318,10 @@ pub fn run_linux(bytes: &[u8], argv: &[&str], input: &[u8]) -> Option<u32> {
     gdt_idt::without_interrupts(|| {
         let mut sched = SCHED.lock();
         let pid = sched.spawn(name, Program::Linux { bytes, argv })?;
-        sched.tasks.iter_mut().find(|task| task.pid == pid)?.stdin = stdin;
+        let task = sched.tasks.iter_mut().find(|task| task.pid == pid)?;
+        task.stdin = stdin;
+        task.files = Some(Files::new(file));
+        task.private_output = file.is_some();
         Some(pid)
     })
 }
@@ -412,6 +439,7 @@ pub fn kill_user(pid: u32) -> bool {
         else {
             return false;
         };
+        task.files = None;
         task.state = TaskState::Exited;
         drop(task.image.take());
         true
@@ -431,7 +459,7 @@ pub fn snapshot() -> Vec<ProcSnapshot> {
                 state: t.state.as_str(),
                 ticks: t.ticks,
                 syscalls: t.syscalls,
-                last_msg: t.last_msg.clone(),
+                last_msg: if t.private_output { String::new() } else { t.last_msg.clone() },
             })
             .collect()
     })
@@ -541,10 +569,15 @@ pub(crate) fn on_linux_syscall(frame_rsp: u64) -> u64 {
     task.syscalls += 1;
     SYSCALLS.fetch_add(1, Ordering::Relaxed);
     frame.rax = match frame.rax {
-        0 if frame.rdi == 0 => task.read_stdin(frame.rsi, frame.rdx),
-        0 => (-9i64) as u64,
-        1 if matches!(frame.rdi, 1 | 2) => task.write(frame.rsi, frame.rdx.min(MAX_WRITE as u64)),
-        1 => (-9i64) as u64,
+        0 => abi(task.read_fd(frame.rdi, frame.rsi, frame.rdx)),
+        1 if task.files.as_ref().is_some_and(|f| f.can_write(frame.rdi)) =>
+            task.write(frame.rsi, frame.rdx.min(MAX_WRITE as u64)),
+        1 => vfs::EBADF as u64,
+        2 => abi(task.open_fd(frame.rdi, frame.rsi)),
+        3 => abi(task.files.as_mut().unwrap().close(frame.rdi)),
+        8 => abi(task.files.as_mut().unwrap().seek(frame.rdi, frame.rsi as i64, frame.rdx)),
+        // Only absolute paths exist, so openat ignores dirfd.
+        257 => abi(task.open_fd(frame.rsi, frame.rdx)),
         9 => task.image.as_ref().unwrap().mmap(frame.rsi, frame.rdx, frame.r10, frame.r9),
         11 => task.image.as_ref().unwrap().munmap(frame.rdi, frame.rsi),
         39 => u64::from(task.pid),
@@ -555,4 +588,8 @@ pub(crate) fn on_linux_syscall(frame_rsp: u64) -> u64 {
         _ => (-38i64) as u64,
     };
     frame_rsp
+}
+
+fn abi(result: Result<i64, i64>) -> u64 {
+    result.unwrap_or_else(|errno| errno) as u64
 }

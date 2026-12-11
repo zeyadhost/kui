@@ -20,6 +20,8 @@ make demo
 
 For file viewers, run `python3 scripts/make-data.py build/data.iso` once, then `KUI_DATA_DISK=build/data.iso make demo`. Choose **Start → Open file...**, select a file and approve the read-only grant. Reuse the same image with `KUI_DATA_DISK=build/data.iso ./scripts/run.sh --no-bridge` and reopen the viewer from **Start → Apps**. Regenerating the image changes its identity.
 
+With the data image attached, type `/linux /data/server.log` in Run. The bundled Linux ELF previews the beginning and end of that file offline. The path is a read-only grant for that launch. A program supplied via `KUI_LINUX_ELF` receives the same path in `argv[1]`. To include a local file, create a separate image with `python3 scripts/make-data.py build/extra.iso --include notes.txt` and set `KUI_DATA_DISK=build/extra.iso`.
+
 Start → Examples has demos that run without an API key. For live prompts, set `OPENUI_API_KEY` on the host and run `make run`. The host bridge uses the key to contact OpenUI Gateway over HTTPS and talks to the guest over COM1. Start → Gateway setup shows the connection state. The VM state disk defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/kui/widgets.img`. Set `KUI_WIDGET_DISK` to use a different image.
 
 Use `./scripts/run.sh --no-bridge` to run saved tools offline. On physical hardware, live prompts require a host bridge connected to COM1. Input, battery, and network support depend on the hardware.

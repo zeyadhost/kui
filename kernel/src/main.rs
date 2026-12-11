@@ -13,6 +13,7 @@ mod task;
 #[cfg(feature = "selftest")]
 mod selftest;
 mod ui;
+mod vfs;
 
 use crate::arch::{gdt_idt, pic_pit, smp};
 use crate::drivers::{ac97, acpi, battery, pci, power, ps2, serial, touchpad, xhci};
@@ -251,7 +252,7 @@ pub extern "C" fn _start() -> ! {
     fb.present();
     task::init();
     #[cfg(feature = "selftest")]
-    selftest::run();
+    selftest::run(desktop.data.unwrap());
     let mut last_frame_tick = pic_pit::ticks();
     let mut last_left = false;
     loop {

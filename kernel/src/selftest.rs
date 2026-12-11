@@ -14,7 +14,7 @@ fn wait(mut ready: impl FnMut() -> bool) {
     }
 }
 
-pub fn run() {
+pub fn run(volume: &'static crate::drivers::data::Volume) {
     let baseline = pmm::stats();
     serial_println!("KUI_TEST frames={} used={}", baseline.1, baseline.0);
     let page = pmm::alloc_frame().unwrap();
@@ -74,6 +74,40 @@ pub fn run() {
         wait(|| pmm::stats() == baseline);
     }
     serial_println!("KUI_TEST elf=320");
+    let file_probe = crate::boot_asset(b"file-probe.elf").unwrap();
+    let log = "/data/server.log";
+    let csv = "/data/metrics.csv";
+    let mut readers = Vec::new();
+    for (name, path, other, first) in [
+        ("log-reader", log, csv, "0"),
+        ("csv-reader", csv, log, "s"),
+        ("binary-reader", "/data/sample.bin", log, "B"),
+    ] {
+        let file = volume.grant(path).unwrap();
+        let pid =
+            task::run_linux_with_file(file_probe, &[name, path, other, first], b"", Some(file))
+                .unwrap();
+        readers.push((name, pid, &file.bytes[..file.bytes.len().min(1024)]));
+    }
+    let denied = task::run_linux(file_probe, &["no-grant", log, csv], b"").unwrap();
+    readers.push(("no-grant", denied, &[]));
+    for (name, pid, expected) in readers {
+        wait(|| {
+            let result = task::linux_snapshot(name).unwrap();
+            assert_eq!(result.pid, pid);
+            if result.state != "exited" {
+                return false;
+            }
+            assert_eq!(result.exit, Some(0), "file probe {}", name);
+            assert_eq!(result.output.as_bytes(), expected);
+            assert!(task::snapshot()
+                .iter()
+                .any(|t| t.pid == pid && t.last_msg.is_empty()));
+            true
+        });
+    }
+    wait(|| pmm::stats() == baseline);
+    serial_println!("KUI_TEST vfs=ok isolated_readers=4");
     let probe = crate::boot_asset(b"memory-probe.elf").unwrap();
     // No syscalls or yields. Only timer preemption can return control here.
     let spinner = task::run_linux(probe, &["spin", "until", "killed"], &[]).unwrap();

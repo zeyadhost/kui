@@ -56,13 +56,21 @@ struct FileEntry {
 }
 
 impl Volume {
+    fn lookup(&self, name: &str) -> Result<&FileEntry, &'static str> {
+        self.files.iter().find(|entry| entry.name == name).ok_or("Data file not found")
+    }
+
+    pub fn grant(&'static self, path: &str) -> Result<crate::vfs::File, &'static str> {
+        let name = path.strip_prefix(crate::vfs::DATA_ROOT).ok_or("Use /linux /data/filename")?;
+        let entry = self.lookup(name)?;
+        Ok(crate::vfs::File {
+            name: &entry.name,
+            bytes: entry.bytes.as_deref().map_err(|&e| e)?,
+        })
+    }
+
     pub fn read(&self, name: &str) -> Result<String, &'static str> {
-        let entry = self
-            .files
-            .iter()
-            .find(|entry| entry.name == name)
-            .ok_or("Data file not found")?;
-        let bytes = entry.bytes.as_ref().map_err(|&err| err)?;
+        let bytes = self.lookup(name)?.bytes.as_deref().map_err(|&e| e)?;
         if bytes.contains(&0) {
             return Err("Data file contains binary data");
         }
@@ -72,7 +80,12 @@ impl Volume {
     }
 }
 
-pub fn mount(pci: &[PciDevice]) -> Result<Volume, &'static str> {
+pub fn mount(pci: &[PciDevice]) -> Result<&'static Volume, &'static str> {
+    static DISK: spin::Once<Result<Volume, &'static str>> = spin::Once::new();
+    DISK.call_once(|| load(pci)).as_ref().map_err(|&e| e)
+}
+
+fn load(pci: &[PciDevice]) -> Result<Volume, &'static str> {
     let mut drive = AtapiDrive::probe(pci)?;
     drive.prepare_ready()?;
     let media_sectors = drive.read_capacity().ok();
@@ -568,7 +581,10 @@ where
             }
             Ok(buf)
         };
-        names.push(file.name.clone());
+        // Only the viewer picker is restricted to these two formats.
+        if file.name.ends_with(".log") || file.name.ends_with(".csv") {
+            names.push(file.name.clone());
+        }
         files.push(FileEntry {
             name: file.name,
             bytes,
@@ -593,7 +609,7 @@ fn parse_volume_id(raw: &[u8]) -> Result<String, &'static str> {
 
 fn is_supported_file_name(name: &str) -> bool {
     (1..=MAX_NAME_LEN).contains(&name.len())
-        && (name.ends_with(".log") || name.ends_with(".csv"))
+        && !matches!(name, "." | "..")
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))

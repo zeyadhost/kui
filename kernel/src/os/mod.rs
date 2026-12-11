@@ -107,6 +107,7 @@ struct DesktopShell {
     text_focus: Option<(usize, String)>,
     control_focus: Option<(usize, String)>,
     control_hits: Option<(usize, Vec<HitTarget>)>,
+    file_pid: Option<u32>,
     hud_lines: Vec<String>,
     hud_status: String,
     stream_target: Option<usize>,
@@ -127,7 +128,7 @@ struct DesktopShell {
 }
 
 pub struct KuiOs {
-    data: Result<crate::drivers::data::Volume, &'static str>,
+    pub(crate) data: Result<&'static crate::drivers::data::Volume, &'static str>,
     file_request: u64,
     state: KernelState,
     shell: DesktopShell,
@@ -166,6 +167,7 @@ impl DesktopShell {
             text_focus: None,
             control_focus: None,
             control_hits: None,
+            file_pid: None,
             hud_lines: Vec::new(),
             hud_status: "Idle".into(),
             stream_target: None,
@@ -506,11 +508,66 @@ impl KuiOs {
         self.focus(id);
     }
 
+    // Only a submission from the native Run field can grant file access.
+    // OpenUI ToAssistant actions enter send_prompt directly.
+    fn submit_run(&mut self) {
+        let prompt = self.shell.prompt_input.clone();
+        let Some(path) = prompt.trim().strip_prefix("/linux ").map(str::trim)
+            .filter(|arg| arg.starts_with('/')) else {
+            self.send_prompt(&prompt);
+            return;
+        };
+        if self.shell.stream_target.is_some() {
+            self.shell.run_feedback = Some("Wait for the current request to finish.");
+            return;
+        }
+        let result = self.data.and_then(|d| d.grant(path))
+            .and_then(|file| self.state.run_linux_file(path, file));
+        self.open_shell(WindowKind::Monitor);
+        self.shell.hud_lines.clear();
+        self.shell.hud_lines.push(format!("> /linux {path}"));
+        match result {
+            Ok(pid) => {
+                self.shell.prompt_input.clear();
+                self.shell.prompt_edit.reset(0);
+                self.shell.run_feedback = None;
+                self.shell.file_pid = Some(pid);
+                self.shell.hud_status = format!("PID {pid}  Read only");
+            }
+            Err(error) => {
+                self.shell.hud_lines.push(error.into());
+                self.shell.hud_status = "Could not open file".into();
+                self.shell.run_feedback = Some(error);
+            }
+        }
+    }
+
+    fn poll_file_program(&mut self) {
+        let Some(pid) = self.shell.file_pid else { return };
+        let Some(result) = crate::task::linux_snapshot("linux-file")
+            .filter(|r| r.pid == pid && r.state == "exited") else { return };
+        self.shell.file_pid = None;
+        for line in result.output.lines() {
+            let mut chars = line.chars().peekable();
+            while chars.peek().is_some() {
+                self.shell.hud_lines.push(chars.by_ref().take(46).collect());
+            }
+        }
+        self.shell.hud_status = match (result.fault, result.exit) {
+            (Some(vector), _) => format!("PID {pid}  Fault {vector}"),
+            (_, Some(code)) => format!("PID {pid}  Exit {code}"),
+            _ => format!("PID {pid}  Stopped"),
+        };
+    }
+
     fn send_prompt(&mut self, prompt: &str) {
         let prompt = prompt.trim();
         let run = self.active_compact_run();
         if run.is_some() {
             self.shell.run_feedback = None;
+        }
+        if prompt.strip_prefix("/linux ").is_some_and(|s| s.trim().starts_with('/')) {
+            return;
         }
         if prompt == "/about" || prompt == "/gateway" {
             self.open_shell(if prompt == "/about" { WindowKind::About } else { WindowKind::Gateway });
@@ -533,6 +590,7 @@ impl KuiOs {
         self.shell.prompt_edit.reset(0);
         self.open_shell(WindowKind::Monitor);
         self.shell.hud_lines.clear();
+        self.shell.file_pid = None;
         self.shell.hud_lines.push(format!("> {}", prompt));
         if self.local_app_command(prompt) {
             return;
@@ -676,6 +734,7 @@ impl KuiOs {
             self.state.sample_link_event();
             self.state.sample_network_watch();
             self.state.sample_linux();
+            self.poll_file_program();
             self.check_control_timeout();
         }
         self.poll_serial();
@@ -1175,7 +1234,7 @@ impl KuiOs {
                 self.shell.control_focus = None;
                 self.open_shell(WindowKind::Run)
             }
-            KeyEvent::Enter if self.shell.prompt_focused => self.send_prompt(&self.shell.prompt_input.clone()),
+            KeyEvent::Enter if self.shell.prompt_focused => self.submit_run(),
             KeyEvent::Enter if self.shell.setup_preview.as_ref().is_some_and(|p| self.active_id() == Some(p.window)) => {
                 self.choose_setup(ThemeChoice::Keep);
             }
@@ -1382,7 +1441,7 @@ impl KuiOs {
                 });
             }
             HitKind::RunSubmit => {
-                self.send_prompt(&self.shell.prompt_input.clone());
+                self.submit_run();
             }
             HitKind::RunExample(index) => {
                 self.send_prompt(launcher::DEMOS[index].1);

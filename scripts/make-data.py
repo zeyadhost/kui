@@ -3,6 +3,7 @@
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -68,7 +69,7 @@ def verify_volume_id(iso_path: Path, expected_volume_id: str) -> None:
         )
 
 
-def build_data_iso(output_path: Path) -> str:
+def build_data_iso(output_path: Path, include=()) -> str:
     if shutil.which("xorriso") is None:
         raise SystemExit("xorriso is required to build the data disk image")
 
@@ -79,6 +80,20 @@ def build_data_iso(output_path: Path) -> str:
         stage_root = Path(stage_dir)
         for name, content in SAMPLE_FILES.items():
             (stage_root / name).write_text(content, encoding="utf-8", newline="\n")
+
+        total = sum(len(value.encode()) for value in SAMPLE_FILES.values())
+        for i, source in enumerate(include, start=len(SAMPLE_FILES)):
+            target = stage_root / source.name
+            if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", source.name) or target.exists():
+                raise SystemExit(f"Unsupported or duplicate data filename: {source.name}")
+            if source.resolve() == output_path.resolve() or not source.is_file():
+                raise SystemExit(f"Expected a regular file separate from the output: {source}")
+            with source.open("rb") as stream:
+                data = stream.read(65537)
+            total += len(data)
+            if len(data) > 65536 or total > 512 * 1024 or i >= 64:
+                raise SystemExit("Data image limit: 64 files, 64 KiB each, 512 KiB total")
+            target.write_bytes(data)
 
         tmp_fd, tmp_name = tempfile.mkstemp(
             prefix=f".{output_path.name}.",
@@ -127,9 +142,11 @@ def main() -> None:
         default="build/data.iso",
         help="Output ISO9660 path (default: build/data.iso)",
     )
+    parser.add_argument("--include", action="append", type=Path, default=[],
+                        help="Copy one additional file into the data image root (repeatable)")
     args = parser.parse_args()
     output_path = Path(args.output)
-    volume_id = build_data_iso(output_path)
+    volume_id = build_data_iso(output_path, args.include)
     size_bytes = output_path.stat().st_size
     print(f"Built {output_path} ({size_bytes} bytes, volume_id={volume_id})")
 
