@@ -1,0 +1,274 @@
+//! Fixed-layout, private address spaces for the built-in userspace programs.
+use core::arch::{asm, global_asm, x86_64::__cpuid};
+use core::mem::size_of;
+use core::ptr::{addr_of, copy_nonoverlapping};
+
+use crate::arch::gdt_idt::{TrapFrame, USER_CS, USER_SS};
+use crate::mm::{paging, phys_to_virt, pmm};
+
+const CODE: u64 = 0x0040_0000;
+const DATA: u64 = 0x0040_1000;
+const STACK: u64 = 0x7fff_f000;
+const STACK_PAGES: usize = 4;
+const PAGE_SIZE: u64 = pmm::PAGE_SIZE as u64;
+const PHYS_MASK: u64 = 0x000f_ffff_ffff_f000;
+const USER_END: u64 = 0x0000_8000_0000_0000;
+
+pub(super) enum Program {
+    Counter,
+    Heartbeat,
+}
+
+// All branches and calls stay inside the copied image. Each decimal routine
+// takes RAX and advances RDI past the unpadded decimal digits it writes.
+global_asm!(r#"
+    .pushsection .text.kui_user,"ax",@progbits
+    .macro decimal name
+    \name:
+        mov esi, 10
+        xor ecx, ecx
+    1:
+        xor edx, edx
+        div rsi
+        add dl, '0'
+        push rdx
+        inc ecx
+        test rax, rax
+        jnz 1b
+    2:
+        pop rdx
+        mov byte ptr [rdi], dl
+        inc rdi
+        dec ecx
+        jnz 2b
+        ret
+    .endm
+
+    .global kui_counter_start, kui_counter_end
+    kui_counter_start:
+        mov ebx, {data}
+        mov dword ptr [rbx], 0x6e756f63  // "coun"
+        mov word ptr [rbx+4], 0x3d74     // "t="
+        xor r12d, r12d
+    .Lcount:
+        inc r12d
+        mov eax, {ticks}
+        int 0x80
+        mov r13, rax
+        lea rdi, [rbx+6]
+        mov eax, r12d
+        call .Lcounter_decimal
+        mov dword ptr [rdi], 0x63697420  // " tic"
+        mov word ptr [rdi+4], 0x3d6b     // "k="
+        add rdi, 6
+        mov rax, r13
+        call .Lcounter_decimal
+        mov rsi, rdi
+        sub rsi, rbx
+        mov rdi, rbx
+        mov eax, {write}
+        int 0x80
+
+        // Wait three PIT ticks, spanning the two-tick preemption quantum.
+    .Lpoll_tick:
+        mov ecx, 256
+    .Lspin:
+        pause
+        dec ecx
+        jnz .Lspin
+        mov eax, {ticks}
+        int 0x80
+        sub rax, r13
+        cmp rax, 3
+        jb .Lpoll_tick
+        mov eax, {yield_cpu}
+        int 0x80
+        jmp .Lcount
+        decimal .Lcounter_decimal
+    kui_counter_end:
+
+    .global kui_heartbeat_start, kui_heartbeat_end
+    kui_heartbeat_start:
+        mov ebx, {data}
+    .Lbeat:
+        mov eax, {ticks}
+        int 0x80
+        mov eax, {getpid}
+        int 0x80
+        mov dword ptr [rbx], 0x3d646970  // "pid="
+        lea rdi, [rbx+4]
+        call .Lheartbeat_decimal
+        mov dword ptr [rdi], 0x696c6120  // " ali"
+        mov word ptr [rdi+4], 0x6576     // "ve"
+        lea rsi, [rdi+6]
+        sub rsi, rbx
+        mov rdi, rbx
+        mov eax, {write}
+        int 0x80
+        mov eax, {yield_cpu}
+        int 0x80
+        jmp .Lbeat
+        decimal .Lheartbeat_decimal
+    kui_heartbeat_end:
+    .popsection
+"#,
+    data = const DATA,
+    ticks = const super::SYS_TICKS,
+    write = const super::SYS_WRITE,
+    yield_cpu = const super::SYS_YIELD,
+    getpid = const super::SYS_GETPID,
+);
+
+extern "C" {
+    static kui_counter_start: u8;
+    static kui_counter_end: u8;
+    static kui_heartbeat_start: u8;
+    static kui_heartbeat_end: u8;
+}
+
+fn enable_nx() -> bool {
+    if __cpuid(0x8000_0000).eax < 0x8000_0001 || __cpuid(0x8000_0001).edx & (1 << 20) == 0 {
+        return false;
+    }
+    const EFER: u32 = 0xc000_0080;
+    const NXE: u32 = 1 << 11;
+    unsafe {
+        let (lo, hi): (u32, u32);
+        asm!("rdmsr", in("ecx") EFER, out("eax") lo, out("edx") hi, options(nostack));
+        if lo & NXE == 0 {
+            asm!("wrmsr", in("ecx") EFER, in("eax") lo | NXE, in("edx") hi, options(nostack));
+        }
+    }
+    true
+}
+
+struct AddressSpace(u64);
+
+impl AddressSpace {
+    fn map_fresh(&self, virt: u64, writable: bool, executable: bool) -> Option<u64> {
+        let phys = pmm::alloc_frame()?;
+        if paging::map_user_page(self.0, virt, phys, writable, executable) {
+            Some(phys)
+        } else {
+            pmm::free_contiguous(phys, 1);
+            None
+        }
+    }
+
+    // The hardware checks U/S and Present at every level. Use the same checks
+    // before copying through the supervisor direct map; SMAP can stay enabled.
+    fn translate_user(&self, addr: u64) -> Option<u64> {
+        let mut phys = self.0;
+        for shift in [39, 30, 21, 12] {
+            let index = ((addr >> shift) & 511) as usize;
+            let entry = unsafe { phys_to_virt(phys).cast::<u64>().add(index).read_volatile() };
+            let required = paging::PTE_USER | paging::PTE_PRESENT;
+            if entry & required != required || (shift != 12 && entry & paging::PTE_HUGE != 0) {
+                return None;
+            }
+            phys = entry & PHYS_MASK;
+        }
+        Some(phys + (addr & (PAGE_SIZE - 1)))
+    }
+}
+
+// This tree contains only private 4 KiB mappings in PML4 entries 0..256.
+// Recursing over present entries also unwinds partially constructed mappings.
+unsafe fn free_table(table: u64, level: u8) {
+    let entries = phys_to_virt(table).cast::<u64>();
+    for index in 0..if level == 4 { 256 } else { 512 } {
+        let entry = entries.add(index).read_volatile();
+        if entry & paging::PTE_PRESENT != 0 {
+            let child = entry & PHYS_MASK;
+            if level == 1 {
+                pmm::free_contiguous(child, 1);
+            } else {
+                free_table(child, level - 1);
+            }
+        }
+    }
+    pmm::free_contiguous(table, 1);
+}
+
+impl Drop for AddressSpace {
+    fn drop(&mut self) {
+        unsafe { free_table(self.0, 4) };
+    }
+}
+
+pub(super) struct UserImage {
+    space: AddressSpace,
+    kernel_stack_phys: u64,
+}
+
+impl UserImage {
+    pub(super) fn new(program: Program) -> Option<Self> {
+        if !enable_nx() {
+            return None;
+        }
+        let (start, end) = match program {
+            Program::Counter => (addr_of!(kui_counter_start), addr_of!(kui_counter_end)),
+            Program::Heartbeat => (addr_of!(kui_heartbeat_start), addr_of!(kui_heartbeat_end)),
+        };
+        let len = (end as usize).checked_sub(start as usize)?;
+        if len == 0 || len > pmm::PAGE_SIZE {
+            return None;
+        }
+        let space = AddressSpace(paging::create_user_address_space()?);
+        let code = space.map_fresh(CODE, false, true)?;
+        space.map_fresh(DATA, true, false)?;
+        space.map_fresh(STACK, true, false)?;
+        unsafe { copy_nonoverlapping(start, phys_to_virt(code), len) };
+        let image = Self {
+            space,
+            kernel_stack_phys: pmm::alloc_contiguous(STACK_PAGES)?,
+        };
+        let frame = image.initial_frame() as *mut TrapFrame;
+        unsafe {
+            frame.write(TrapFrame {
+                rip: CODE,
+                cs: USER_CS,
+                rflags: 0x202,
+                rsp: STACK + PAGE_SIZE - 32,
+                ss: USER_SS,
+                ..TrapFrame::default()
+            });
+        }
+        Some(image)
+    }
+
+    pub(super) fn cr3(&self) -> u64 {
+        self.space.0
+    }
+
+    pub(super) fn kernel_stack_top(&self) -> u64 {
+        phys_to_virt(self.kernel_stack_phys) as u64 + STACK_PAGES as u64 * PAGE_SIZE
+    }
+
+    pub(super) fn initial_frame(&self) -> u64 {
+        self.kernel_stack_top() - size_of::<TrapFrame>() as u64
+    }
+
+    pub(super) fn copy_from_user(&self, addr: u64, mut dst: &mut [u8]) -> bool {
+        if addr >= USER_END || dst.len() as u64 > USER_END - addr {
+            return false;
+        }
+        let mut va = addr;
+        while !dst.is_empty() {
+            let Some(pa) = self.space.translate_user(va) else {
+                return false;
+            };
+            let n = dst.len().min((PAGE_SIZE - (va & (PAGE_SIZE - 1))) as usize);
+            unsafe { copy_nonoverlapping(phys_to_virt(pa), dst.as_mut_ptr(), n) };
+            dst = &mut dst[n..];
+            va += n as u64;
+        }
+        true
+    }
+}
+
+impl Drop for UserImage {
+    fn drop(&mut self) {
+        pmm::free_contiguous(self.kernel_stack_phys, STACK_PAGES);
+    }
+}
