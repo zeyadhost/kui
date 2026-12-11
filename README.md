@@ -1,4 +1,9 @@
-# kui
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/kui-wordmark-dark.png">
+    <img src="assets/kui-wordmark-light.png" width="320" alt="kui">
+  </picture>
+</p>
 
 `kui` is a small x86_64 kernel written in Rust that draws its desktop directly to a linear framebuffer using OpenUI Lang 1.0.
 

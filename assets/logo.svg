@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 4 128 128" width="512" height="512">
+  <title>kui Workstation Stack</title>
+  <!-- Bottom layer: hardware / x86_64 -->
+  <polygon points="64,74 118,98 64,122 10,98" fill="#1E242B"/>
+  <polygon points="64,74 118,98 64,106 10,98" fill="#2D3640" opacity="0.55"/>
+  <!-- Middle layer: kernel & Win95 compositor -->
+  <polygon points="64,44 118,68 64,92 10,68" fill="#008080"/>
+  <polygon points="64,44 118,68 64,76 10,68" fill="#189C9C" opacity="0.45"/>
+  <!-- Top layer: OpenUI surface -->
+  <polygon points="64,14 118,38 64,62 10,38" fill="#E68A1E"/>
+  <polygon points="64,14 118,38 64,46 10,38" fill="#F5B248" opacity="0.5"/>
+</svg>

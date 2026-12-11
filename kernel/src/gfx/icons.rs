@@ -43,15 +43,20 @@ fn palette_color(code: u8) -> Option<u32> {
         b'b' => Some(0x64C0F8), // sky blue highlight
         // Teal / cyan
         b'T' => Some(0x008080), // Win95 classic teal
+        b'U' => Some(0x0B8D8D), // kui teal highlight
         b't' => Some(0x005454), // deep teal shadow
         b'C' => Some(0x40E0F0), // bright cyan glint
         // Warm gold / yellow / ochre / orange
         b'Y' => Some(0xFFE854), // bright yellow highlight
-        b'y' => Some(0xE6A817), // warm gold (kui gold / folder midtone)
+        b'y' => Some(0xE6A817), // warm gold / folder midtone
         b'O' => Some(0xB07210), // ochre shadow
         b'o' => Some(0xE86818), // bright orange
+        b'A' => Some(0xE68A1E), // kui amber
+        b'H' => Some(0xEE9E33), // kui amber highlight
+        b'X' => Some(0x1E242B), // kui charcoal
+        b'x' => Some(0x262E37), // kui charcoal highlight
         // Crimson / red
-        b'R' => Some(0xC83232), // kui crimson
+        b'R' => Some(0xC83232), // crimson
         b'r' => Some(0x881818), // dark crimson shadow
         b'q' => Some(0xF27474), // light crimson highlight
         // Emerald / lime green
@@ -84,23 +89,24 @@ fn blit_sprite<const N: usize>(fb: &mut Framebuffer, x: i32, y: i32, sprite: &[&
 // TRUE NATIVE 16x16 PIXEL-ART SPRITES (Titlebars, Start Menu, Callouts)
 // ============================================================================
 
+// Workstation Stack, redrawn at pixel scale from assets/logo.svg.
 const KUI_LOGO_16: [&str; 16] = [
-    ".KKKKKKKKKKKKK..",
-    "KWqqqqrKWCCCCtK.",
-    "KqRRRRrKCTTTTtK.",
-    "KqRRRRrKCTTTTtK.",
-    "KqRRRRrKCTTTTtK.",
-    "KqRRRRrKCTTTTtK.",
-    "KrrrrrrKttttttK.",
-    "KKKKKKKKKKKKKKK.",
-    "KWbbbbnKWYYYYOK.",
-    "KbNNNNnKYyyyyOK.",
-    "KbNNNNnKYyyyyOK.",
-    "KbNNNNnKYyyyyOK.",
-    "KbNNNNnKYyyyyOK.",
-    "KnnnnnnKOOOOOOK.",
-    ".KKKKKKKKKKKKK..",
     "................",
+    ".......HH.......",
+    ".....HHHHHH.....",
+    "...HHHHHHHHHH...",
+    ".AAHHHHHHHHHHAA.",
+    "...AAAAAAAAAA...",
+    ".....AAAAAA.....",
+    "...UUUUAAUUUU...",
+    ".TTUUUUUUUUUUTT.",
+    "...TTTTTTTTTT...",
+    ".....TTTTTT.....",
+    "...xxxxTTxxxx...",
+    ".XXxxxxxxxxxxXX.",
+    "...XXXXXXXXXX...",
+    ".....XXXXXX.....",
+    ".......XX.......",
 ];
 
 const COMPUTER_16: [&str; 16] = [
@@ -281,34 +287,34 @@ const INFO_16: [&str; 16] = [
 const KUI_LOGO_32: [&str; 32] = [
     "................................",
     "................................",
-    "...KKKKKKKKKKKKKKKKKKKKKKKKKK...",
-    "..KWWWWWWWWWWWWWWWWWWWWWWWWWDK..",
-    "..KWLKKKKKKKKKKKKKKKKKKKKKKGDK..",
-    "..KWLKWqqqqqqqrKKWCCCCCCCtKGDK..",
-    "..KWLKqRRRRRRRrKKCTTTTTTTtKGDK..",
-    "..KWLKqRWWRRRRrKKCTWWTTTTtKGDK..",
-    "..KWLKqRWqRRRRrKKCTWCTTTTtKGDK..",
-    "..KWLKqRRRRRRRrKKCTTTTTTTtKGDK..",
-    "..KWLKqRRRRRRRrKKCTTTTTTTtKGDK..",
-    "..KWLKqRRRRRRRrKKCTTTTTTTtKGDK..",
-    "..KWLKqRRRRRRRrKKCTTTTTTTtKGDK..",
-    "..KWLKrrrrrrrrrKKtttttttttKGDK..",
-    "..KWLKKKKKKKKKKKKKKKKKKKKKKGDK..",
-    "..KWLKKKKKKKKKKKKKKKKKKKKKKGDK..",
-    "..KWLKWbbbbbbbnKKWYYYYYYYOKGDK..",
-    "..KWLKbNNNNNNNnKKYyyyyyyyOKGDK..",
-    "..KWLKbNWWNNNNnKKYyWWyyyyOKGDK..",
-    "..KWLKbNWbNNNNnKKYyWYyyyyOKGDK..",
-    "..KWLKbNNNNNNNnKKYyyyyyyyOKGDK..",
-    "..KWLKbNNNNNNNnKKYyyyyyyyOKGDK..",
-    "..KWLKbNNNNNNNnKKYyyyyyyyOKGDK..",
-    "..KWLKbNNNNNNNnKKYyyyyyyyOKGDK..",
-    "..KWLKnnnnnnnnnKKOOOOOOOOOKGDK..",
-    "..KWLKKKKKKKKKKKKKKKKKKKKKKGDK..",
-    "..KWGDDDDDDDDDDDDDDDDDDDDDDGDK..",
-    "..KDDDDDDDDDDDDDDDDDDDDDDDDDDK..",
-    "...KKKKKKKKKKKKKKKKKKKKKKKKKK...",
-    "....dddddddddddddddddddddddd....",
+    "...............HH...............",
+    "..............HHHH..............",
+    "...........HHHHHHHHHH...........",
+    ".........HHHHHHHHHHHHHH.........",
+    ".......HHHHHHHHHHHHHHHHHH.......",
+    ".....HHHHHHHHHHHHHHHHHHHHHH.....",
+    "..HHHHHHHHHHHHHHHHHHHHHHHHHHHH..",
+    ".....AAAAHHHHHHHHHHHHHHAAAA.....",
+    ".......AAAAAAAAAAAAAAAAAA.......",
+    ".........AAAAAAAAAAAAAA.........",
+    "..........UAAAAAAAAAAU..........",
+    "........UUUUUUAAAAUUUUUU........",
+    "......UUUUUUUUUUUUUUUUUUUU......",
+    "....UUUUUUUUUUUUUUUUUUUUUUUU....",
+    "....TTUUUUUUUUUUUUUUUUUUUUTT....",
+    "......TTTTTTTUUUUUUTTTTTTT......",
+    "........TTTTTTTTTTTTTTTT........",
+    "..........TTTTTTTTTTTT..........",
+    ".........xxxxTTTTTTxxxx.........",
+    ".......xxxxxxxxTTxxxxxxxx.......",
+    ".....xxxxxxxxxxxxxxxxxxxxxx.....",
+    "..xxxxxxxxxxxxxxxxxxxxxxxxxxxx..",
+    ".....XXXXxxxxxxxxxxxxxxXXXX.....",
+    ".......XXXXXXXXXXXXXXXXXX.......",
+    ".........XXXXXXXXXXXXXX.........",
+    "...........XXXXXXXXXX...........",
+    "..............XXXX..............",
+    "...............XX...............",
     "................................",
     "................................",
 ];
