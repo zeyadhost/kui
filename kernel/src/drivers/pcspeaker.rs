@@ -44,7 +44,7 @@ pub fn play_tone(hz: u32, duration_ms: u32) {
             outb(0x61, tmp | 3);
         }
     }
-    let pit_hz = crate::arch::pic_pit::pit_hz().max(1) as u64;
+    let pit_hz = crate::arch::pic_pit::timer_hz().max(1) as u64;
     let delta_ticks = ((duration_ms as u64) * pit_hz / 1000).max(1);
     STOP_AT_TICK.store(crate::arch::pic_pit::ticks() + delta_ticks, Ordering::Relaxed);
     CURRENT_HZ.store(freq, Ordering::Relaxed);

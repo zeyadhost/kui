@@ -30,6 +30,8 @@ const OP_CRCR: u64 = 0x18;
 const OP_DCBAAP: u64 = 0x30;
 const OP_CONFIG: u64 = 0x38;
 const OP_PORTSC_BASE: u64 = 0x400;
+const PORT_POWER: u32 = 1 << 9;
+const PORT_RW: u32 = PORT_POWER | (3 << 14) | (7 << 25);
 
 // USBCMD bits
 const CMD_RS: u32 = 1 << 0;
@@ -390,6 +392,17 @@ fn init_controller(dev: &PciDevice) -> Option<XhciState> {
         mmio_write64(ir0 + IR_ERDP, evt_ring_phys & !0xF);
         mmio_write64(ir0 + IR_ERSTBA, erst_phys & !0x3F);
         mmio_write32(ir0 + IR_IMAN, IMAN_IP);
+
+        // Controllers with port power control can leave root ports off after reset.
+        if hcc & (1 << 3) != 0 {
+            for index in 0..u64::from(max_ports) {
+                let address = op + OP_PORTSC_BASE + index * 16;
+                let status = mmio_read32(address);
+                if status & PORT_POWER == 0 {
+                    mmio_write32(address, (status & PORT_RW) | PORT_POWER);
+                }
+            }
+        }
 
         // 5. Start controller with polled events and wait for HCH == 0.
         mmio_write32(op + OP_USBCMD, CMD_RS);

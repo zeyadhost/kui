@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 
-use super::{mmio_read32, mmio_write32, ps2, Trb, XhciState, OP_PORTSC_BASE, OP_USBSTS, STS_HCH};
+use super::{mmio_read32, mmio_write32, ps2, Trb, XhciState, OP_PORTSC_BASE, OP_USBSTS, PORT_RW, STS_HCH};
 use crate::arch::pic_pit;
 use crate::mm::{phys_to_virt, pmm};
 
@@ -11,7 +11,6 @@ const RING_LEN: usize = 32;
 const BUFFER_OFFSET: u64 = 1024;
 const MAX_CONFIG: usize = 1024;
 const PORT_RESET: u32 = 1 << 4;
-const PORT_RW: u32 = (1 << 9) | (3 << 14) | (7 << 25);
 
 pub(super) struct DmaPage(u64);
 
@@ -169,6 +168,8 @@ struct InputEndpoint {
     pending: u64,
     buttons: u8,
     keys: [u8; 6],
+    super_held: bool,
+    super_tap: bool,
 }
 
 impl InputEndpoint {
@@ -204,9 +205,20 @@ impl InputEndpoint {
             DeviceKind::Keyboard if length >= 8 => {
                 let modifiers = unsafe { read_volatile(data) };
                 let keys = core::array::from_fn(|i| unsafe { read_volatile(data.add(i + 2)) });
+                let super_held = modifiers & 0x88 != 0;
+                if super_held && !self.super_held {
+                    self.super_tap = true;
+                }
+                if super_held && (modifiers & !0x88 != 0 || keys != [0; 6]) {
+                    self.super_tap = false;
+                }
+                if !super_held && self.super_held && self.super_tap {
+                    ps2::super_tap();
+                }
+                self.super_held = super_held;
                 if !keys.iter().any(|&key| (1..=3).contains(&key)) {
                     for (index, &key) in keys.iter().enumerate() {
-                        if key != 0 && !self.keys.contains(&key) && !keys[..index].contains(&key) {
+                        if !super_held && key != 0 && !self.keys.contains(&key) && !keys[..index].contains(&key) {
                             ps2::usb_key(key, modifiers);
                         }
                     }
@@ -439,7 +451,7 @@ impl XhciState {
                 .control(device, [0x21, 0x0B, 0, 0, spec.interface, 0, 0, 0])
                 .is_none()
             {
-                break;
+                continue;
             }
             self.make_endpoint_context(device, spec.index, &ring, spec.packet, spec.interval);
             add_flags |= 1u32 << spec.index;
@@ -450,6 +462,8 @@ impl XhciState {
                 pending: 0,
                 buttons: 0,
                 keys: [0; 6],
+                super_held: false,
+                super_tap: false,
             });
         }
         if device.endpoints.is_empty() {

@@ -13,13 +13,14 @@ mod task;
 mod ui;
 
 use crate::arch::{gdt_idt, pic_pit, smp};
-use crate::drivers::{ac97, battery, pci, pcspeaker, ps2, rtc, serial, xhci};
+use crate::drivers::{ac97, acpi, battery, pci, power, ps2, serial, touchpad, xhci};
 use crate::gfx::Framebuffer;
 use crate::mm::allocator;
 use crate::os::KuiOs;
 
 use alloc::format;
 use core::arch::asm;
+use core::fmt::{self, Write};
 use core::panic::PanicInfo;
 
 use limine::request::{
@@ -61,7 +62,10 @@ static MODULE_REQUEST: ModuleRequest = ModuleRequest::new();
 static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
 
 fn linux_executable() -> Option<&'static [u8]> {
-    let file = MODULE_REQUEST.get_response()?.modules().iter()
+    let file = MODULE_REQUEST
+        .get_response()?
+        .modules()
+        .iter()
         .find(|file| file.path().to_bytes().ends_with(b"/linux-demo.elf"))?;
     let len = usize::try_from(file.size()).ok()?;
     if !(64..=2 * 1024 * 1024).contains(&len) || file.addr().is_null() {
@@ -75,9 +79,9 @@ fn linux_executable() -> Option<&'static [u8]> {
 #[link_section = ".requests_end_marker"]
 static _END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
 
-fn boot_log_line(fb: &mut Framebuffer, row: &mut i32, tag: &str, msg: &str, col: u32) {
-    fb.draw_text(36, *row, tag, col, true);
-    fb.draw_text(108, *row, msg, 0xC0C0C0, false);
+fn boot_log(fb: &mut Framebuffer, row: &mut i32, msg: &str) {
+    serial_println!("{}", msg);
+    fb.draw_text(8, *row, msg, 0xc0c0c0, false);
     *row += 16;
     fb.present();
 }
@@ -85,7 +89,6 @@ fn boot_log_line(fb: &mut Framebuffer, row: &mut i32, tag: &str, msg: &str, col:
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let serial_present = serial::init();
-    serial_println!("[kui] kui // x86_64 openui kernel");
 
     if !BASE_REVISION.is_supported() {
         serial_println!("[kui] ERROR: Limine BaseRevision not supported!");
@@ -106,8 +109,12 @@ pub extern "C" fn _start() -> ! {
     let hhdm = HHDM_REQUEST.get_response().expect("no limine hhdm");
 
     let (ram_kb, heap_kb) = allocator::init(memmap, hhdm);
-    if let Some(rsdp) = RSDP_REQUEST.get_response() {
-        battery::init(rsdp.address() as u64, memmap);
+    let acpi = RSDP_REQUEST
+        .get_response()
+        .and_then(|rsdp| acpi::discover(rsdp.address() as u64, memmap));
+    if let Some(tables) = &acpi {
+        battery::init(tables, memmap);
+        power::init(tables);
     }
 
     let width = fb_info.width() as usize;
@@ -116,168 +123,133 @@ pub extern "C" fn _start() -> ! {
     let fb_addr = fb_info.addr();
 
     let mut fb = unsafe { Framebuffer::new(fb_addr, width, height, pitch) };
-    fb.clear(0x000000);
-    fb.draw_text_scaled(36, 22, "kui", 0xFFFFFF, 3);
-    fb.draw_text(36, 72, "kui // x86_64 openui kernel", 0xC0C0C0, false);
-    fb.fill_rect(36, 90, 560, 2, 0x808080);
-    fb.present();
-
-    let mut row = 112;
-    boot_log_line(
+    fb.clear(0);
+    let mut row = 8;
+    boot_log(
         &mut fb,
         &mut row,
-        "[ OK ]",
+        &format!("fb: {width}x{height}x{} pitch={pitch}", fb_info.bpp()),
+    );
+    boot_log(
+        &mut fb,
+        &mut row,
         &format!(
-            "Framebuffer {}x{}x32 @ {:#x} | RAM {} MB (Heap {} MB)",
-            width,
-            height,
-            fb_addr as usize,
+            "mm: {} MiB usable, {} MiB heap",
             ram_kb / 1024,
             heap_kb / 1024
         ),
-        0x22C55E,
     );
 
     gdt_idt::init();
     pic_pit::init_pic();
-    pic_pit::init_pit(100);
-    boot_log_line(
-        &mut fb,
-        &mut row,
-        "[ OK ]",
-        "GDT + TSS + Ring-3 segments, IDT (int 0x80), 8259 PIC, PIT 100Hz",
-        0x22C55E,
-    );
-
-    let smp_info = smp::init(MP_REQUEST.get_response());
-    boot_log_line(
-        &mut fb,
-        &mut row,
-        "[ OK ]",
-        &format!(
-            "SMP multi-core: {}/{} CPU cores online (BSP LAPIC {})",
-            smp_info.online_cpus, smp_info.total_cpus, smp_info.bsp_lapic_id
-        ),
-        0x22C55E,
-    );
-
-    let ps2_present = ps2::init(width as i32, height as i32);
-    let pci_devs = pci::scan_bus0();
-    let input_status = if ps2_present { "PS/2 ready" } else { "PS/2 unavailable" };
-    boot_log_line(
-        &mut fb,
-        &mut row,
-        "[ OK ]",
-        &format!(
-            "{input_status} | PCI bus 0 ({} devices)",
-            pci_devs.len()
-        ),
-        0x22C55E,
-    );
-
-    let usb_info = xhci::init(&pci_devs);
-    boot_log_line(
-        &mut fb,
-        &mut row,
-        if usb_info.present { "[ OK ]" } else { "[ -- ]" },
-        &if usb_info.present {
-            format!(
-                "USB xHCI v{:#x}: {} ports ({} connected)",
-                usb_info.hci_version, usb_info.max_ports, usb_info.connected_ports
-            )
-        } else {
-            format!("USB xHCI: controller not attached")
-        },
-        if usb_info.present { 0x22C55E } else { 0x94A3B8 },
-    );
-
-    let audio_info = ac97::init(&pci_devs);
-    boot_log_line(
-        &mut fb,
-        &mut row,
-        if audio_info.present { "[ OK ]" } else { "[ -- ]" },
-        &if audio_info.present {
-            format!(
-                "Intel AC97 audio @ {:#x}/{:#x} ({} Hz 16-bit stereo PCM)",
-                audio_info.nam_base, audio_info.nabm_base, audio_info.sample_rate
-            )
-        } else {
-            format!("Audio: PC speaker fallback (no AC97 PCI device)")
-        },
-        if audio_info.present { 0x22C55E } else { 0x94A3B8 },
-    );
-
-    let t = rtc::read_time();
-    let serial_status = if serial_present { "COM1 /dev/ai0 ready" } else { "COM1 unavailable" };
-    boot_log_line(
-        &mut fb,
-        &mut row,
-        "[ OK ]",
-        &format!(
-            "CMOS RTC {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC | {serial_status}",
-            t.year, t.month, t.day, t.hour, t.minute, t.second
-        ),
-        0x22C55E,
-    );
-
-    // Enable interrupts before DHCP / audio chime / preemptive multitasking
+    pic_pit::set_timer_rate(100);
+    let ps2_ports = ps2::init(width as i32, height as i32);
     gdt_idt::enable_interrupts();
-
-    let net_ok = net::init(&pci_devs);
-    let nst = net::stats();
-    boot_log_line(
+    let Some(timer) = pic_pit::start_timer() else {
+        boot_log(
+            &mut fb,
+            &mut row,
+            "timer: no interrupts from PIT or local APIC",
+        );
+        halt_forever();
+    };
+    boot_log(
         &mut fb,
         &mut row,
-        if net_ok { "[ OK ]" } else { "[ -- ]" },
-        &if net_ok {
-            format!(
-                "Intel e1000 {} | IP {} (gw {})",
-                net::format_mac(nst.mac),
-                net::format_ipv4(nst.ip),
-                net::format_ipv4(nst.gateway)
-            )
-        } else {
-            format!("Network: no e1000 NIC detected")
-        },
-        if net_ok { 0x38BDF8 } else { 0x94A3B8 },
+        &format!("timer: {timer} at {} Hz", pic_pit::timer_hz()),
     );
 
-    // Boot Ring-3 userspace & preemptive IRQ0 scheduler
-    task::init();
-    boot_log_line(
+    let smp = smp::init(MP_REQUEST.get_response());
+    boot_log(
         &mut fb,
         &mut row,
-        "[ OK ]",
-        "Preemptive scheduler + Ring-3 userspace (isolated CR3, int 0x80)",
-        0xFF5A1F,
+        &format!(
+            "smp: {}/{} CPUs online, BSP APIC ID {}",
+            smp.online_cpus, smp.total_cpus, smp.bsp_lapic_id
+        ),
     );
 
-    // Warm AC97 chord chime (falls back to PC speaker)
-    if !ac97::play_tone(523, 180, 3) {
-        pcspeaker::play_tone(523, 80);
-        pic_pit::sleep_ms(110);
-        pcspeaker::play_tone(784, 100);
+    let pci_devs = pci::scan_bus0();
+    boot_log(
+        &mut fb,
+        &mut row,
+        &format!(
+            "i8042: keyboard={}, mouse={}",
+            ps2_ports.keyboard, ps2_ports.mouse
+        ),
+    );
+
+    if let Some(status) = acpi
+        .as_ref()
+        .and_then(|tables| touchpad::init(tables, memmap, &pci_devs))
+    {
+        boot_log(&mut fb, &mut row, status);
     }
-    pic_pit::sleep_ms(350);
+    let usb = xhci::init(&pci_devs);
+    boot_log(
+        &mut fb,
+        &mut row,
+        &format!(
+            "xhci: {} ports, {} connected at probe",
+            usb.max_ports, usb.connected_ports
+        ),
+    );
+    let audio = ac97::init(&pci_devs);
+    boot_log(
+        &mut fb,
+        &mut row,
+        if audio.present {
+            "ac97: initialized"
+        } else {
+            "ac97: no controller"
+        },
+    );
+    boot_log(
+        &mut fb,
+        &mut row,
+        if serial_present {
+            "com1: initialized"
+        } else {
+            "com1: unavailable"
+        },
+    );
 
-    let mut desktop = KuiOs::new(pci_devs, fb.width, fb.height, linux_executable());
-    let mut last_frame_tick = 0u64;
-
+    // DHCP and device timeouts use the timer verified above.
+    net::init(&pci_devs);
+    boot_log(&mut fb, &mut row, "desktop: initializing");
+    let mut desktop = KuiOs::new(
+        pci_devs,
+        fb.width,
+        fb.height,
+        linux_executable(),
+        ps2_ports,
+        serial_present,
+    );
+    desktop.render_and_interact(&mut fb);
+    fb.present();
+    task::init();
+    let mut last_frame_tick = pic_pit::ticks();
+    let mut last_left = false;
     loop {
-        net::poll();
+        ps2::poll();
         xhci::poll();
+        touchpad::poll();
+        let mouse = ps2::mouse_state();
+        fb.move_cursor(mouse.x, mouse.y);
+        net::poll();
         battery::poll();
         ac97::poll();
         desktop.tick();
         let now = pic_pit::ticks();
-        if now.saturating_sub(last_frame_tick) >= 2 {
+        if now.saturating_sub(last_frame_tick) >= 2 || mouse.left != last_left {
             last_frame_tick = now;
+            last_left = mouse.left;
             desktop.render_and_interact(&mut fb);
             fb.present();
-        } else {
-            unsafe {
-                asm!("hlt", options(nomem, nostack));
-            }
+            fb.move_cursor(mouse.x, mouse.y);
+        }
+        unsafe {
+            asm!("hlt", options(nomem, nostack));
         }
     }
 }
@@ -290,8 +262,65 @@ fn halt_forever() -> ! {
     }
 }
 
+// Write directly to the boot framebuffer. The allocator or compositor may have faulted.
+pub(crate) fn fatal(message: fmt::Arguments<'_>) -> ! {
+    gdt_idt::disable_interrupts();
+    serial_println!("{}", message);
+    if let Some(fb) = FRAMEBUFFER_REQUEST
+        .get_response()
+        .and_then(|r| r.framebuffers().next())
+    {
+        if fb.bpp() == 32 {
+            let mut line = FaultLine { fb, x: 8, y: 8 };
+            let _ = line.write_fmt(message);
+        }
+    }
+    halt_forever();
+}
+
+struct FaultLine {
+    fb: limine::framebuffer::Framebuffer<'static>,
+    x: usize,
+    y: usize,
+}
+
+impl Write for FaultLine {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let width = self.fb.width() as usize;
+        let height = self.fb.height() as usize;
+        let pitch = self.fb.pitch() as usize / 4;
+        let addr = self.fb.addr().cast::<u32>();
+        for ch in s.chars() {
+            if ch == '\n' || self.x + 8 > width {
+                self.x = 8;
+                self.y += 16;
+                if ch == '\n' {
+                    continue;
+                }
+            }
+            if self.x + 8 > width || self.y + 16 > height {
+                return Ok(());
+            }
+            for (y, bits) in crate::gfx::font::glyph_16(ch).iter().enumerate() {
+                for x in 0..8 {
+                    let color = if bits & (0x80 >> x) != 0 {
+                        0xffffff
+                    } else {
+                        0x600000
+                    };
+                    unsafe {
+                        addr.add((self.y + y) * pitch + self.x + x)
+                            .write_volatile(color)
+                    };
+                }
+            }
+            self.x += 8;
+        }
+        Ok(())
+    }
+}
+
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    serial_println!("[kui KERNEL PANIC] {}", info);
-    halt_forever();
+    fatal(format_args!("panic: {info}"));
 }

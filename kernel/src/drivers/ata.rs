@@ -130,7 +130,7 @@ fn settle() {
 
 fn wait(data: bool, check_error: bool) -> Result<(), &'static str> {
     let start = pic_pit::ticks();
-    let timeout = u64::from(pic_pit::pit_hz().max(1));
+    let timeout = u64::from(pic_pit::timer_hz().max(1));
     loop {
         let status = unsafe { inb(ALT_STATUS_CONTROL) };
         if status == 0 || status == 0xff {

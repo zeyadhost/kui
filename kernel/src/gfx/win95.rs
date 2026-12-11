@@ -440,6 +440,7 @@ pub fn draw_window_frame(
     active: bool,
     maximized: bool,
     streaming: bool,
+    show_status: bool,
     pal: &Win95Palette,
 ) -> WindowChromeRects {
     // Window surface + authentic 3px raised outer frame (2px bevel + 1px face inset)
@@ -514,7 +515,7 @@ pub fn draw_window_frame(
     fb.draw_text_clipped(title_x, title_y, title_w, title, text_col, true);
 
     // Classic 20px recessed statusbar strip along the bottom inside the window frame
-    let status_h = if r.h >= 54 { 20 } else { 0 };
+    let status_h = if show_status && r.h >= 54 { 20 } else { 0 };
     let statusbar = Rect::new(
         r.x + 3,
         r.y + r.h - 3 - status_h,

@@ -7,7 +7,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::arch::{pic_pit, smp};
-use crate::drivers::{ac97, pci::PciDevice, pcspeaker, rtc, xhci};
+use crate::drivers::{ac97, pci::PciDevice, pcspeaker, rtc, touchpad, xhci};
 use crate::gfx::{win95::Win95Palette, Rect};
 use crate::mm::allocator;
 use crate::net;
@@ -85,6 +85,9 @@ pub(super) enum WindowKind {
     SetupPreview,
     AppPreview,
     ControlPreview,
+    About,
+    Gateway,
+    Power(crate::drivers::power::Action),
 }
 
 pub(super) struct OsWindow {
@@ -202,15 +205,29 @@ pub(super) struct KernelState {
 }
 
 impl KernelState {
-    pub fn new(pci_devices: Vec<PciDevice>, linux_image: Option<&'static [u8]>) -> Self {
+    pub fn new(
+        pci_devices: Vec<PciDevice>,
+        linux_image: Option<&'static [u8]>,
+        ps2_ports: crate::drivers::ps2::Ports,
+        serial_present: bool,
+    ) -> Self {
         let mut drivers = vec![
             "framebuffer".to_string(),
-            "ps2-kbd".to_string(),
-            "ps2-mouse".to_string(),
-            "pit-8254".to_string(),
+            pic_pit::timer_driver().to_string(),
             "cmos-rtc".to_string(),
-            "uart-com1".to_string(),
         ];
+        if ps2_ports.keyboard {
+            drivers.push("ps2-kbd".into());
+        }
+        if ps2_ports.mouse {
+            drivers.push("ps2-mouse".into());
+        }
+        if serial_present {
+            drivers.push("uart-com1".to_string());
+        }
+        if touchpad::ready() {
+            drivers.push("i2c-clickpad".into());
+        }
         if net::stats().present {
             drivers.push("intel-e1000".to_string());
         }
@@ -282,16 +299,15 @@ impl KernelState {
             Err(error) => state.log(format!("[WIDGET] Store unavailable: {}", error)),
         }
         state.events.push(DesktopEvent::Boot);
-        state.log("kui booted".to_string());
 
         state
     }
 
     pub fn run_tasks(&mut self, now: u64) {
-        let pit_hz = pic_pit::pit_hz().max(1) as u64;
+        let timer_hz = pic_pit::timer_hz().max(1) as u64;
         for task in &mut self.tasks {
             let hz = task.hz.max(1) as u64;
-            let period = (pit_hz / hz).max(1);
+            let period = (timer_hz / hz).max(1);
             if now.saturating_sub(task.last_tick) >= period {
                 task.last_tick = now;
                 task.runs += 1;
@@ -611,7 +627,7 @@ impl KernelState {
                 } else if low.contains("pit") || low.contains("timer") {
                     let hz = config.get_field("hz").as_i64();
                     if hz >= 20 {
-                        pic_pit::init_pit(hz as u32);
+                        pic_pit::set_timer_rate(hz as u32);
                     }
                 }
                 if !self.drivers.iter().any(|d| d == &device) {
@@ -754,7 +770,7 @@ impl KernelHost for KernelState {
             "sys.info" | "sys.ticks" => Some(Value::object_from(vec![
                 ("ticks", Value::Num(pic_pit::ticks() as f64)),
                 ("uptime_s", Value::Num((pic_pit::uptime_ms() / 1000) as f64)),
-                ("pit_hz", Value::Num(pic_pit::pit_hz() as f64)),
+                ("pit_hz", Value::Num(pic_pit::timer_hz() as f64)),
                 ("irqs", Value::Num(pic_pit::irq_count() as f64)),
                 ("drivers", Value::Num(self.drivers.len() as f64)),
                 ("modules", Value::Num(self.modules.len() as f64)),
@@ -1012,9 +1028,9 @@ impl KernelHost for KernelState {
             }
             "pit.set_hz" => {
                 let hz = args.get_field("hz").as_i64().clamp(20, 1000) as u32;
-                pic_pit::init_pit(hz);
+                pic_pit::set_timer_rate(hz);
                 self.events.push(DesktopEvent::KernelProfile(hz));
-                self.log(format!("[PIT] Hardware timer reconfigured to {} Hz", hz));
+                self.log(format!("[timer] Rate set to {} Hz", hz));
                 Value::Num(hz as f64)
             }
             "theme.set" => {

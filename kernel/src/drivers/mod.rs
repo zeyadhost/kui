@@ -1,10 +1,13 @@
 pub mod ac97;
+pub mod acpi;
 pub mod ata;
 pub mod battery;
 pub mod e1000;
 pub mod pci;
 pub mod pcspeaker;
+pub mod power;
 pub mod ps2;
 pub mod rtc;
 pub mod serial;
+pub mod touchpad;
 pub mod xhci;

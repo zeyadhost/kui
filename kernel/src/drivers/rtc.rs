@@ -17,6 +17,51 @@ fn read_cmos(reg: u8) -> u8 {
     }
 }
 
+fn write_cmos(reg: u8, value: u8) {
+    unsafe {
+        outb(0x70, reg);
+        outb(0x71, value);
+    }
+}
+
+/// Sample a counter across 16 periods at 1024 Hz. IRQ8 must remain masked.
+pub fn measure_periodic(mut sample: impl FnMut() -> u32) -> Option<(u32, u32)> {
+    fn wait_period() -> Option<()> {
+        for _ in 0..100_000 {
+            let status = read_cmos(0x0c);
+            if status == 0xff {
+                return None;
+            }
+            if status & 0x40 != 0 {
+                return Some(());
+            }
+            core::hint::spin_loop();
+        }
+        None
+    }
+
+    let old = read_cmos(0x0a);
+    if old == 0xff {
+        return None;
+    }
+    let old_control = read_cmos(0x0b);
+    write_cmos(0x0a, (old & 0x70) | 6);
+    write_cmos(0x0b, old_control | 0x40);
+    read_cmos(0x0c);
+    let result = (|| {
+        wait_period()?;
+        let start = sample();
+        for _ in 0..16 {
+            wait_period()?;
+        }
+        Some((start, sample()))
+    })();
+    write_cmos(0x0b, old_control);
+    write_cmos(0x0a, old & 0x7f);
+    read_cmos(0x0c);
+    result
+}
+
 fn bcd_to_bin(val: u8) -> u8 {
     (val & 0x0F) + ((val >> 4) * 10)
 }

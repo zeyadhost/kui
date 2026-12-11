@@ -7,7 +7,7 @@
 
 `kui` is a small x86_64 kernel written in Rust. It draws a desktop directly to a linear framebuffer and uses OpenUI Lang 1.0 to describe windows and controls.
 
-Open **Run** and ask for a network meter or a new desktop palette. The kernel sends your request over COM1 (`0x3F8`) to a host bridge, which streams the OpenUI Gateway reply back to the guest. A window can read memory stats, list PCI devices, or show e1000 network traffic. Its controls can call kernel syscalls to start a Ring-3 process, change the PIT rate, or play sound through AC97. The kernel can compile small bytecode modules from a reply and load them into its VM. Apps saved under `/apps/*.oui` reopen locally. The desktop state disk keeps installed app definitions across boots.
+Open **Run** and ask for a network meter or a new desktop palette. The kernel sends your request over COM1 (`0x3F8`) to a host bridge, which streams the OpenUI Gateway reply back to the guest. A window can read memory stats, list PCI devices, or show e1000 network traffic. Its controls can call kernel syscalls to start a Ring-3 process, change the kernel timer rate, or play sound through AC97. The kernel can compile small bytecode modules from a reply and load them into its VM. Apps saved under `/apps/*.oui` reopen locally. The desktop state disk keeps installed app definitions across boots.
 
 Built for the Wildcard track at [Burn The Chat](https://www.burnthechat.com/).
 
@@ -28,8 +28,16 @@ make demo
 For live prompts, run with an OpenUI Gateway key. The bridge defaults to `google/gemini-4-neon-free` at `https://api.thesys.dev/v1`.
 
 ```bash
-OPENUI_API_KEY="your-key" make run
+read -rsp 'OpenUI key: ' KUI_KEY
+OPENUI_API_KEY="$KUI_KEY" make run
+unset KUI_KEY
 ```
+
+Set the key on the QEMU host. The gateway bridge owns the connection and uses the key for its HTTPS requests. A bare-metal boot without a COM1 bridge runs local apps. **Start → Gateway setup** shows the current connection and the host commands.
+
+### Start menu
+
+Click **Start** or tap either **Super** key. Use the arrow keys and Enter to open an item, and Escape to go back. **About kui** shows the CPU, RAM, display, active timer, battery reading, and touchpad status. **Power** offers **Shut down**, **Restart**, and **Restart desktop**. Confirm a machine power action with its button or press **Y**.
 
 ### Taskbar widgets
 
@@ -90,7 +98,7 @@ The gateway returns one `DesktopApp` statement for an install or edit. Installs 
 
 ### Restart the desktop and inspect events
 
-Press **F5**, choose **Restart Desktop** from **Start**, or enter `/shell restart` in **Run**. The shell rebuilds its windows, menus, and input state. The scheduler, drivers, and background services keep running, and your installed apps and settings stay available. A restart closes unconfirmed previews and discards any reply that was in flight.
+Press **F5**, choose **Start → Power → Restart desktop**, or enter `/shell restart` in **Run**. The shell rebuilds its windows, menus, and input state. The scheduler, drivers, and background services keep running, and your installed apps and settings stay available. A restart closes unconfirmed previews and discards any reply that was in flight.
 
 Open **Event Recorder** from **Start** or enter `/events`. The kernel keeps the most recent 64 events from this boot, including shell restarts, network link changes, app and theme changes, process actions, and approved system changes. Use the filters to find the events you want. The recorder keeps running when you close the window or restart the desktop.
 
@@ -106,7 +114,7 @@ To boot with your own executable, use `KUI_LINUX_ELF=/absolute/path/to/program .
 
 ### Review OpenUI system changes
 
-In `make demo`, enter `/timer 250` to request a kernel PIT change. **Keep** applies it and **Revert** discards it. Use `/timer 100` to restore the default rate.
+In `make demo`, enter `/timer 250` to request a kernel timer rate change. **Keep** applies it and **Revert** discards it. Use `/timer 100` to restore the default rate.
 
 Start with `KUI_ENABLE_HOST_CONTROLS=1 make demo` to let the host bridge control this VM's virtual Ethernet link. Enter `/cable disconnect` and choose **Keep**. QEMU takes the link down. Network Watch records the guest's link change, and Event Recorder lists it separately from the host's acknowledgement. Enter `/cable connect` and confirm to bring it back up. The bridge sends these requests through a private QMP socket and reports whether QEMU is using KVM or TCG.
 
@@ -124,13 +132,13 @@ The Intel 82540EM (`e1000`) driver uses DMA. The network stack handles Ethernet 
 
 Limine brings up the additional CPU cores (`kernel/src/arch/smp.rs`). USB boot keyboards and mice work on xHCI root ports, including composite receivers with both boot interfaces. The Intel ICH AC97 driver synthesizes 48 kHz, 16-bit stereo PCM and plays it over DMA, with the PC speaker as a fallback.
 
-The taskbar shows battery percentage when kui recognizes the Dell Latitude 5450 BIOS 1.24.0 battery controller and can read its charge. A `+` after the percentage means the battery is charging. Laptop touchpads that use I²C HID need a separate driver.
+The taskbar shows battery percentage when kui recognizes the Dell Latitude 5450 BIOS 1.24.0 battery controller and can read its charge. A `+` after the percentage means the battery is charging. The Latitude 5450 BIOS 1.24.0 profile can also probe its 0488:104B I²C clickpad for pointer movement and physical clicks. It requires verification on the laptop.
 
 ## Layout
 
 - `openui-core/` contains the `no_std` OpenUI Lang 1.0 streaming parser, the reactive `$state` evaluator, and the sandboxed `KuiVm` bytecode engine.
 - `kernel/` is the x86_64 kernel that Limine boots.
-  - `src/arch/` has the GDT, IDT, interrupt stubs, 8259 PIC, 8254 PIT, and port I/O.
+  - `src/arch/` has the GDT, IDT, interrupt stubs, 8259 PIC, 8254 PIT, local APIC timer fallback, and port I/O.
   - `src/drivers/` has COM1 UART, PS/2 keyboard and mouse, PCI enumeration, CMOS RTC, and the PC speaker (`0x42`/`0x43`/`0x61`).
   - `src/mm/` sets up the heap from Limine's memory map and HHDM.
   - `src/gfx/` draws the 1280x720 desktop, including the 8x16 bitmap font, 16x16 and 32x32 icons, and Win95-style window frames.

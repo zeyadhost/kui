@@ -1,7 +1,10 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use spin::Once;
 
 use crate::arch::gdt_idt::without_interrupts;
+use crate::arch::lapic;
 use crate::arch::port::{inb, io_wait, outb};
+use crate::drivers::rtc;
 
 const PIC1_CMD: u16 = 0x20;
 const PIC1_DATA: u16 = 0x21;
@@ -10,10 +13,11 @@ const PIC2_DATA: u16 = 0xA1;
 const PIT_INPUT_HZ: u32 = 1_193_182;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
-static PIT_HZ: AtomicU32 = AtomicU32::new(100);
-static PIT_DIVISOR: AtomicU32 = AtomicU32::new(PIT_INPUT_HZ / 100);
-static PIT_CYCLES: AtomicU64 = AtomicU64::new(0);
+static TIMER_HZ: AtomicU32 = AtomicU32::new(100);
+static PERIOD_NS: AtomicU64 = AtomicU64::new(0);
+static ELAPSED_NS: AtomicU64 = AtomicU64::new(0);
 static IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
+static LAPIC_TIMER: Once<lapic::Timer> = Once::new();
 
 pub fn init_pic() {
     unsafe {
@@ -48,18 +52,68 @@ pub fn init_pic() {
     }
 }
 
-pub fn init_pit(hz: u32) {
-    let clamped = hz.clamp(20, 1000);
-    let divisor = (PIT_INPUT_HZ / clamped).clamp(19, 65535);
+pub fn set_timer_rate(hz: u32) {
+    let hz = hz.clamp(20, 1000);
     without_interrupts(|| {
-        unsafe {
-            outb(0x43, 0x36); // Channel 0, lobyte/hibyte, rate generator
-            outb(0x40, divisor as u8);
-            outb(0x40, (divisor >> 8) as u8);
-        }
-        PIT_DIVISOR.store(divisor, Ordering::Relaxed);
-        PIT_HZ.store(clamped, Ordering::Relaxed);
+        let period = if let Some(timer) = LAPIC_TIMER.get() {
+            timer.set_rate(hz)
+        } else {
+            let divisor = (PIT_INPUT_HZ / hz).clamp(19, 65535);
+            unsafe {
+                outb(0x43, 0x36); // PIT channel 0, lo/hi byte, square wave
+                outb(0x40, divisor as u8);
+                outb(0x40, (divisor >> 8) as u8);
+            }
+            u64::from(divisor) * 1_000_000_000 / u64::from(PIT_INPUT_HZ)
+        };
+        PERIOD_NS.store(period, Ordering::Relaxed);
+        TIMER_HZ.store(hz, Ordering::Relaxed);
     });
+}
+
+pub fn start_timer() -> Option<&'static str> {
+    if receives_ticks() {
+        return Some("8254 PIT");
+    }
+
+    let lapic_ready = without_interrupts(|| {
+        let Some(timer) = lapic::Timer::init() else {
+            return false;
+        };
+        unsafe { outb(PIC1_DATA, inb(PIC1_DATA) | 1) };
+        LAPIC_TIMER.call_once(|| timer);
+        set_timer_rate(timer_hz());
+        true
+    });
+    (lapic_ready && receives_ticks()).then_some("local APIC")
+}
+
+fn receives_ticks() -> bool {
+    let start = ticks();
+    // Require repeated delivery so a pending IRQ at startup cannot pass the check.
+    for _ in 0..3 {
+        if rtc::measure_periodic(|| 0).is_none() {
+            for _ in 0..4_000_000 {
+                if ticks().wrapping_sub(start) >= 2 {
+                    return true;
+                }
+                core::hint::spin_loop();
+            }
+            return false;
+        }
+        if ticks().wrapping_sub(start) >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn on_lapic_timer_irq() {
+    if let Some(timer) = LAPIC_TIMER.get() {
+        on_timer_irq();
+        IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
+        timer.eoi();
+    }
 }
 
 pub fn send_eoi(irq: u8) {
@@ -74,7 +128,7 @@ pub fn send_eoi(irq: u8) {
 
 pub fn on_timer_irq() {
     let t = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-    PIT_CYCLES.fetch_add(u64::from(PIT_DIVISOR.load(Ordering::Relaxed)), Ordering::Relaxed);
+    ELAPSED_NS.fetch_add(PERIOD_NS.load(Ordering::Relaxed), Ordering::Relaxed);
     crate::drivers::pcspeaker::tick_check(t);
 }
 
@@ -82,8 +136,16 @@ pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
-pub fn pit_hz() -> u32 {
-    PIT_HZ.load(Ordering::Relaxed)
+pub fn timer_hz() -> u32 {
+    TIMER_HZ.load(Ordering::Relaxed)
+}
+
+pub fn timer_driver() -> &'static str {
+    if LAPIC_TIMER.get().is_some() {
+        "lapic-timer"
+    } else {
+        "pit-8254"
+    }
 }
 
 pub fn irq_count() -> u64 {
@@ -91,17 +153,7 @@ pub fn irq_count() -> u64 {
 }
 
 pub fn uptime_ms() -> u64 {
-    // Sum the programmed periods so changing the PIT rate never rescales elapsed time.
-    PIT_CYCLES.load(Ordering::Relaxed) * 1000 / u64::from(PIT_INPUT_HZ)
-}
-
-pub fn sleep_ms(ms: u64) {
-    let start = uptime_ms();
-    while uptime_ms().saturating_sub(start) < ms {
-        unsafe {
-            core::arch::asm!("hlt", options(nomem, nostack));
-        }
-    }
+    ELAPSED_NS.load(Ordering::Relaxed) / 1_000_000
 }
 
 #[allow(dead_code)]

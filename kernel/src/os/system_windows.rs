@@ -1,0 +1,281 @@
+use alloc::{format, string::String};
+use core::arch::x86_64::__cpuid;
+
+use super::{KuiOs, WindowKind};
+use crate::{
+    arch::{pic_pit, smp},
+    drivers::{battery, power, ps2::MouseState, touchpad},
+    gfx::{
+        font::CHAR_W,
+        icons::{draw_icon_32, IconKind},
+        win95::{draw_bevel_sunken, draw_button},
+        Framebuffer, Rect,
+    },
+    mm::allocator,
+};
+
+impl KuiOs {
+    pub(super) fn active_power_window(&self) -> Option<(usize, power::Action)> {
+        let window = self
+            .shell
+            .windows
+            .iter()
+            .rev()
+            .find(|window| !window.minimized)?;
+        match window.kind {
+            WindowKind::Power(action) => Some((window.id, action)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn confirm_power(&mut self) {
+        let Some((_, action)) = self.active_power_window() else {
+            return;
+        };
+        if action.available() {
+            crate::serial_println!("power: {}", action.label());
+            self.shell.power_error = action.execute().err();
+        }
+    }
+
+    pub(super) fn draw_about(&self, fb: &mut Framebuffer, body: Rect) {
+        let p = self.palette();
+        fb.fill_rect(body.x, body.y, body.w, body.h, p.face);
+        if body.w < 120 || body.h < 120 {
+            return;
+        }
+
+        let sheet_w = (body.w - 2).min(492);
+        let sheet_h = (body.h - 4).min(282);
+        let sheet = Rect::new(
+            body.x + (body.w - sheet_w) / 2,
+            body.y + (body.h - sheet_h) / 2,
+            sheet_w,
+            sheet_h,
+        );
+        draw_bevel_sunken(fb, sheet, &p);
+
+        let paper = Rect::new(sheet.x + 2, sheet.y + 2, sheet.w - 4, sheet.h - 4);
+        let (paper_bg, ink, secondary, qualifier, heavy_rule, hairline) = if is_dark(p.face) {
+            (p.field_bg, p.text, p.muted, p.muted, p.highlight, p.shadow)
+        } else {
+            (0xF7F6F1, 0x1A1E24, 0x595F68, 0x6E747D, 0x1E242B, 0xDFDCD2)
+        };
+        fb.fill_rect(paper.x, paper.y, paper.w, paper.h, paper_bg);
+
+        let pad = 22;
+        let left_x = paper.x + pad;
+        let right_x = paper.x + paper.w - pad;
+        let rule_w = (right_x - left_x).max(0);
+        let label_col = (paper.w / 4).clamp(84, 110);
+        let value_x = left_x + label_col;
+        let value_w = (right_x - value_x).max(0);
+        let py = paper.y;
+
+        draw_icon_32(fb, left_x - 2, py + 21, IconKind::KuiLogo);
+        fb.draw_text_scaled(value_x - 1, py + 14, "kui", ink, 2);
+        let version = concat!("v", env!("CARGO_PKG_VERSION"));
+        let ver_x = right_x - version.len() as i32 * CHAR_W;
+        if ver_x >= value_x + 56 {
+            fb.draw_text(ver_x, py + 26, version, ink, false);
+        }
+        fb.draw_text_clipped(value_x, py + 44, value_w, "Rust kernel", secondary, false);
+        let arch = "x86-64";
+        let arch_x = right_x - arch.len() as i32 * CHAR_W;
+        if arch_x >= value_x + 12 * CHAR_W {
+            fb.draw_text(arch_x, py + 44, arch, secondary, false);
+        }
+
+        fb.fill_rect(left_x, py + 70, rule_w, 2, heavy_rule);
+
+        let smp = smp::info();
+        let cpu = cpu_model();
+        let online = format!("{}/{} online", smp.online_cpus, smp.total_cpus);
+        fb.draw_text(left_x, py + 82, "Processor", secondary, false);
+        fb.draw_text_clipped(value_x, py + 82, value_w, &cpu, ink, false);
+        fb.draw_text_clipped(value_x, py + 101, value_w, &online, secondary, false);
+        fb.fill_rect(left_x, py + 122, rule_w, 1, hairline);
+
+        let battery = battery::reading();
+        let touchpad = touchpad::ready();
+        let rows: [(&str, String, &str, bool); 5] = [
+            (
+                "Memory",
+                format!("{} MiB", allocator::total_ram_kb() / 1024),
+                "Usable RAM",
+                true,
+            ),
+            (
+                "Display",
+                format!("{}x{}", fb.width, fb.height),
+                "Framebuffer",
+                true,
+            ),
+            (
+                "Timer",
+                format!("{} Hz", pic_pit::timer_hz()),
+                if pic_pit::timer_driver() == "lapic-timer" {
+                    "Local APIC"
+                } else {
+                    "8254 PIT"
+                },
+                true,
+            ),
+            (
+                "Battery",
+                battery.map_or_else(|| String::from("No reading"), |b| format!("{}%", b.percent)),
+                if battery.is_some_and(|b| b.charging) {
+                    "Charging"
+                } else {
+                    ""
+                },
+                battery.is_some(),
+            ),
+            (
+                "Touchpad",
+                String::from(if touchpad { "Ready" } else { "Unavailable" }),
+                if touchpad { "I2C HID" } else { "" },
+                touchpad,
+            ),
+        ];
+
+        for (i, (label, value, detail, available)) in rows.iter().enumerate() {
+            let ry = py + 130 + i as i32 * 29;
+            fb.draw_text(left_x, ry, label, secondary, false);
+            let value_color = if *available { ink } else { secondary };
+            let detail_w = detail.len() as i32 * CHAR_W;
+            let val_w = value.len() as i32 * CHAR_W;
+            let show_detail = !detail.is_empty() && value_w >= val_w + detail_w + 16;
+            let max_val_w = if show_detail {
+                value_w - detail_w - 12
+            } else {
+                value_w
+            };
+            fb.draw_text_clipped(value_x, ry, max_val_w, value, value_color, false);
+            if show_detail {
+                fb.draw_text(right_x - detail_w, ry, detail, qualifier, false);
+            }
+            if i + 1 < rows.len() {
+                fb.fill_rect(left_x, ry + 21, rule_w, 1, hairline);
+            }
+        }
+    }
+
+    pub(super) fn draw_gateway_setup(&self, fb: &mut Framebuffer, body: Rect) {
+        let p = self.palette();
+        let (x, y) = (body.x + 17, body.y + 13);
+        let bridge = if self.ai_linked {
+            "Serial bridge connected"
+        } else if self.serial_present {
+            "Waiting for serial bridge"
+        } else {
+            "Serial bridge unavailable"
+        };
+        fb.draw_text(x, y, bridge, p.text, true);
+        let lines = [
+            "Set the OpenUI Gateway key on the QEMU host.",
+            "From a Bash shell in the kui repository:",
+            "",
+            "read -rsp 'OpenUI key: ' KUI_KEY",
+            "OPENUI_API_KEY=\"$KUI_KEY\" make run",
+            "unset KUI_KEY",
+            "",
+            "Bare-metal OpenUI needs a COM1 bridge.",
+        ];
+        for (row, line) in lines.iter().enumerate() {
+            fb.draw_text_clipped(
+                x,
+                y + 24 + row as i32 * 18,
+                body.w - 34,
+                line,
+                p.text,
+                false,
+            );
+        }
+    }
+
+    pub(super) fn draw_power_dialog(
+        &self,
+        fb: &mut Framebuffer,
+        body: Rect,
+        action: power::Action,
+        mouse: MouseState,
+        press: Option<(i32, i32)>,
+    ) -> (bool, bool) {
+        let p = self.palette();
+        let enabled = action.available();
+        let text = if let Some(error) = self.shell.power_error {
+            error
+        } else if !enabled {
+            "ACPI shutdown is unavailable on this machine."
+        } else {
+            match action {
+                power::Action::Shutdown => "Shut down this computer?",
+                power::Action::Restart => "Restart this computer?",
+            }
+        };
+        fb.draw_text_clipped(body.x + 14, body.y + 12, body.w - 28, text, p.text, false);
+        if enabled && self.shell.power_error.is_none() {
+            fb.draw_text(
+                body.x + 14,
+                body.y + 34,
+                "Press Y to confirm or Esc to cancel.",
+                p.text,
+                false,
+            );
+        }
+        let confirm = Rect::new(body.x + body.w - 249, body.y + body.h - 32, 114, 25);
+        let cancel = Rect::new(body.x + body.w - 126, confirm.y, 112, 25);
+        let hit =
+            |r: Rect| r.contains(mouse.x, mouse.y) && press.is_some_and(|(x, y)| r.contains(x, y));
+        draw_button(
+            fb,
+            confirm,
+            action.label(),
+            &p,
+            enabled && hit(confirm) && mouse.left,
+            false,
+            !enabled,
+        );
+        draw_button(
+            fb,
+            cancel,
+            "Cancel",
+            &p,
+            hit(cancel) && mouse.left,
+            true,
+            false,
+        );
+        (
+            enabled && hit(confirm) && !mouse.left,
+            hit(cancel) && !mouse.left,
+        )
+    }
+}
+
+fn is_dark(color: u32) -> bool {
+    let r = ((color >> 16) & 0xFF) as i32;
+    let g = ((color >> 8) & 0xFF) as i32;
+    let b = (color & 0xFF) as i32;
+    (299 * r + 587 * g + 114 * b) / 1000 < 112
+}
+
+fn cpu_model() -> String {
+    if __cpuid(0x8000_0000).eax < 0x8000_0004 {
+        return "x86-64".into();
+    }
+    let mut name = [0u8; 48];
+    for (leaf, bytes) in (0x8000_0002..=0x8000_0004).zip(name.chunks_exact_mut(16)) {
+        let r = __cpuid(leaf);
+        for (reg, word) in [r.eax, r.ebx, r.ecx, r.edx]
+            .iter()
+            .zip(bytes.chunks_exact_mut(4))
+        {
+            word.copy_from_slice(&reg.to_le_bytes());
+        }
+    }
+    core::str::from_utf8(&name)
+        .unwrap_or("x86-64")
+        .trim_matches(|ch: char| ch == '\0' || ch.is_whitespace())
+        .into()
+}

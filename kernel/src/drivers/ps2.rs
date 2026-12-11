@@ -18,6 +18,7 @@ pub enum KeyEvent {
     F2,
     F3,
     F5,
+    Super,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -36,11 +37,15 @@ struct InputState {
     shift: bool,
     ctrl: bool,
     extended: bool,
+    super_held: u8,
+    super_tap: bool,
 
     mouse: MouseState,
     mouse_cycle: u8,
     mouse_pkt: [u8; 3],
     usb_buttons: u8,
+    touchpad_buttons: u8,
+    mouse_fraction: (i32, i32),
     max_x: i32,
     max_y: i32,
 }
@@ -54,6 +59,8 @@ impl InputState {
             shift: false,
             ctrl: false,
             extended: false,
+            super_held: 0,
+            super_tap: false,
             mouse: MouseState {
                 x: 640,
                 y: 360,
@@ -64,6 +71,8 @@ impl InputState {
             mouse_cycle: 0,
             mouse_pkt: [0; 3],
             usb_buttons: 0,
+            touchpad_buttons: 0,
+            mouse_fraction: (0, 0),
             max_x: 1279,
             max_y: 719,
         }
@@ -75,6 +84,11 @@ impl InputState {
             self.keys[self.k_head] = Some(ev);
             self.k_head = next;
         }
+    }
+
+    fn move_pointer(&mut self, dx: i32, dy: i32) {
+        self.mouse.x = (self.mouse.x + dx).clamp(0, self.max_x);
+        self.mouse.y = (self.mouse.y + dy).clamp(0, self.max_y);
     }
 
     fn pop_key(&mut self) -> Option<KeyEvent> {
@@ -90,14 +104,14 @@ impl InputState {
 
 static INPUT: Mutex<InputState> = Mutex::new(InputState::new());
 
-fn wait_status(mask: u8, expected: u8) -> Option<()> {
+fn wait_status(mask: u8, expected: u8) -> Option<u8> {
     for _ in 0..100_000 {
         let status = unsafe { inb(0x64) };
         if status == 0xFF {
             return None;
         }
         if status & mask == expected {
-            return Some(());
+            return Some(status);
         }
     }
     None
@@ -128,50 +142,127 @@ fn drain_controller() -> Option<()> {
     None
 }
 
-fn mouse_command(byte: u8) -> Option<()> {
-    write_controller(0x64, 0xD4)?;
-    write_controller(0x60, byte)?;
-    (read_controller()? == 0xFA).then_some(())
+fn device_command(auxiliary: bool, byte: u8) -> Option<()> {
+    for _ in 0..2 {
+        if auxiliary {
+            write_controller(0x64, 0xd4)?;
+        }
+        write_controller(0x60, byte)?;
+        for _ in 0..16 {
+            let status = wait_status(0x01, 0x01)?;
+            let reply = unsafe { inb(0x60) };
+            if status & 0xc0 != 0 {
+                continue;
+            }
+            let from_mouse = status & 0x20 != 0;
+            if from_mouse == auxiliary {
+                match reply {
+                    0xfa => return Some(()),
+                    0xfe => break,
+                    _ => {}
+                }
+            }
+            if from_mouse {
+                mouse_byte(reply);
+            } else {
+                keyboard_byte(reply);
+            }
+        }
+    }
+    None
 }
 
-fn configure_controller() -> Option<()> {
+#[derive(Clone, Copy, Default)]
+pub struct Ports {
+    pub keyboard: bool,
+    pub mouse: bool,
+}
+
+fn configure_controller() -> Option<Ports> {
     drain_controller()?;
-    write_controller(0x64, 0xA8)?; // Enable the auxiliary port.
-    write_controller(0x64, 0x20)?; // Read the controller configuration.
-    let config = (read_controller()? | 0x03) & !0x20;
+    write_controller(0x64, 0xad)?;
+    write_controller(0x64, 0xa7)?;
+    drain_controller()?;
+    write_controller(0x64, 0x20)?;
+    let config = (read_controller()? | 0x40) & !0x03;
     write_controller(0x64, 0x60)?;
     write_controller(0x60, config)?;
 
-    // A missing mouse should not prevent use of the keyboard.
-    let _ = mouse_command(0xF6);
-    let _ = mouse_command(0xF4);
-    let _ = drain_controller();
-    Some(())
+    write_controller(0x64, 0xae)?;
+    let keyboard = device_command(false, 0xf4).is_some();
+
+    write_controller(0x64, 0xa8)?;
+    let mouse = device_command(true, 0xf6).is_some() && device_command(true, 0xf4).is_some();
+
+    // Keep the ports active for polling if the firmware does not route their IRQs.
+    let config =
+        (config & !0x30) | if keyboard { 0x01 } else { 0x10 } | if mouse { 0x02 } else { 0x20 };
+    write_controller(0x64, 0x60)?;
+    write_controller(0x60, config)?;
+    Some(Ports { keyboard, mouse })
 }
 
-pub fn init(width: i32, height: i32) -> bool {
+pub fn init(width: i32, height: i32) -> Ports {
     without_interrupts(|| {
         let mut st = INPUT.lock();
         st.max_x = (width - 1).max(1);
         st.max_y = (height - 1).max(1);
         st.mouse.x = width / 2;
         st.mouse.y = height / 2;
-    });
-
-    configure_controller().is_some()
+        drop(st);
+        configure_controller().unwrap_or_default()
+    })
 }
 
-pub fn on_keyboard_irq() {
-    let scancode = unsafe { inb(0x60) };
-    let mut st = INPUT.lock();
+// Both interrupt vectors and the fallback poll share the 8042 output buffer.
+pub fn poll() {
+    without_interrupts(|| {
+        for _ in 0..32 {
+            let status = unsafe { inb(0x64) };
+            if status == 0xff || status & 1 == 0 {
+                break;
+            }
+            let byte = unsafe { inb(0x60) };
+            if status & 0xc0 != 0 {
+                continue;
+            }
+            if status & 0x20 != 0 {
+                mouse_byte(byte);
+            } else {
+                keyboard_byte(byte);
+            }
+        }
+    });
+}
 
+fn keyboard_byte(scancode: u8) {
+    let mut st = INPUT.lock();
     if scancode == 0xE0 {
         st.extended = true;
         return;
     }
 
-    if st.extended {
-        st.extended = false;
+    if core::mem::take(&mut st.extended) {
+        if matches!(scancode & 0x7f, 0x5b | 0x5c) {
+            let bit = 1 << ((scancode & 0x7f) - 0x5b);
+            if scancode & 0x80 == 0 {
+                if st.super_held == 0 {
+                    st.super_tap = true;
+                }
+                st.super_held |= bit;
+            } else {
+                let was_held = st.super_held & bit != 0;
+                st.super_held &= !bit;
+                if was_held && st.super_held == 0 && st.super_tap {
+                    st.push_key(KeyEvent::Super);
+                }
+            }
+            return;
+        }
+        if st.super_held != 0 {
+            st.super_tap = false;
+            return;
+        }
         match scancode {
             0x48 => st.push_key(KeyEvent::Up),
             0x50 => st.push_key(KeyEvent::Down),
@@ -180,6 +271,10 @@ pub fn on_keyboard_irq() {
             _ => {}
         }
         return;
+    }
+
+    if st.super_held != 0 && scancode & 0x80 == 0 {
+        st.super_tap = false;
     }
 
     match scancode {
@@ -203,7 +298,7 @@ pub fn on_keyboard_irq() {
     }
 
     // Ignore key release
-    if (scancode & 0x80) != 0 {
+    if (scancode & 0x80) != 0 || st.super_held != 0 {
         return;
     }
 
@@ -223,8 +318,7 @@ pub fn on_keyboard_irq() {
     }
 }
 
-pub fn on_mouse_irq() {
-    let byte = unsafe { inb(0x60) };
+fn mouse_byte(byte: u8) {
     let mut st = INPUT.lock();
     match st.mouse_cycle {
         0 => {
@@ -244,10 +338,9 @@ pub fn on_mouse_irq() {
 
             let flags = st.mouse_pkt[0];
             if (flags & 0xC0) == 0 {
-                let dx = st.mouse_pkt[1] as i8 as i32;
-                let dy = st.mouse_pkt[2] as i8 as i32;
-                st.mouse.x = (st.mouse.x + dx).clamp(0, st.max_x);
-                st.mouse.y = (st.mouse.y - dy).clamp(0, st.max_y);
+                let dx = i32::from(st.mouse_pkt[1]) - (i32::from(flags & 0x10) << 4);
+                let dy = i32::from(st.mouse_pkt[2]) - (i32::from(flags & 0x20) << 3);
+                st.move_pointer(dx, -dy);
                 st.mouse.left = (flags & 0x01) != 0;
                 st.mouse.right = (flags & 0x02) != 0;
                 st.mouse.middle = (flags & 0x04) != 0;
@@ -264,9 +357,10 @@ pub fn mouse_state() -> MouseState {
     without_interrupts(|| {
         let input = INPUT.lock();
         let mut mouse = input.mouse;
-        mouse.left |= input.usb_buttons & 1 != 0;
-        mouse.right |= input.usb_buttons & 2 != 0;
-        mouse.middle |= input.usb_buttons & 4 != 0;
+        let buttons = input.usb_buttons | input.touchpad_buttons;
+        mouse.left |= buttons & 1 != 0;
+        mouse.right |= buttons & 2 != 0;
+        mouse.middle |= buttons & 4 != 0;
         mouse
     })
 }
@@ -274,13 +368,31 @@ pub fn mouse_state() -> MouseState {
 pub(super) fn usb_mouse_motion(dx: i8, dy: i8) {
     without_interrupts(|| {
         let mut input = INPUT.lock();
-        input.mouse.x = (input.mouse.x + i32::from(dx)).clamp(0, input.max_x);
-        input.mouse.y = (input.mouse.y + i32::from(dy)).clamp(0, input.max_y);
+        let (dx, dy) = (i32::from(dx), i32::from(dy));
+        let distance = dx.abs().max(dy.abs());
+        // Keep fine motion at 1:1. Apply gain to the current report only.
+        let gain = 256 + ((distance - 3).max(0) * 10).min(384);
+        let x = dx * gain + input.mouse_fraction.0;
+        let y = dy * gain + input.mouse_fraction.1;
+        input.move_pointer(x / 256, y / 256);
+        input.mouse_fraction = (x % 256, y % 256);
     });
 }
 
 pub(super) fn usb_mouse_buttons(buttons: u8) {
     without_interrupts(|| INPUT.lock().usb_buttons = buttons);
+}
+
+pub(super) fn touchpad_motion(dx: i32, dy: i32, buttons: u8) {
+    without_interrupts(|| {
+        let mut input = INPUT.lock();
+        input.move_pointer(dx, dy);
+        input.touchpad_buttons = buttons;
+    });
+}
+
+pub(super) fn super_tap() {
+    without_interrupts(|| INPUT.lock().push_key(KeyEvent::Super));
 }
 
 pub(super) fn usb_key(usage: u8, modifiers: u8) {
@@ -294,8 +406,20 @@ pub(super) fn usb_key(usage: u8, modifiers: u8) {
         0x2A => Backspace,
         0x2B => Tab,
         0x2C => Char(' '),
-        0x2D..=0x31 => Char(scancode_to_char([0x0C, 0x0D, 0x1A, 0x1B, 0x2B][(usage - 0x2D) as usize], shift).unwrap()),
-        0x33..=0x38 => Char(scancode_to_char([0x27, 0x28, 0x29, 0x33, 0x34, 0x35][(usage - 0x33) as usize], shift).unwrap()),
+        0x2D..=0x31 => Char(
+            scancode_to_char(
+                [0x0C, 0x0D, 0x1A, 0x1B, 0x2B][(usage - 0x2D) as usize],
+                shift,
+            )
+            .unwrap(),
+        ),
+        0x33..=0x38 => Char(
+            scancode_to_char(
+                [0x27, 0x28, 0x29, 0x33, 0x34, 0x35][(usage - 0x33) as usize],
+                shift,
+            )
+            .unwrap(),
+        ),
         0x3A => F1,
         0x3B => F2,
         0x3C => F3,

@@ -46,9 +46,9 @@ impl KuiOs {
         }
         match change {
             SystemChange::Timer(hz) => {
-                pic_pit::init_pit(hz);
+                pic_pit::set_timer_rate(hz);
                 self.state.events.push(DesktopEvent::KernelProfile(hz));
-                self.report_control(format!("Kernel timer set to {} Hz", pic_pit::pit_hz()));
+                self.report_control(format!("Kernel timer set to {} Hz", pic_pit::timer_hz()));
             }
             SystemChange::Cable(up) => {
                 if self.host_request.is_some() {

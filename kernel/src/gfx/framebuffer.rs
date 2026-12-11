@@ -41,6 +41,8 @@ pub struct Framebuffer {
     pitch_pixels: usize,
     mmio: *mut u32,
     pub back: Vec<u32>,
+    presented: Option<Vec<u32>>,
+    cursor: Option<(i32, i32)>,
     clip: Option<Rect>,
 }
 
@@ -53,6 +55,8 @@ impl Framebuffer {
             pitch_pixels: pitch_bytes / 4,
             mmio: addr as *mut u32,
             back,
+            presented: None,
+            cursor: None,
             clip: None,
         }
     }
@@ -413,8 +417,11 @@ impl Framebuffer {
         }
     }
 
-    /// Crisp classic Windows 95 white arrow pointer with 1px black outline (12x19).
-    pub fn draw_cursor(&mut self, mx: i32, my: i32) {
+    pub fn move_cursor(&mut self, mx: i32, my: i32) {
+        if self.cursor == Some((mx, my)) {
+            return;
+        }
+        self.erase_cursor();
         const CURSOR: [&str; 19] = [
             "X...........",
             "XX..........",
@@ -436,33 +443,93 @@ impl Framebuffer {
             "......XOOX..",
             ".......XX...",
         ];
-        let saved_clip = self.clip;
-        self.clip = None;
-        for (ry, row) in CURSOR.iter().enumerate() {
-            for (rx, ch) in row.bytes().enumerate() {
-                match ch {
-                    b'X' => self.put_pixel(mx + rx as i32, my + ry as i32, 0x000000),
-                    b'O' => self.put_pixel(mx + rx as i32, my + ry as i32, 0xFFFFFF),
-                    _ => {}
+        for (dy, row) in CURSOR.iter().enumerate() {
+            let y = my as usize + dy;
+            if y >= self.height as usize {
+                break;
+            }
+            for (dx, ch) in row.bytes().enumerate() {
+                let x = mx as usize + dx;
+                if x >= self.width as usize {
+                    break;
                 }
+                let color = match ch {
+                    b'X' => 0x000000,
+                    b'O' => 0xffffff,
+                    _ => continue,
+                };
+                unsafe {
+                    self.mmio
+                        .add(y * self.pitch_pixels + x)
+                        .write_volatile(color)
+                };
             }
         }
-        self.clip = saved_clip;
+        self.cursor = Some((mx, my));
     }
 
-    pub fn present(&self) {
+    fn erase_cursor(&mut self) {
+        let Some((x, y)) = self.cursor.take() else {
+            return;
+        };
+        let Some(previous) = &self.presented else {
+            return;
+        };
+        let (x, y) = (x as usize, y as usize);
         let w = self.width as usize;
-        let h = self.height as usize;
-        unsafe {
-            if self.pitch_pixels == w {
-                core::ptr::copy_nonoverlapping(self.back.as_ptr(), self.mmio, w * h);
-            } else {
-                for y in 0..h {
-                    let src = self.back.as_ptr().add(y * w);
-                    let dst = self.mmio.add(y * self.pitch_pixels);
-                    core::ptr::copy_nonoverlapping(src, dst, w);
-                }
+        let span = 12.min(w.saturating_sub(x));
+        for row in y..(y + 19).min(self.height as usize) {
+            let source = &previous[row * w + x..][..span];
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    source.as_ptr(),
+                    self.mmio.add(row * self.pitch_pixels + x),
+                    span,
+                );
             }
+        }
+    }
+
+    pub fn present(&mut self) {
+        self.erase_cursor();
+        let w = self.width as usize;
+        let first = self.presented.is_none();
+        let previous = self
+            .presented
+            .get_or_insert_with(|| vec![0; self.back.len()]);
+        for (y, (row, old)) in self
+            .back
+            .chunks_exact(w)
+            .zip(previous.chunks_exact_mut(w))
+            .enumerate()
+        {
+            let (left, right) = if first {
+                (0, w)
+            } else {
+                if row == old {
+                    continue;
+                }
+                let left = row
+                    .iter()
+                    .zip(old.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let right = w - row
+                    .iter()
+                    .zip(old.iter())
+                    .rev()
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                (left, right)
+            };
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    row[left..right].as_ptr(),
+                    self.mmio.add(y * self.pitch_pixels + left),
+                    right - left,
+                );
+            }
+            old[left..right].copy_from_slice(&row[left..right]);
         }
     }
 }

@@ -8,44 +8,18 @@ use alloc::vec::Vec;
 use openui_core::apps::{STOPWATCH_ID, WATCH_ID};
 use openui_core::system_change::SystemChange;
 
-use super::{state::WindowKind, KuiOs, Menu, ThemeChoice, KERNEL_APP, TASKBAR_HEIGHT};
+use super::launcher::DEMOS;
+use super::{state::WindowKind, KuiOs, ThemeChoice, KERNEL_APP, TASKBAR_HEIGHT};
 use crate::arch::pic_pit;
 use crate::drivers::{battery, pcspeaker, ps2::MouseState, rtc};
-use crate::gfx::font::{glyph_16, CHAR_H, CHAR_W};
+use crate::gfx::font::{CHAR_H, CHAR_W};
 use crate::gfx::icons::{self, draw_icon_16, draw_icon_32, IconKind};
 use crate::gfx::win95::{
-    draw_bevel_raised, draw_bevel_sunken, draw_bevel_thin_sunken, draw_button, draw_window_frame,
+    draw_bevel_sunken, draw_bevel_thin_sunken, draw_button, draw_window_frame,
     Win95Palette, WindowChromeRects,
 };
 use crate::gfx::{Framebuffer, Rect};
 use crate::ui::renderer::{estimate_height, render_node, HitTarget, RenderCtx};
-
-const DEMOS: [(&str, &str, IconKind); 8] = [
-    (
-        "Synth",
-        "Build a clean PC speaker synthesizer with piano keys and a note duration slider",
-        IconKind::Synth,
-    ),
-    (
-        "Plasma",
-        "Build a plasma shader window with a Canvas and a speed slider",
-        IconKind::Shader,
-    ),
-    (
-        "Hardware",
-        "Build a hardware monitor with memory graph, PCI device list, and timer rate controls",
-        IconKind::Computer,
-    ),
-    (
-        "Theme",
-        "Preview a slate theme with warm gray windows and dark green title bars",
-        IconKind::Theme,
-    ),
-    ("Room Mixer", "/room mixer", IconKind::Synth),
-    ("Network Watch", "/network watch", IconKind::Computer),
-    ("Stopwatch", "/stopwatch", IconKind::App),
-    ("Audio Workspace", "/setup audio", IconKind::Theme),
-];
 
 pub(super) struct WindowView {
     pub id: usize,
@@ -55,6 +29,7 @@ pub(super) struct WindowView {
     pub run_request: Option<String>,
     pub cancel_run: bool,
     pub theme_choice: Option<ThemeChoice>,
+    pub confirm_power: bool,
 }
 
 pub(super) fn app_icon(name: &str) -> IconKind {
@@ -86,7 +61,8 @@ fn window_icon(kind: WindowKind, title: &str, name: Option<&str>) -> IconKind {
         WindowKind::Run => IconKind::RunPrompt,
         WindowKind::Monitor => IconKind::Console,
         WindowKind::ThemePreview | WindowKind::SetupPreview => IconKind::Theme,
-        WindowKind::ControlPreview => IconKind::Computer,
+        WindowKind::About => IconKind::KuiLogo,
+        WindowKind::Power(_) | WindowKind::Gateway | WindowKind::ControlPreview => IconKind::Computer,
         WindowKind::OpenUi | WindowKind::AppPreview => match app_icon(title) {
             IconKind::App => name.map_or(IconKind::App, app_icon),
             icon => icon,
@@ -150,6 +126,7 @@ impl KuiOs {
             active,
             win.restore_rect.is_some(),
             win.streaming,
+            win.kind != WindowKind::About,
             &p,
         );
         let status = chrome.statusbar;
@@ -158,6 +135,7 @@ impl KuiOs {
         let mut run_request = None;
         let mut cancel_run = false;
         let mut theme_choice = None;
+        let mut confirm_power = false;
         let grip_space = if win.restore_rect.is_some() { 0 } else { 16 };
         let press = self
             .shell.pressed
@@ -165,6 +143,11 @@ impl KuiOs {
             .map(|(_, x, y)| (x, y));
         fb.set_clip(Some(chrome.body));
         match win.kind {
+            WindowKind::About => self.draw_about(fb, chrome.body),
+            WindowKind::Gateway => self.draw_gateway_setup(fb, chrome.body),
+            WindowKind::Power(action) => {
+                (confirm_power, cancel_run) = self.draw_power_dialog(fb, chrome.body, action, mouse, press);
+            }
             WindowKind::Monitor => {
                 self.draw_console(fb, chrome.body);
                 fb.set_clip(None);
@@ -203,7 +186,9 @@ impl KuiOs {
                     if self.shell.stream_target.is_some() {
                         "Building..."
                     } else if self.ai_linked {
-                        "Gateway connected"
+                        "Bridge connected"
+                    } else if !self.serial_present {
+                        "No serial bridge"
                     } else {
                         "Waiting for bridge"
                     },
@@ -253,7 +238,7 @@ impl KuiOs {
                 let body = chrome.body;
                 if let Some((_, change)) = self.shell.control_preview.filter(|(window, _)| *window == id) {
                     let label = match change {
-                        SystemChange::Timer(hz) => format!("Kernel timer: {} Hz to {hz} Hz", pic_pit::pit_hz()),
+                        SystemChange::Timer(hz) => format!("Kernel timer: {} Hz to {hz} Hz", pic_pit::timer_hz()),
                         SystemChange::Cable(up) => {
                             let action = if up { "Connect" } else { "Disconnect" };
                             format!("{action} this VM's network cable")
@@ -415,6 +400,7 @@ impl KuiOs {
                 }
             }
         }
+        fb.set_clip(None);
         WindowView {
             id,
             chrome,
@@ -423,6 +409,7 @@ impl KuiOs {
             run_request,
             cancel_run,
             theme_choice,
+            confirm_power,
         }
     }
 
@@ -708,9 +695,9 @@ impl KuiOs {
             self.open_installed_app(WATCH_ID);
         }
         if click && start.contains(m.x, m.y) {
-            self.shell.menu = if pressed { None } else { Some(Menu::Start) };
-        } else if let Some(page) = self.shell.menu {
-            self.start_menu(fb, page, m, click);
+            self.toggle_start();
+        } else if self.shell.menu.is_some() {
+            self.draw_start_menu(fb, m, click);
         }
     }
 
@@ -766,88 +753,4 @@ impl KuiOs {
         );
     }
 
-    fn start_menu(&mut self, fb: &mut Framebuffer, page: Menu, mouse: MouseState, click: bool) {
-        let p = self.palette();
-        let apps = if matches!(page, Menu::Apps) { self.apps() } else { Vec::new() };
-        let mut entries: Vec<(String, IconKind)> = match page {
-            Menu::Apps => apps.iter()
-                .map(|name| {
-                    let icon = self
-                        .pinned_icons
-                        .get(name)
-                        .copied()
-                        .unwrap_or_else(|| app_icon(name));
-                    (self.app_title(name).into(), icon)
-                })
-                .collect(),
-            Menu::Demos => DEMOS
-                .iter()
-                .map(|(label, _, icon)| ((*label).into(), *icon))
-                .collect(),
-            Menu::Start => vec![
-                ("Run...".into(), IconKind::RunPrompt),
-                ("Apps  >".into(), IconKind::Folder),
-                ("Examples  >".into(), IconKind::App),
-                ("OpenUI Stream".into(), IconKind::Console),
-                ("About kui".into(), IconKind::Computer),
-                ("Restart Desktop".into(), IconKind::Computer),
-                ("Event Recorder".into(), IconKind::Console),
-            ],
-        };
-        if matches!(page, Menu::Start) && self.state.has_setup_undo() {
-            entries.push(("Undo Desktop Setup".into(), IconKind::Theme));
-        }
-        let h = (entries.len() as i32 * 27 + 6).max(60);
-        let menu = Rect::new(2, self.area.h - h, 270, h);
-        fb.fill_rect(menu.x, menu.y, menu.w, menu.h, p.face);
-        draw_bevel_raised(fb, menu, &p);
-        fb.fill_rect(menu.x + 3, menu.y + 3, 27, menu.h - 6, 0x000080);
-        for (i, ch) in "kui".chars().enumerate() {
-            let base = self.area.h - 8 - i as i32 * CHAR_W;
-            for (row, bits) in glyph_16(ch).iter().enumerate() {
-                for col in 0..CHAR_W {
-                    if bits & (0x80 >> col) != 0 {
-                        fb.put_pixel(menu.x + 9 + row as i32, base - col, 0xFFFFFF);
-                    }
-                }
-            }
-        }
-        for (i, (label, icon)) in entries.iter().enumerate() {
-            let r = Rect::new(menu.x + 32, menu.y + 3 + i as i32 * 27, menu.w - 35, 27);
-            let over = r.contains(mouse.x, mouse.y);
-            if over {
-                fb.fill_rect(r.x, r.y, r.w, r.h, p.title_active_l);
-            }
-            draw_icon_16(fb, r.x + 5, r.y + 5, *icon);
-            fb.draw_text_clipped(
-                r.x + 28,
-                r.y + 5,
-                r.w - 33,
-                label,
-                if over { p.title_text } else { p.text },
-                false,
-            );
-            if over && click {
-                self.shell.menu = None;
-                match page {
-                    Menu::Apps => self.open_app(&apps[i]),
-                    Menu::Demos => self.send_prompt(DEMOS[i].1),
-                    Menu::Start => match i {
-                        0 => self.open_shell(WindowKind::Run),
-                        1 => self.shell.menu = Some(Menu::Apps),
-                        2 => self.shell.menu = Some(Menu::Demos),
-                        3 => self.open_shell(WindowKind::Monitor),
-                        4 => self.system_info(),
-                        5 => self.restart_shell(),
-                        6 => self.open_app("events"),
-                        _ => self.send_prompt("/setup undo"),
-                    },
-                }
-                return;
-            }
-        }
-        if click {
-            self.shell.menu = None;
-        }
-    }
 }

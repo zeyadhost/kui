@@ -214,6 +214,8 @@ global_asm!(
         ISR_NOERR \n
     .endr
     ISR_NOERR 128
+    ISR_NOERR {lapic_timer}
+    ISR_NOERR {lapic_spurious}
 
     .global linux_syscall_entry
     linux_syscall_entry:
@@ -281,11 +283,15 @@ global_asm!(
     user_ss = const USER_SS,
     user_cs = const USER_CS,
     linux_vector = const LINUX_SYSCALL_VECTOR,
+    lapic_timer = const super::lapic::TIMER_VECTOR,
+    lapic_spurious = const super::lapic::SPURIOUS_VECTOR,
 );
 
 extern "C" {
     static kui_isr_handlers: [unsafe extern "C" fn(); 48];
     fn isr_stub_128();
+    fn isr_stub_64();
+    fn isr_stub_255();
     fn linux_syscall_entry();
 }
 
@@ -307,16 +313,13 @@ extern "C" fn rust_isr_dispatch(frame_rsp: u64) -> u64 {
                 );
                 return crate::task::sched::kill_current_and_switch(frame_rsp);
             }
-            crate::serial_println!(
-                "[KUI PANIC] CPU EXCEPTION vec={} err={:#x} rip={:#x} cr2={:#x}",
+            crate::fatal(format_args!(
+                "exception: vector={} error={:#x} rip={:#x} cr2={:#x}",
                 frame.vector,
                 frame.err_code,
                 frame.rip,
                 cr2
-            );
-            loop {
-                unsafe { asm!("cli; hlt") }
-            }
+            ));
         }
         32 => {
             crate::arch::pic_pit::on_timer_irq();
@@ -324,7 +327,7 @@ extern "C" fn rust_isr_dispatch(frame_rsp: u64) -> u64 {
             return crate::task::sched::on_timer_tick(frame_rsp);
         }
         33 => {
-            crate::drivers::ps2::on_keyboard_irq();
+            crate::drivers::ps2::poll();
             crate::arch::pic_pit::send_eoi(1);
         }
         36 => {
@@ -332,10 +335,14 @@ extern "C" fn rust_isr_dispatch(frame_rsp: u64) -> u64 {
             crate::arch::pic_pit::send_eoi(4);
         }
         44 => {
-            crate::drivers::ps2::on_mouse_irq();
+            crate::drivers::ps2::poll();
             crate::arch::pic_pit::send_eoi(12);
         }
         32..=47 => crate::arch::pic_pit::send_eoi((frame.vector - 32) as u8),
+        64 => {
+            crate::arch::pic_pit::on_lapic_timer_irq();
+            return crate::task::sched::on_timer_tick(frame_rsp);
+        }
         128 => return crate::task::sched::on_syscall(frame_rsp),
         LINUX_SYSCALL_VECTOR => return crate::task::sched::on_linux_syscall(frame_rsp),
         _ => {}
@@ -385,6 +392,10 @@ pub fn init() {
             IDT[vec] = IdtEntry::new(*handler as usize as u64, 0x8E, ist);
         }
         IDT[128] = IdtEntry::new(isr_stub_128 as *const () as u64, 0xEE, 0);
+        IDT[usize::from(super::lapic::TIMER_VECTOR)] =
+            IdtEntry::new(isr_stub_64 as *const () as u64, 0x8E, 0);
+        IDT[usize::from(super::lapic::SPURIOUS_VECTOR)] =
+            IdtEntry::new(isr_stub_255 as *const () as u64, 0x8E, 0);
         let idt_ptr = DescriptorTablePtr {
             limit: (size_of::<[IdtEntry; 256]>() - 1) as u16,
             base: addr_of!(IDT) as u64,

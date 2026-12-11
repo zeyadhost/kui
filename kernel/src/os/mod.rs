@@ -5,13 +5,14 @@ mod desktop;
 mod desktop_store;
 mod events;
 mod installed_apps;
+mod launcher;
+mod system_windows;
 mod setups;
 mod state;
 
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::arch::pic_pit;
@@ -38,6 +39,7 @@ use openui_core::Value;
 use desktop::WindowView;
 use events::DesktopEvent;
 use installed_apps::AppPreview;
+use launcher::MenuState;
 use setups::SetupPreview;
 use state::{KernelState, OsWindow, WindowKind};
 
@@ -47,13 +49,6 @@ const MAX_SERIAL_LINE: usize = 4096;
 
 fn is_system_app(name: &str) -> bool {
     matches!(name, KERNEL_APP | "events" | "linux-demo")
-}
-
-#[derive(Clone, Copy)]
-enum Menu {
-    Start,
-    Apps,
-    Demos,
 }
 
 struct SliderDrag {
@@ -86,7 +81,7 @@ impl SliderDrag {
 struct DesktopShell {
     windows: Vec<OsWindow>, // back to front
     next_id: usize,
-    menu: Option<Menu>,
+    menu: Option<MenuState>,
     active_tabs: BTreeMap<String, String>,
     prompt_focused: bool,
     prompt_input: String,
@@ -98,6 +93,7 @@ struct DesktopShell {
     setup_preview: Option<SetupPreview>,
     app_preview: Option<AppPreview>,
     control_preview: Option<(usize, SystemChange)>,
+    power_error: Option<&'static str>,
     prev_left: bool,
     pressed: Option<(usize, i32, i32)>,
     dragging_win: Option<(usize, i32, i32)>,
@@ -114,6 +110,7 @@ pub struct KuiOs {
     area: Rect,
     pinned_icons: BTreeMap<String, IconKind>,
     ai_linked: bool,
+    serial_present: bool,
     rx_line: Vec<u8>,
     rx_line_overflow: bool,
     widget_error: Option<String>,
@@ -131,12 +128,7 @@ impl DesktopShell {
             active_tabs: BTreeMap::new(),
             prompt_focused: false,
             prompt_input: String::new(),
-            hud_lines: vec![
-                "// OpenUI Lang stream".into(),
-                "root = Window(\"System\", 540, 390, [tabs])".into(),
-                "mem = Query(\"sys.mem\", {}, ...)".into(),
-                "pci = Query(\"sys.pci\", {}, ...)".into(),
-            ],
+            hud_lines: Vec::new(),
             hud_status: "Idle".into(),
             stream_target: None,
             in_stream: false,
@@ -144,6 +136,7 @@ impl DesktopShell {
             setup_preview: None,
             app_preview: None,
             control_preview: None,
+            power_error: None,
             prev_left: mouse_down,
             pressed: None,
             dragging_win: None,
@@ -153,9 +146,16 @@ impl DesktopShell {
 }
 
 impl KuiOs {
-    pub fn new(pci_devices: Vec<PciDevice>, width: i32, height: i32, linux: Option<&'static [u8]>) -> Self {
+    pub fn new(
+        pci_devices: Vec<PciDevice>,
+        width: i32,
+        height: i32,
+        linux: Option<&'static [u8]>,
+        ps2_ports: crate::drivers::ps2::Ports,
+        serial_present: bool,
+    ) -> Self {
         let mut os = Self {
-            state: KernelState::new(pci_devices, linux),
+            state: KernelState::new(pci_devices, linux, ps2_ports, serial_present),
             shell: DesktopShell::new(ps2::mouse_state().left),
             generation: 1,
             bridge_sync_pending: false,
@@ -164,6 +164,7 @@ impl KuiOs {
             area: Rect::new(0, 0, width, (height - TASKBAR_HEIGHT).max(1)),
             pinned_icons: BTreeMap::new(),
             ai_linked: false,
+            serial_present,
             rx_line: Vec::new(),
             rx_line_overflow: false,
             widget_error: None,
@@ -249,6 +250,9 @@ impl KuiOs {
     }
 
     fn open_shell(&mut self, kind: WindowKind) {
+        if matches!(kind, WindowKind::Power(_)) {
+            self.shell.power_error = None;
+        }
         if let Some(id) = self.shell.windows.iter().find(|w| w.kind == kind).map(|w| w.id) {
             self.focus(id);
             return;
@@ -259,11 +263,18 @@ impl KuiOs {
                 "OpenUI",
                 Rect::new(self.area.w - 416, 24, 400, 290),
             ),
+            WindowKind::About => ("About kui", self.center_window(512, 324)),
+            WindowKind::Gateway => ("Gateway setup", self.center_window(544, 245)),
+            WindowKind::Power(action) => (action.label(), self.center_window(416, 151)),
             _ => return,
         };
         let window = self.create_window(kind, title, rect);
         self.shell.windows.push(window);
         self.shell.prompt_focused = kind == WindowKind::Run;
+    }
+
+    fn center_window(&self, width: i32, height: i32) -> Rect {
+        Rect::new(((self.area.w - width) / 2).max(0), ((self.area.h - height) / 2).max(0), width, height)
     }
 
     fn active_id(&self) -> Option<usize> {
@@ -398,28 +409,12 @@ impl KuiOs {
             .collect()
     }
 
-    fn system_info(&mut self) {
-        const SOURCE: &str = r#"root = Window("About kui", 420, 210, [hdr, stats, foot])
-hdr = Header("kui", "x86_64 kernel with OpenUI Lang compositor")
-info = Query("sys.info", {}, {})
-mem = Query("sys.mem", {}, {})
-stats = Row([Stat("Memory", mem.ram_mb + " MB"), Stat("Drivers", info.drivers), Stat("Modules", info.modules)])
-foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
-"#;
-        if let Some(id) = self
-            .shell.windows
-            .iter()
-            .find(|w| w.raw_source == SOURCE)
-            .map(|w| w.id)
-        {
-            self.focus(id);
-        } else {
-            self.launch("About kui", SOURCE, Rect::new(180, 80, 420, 210), None);
-        }
-    }
-
     fn send_prompt(&mut self, prompt: &str) {
         let prompt = prompt.trim();
+        if prompt == "/about" || prompt == "/gateway" {
+            self.open_shell(if prompt == "/about" { WindowKind::About } else { WindowKind::Gateway });
+            return;
+        }
         if prompt == "/shell restart" {
             self.restart_shell();
             return;
@@ -482,6 +477,12 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
         } else {
             None
         };
+        if !self.serial_present {
+            self.shell.hud_status = "No serial bridge on this machine".into();
+            self.shell.hud_lines.push("Open Start > Gateway setup for connection details.".into());
+            self.open_shell(WindowKind::Gateway);
+            return;
+        }
         if self.bridge_sync_pending {
             self.shell.hud_status = "Waiting for bridge after restart".into();
             self.send_bridge_sync();
@@ -541,7 +542,7 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
 
     pub fn tick(&mut self) {
         let now = pic_pit::ticks();
-        let hz = u64::from(pic_pit::pit_hz().max(1));
+        let hz = u64::from(pic_pit::timer_hz().max(1));
         if now.saturating_sub(self.last_ping_tick) >= 2 * hz {
             self.last_ping_tick = now;
             crate::serial_println!("KUI_PING");
@@ -875,7 +876,20 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
+        if self.menu_key(key) {
+            return;
+        }
+        if let Some((id, _)) = self.active_power_window() {
+            match key {
+                KeyEvent::Escape => self.close(id),
+                KeyEvent::Char('y' | 'Y') => self.confirm_power(),
+                KeyEvent::Super => self.toggle_start(),
+                _ => {}
+            }
+            return;
+        }
         match key {
+            KeyEvent::Super => self.toggle_start(),
             KeyEvent::F5 => self.restart_shell(),
             KeyEvent::F2 => {
                 if let Some(id) = self
@@ -1007,6 +1021,7 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             run_request,
             cancel_run,
             theme_choice,
+            confirm_power,
         } = view;
         let over = |r: Rect| r.contains(m.x, m.y);
         if down {
@@ -1038,6 +1053,10 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             }
         }
         if up {
+            if confirm_power {
+                self.confirm_power();
+                return;
+            }
             if let Some(choice) = theme_choice {
                 if self.shell.setup_preview.as_ref().is_some_and(|p| p.window == id) {
                     self.choose_setup(choice);
@@ -1138,6 +1157,5 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             self.shell.dragging_slider = None;
         }
         self.taskbar(fb, mouse, down);
-        fb.draw_cursor(mouse.x, mouse.y);
     }
 }

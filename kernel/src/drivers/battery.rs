@@ -1,15 +1,16 @@
 //! Embedded-controller battery telemetry for the Latitude 5450 firmware profile.
 use core::sync::atomic::{AtomicU32, Ordering};
-use limine::{memory_map::EntryType, response::MemoryMapResponse};
+use limine::response::MemoryMapResponse;
 use spin::Mutex;
 
 use crate::arch::{
     pic_pit,
     port::{inb, inw, outb, outw},
 };
-use crate::mm::{paging, phys_to_virt};
+use crate::mm::phys_to_virt;
 
-const ACPI_HEADER: usize = 36;
+use super::acpi::{fadt_pointer, physical, u32_at, Tables};
+
 const PROFILE_SIZE: usize = 557_912;
 const PROFILE_FINGERPRINT: u64 = 0x7a77_af9c_f667_4027;
 const EC_DATA: u16 = 0x930;
@@ -41,8 +42,8 @@ static STATE: Mutex<BatteryState> = Mutex::new(BatteryState {
     reading: None,
 });
 
-pub fn init(rsdp: u64, memory: &MemoryMapResponse) {
-    let found = discover(rsdp, memory);
+pub fn init(tables: &Tables, memory: &MemoryMapResponse) {
+    let found = discover(tables, memory);
     crate::serial_println!(
         "[BATTERY] {}",
         if found.is_some() {
@@ -54,39 +55,9 @@ pub fn init(rsdp: u64, memory: &MemoryMapResponse) {
     STATE.lock().controller = found;
 }
 
-fn discover(rsdp: u64, memory: &MemoryMapResponse) -> Option<EmbeddedController> {
-    let base = physical(memory, rsdp, 20, false)?;
-    if &base[..8] != b"RSD PTR " || !checksum(base) {
-        return None;
-    }
-    let xsdt = if base[15] >= 2 {
-        let extended = physical(memory, rsdp, 36, false)?;
-        let length = u32_at(extended, 20)? as usize;
-        (36..=4096)
-            .contains(&length)
-            .then(|| physical(memory, rsdp, length, false))
-            .flatten()
-            .filter(|bytes| checksum(bytes))
-            .and_then(|bytes| u64_at(bytes, 24))
-            .filter(|&address| address != 0)
-    } else {
-        None
-    };
-    let (root, entry_size) = match xsdt {
-        Some(address) => (table(memory, address, b"XSDT")?, 8),
-        None => (table(memory, u64::from(u32_at(base, 16)?), b"RSDT")?, 4),
-    };
-    let fadt = root[ACPI_HEADER..]
-        .chunks_exact(entry_size)
-        .find_map(|entry| {
-            let address = if entry_size == 8 {
-                u64_at(entry, 0)?
-            } else {
-                u64::from(u32_at(entry, 0)?)
-            };
-            table(memory, address, b"FACP")
-        })?;
-    let dsdt = table(memory, fadt_pointer(fadt, 140, 40)?, b"DSDT")?;
+fn discover(tables: &Tables, memory: &MemoryMapResponse) -> Option<EmbeddedController> {
+    let dsdt = tables.dsdt?;
+    let fadt = tables.fadt;
     if !matches_profile(dsdt) {
         return None;
     }
@@ -109,7 +80,7 @@ fn discover(rsdp: u64, memory: &MemoryMapResponse) -> Option<EmbeddedController>
     })
 }
 
-fn matches_profile(dsdt: &[u8]) -> bool {
+pub(super) fn matches_profile(dsdt: &[u8]) -> bool {
     // The battery register map is firmware specific. Match the DSDT inspected on
     // the Latitude 5450 BIOS 1.24.0 before touching its embedded controller.
     dsdt.len() == PROFILE_SIZE
@@ -117,78 +88,6 @@ fn matches_profile(dsdt: &[u8]) -> bool {
         && dsdt.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         }) == PROFILE_FINGERPRINT
-}
-
-fn table(memory: &MemoryMapResponse, address: u64, signature: &[u8; 4]) -> Option<&'static [u8]> {
-    let header = physical(memory, address, ACPI_HEADER, false)?;
-    if &header[..4] != signature {
-        return None;
-    }
-    let length = u32_at(header, 4)? as usize;
-    if !(ACPI_HEADER..=2 * 1024 * 1024).contains(&length) {
-        return None;
-    }
-    let bytes = physical(memory, address, length, false)?;
-    checksum(bytes).then_some(bytes)
-}
-
-fn physical(
-    memory: &MemoryMapResponse,
-    address: u64,
-    length: usize,
-    write: bool,
-) -> Option<&'static [u8]> {
-    let end = address.checked_add(length as u64)?;
-    if address < 4096
-        || end > (1 << 52)
-        || !memory.entries().iter().any(|entry| {
-            matches!(
-                entry.entry_type,
-                EntryType::ACPI_RECLAIMABLE
-                    | EntryType::ACPI_NVS
-                    | EntryType::BOOTLOADER_RECLAIMABLE
-                    | EntryType::RESERVED
-            ) && address >= entry.base
-                && end <= entry.base.saturating_add(entry.length)
-        })
-    {
-        return None;
-    }
-    // Base revision 3 does not guarantee HHDM mappings for firmware tables.
-    let cr3 = paging::kernel_cr3();
-    let flags = if write { paging::PTE_WRITABLE } else { 0 };
-    for page in (address & !4095..end).step_by(4096) {
-        if !paging::map_page(cr3, phys_to_virt(page) as u64, page, flags) {
-            return None;
-        }
-    }
-    Some(unsafe { core::slice::from_raw_parts(phys_to_virt(address), length) })
-}
-
-fn fadt_pointer(fadt: &[u8], extended: usize, legacy: usize) -> Option<u64> {
-    u64_at(fadt, extended)
-        .filter(|&address| address != 0)
-        .or_else(|| {
-            u32_at(fadt, legacy)
-                .map(u64::from)
-                .filter(|&address| address != 0)
-        })
-}
-
-fn checksum(bytes: &[u8]) -> bool {
-    bytes.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte)) == 0
-}
-
-fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(
-        bytes.get(offset..offset + 4)?.try_into().ok()?,
-    ))
-}
-
-fn u64_at(bytes: &[u8], offset: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(
-        bytes.get(offset..offset + 8)?.try_into().ok()?,
-    ))
 }
 
 pub fn poll() {
