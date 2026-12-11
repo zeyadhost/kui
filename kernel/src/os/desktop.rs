@@ -20,7 +20,7 @@ use crate::gfx::win95::{
 use crate::gfx::{Framebuffer, Rect};
 use crate::ui::renderer::{estimate_height, render_node, HitTarget, RenderCtx};
 
-const DEMOS: [(&str, &str, IconKind); 7] = [
+const DEMOS: [(&str, &str, IconKind); 8] = [
     (
         "Synth",
         "Build a clean PC speaker synthesizer with piano keys and a note duration slider",
@@ -44,6 +44,7 @@ const DEMOS: [(&str, &str, IconKind); 7] = [
     ("Room Mixer", "/room mixer", IconKind::Synth),
     ("Network Watch", "/network watch", IconKind::Computer),
     ("Stopwatch", "/stopwatch", IconKind::App),
+    ("Audio Workspace", "/setup audio", IconKind::Theme),
 ];
 
 pub(super) struct WindowView {
@@ -84,7 +85,7 @@ fn window_icon(kind: WindowKind, title: &str, name: Option<&str>) -> IconKind {
     match kind {
         WindowKind::Run => IconKind::RunPrompt,
         WindowKind::Monitor => IconKind::Console,
-        WindowKind::ThemePreview => IconKind::Theme,
+        WindowKind::ThemePreview | WindowKind::SetupPreview => IconKind::Theme,
         WindowKind::ControlPreview => IconKind::Computer,
         WindowKind::OpenUi | WindowKind::AppPreview => match app_icon(title) {
             IconKind::App => name.map_or(IconKind::App, app_icon),
@@ -224,6 +225,29 @@ impl KuiOs {
                 }
                 fb.set_clip(None);
                 status_pane(fb, status, if win.streaming { "Streaming..." } else { "Enter to keep  |  Esc to revert" }, &p);
+            }
+            WindowKind::SetupPreview => {
+                let body = chrome.body;
+                if let Some(preview) = self.shell.setup_preview.as_ref().filter(|p| p.window == id) {
+                    draw_icon_32(fb, body.x + 12, body.y + 12, IconKind::Theme);
+                    let x = body.x + 54;
+                    let width = body.w - 66;
+                    fb.draw_text_clipped(x, body.y + 10, width, &preview.setup.name, p.text, true);
+                    fb.draw_text_clipped(x, body.y + 34, width, &format!("Theme  {}", preview.setup.theme.name), p.text, false);
+                    fb.draw_text_clipped(x, body.y + 51, width, &preview.app_line, p.text, false);
+                    if !preview.controls.is_empty() {
+                        fb.draw_text_clipped(x + 12, body.y + 68, width - 12, &preview.controls, p.text, false);
+                    }
+                    fb.draw_text_clipped(x, body.y + 85, width, &format!("Taskbar  {}", preview.widget_line), p.text, false);
+                    let revert = Rect::new(body.x + body.w - 88, body.y + body.h - 31, 76, 24);
+                    let keep = Rect::new(revert.x - 82, revert.y, 76, 24);
+                    theme_choice = draw_preview_buttons(fb, keep, revert, mouse, press, &p);
+                } else {
+                    fb.draw_text_clipped(body.x + 12, body.y + 12, body.w - 24, "Reading setup...", p.text, false);
+                }
+                fb.set_clip(None);
+                let label = if win.streaming { "Streaming..." } else { "Enter to keep  |  Esc to revert" };
+                status_pane(fb, status, label, &p);
             }
             WindowKind::ControlPreview => {
                 let body = chrome.body;
@@ -726,7 +750,7 @@ impl KuiOs {
     fn start_menu(&mut self, fb: &mut Framebuffer, page: Menu, mouse: MouseState, click: bool) {
         let p = self.palette();
         let apps = if matches!(page, Menu::Apps) { self.apps() } else { Vec::new() };
-        let entries: Vec<(String, IconKind)> = match page {
+        let mut entries: Vec<(String, IconKind)> = match page {
             Menu::Apps => apps.iter()
                 .map(|name| {
                     let icon = self
@@ -751,6 +775,9 @@ impl KuiOs {
                 ("Event Recorder".into(), IconKind::Console),
             ],
         };
+        if matches!(page, Menu::Start) && self.state.has_setup_undo() {
+            entries.push(("Undo Desktop Setup".into(), IconKind::Theme));
+        }
         let h = (entries.len() as i32 * 27 + 6).max(60);
         let menu = Rect::new(2, self.area.h - h, 270, h);
         fb.fill_rect(menu.x, menu.y, menu.w, menu.h, p.face);
@@ -793,7 +820,8 @@ impl KuiOs {
                         3 => self.open_shell(WindowKind::Monitor),
                         4 => self.system_info(),
                         5 => self.restart_shell(),
-                        _ => self.open_app("events"),
+                        6 => self.open_app("events"),
+                        _ => self.send_prompt("/setup undo"),
                     },
                 }
                 return;

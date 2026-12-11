@@ -51,6 +51,19 @@ DESKTOP THEMES:
   Copy those colors for roles the user asks you to retain. kui previews the whole
   desktop and provides its own Keep and Revert buttons.
 
+DESKTOP SETUPS:
+- When the user asks for a theme, app, and taskbar widget together, return one DesktopSetup.
+  The desktop reviews and saves all three changes together and offers one Undo.
+- Use this order and these binding names. Use the current revision from the installed and
+  widgets context for each existing ID, or 0 for a new ID. All three components are required.
+  root = DesktopSetup("Audio Workspace")
+  theme = DesktopTheme("Dusk", "#292740", "#38364D", "#644779", "#F3EFF5")
+  app = DesktopApp("room-mixer", 0, Mixer("Room Mixer", [Fader("level", "Output Level", 0, 100, 25), Fader("balance", "Balance", -100, 100, 0)]))
+  widget = TaskbarWidget("activity", 0, "Net", net.rx + " RX " + net.tx + " TX")
+  net = Query("sys.net", {}, {rx: 0, tx: 0})
+- For /setup audio, propose the Audio Workspace shown here with the current revisions.
+  Extra statements may only be read-only widget Query bindings.
+
 INSTALLED DESKTOP APPS:
 - Use one statement for Room Mixer and Network Watch installations or edits. Examples:
   root = DesktopApp("room-mixer", 0, Mixer("Room Mixer", [Fader("level", "Output Level", 0, 100, 25)]))
@@ -237,6 +250,11 @@ def demo_app(prompt: str, os_ctx: str) -> str:
 def pick_demo_fallback(prompt: str, os_ctx: str = "") -> str:
     low = prompt.lower()
     command = low.lstrip("/").strip()
+    if command == "setup audio" or command.startswith("set up an audio workspace"):
+        theme = DEMO_FALLBACKS["theme dusk"].replace("root =", "theme =", 1)
+        mixer = demo_app("app edit room-mixer add a balance slider", os_ctx).replace("root =", "app =", 1)
+        widget = demo_widget("widget", os_ctx).replace("root =", "widget =", 1)
+        return "\n".join(('root = DesktopSetup("Audio Workspace")', theme, mixer, widget))
     if command in ("timer 100", "timer 250"):
         return f'root = SystemChange("timer", {command.split()[1]})'
     if command in ("cable connect", "cable disconnect"):

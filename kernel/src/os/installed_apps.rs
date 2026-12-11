@@ -82,7 +82,7 @@ impl KuiOs {
         true
     }
 
-    fn installed_window(&self, id: &str) -> Option<usize> {
+    pub(super) fn installed_window(&self, id: &str) -> Option<usize> {
         self.shell.windows
             .iter()
             .find(|win| win.installed_id.as_deref() == Some(id))
@@ -121,7 +121,7 @@ impl KuiOs {
         self.focus(window_id);
     }
 
-    fn load_app_window(&mut self, window_id: usize, app_id: &str, layout: &AppLayout) {
+    pub(super) fn load_app_window(&mut self, window_id: usize, app_id: &str, layout: &AppLayout) {
         let Some(win) = self.shell.windows.iter_mut().find(|win| win.id == window_id) else {
             return;
         };

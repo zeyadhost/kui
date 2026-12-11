@@ -15,22 +15,29 @@ from pathlib import Path
 
 disk = Path(sys.argv[1])
 magic = b"kui-widget-state-v1\n"
+legacy_size = 128 * 1024
+setup_size = 256 * 1024
 disk.parent.mkdir(parents=True, exist_ok=True)
 if not disk.exists():
     with tempfile.NamedTemporaryFile(dir=disk.parent) as image:
         image.write(magic)
-        image.truncate(128 * 1024)
+        image.truncate(setup_size)
         image.flush()
         os.fsync(image.fileno())
         try:
             os.link(image.name, disk)
         except FileExistsError:
             pass
-if not disk.is_file() or disk.stat().st_size < 128 * 1024:
+if not disk.is_file() or disk.stat().st_size < legacy_size:
     sys.exit(f"Invalid widget disk: {disk}")
 with disk.open("rb") as image:
     if image.read(len(magic)) != magic:
         sys.exit(f"Not a kui widget disk: {disk}")
+if disk.stat().st_size < setup_size:
+    with disk.open("r+b") as image:
+        if os.fstat(image.fileno()).st_size < setup_size:
+            image.truncate(setup_size)
+            os.fsync(image.fileno())
 PY
 
 SOCK="${KUI_SOCK:-/tmp/kui-ai.sock}"

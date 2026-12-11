@@ -5,6 +5,7 @@ mod desktop;
 mod desktop_store;
 mod events;
 mod installed_apps;
+mod setups;
 mod state;
 
 use alloc::collections::BTreeMap;
@@ -28,6 +29,7 @@ use crate::gfx::{
 use crate::mm::allocator;
 use crate::ui::renderer::{HitKind, HitTarget};
 use openui_core::apps::{starts_app_command, AppCommand, MAX_APP_SOURCE, STOPWATCH_ID};
+use openui_core::desktop_setup::{DesktopSetup, MAX_SETUP_SOURCE};
 use openui_core::system_change::SystemChange;
 use openui_core::themes::{starts_theme_command, ThemeDefinition, MAX_THEME_SOURCE};
 use openui_core::widgets::{starts_widget_command, WidgetCommand, MAX_WIDGET_SOURCE};
@@ -36,6 +38,7 @@ use openui_core::Value;
 use desktop::WindowView;
 use events::DesktopEvent;
 use installed_apps::AppPreview;
+use setups::SetupPreview;
 use state::{KernelState, OsWindow, WindowKind};
 
 const TASKBAR_HEIGHT: i32 = 30;
@@ -92,6 +95,7 @@ struct DesktopShell {
     stream_target: Option<usize>,
     in_stream: bool,
     theme_preview: Option<ThemePreview>,
+    setup_preview: Option<SetupPreview>,
     app_preview: Option<AppPreview>,
     control_preview: Option<(usize, SystemChange)>,
     prev_left: bool,
@@ -137,6 +141,7 @@ impl DesktopShell {
             stream_target: None,
             in_stream: false,
             theme_preview: None,
+            setup_preview: None,
             app_preview: None,
             control_preview: None,
             prev_left: mouse_down,
@@ -254,7 +259,7 @@ impl KuiOs {
                 "OpenUI",
                 Rect::new(self.area.w - 416, 24, 400, 290),
             ),
-            WindowKind::OpenUi | WindowKind::ThemePreview | WindowKind::AppPreview | WindowKind::ControlPreview => return,
+            _ => return,
         };
         let window = self.create_window(kind, title, rect);
         self.shell.windows.push(window);
@@ -306,6 +311,10 @@ impl KuiOs {
     }
 
     fn close(&mut self, id: usize) {
+        if self.shell.setup_preview.as_ref().is_some_and(|preview| preview.window == id) {
+            self.shell.setup_preview = None;
+            self.report_setup(Ok("Reverted setup preview".into()));
+        }
         if self.shell.control_preview.is_some_and(|(window, _)| window == id) {
             self.shell.control_preview = None;
             self.report_control("Canceled system change".into());
@@ -429,6 +438,12 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             self.open_app("events");
             return;
         }
+        if prompt == "/setup undo" {
+            self.choose_setup(ThemeChoice::Revert);
+            let result = self.state.undo_setup();
+            self.finish_setup(result);
+            return;
+        }
         if prompt == "/linux" {
             match self.state.run_linux() {
                 Ok(()) => self.open_app("linux-demo"),
@@ -481,6 +496,7 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
         win.streaming = true;
         win.edit_app = edit_id.map(String::from);
         win.expect_control = prompt.starts_with("/timer ") || prompt.starts_with("/cable ");
+        win.expect_setup = prompt.starts_with("/setup ");
         self.shell.stream_target = Some(win.id);
         self.shell.windows.push(win);
         self.shell.prompt_focused = false;
@@ -602,10 +618,14 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
     }
 
     fn palette(&self) -> Win95Palette {
+        if let Some(preview) = &self.shell.setup_preview {
+            return preview.palette;
+        }
         self.shell.theme_preview.as_ref().map_or(self.state.theme, |preview| preview.palette)
     }
 
     fn open_theme_preview(&mut self, id: usize, definition: ThemeDefinition) {
+        self.choose_setup(ThemeChoice::Revert);
         if let Some(preview) = &self.shell.theme_preview {
             self.close(preview.id);
         }
@@ -691,6 +711,15 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                     }
                     self.shell.hud_status = "Done".into();
                     if let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == id) {
+                        if win.kind == WindowKind::SetupPreview || win.expect_setup {
+                            let result = DesktopSetup::parse(&win.raw_source)
+                                .and_then(|setup| self.preview_setup(id, setup));
+                            if let Err(error) = result {
+                                self.report_setup(Err(error));
+                                self.close(id);
+                            }
+                            return;
+                        }
                         if win.kind == WindowKind::ControlPreview || win.expect_control {
                             match SystemChange::parse(&win.raw_source) {
                                 Ok(change) => self.preview_control(id, change),
@@ -786,6 +815,10 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                         self.report_control("Error: Expected a SystemChange reply".into());
                         return;
                     }
+                    if first_statement && win.expect_setup && !DesktopSetup::starts(raw) {
+                        self.report_setup(Err("Expected a DesktopSetup reply".into()));
+                        return;
+                    }
                     if first_statement && starts_widget_command(raw) {
                         win.title = "Widget Preview".into();
                         win.widget_preview = Some("Reading widget definition...".into());
@@ -798,20 +831,20 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                     } else if first_statement && SystemChange::starts(raw) {
                         win.kind = WindowKind::ControlPreview;
                         win.title = "Review System Change".into();
+                    } else if first_statement && DesktopSetup::starts(raw) {
+                        win.kind = WindowKind::SetupPreview;
+                        win.title = "Review Desktop Setup".into();
                     }
                     let start = win.raw_source.len();
-                    if matches!(win.kind, WindowKind::AppPreview | WindowKind::ControlPreview) {
-                        if start + raw.len() + 1 > MAX_APP_SOURCE {
-                            self.shell.hud_status = "Error: App definition is too long".into();
-                        } else {
-                            win.raw_source.push_str(raw);
-                            win.raw_source.push('\n');
-                        }
-                        return;
-                    }
-                    if win.kind == WindowKind::ThemePreview {
-                        if start + raw.len() + 1 > MAX_THEME_SOURCE {
-                            self.shell.hud_status = "Error: Theme definition is too long".into();
+                    let bounded = match win.kind {
+                        WindowKind::AppPreview | WindowKind::ControlPreview => Some(MAX_APP_SOURCE),
+                        WindowKind::ThemePreview => Some(MAX_THEME_SOURCE),
+                        WindowKind::SetupPreview => Some(MAX_SETUP_SOURCE),
+                        _ => None,
+                    };
+                    if let Some(limit) = bounded {
+                        if start + raw.len() + 1 > limit {
+                            self.shell.hud_status = "Error: Proposal is too long".into();
                         } else {
                             win.raw_source.push_str(raw);
                             win.raw_source.push('\n');
@@ -857,6 +890,7 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                 }
             }
             KeyEvent::Escape => {
+                self.choose_setup(ThemeChoice::Revert);
                 self.choose_control(ThemeChoice::Revert);
                 self.choose_app(ThemeChoice::Revert);
                 self.choose_theme(ThemeChoice::Revert);
@@ -867,6 +901,9 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                 self.open_shell(WindowKind::Run)
             }
             KeyEvent::Enter if self.shell.prompt_focused => self.send_prompt(&self.shell.prompt_input.clone()),
+            KeyEvent::Enter if self.shell.setup_preview.as_ref().is_some_and(|p| self.active_id() == Some(p.window)) => {
+                self.choose_setup(ThemeChoice::Keep);
+            }
             KeyEvent::Enter if self.shell.control_preview.is_some_and(|(id, _)| self.active_id() == Some(id)) => {
                 self.choose_control(ThemeChoice::Keep);
             }
@@ -1002,7 +1039,9 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
         }
         if up {
             if let Some(choice) = theme_choice {
-                if self.shell.control_preview.is_some_and(|(window, _)| window == id) {
+                if self.shell.setup_preview.as_ref().is_some_and(|p| p.window == id) {
+                    self.choose_setup(choice);
+                } else if self.shell.control_preview.is_some_and(|(window, _)| window == id) {
                     self.choose_control(choice);
                 } else if self.shell.app_preview.as_ref().is_some_and(|preview| preview.window == id) {
                     self.choose_app(choice);

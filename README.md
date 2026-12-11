@@ -48,6 +48,14 @@ The QEMU disk holds up to three widgets and four undo steps per widget. It lives
 
 To check that a widget survives reboot, install and update the demo widget, close QEMU, and boot with `./scripts/run.sh --no-bridge`. The updated widget should be beside the clock. Enter `/widget undo activity` in **Run** to restore the previous version offline.
 
+### Desktop setups
+
+In `make demo`, choose **Start → Examples → Audio Workspace** or enter `/setup audio` in **Run**. Review the Dusk palette, Room Mixer with a balance slider, and the network counter that will sit beside the clock. Choose **Keep** to apply and save all three together, or **Revert** to back out.
+
+With the gateway connected, try “Set up an audio workspace. Use the Dusk theme, install Room Mixer with a balance slider, and put network activity by the clock.”
+
+Boot with `./scripts/run.sh --no-bridge` to try the saved setup offline. **Start → Undo Desktop Setup** or `/setup undo` restores the previous theme, app layout, and widget. Other apps, widgets, and compatible mixer settings stay in place. If you edit one of the setup’s definitions on its own afterward, kui cancels the grouped undo to protect that edit.
+
 ### Desktop themes
 
 Try `/theme` or `/theme dusk` in **Run** with `make demo`, or ask OpenUI for a palette with the gateway connected. Once the reply finishes, the desktop previews the colors. Choose **Keep** or press Enter to save them. **Revert** and Escape bring back the previous palette.

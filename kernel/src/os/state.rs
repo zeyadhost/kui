@@ -13,6 +13,7 @@ use crate::mm::allocator;
 use crate::net;
 use crate::task;
 use openui_core::apps::{AppRegistry, LinkEvent, LinkTracker, MAX_LINK_EVENTS, MIXER_ID, STOPWATCH_ID, WATCH_ID};
+use openui_core::desktop_setup::DesktopSetup;
 use openui_core::eval::{EvalResult, KernelHost, KernelMutation, Runtime};
 use openui_core::parser::StreamingParser;
 use openui_core::themes::{ThemeDefinition, ThemeHistory};
@@ -20,7 +21,7 @@ use openui_core::vm::{HostCall, KuiVm};
 use openui_core::widgets::{WidgetCommand, WidgetRegistry};
 use openui_core::Value;
 
-use super::desktop_store::DesktopStore;
+use super::desktop_store::{DesktopSave, DesktopStore, DesktopView, SetupUndo};
 use super::events::{DesktopEvent, EventRecorder};
 
 const EVENT_VIEW: &str = r#"root = Window("Event Recorder", 520, 330, [filters, log])
@@ -81,6 +82,7 @@ pub(super) enum WindowKind {
     Run,
     Monitor,
     ThemePreview,
+    SetupPreview,
     AppPreview,
     ControlPreview,
 }
@@ -101,6 +103,7 @@ pub(super) struct OsWindow {
     pub installed_id: Option<String>,
     pub edit_app: Option<String>,
     pub expect_control: bool,
+    pub expect_setup: bool,
     pub fit_content: bool,
     pub auto_place: bool,
 }
@@ -123,6 +126,7 @@ impl OsWindow {
             installed_id: None,
             edit_app: None,
             expect_control: false,
+            expect_setup: false,
             fit_content: false,
             auto_place: true,
         }
@@ -190,6 +194,7 @@ pub(super) struct KernelState {
     pub link_tracker: LinkTracker,
     watch_save_pending: bool,
     desktop_store: Option<DesktopStore>,
+    setup_undo: Option<SetupUndo>,
     pub theme_history: ThemeHistory,
     pub theme: Win95Palette,
     kernel_log: Vec<String>,
@@ -231,6 +236,7 @@ impl KernelState {
             link_tracker: LinkTracker::default(),
             watch_save_pending: false,
             desktop_store: None,
+            setup_undo: None,
             theme_history: ThemeHistory::default(),
             theme: Win95Palette::default(),
             kernel_log: Vec::new(),
@@ -245,18 +251,19 @@ impl KernelState {
             state.vfs.insert("/apps/linux-demo.oui".into(), LINUX_VIEW.into());
         }
         match DesktopStore::open(&state.pci_devices) {
-            Ok(Some((store, widgets, themes, installed_apps))) => {
+            Ok(Some((store, saved))) => {
                 state.drivers.push("widget-disk".into());
                 state.desktop_store = Some(store);
-                state.widgets = widgets;
+                state.widgets = saved.widgets;
+                state.setup_undo = saved.undo;
                 state.refresh_widgets();
                 state.log(format!(
                     "[WIDGET] Loaded {} from disk (generation {})",
                     state.widgets.entries().len(),
                     state.widgets.generation()
                 ));
-                state.theme_history = themes;
-                state.installed_apps = installed_apps;
+                state.theme_history = saved.themes;
+                state.installed_apps = saved.apps;
                 if state.installed_apps.get(MIXER_ID).is_some() {
                     state.apply_mixer_output();
                 }
@@ -300,11 +307,7 @@ impl KernelState {
     pub fn apply_widget(&mut self, command: WidgetCommand) -> Result<String, String> {
         let mut next = self.widgets.clone();
         let status = next.apply(command, self)?;
-        if let Some(store) = &mut self.desktop_store {
-            store
-                .save_widgets(&next)
-                .map_err(|error| format!("Widget save failed: {}", error))?;
-        }
+        self.save_desktop(DesktopSave::Widgets(&next), "Widget")?;
         self.widgets = next;
         Ok(status)
     }
@@ -337,16 +340,18 @@ impl KernelState {
 
     fn apply_theme(&mut self, next: ThemeHistory) -> Result<(), String> {
         if next.generation() != self.theme_history.generation() {
-            if let Some(store) = &mut self.desktop_store {
-                store
-                    .save_theme(&next)
-                    .map_err(|error| format!("Theme save failed: {}", error))?;
-            }
+            self.save_desktop(DesktopSave::Theme(&next), "Theme")?;
+        }
+        self.replace_theme(next);
+        Ok(())
+    }
+
+    fn replace_theme(&mut self, next: ThemeHistory) {
+        if next.generation() != self.theme_history.generation() {
             self.events.push(DesktopEvent::ThemeChanged);
         }
         self.theme = next.active().map(Win95Palette::from).unwrap_or_default();
         self.theme_history = next;
-        Ok(())
     }
 
     pub fn refresh_widgets(&mut self) {
@@ -361,9 +366,12 @@ impl KernelState {
         if self.installed_apps.generation() == next.generation() {
             return Ok(());
         }
-        if let Some(store) = &mut self.desktop_store {
-            store.save_apps(&next).map_err(|error| format!("App save failed: {}", error))?;
-        }
+        self.save_desktop(DesktopSave::Apps(&next), "App")?;
+        self.replace_apps(next);
+        Ok(())
+    }
+
+    fn replace_apps(&mut self, next: AppRegistry) {
         if self.installed_apps.get(WATCH_ID).is_some() != next.get(WATCH_ID).is_some() {
             self.link_tracker = LinkTracker::default();
             self.watch_save_pending = false;
@@ -382,6 +390,107 @@ impl KernelState {
         if output_changed {
             self.apply_mixer_output();
         }
+    }
+
+    fn save_desktop(&mut self, change: DesktopSave, label: &str) -> Result<(), String> {
+        let Some(store) = &mut self.desktop_store else {
+            return if matches!(change, DesktopSave::Setup(_)) {
+                Err("Desktop setups need a state disk".into())
+            } else {
+                Ok(())
+            };
+        };
+        store.save(change, DesktopView {
+            widgets: &self.widgets,
+            themes: &self.theme_history,
+            apps: &self.installed_apps,
+            undo: self.setup_undo.as_ref(),
+        }).map_err(|error| format!("{label} save failed: {error}"))
+    }
+
+    pub fn preview_setup_widget(&mut self, command: &WidgetCommand) -> Result<String, String> {
+        // Validate the expected revision and available slot before opening the review.
+        let action = if self.widgets.check_install(command)? { "Update" } else { "Add" };
+        Ok(format!("{action} {}", command.preview(self)?))
+    }
+
+    pub fn keep_setup(&mut self, setup: DesktopSetup) -> Result<(String, String), String> {
+        let mut themes = self.theme_history.clone();
+        let mut apps = self.installed_apps.clone();
+        let mut widgets = self.widgets.clone();
+        let app_id = setup.app.id().to_string();
+        let widget_id = setup.widget.id().to_string();
+        let remove_app = apps.get(&app_id).is_none();
+        themes.set(Some(setup.theme))?;
+        let app_revision = apps.apply(setup.app)?;
+        widgets.apply(setup.widget, self)?;
+        let undo = SetupUndo {
+            name: setup.name,
+            theme_revision: (themes.generation() != self.theme_history.generation())
+                .then_some(themes.generation()),
+            app_id,
+            app_revision,
+            remove_app,
+            widget_id,
+            widget_revision: widgets.generation(),
+        };
+        let status = format!("Kept {}. Undo with /setup undo", undo.name);
+        let app_id = undo.app_id.clone();
+        self.publish_setup(widgets, themes, apps, Some(undo))?;
+        Ok((status, app_id))
+    }
+
+    pub fn undo_setup(&mut self) -> Result<(String, String), String> {
+        let undo = self.setup_undo.as_ref().ok_or("No saved setup to undo")?;
+        if undo.theme_revision.is_some_and(|revision| revision != self.theme_history.generation())
+            || self.installed_apps.get(&undo.app_id).map(|app| app.revision) != Some(undo.app_revision)
+            || !self.widgets.entries().iter().any(|widget| {
+                widget.id == undo.widget_id && widget.revision == undo.widget_revision
+            })
+        {
+            return Err("A theme, app, or widget in this setup was edited. Undo canceled.".into());
+        }
+        let mut themes = self.theme_history.clone();
+        let mut apps = self.installed_apps.clone();
+        let mut widgets = self.widgets.clone();
+        if undo.theme_revision.is_some() {
+            themes.undo()?;
+        }
+        if undo.remove_app {
+            apps.remove(&undo.app_id)?;
+        } else {
+            apps.undo(&undo.app_id)?;
+        }
+        let app_id = undo.app_id.clone();
+        let status = format!("Undid {}", undo.name);
+        let command = widgets.undo_command(&undo.widget_id)?;
+        widgets.apply(command, self)?;
+        self.publish_setup(widgets, themes, apps, None)?;
+        Ok((status, app_id))
+    }
+
+    pub fn has_setup_undo(&self) -> bool {
+        self.setup_undo.is_some()
+    }
+
+    fn publish_setup(
+        &mut self,
+        widgets: WidgetRegistry,
+        themes: ThemeHistory,
+        apps: AppRegistry,
+        undo: Option<SetupUndo>,
+    ) -> Result<(), String> {
+        self.save_desktop(DesktopSave::Setup(DesktopView {
+            widgets: &widgets,
+            themes: &themes,
+            apps: &apps,
+            undo: undo.as_ref(),
+        }), "Setup")?;
+        self.widgets = widgets;
+        self.replace_theme(themes);
+        self.replace_apps(apps);
+        self.refresh_widgets();
+        self.setup_undo = undo;
         Ok(())
     }
 

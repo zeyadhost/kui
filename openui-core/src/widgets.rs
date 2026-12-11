@@ -63,6 +63,10 @@ pub struct WidgetCommand {
 }
 
 impl WidgetCommand {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     pub fn parse(source: &str) -> Result<Self, String> {
         if source.len() > MAX_WIDGET_SOURCE {
             return Err("Widget definition is too long".into());
@@ -263,28 +267,18 @@ impl WidgetRegistry {
         command: WidgetCommand,
         host: &mut dyn KernelHost,
     ) -> Result<String, String> {
+        let index = self.check(&command)?;
         let WidgetCommand {
             id,
-            expected,
             definition,
+            ..
         } = command;
-        let index = self.entries.iter().position(|widget| widget.id == id);
-        let current = index.map_or(0, |i| self.entries[i].revision);
-        if expected != current {
-            return Err(format!(
-                "{} is at revision {}, expected {}",
-                id, current, expected
-            ));
-        }
         let revision = self
             .last_revision
             .checked_add(1)
             .ok_or("Widget revision limit reached")?;
         let status = match (index, definition) {
             (None, Some(definition)) => {
-                if self.entries.len() == MAX_WIDGETS {
-                    return Err("Taskbar already has three widgets".into());
-                }
                 let value = definition.validate_and_sample(host)?;
                 let status = format!("Installed {} (r{})", id, revision);
                 self.entries.push(InstalledWidget {
@@ -328,5 +322,27 @@ impl WidgetRegistry {
         };
         self.last_revision = revision;
         Ok(status)
+    }
+
+    pub fn check_install(&self, command: &WidgetCommand) -> Result<bool, String> {
+        if command.definition.is_none() {
+            return Err("Expected a widget install or update".into());
+        }
+        self.check(command).map(|index| index.is_some())
+    }
+
+    fn check(&self, command: &WidgetCommand) -> Result<Option<usize>, String> {
+        let index = self.entries.iter().position(|widget| widget.id == command.id);
+        let current = index.map_or(0, |i| self.entries[i].revision);
+        if command.expected != current {
+            return Err(format!(
+                "{} is at revision {}, expected {}",
+                command.id, current, command.expected
+            ));
+        }
+        if index.is_none() && command.definition.is_some() && self.entries.len() == MAX_WIDGETS {
+            return Err("Taskbar already has three widgets".into());
+        }
+        Ok(index)
     }
 }
