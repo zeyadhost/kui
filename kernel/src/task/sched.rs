@@ -9,7 +9,9 @@ use crate::arch::{
     pic_pit,
 };
 use crate::mm::paging;
-use crate::vfs::{self, Files};
+use crate::vfs::{self, Files, pipe::{End, Pipes}};
+mod ipc;
+pub use ipc::run_pipeline;
 
 // Bound interrupt-time round-robin scans. Grow storage only in spawn context.
 const MAX_TASKS: usize = 256;
@@ -37,6 +39,7 @@ pub struct StopwatchFault {
 enum TaskState {
     Ready,
     Running,
+    Blocked(End),
     Exited,
 }
 
@@ -45,6 +48,7 @@ impl TaskState {
         match self {
             Self::Ready => "ready",
             Self::Running => "running",
+            Self::Blocked(_) => "blocked",
             Self::Exited => "exited",
         }
     }
@@ -132,6 +136,7 @@ impl TaskSlot {
 }
 
 struct Scheduler {
+    pipes: Pipes,
     tasks: Vec<TaskSlot>,
     current: usize,
     elapsed: u8,
@@ -141,6 +146,7 @@ struct Scheduler {
 }
 
 static SCHED: Mutex<Scheduler> = Mutex::new(Scheduler {
+    pipes: Pipes::new(),
     tasks: Vec::new(),
     current: 0,
     elapsed: 0,
@@ -247,7 +253,7 @@ impl Scheduler {
     }
 
     fn exit(&mut self, frame_rsp: u64) -> u64 {
-        self.tasks[self.current].files = None;
+        self.release_files(self.current);
         self.pending_reap = Some(self.current);
         self.switch(frame_rsp, TaskState::Exited)
     }
@@ -432,16 +438,12 @@ pub fn stop_stopwatch() -> Option<u32> {
 pub fn kill_user(pid: u32) -> bool {
     gdt_idt::without_interrupts(|| {
         let mut sched = SCHED.lock();
-        let Some(task) = sched
-            .tasks
-            .iter_mut()
-            .find(|t| t.pid == pid && t.ring == 3 && t.state == TaskState::Ready)
-        else {
-            return false;
-        };
-        task.files = None;
-        task.state = TaskState::Exited;
-        drop(task.image.take());
+        let Some(index) = sched.tasks.iter().position(|t|
+            t.pid == pid && t.ring == 3 && matches!(t.state, TaskState::Ready | TaskState::Blocked(_))
+        ) else { return false; };
+        sched.tasks[index].state = TaskState::Exited;
+        sched.release_files(index);
+        drop(sched.tasks[index].image.take());
         true
     })
 }
@@ -568,13 +570,20 @@ pub(crate) fn on_linux_syscall(frame_rsp: u64) -> u64 {
     }
     task.syscalls += 1;
     SYSCALLS.fetch_add(1, Ordering::Relaxed);
+    if matches!(frame.rax, 0 | 1) {
+        if let Some(end) = task.files.as_ref().and_then(|f| f.pipe_end(frame.rdi)) {
+            return sched.pipe_io(frame, end);
+        }
+    }
     frame.rax = match frame.rax {
         0 => abi(task.read_fd(frame.rdi, frame.rsi, frame.rdx)),
         1 if task.files.as_ref().is_some_and(|f| f.can_write(frame.rdi)) =>
             task.write(frame.rsi, frame.rdx.min(MAX_WRITE as u64)),
         1 => vfs::EBADF as u64,
         2 => abi(task.open_fd(frame.rdi, frame.rsi)),
-        3 => abi(task.files.as_mut().unwrap().close(frame.rdi)),
+        3 => abi(sched.close_fd(frame.rdi)),
+        22 => abi(sched.create_pipe(frame.rdi, 0)),
+        293 => abi(sched.create_pipe(frame.rdi, frame.rsi)),
         8 => abi(task.files.as_mut().unwrap().seek(frame.rdi, frame.rsi as i64, frame.rdx)),
         // Only absolute paths exist, so openat ignores dirfd.
         257 => abi(task.open_fd(frame.rsi, frame.rdx)),

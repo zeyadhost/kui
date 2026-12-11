@@ -1,5 +1,8 @@
 //! A process sees only the immutable files granted at launch. The mounted
 //! data disk is cached for the boot, so descriptor operations never do PIO.
+#[path = "pipe.rs"]
+pub mod pipe;
+use pipe::End;
 pub const DATA_ROOT: &str = "/data/";
 pub const PATH_MAX: usize = 128;
 pub const EBADF: i64 = -9;
@@ -20,6 +23,7 @@ pub struct File {
 #[derive(Clone, Copy)]
 enum Descriptor {
     Stdin,
+    Pipe(End),
     Output,
     Regular { file: File, offset: u64 },
 }
@@ -36,6 +40,31 @@ impl Files {
         slots[1] = Some(Descriptor::Output);
         slots[2] = Some(Descriptor::Output);
         Self { grant, slots }
+    }
+
+    pub fn pipe_end(&self, fd: u64) -> Option<End> {
+        match self.slots.get(fd as usize)? {
+            Some(Descriptor::Pipe(end)) => Some(*end),
+            _ => None,
+        }
+    }
+
+    pub fn attach(&mut self, fd: usize, end: End) {
+        debug_assert!(self.pipe_end(fd as u64).is_none());
+        self.slots[fd] = Some(Descriptor::Pipe(end));
+    }
+
+    pub fn free_pair(&self) -> Result<[usize; 2], i64> {
+        let mut free = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.is_none());
+        Ok([free.next().ok_or(EMFILE)?.0, free.next().ok_or(EMFILE)?.0])
+    }
+
+    pub fn ends(&self) -> impl Iterator<Item = End> + '_ {
+        (0..MAX_FDS).filter_map(|i| self.pipe_end(i as u64))
     }
 
     pub fn open(&mut self, path: &[u8], flags: u64) -> Result<i64, i64> {
@@ -99,7 +128,7 @@ impl Files {
         let desc = self.get(fd)?;
         let bytes = match desc {
             Descriptor::Stdin => *stdin,
-            Descriptor::Output => return Err(EBADF),
+            Descriptor::Pipe(_) | Descriptor::Output => return Err(EBADF),
             Descriptor::Regular { file, offset } => {
                 file.bytes.get(*offset as usize..).unwrap_or_default()
             }
@@ -111,7 +140,7 @@ impl Files {
         match desc {
             Descriptor::Stdin => *stdin = &stdin[len..],
             Descriptor::Regular { offset, .. } => *offset += len as u64,
-            Descriptor::Output => unreachable!(),
+            Descriptor::Pipe(_) | Descriptor::Output => unreachable!(),
         }
         Ok(len as i64)
     }

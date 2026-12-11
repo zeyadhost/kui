@@ -108,6 +108,7 @@ pub fn run(volume: &'static crate::drivers::data::Volume) {
     }
     wait(|| pmm::stats() == baseline);
     serial_println!("KUI_TEST vfs=ok isolated_readers=4");
+    check_ipc(volume);
     let probe = crate::boot_asset(b"memory-probe.elf").unwrap();
     // No syscalls or yields. Only timer preemption can return control here.
     let spinner = task::run_linux(probe, &["spin", "until", "killed"], &[]).unwrap();
@@ -161,4 +162,89 @@ pub fn run(volume: &'static crate::drivers::data::Volume) {
         baseline.0
     );
     unsafe { crate::arch::port::outl(0xf4, 0x10) };
+}
+
+fn check_ipc(volume: &'static crate::drivers::data::Volume) {
+    let baseline = pmm::stats();
+    let probe = crate::boot_asset(b"pipe-probe.elf").unwrap();
+    let cat = crate::boot_asset(b"linux-cat.elf").unwrap();
+    let text = crate::boot_asset(b"linux-text.elf").unwrap();
+    let done = |name: &str, pid| {
+        wait(|| {
+            let r = task::linux_snapshot(name).unwrap();
+            assert_eq!(pid, r.pid);
+            if r.state != "exited" {
+                return false;
+            }
+            assert_eq!(r.exit, Some(0), "IPC {}", name);
+            true
+        });
+    };
+    done(
+        "pipe-abi",
+        task::run_linux(probe, &["pipe-abi"], b"").unwrap(),
+    );
+    let (writer, reader) =
+        task::run_pipeline((probe, &["tx", "fault"]), (probe, &["rx", "read"]), None).unwrap();
+    done("rx", reader);
+    let faulted = task::linux_snapshot("tx").unwrap();
+    assert_eq!((faulted.pid, faulted.fault), (writer, Some(6)));
+    for (tx, rx, reader_waits) in [("spin", "read", true), ("write", "spin", false)] {
+        let (a, b) = task::run_pipeline((probe, &["tx", tx]), (probe, &["rx", rx]), None).unwrap();
+        let (blocked, peer, name) = if reader_waits {
+            (b, a, "rx")
+        } else {
+            (a, b, "tx")
+        };
+        wait(|| {
+            task::snapshot()
+                .iter()
+                .any(|p| p.pid == blocked && p.state == "blocked")
+        });
+        assert!(task::kill_user(peer));
+        done(name, blocked);
+    }
+    let (a, b) =
+        task::run_pipeline((probe, &["tx", "write"]), (probe, &["rx", "spin"]), None).unwrap();
+    wait(|| {
+        task::snapshot()
+            .iter()
+            .any(|p| p.pid == a && p.state == "blocked")
+    });
+    assert!(task::kill_user(a));
+    assert!(task::kill_user(b));
+    for _ in 0..40 {
+        assert!(task::run_pipeline((b"bad", &["tx"]), (probe, &["rx"]), None).is_none());
+    }
+    let path = "/data/sample.bin";
+    let (a, b) = task::run_pipeline(
+        (cat, &["tx", path]),
+        (probe, &["rx", "binary"]),
+        Some(volume.grant(path).unwrap()),
+    )
+    .unwrap();
+    done("tx", a);
+    done("rx", b);
+    for path in ["/data/server.log", "/data/metrics.csv"] {
+        let file = volume.grant(path).unwrap();
+        let words = core::str::from_utf8(file.bytes)
+            .unwrap()
+            .split_ascii_whitespace()
+            .count();
+        let lines = file.bytes.iter().filter(|&&c| c == b'\n').count();
+        for (mode, expected) in [("words", words), ("lines", lines)] {
+            let (a, b) =
+                task::run_pipeline((cat, &["tx", path]), (text, &["rx", mode]), Some(file))
+                    .unwrap();
+            done("tx", a);
+            done("rx", b);
+            assert_eq!(
+                task::linux_snapshot("rx").unwrap().output,
+                format!("{expected}\n")
+            );
+            crate::serial_println!("KUI_TEST pipeline={} {}={}", path, mode, expected);
+        }
+    }
+    wait(|| pmm::stats() == baseline);
+    crate::serial_println!("KUI_TEST ipc=ok bytes=8193");
 }

@@ -107,7 +107,7 @@ struct DesktopShell {
     text_focus: Option<(usize, String)>,
     control_focus: Option<(usize, String)>,
     control_hits: Option<(usize, Vec<HitTarget>)>,
-    file_pid: Option<u32>,
+    file_job: Option<(u32, Option<u32>)>,
     hud_lines: Vec<String>,
     hud_status: String,
     stream_target: Option<usize>,
@@ -167,7 +167,7 @@ impl DesktopShell {
             text_focus: None,
             control_focus: None,
             control_hits: None,
-            file_pid: None,
+            file_job: None,
             hud_lines: Vec::new(),
             hud_status: "Idle".into(),
             stream_target: None,
@@ -521,17 +521,19 @@ impl KuiOs {
             self.shell.run_feedback = Some("Wait for the current request to finish.");
             return;
         }
+        let (path, filter) = path.split_once('|')
+            .map_or((path, None), |(name, mode)| (name.trim(), Some(mode.trim())));
         let result = self.data.and_then(|d| d.grant(path))
-            .and_then(|file| self.state.run_linux_file(path, file));
+            .and_then(|file| self.state.run_linux_file(path, file, filter));
         self.open_shell(WindowKind::Monitor);
         self.shell.hud_lines.clear();
-        self.shell.hud_lines.push(format!("> /linux {path}"));
+        self.shell.hud_lines.push(format!("> {}", prompt.trim()));
         match result {
-            Ok(pid) => {
+            Ok((pid, source)) => {
                 self.shell.prompt_input.clear();
                 self.shell.prompt_edit.reset(0);
                 self.shell.run_feedback = None;
-                self.shell.file_pid = Some(pid);
+                self.shell.file_job = Some((pid, source));
                 self.shell.hud_status = format!("PID {pid}  Read only");
             }
             Err(error) => {
@@ -543,10 +545,20 @@ impl KuiOs {
     }
 
     fn poll_file_program(&mut self) {
-        let Some(pid) = self.shell.file_pid else { return };
+        let Some((pid, source)) = self.shell.file_job else { return };
         let Some(result) = crate::task::linux_snapshot("linux-file")
             .filter(|r| r.pid == pid && r.state == "exited") else { return };
-        self.shell.file_pid = None;
+        if let Some(writer) = source {
+            let Some(reader) = crate::task::linux_snapshot("linux-cat")
+                .filter(|r| r.pid == writer && r.state == "exited") else { return };
+            if reader.exit != Some(0) {
+                self.shell.file_job = None;
+                self.shell.hud_status = format!("PID {writer}  File reader failed");
+                return;
+            }
+            self.shell.hud_lines.push(format!("PID {writer} stdout -> PID {pid} stdin"));
+        }
+        self.shell.file_job = None;
         for line in result.output.lines() {
             let mut chars = line.chars().peekable();
             while chars.peek().is_some() {
@@ -590,7 +602,7 @@ impl KuiOs {
         self.shell.prompt_edit.reset(0);
         self.open_shell(WindowKind::Monitor);
         self.shell.hud_lines.clear();
-        self.shell.file_pid = None;
+        self.shell.file_job = None;
         self.shell.hud_lines.push(format!("> {}", prompt));
         if self.local_app_command(prompt) {
             return;

@@ -199,6 +199,7 @@ pub(super) struct KernelState {
     event_link: LinkTracker,
     linux_image: Option<&'static [u8]>,
     linux_text_image: Option<&'static [u8]>,
+    pipeline_source: Option<u32>,
     linux_active: Option<(u32, &'static str)>,
     linux_text_mode: Option<LinuxMode>,
     last_recovery: Option<(u64, String)>,
@@ -277,6 +278,7 @@ impl KernelState {
             linux_image,
             linux_text_image,
             linux_active: None,
+            pipeline_source: None,
             linux_text_mode: None,
             last_recovery: None,
             link_tracker: LinkTracker::default(),
@@ -607,17 +609,33 @@ impl KernelState {
         }
     }
 
-    pub(super) fn run_linux_file(&mut self, path: &str, file: crate::vfs::File) -> Result<u32, &'static str> {
+    pub(super) fn run_linux_file(
+        &mut self, path: &str, file: crate::vfs::File, filter: Option<&str>,
+    ) -> Result<(u32, Option<u32>), &'static str> {
         self.sample_linux();
         if self.linux_active.is_some() {
             return Err("Another Linux program is running");
         }
-        let image = self.linux_image.ok_or("No Linux executable on the boot image")?;
-        let pid = task::run_linux_with_file(image, &["linux-file", path], b"", Some(file))
-            .ok_or("Could not launch this static x86-64 ELF")?;
+        let pid = if let Some(mode) = filter {
+            if !matches!(mode, "words" | "lines") {
+                return Err("Choose words or lines after the pipe.");
+            }
+            let cat = crate::boot_asset(b"linux-cat.elf").ok_or("Missing file reader")?;
+            let text = self.linux_text_image.ok_or("Missing text utility")?;
+            let (source, sink) = task::run_pipeline(
+                (cat, &["linux-cat", path]), (text, &["linux-file", mode]), Some(file),
+            ).ok_or("Could not launch pipeline")?;
+            self.pipeline_source = Some(source);
+            self.events.push(DesktopEvent::ProcessStarted(source));
+            sink
+        } else {
+            let image = self.linux_image.ok_or("No Linux executable on the boot image")?;
+            task::run_linux_with_file(image, &["linux-file", path], b"", Some(file))
+                .ok_or("Could not launch this static x86-64 ELF")?
+        };
         self.linux_active = Some((pid, "linux-file"));
         self.events.push(DesktopEvent::ProcessStarted(pid));
-        Ok(pid)
+        Ok((pid, self.pipeline_source))
     }
 
     pub fn run_linux(&mut self) -> Result<(), &'static str> {
@@ -673,7 +691,18 @@ impl KernelState {
         let Some(result) = task::linux_snapshot(name).filter(|result| result.pid == pid && result.state == "exited") else {
             return;
         };
+        if let Some(source) = self.pipeline_source {
+            let Some(reader) = task::linux_snapshot("linux-cat")
+                .filter(|r| r.pid == source && r.state == "exited") else { return };
+            self.record_linux_exit(reader);
+            self.pipeline_source = None;
+        }
         self.linux_active = None;
+        self.record_linux_exit(result);
+    }
+
+    fn record_linux_exit(&mut self, result: task::sched::LinuxSnapshot) {
+        let pid = result.pid;
         if let Some(vector) = result.fault {
             self.events.push(DesktopEvent::ProcessFault(pid, vector));
             self.log(format!("[LINUX] PID {pid} faulted (vector {vector})"));

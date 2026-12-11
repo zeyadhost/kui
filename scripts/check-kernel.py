@@ -52,6 +52,7 @@ for ram, cpus in [(128, 1), (1024, 4)]:
     frames = re.search(r"KUI_TEST frames=(\d+)", log)
     if (run.returncode != 33 or "KUI_TEST PASS" not in log or
             "KUI_TEST vfs=ok" not in log or
+            "KUI_TEST ipc=ok" not in log or
             f"KUI_TEST app_generation={7 if torn else 8}\n" not in log.replace("\r", "") or
             ("[APP] Ignoring incomplete or corrupt save in slot 1" in log) != torn or
             not frames or int(frames[1]) < ram * 128 or f"smp: {cpus}/{cpus}" not in log):

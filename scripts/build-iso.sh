@@ -39,6 +39,7 @@ else
   build_program linux-demo
 fi
 build_program linux-text
+build_program linux-cat
 cp assets/icons/kui-icons.rgba "$ISO_ROOT/boot/"
 mkdir -p "$ISO_ROOT/icon-source/assets" "$ISO_ROOT/icon-source/scripts"
 cp -r assets/icons "$ISO_ROOT/icon-source/assets/"
@@ -51,6 +52,8 @@ cp scripts/pack-ui-font.py "$ISO_ROOT/font-source/scripts/"
 cp kernel/limine.conf "$ISO_ROOT/boot/limine/limine.conf"
 if [[ ${KUI_SELFTEST:-0} == 1 ]]; then
   build_program file-probe
+  build_program pipe-probe
+  sed -i '/module_path: .*linux-text.elf/a\    module_path: boot():/boot/pipe-probe.elf' "$ISO_ROOT/boot/limine/limine.conf"
   sed -i '/module_path: .*linux-text.elf/a\    module_path: boot():/boot/file-probe.elf' "$ISO_ROOT/boot/limine/limine.conf"
   as --64 -o build/memory-probe.o scripts/memory-probe.S
   ld -m elf_x86_64 -static -o "$ISO_ROOT/boot/memory-probe.elf" build/memory-probe.o

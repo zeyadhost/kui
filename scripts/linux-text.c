@@ -42,7 +42,7 @@ static int equals(const char *a, const char *b)
     return *a == *b;
 }
 
-static int print_words(unsigned long words)
+static int print_count(unsigned long words)
 {
     char result[32];
     unsigned long end = sizeof(result);
@@ -59,10 +59,11 @@ int linux_text_main(unsigned long argc, const char **argv)
 {
     const char *mode = argc == 2 ? argv[1] : "";
     int count_words = equals(mode, "words");
+    int count_lines = equals(mode, "lines");
     int uppercase = equals(mode, "uppercase");
     int reverse = equals(mode, "reverse");
-    if (!count_words && !uppercase && !reverse) {
-        static const char usage[] = "usage: linux-text words|uppercase|reverse\n";
+    if (!count_words && !count_lines && !uppercase && !reverse) {
+        static const char usage[] = "usage: linux-text words|lines|uppercase|reverse\n";
         write_all(2, usage, sizeof(usage) - 1);
         return 2;
     }
@@ -70,7 +71,7 @@ int linux_text_main(unsigned long argc, const char **argv)
     char buffer[256];
     char reversed[1024];
     unsigned long used = 0;
-    unsigned long words = 0;
+    unsigned long words = 0, lines = 0;
     int in_word = 0;
     long size;
     while ((size = io(0, 0, buffer, sizeof(buffer))) != 0) {
@@ -90,7 +91,9 @@ int linux_text_main(unsigned long argc, const char **argv)
         }
         for (long i = 0; i < size; i++) {
             unsigned char ch = buffer[i];
-            if (uppercase) {
+            if (count_lines) {
+                if (ch == '\n') lines++;
+            } else if (uppercase) {
                 if (ch >= 'a' && ch <= 'z')
                     buffer[i] = ch - ('a' - 'A');
             } else {
@@ -103,8 +106,8 @@ int linux_text_main(unsigned long argc, const char **argv)
         if (uppercase && !write_all(1, buffer, size))
             return 1;
     }
-    if (count_words)
-        return !print_words(words);
+    if (count_words || count_lines)
+        return !print_count(count_lines ? lines : words);
     if (reverse) {
         unsigned long end = used;
         if (end && reversed[end - 1] == '\n')

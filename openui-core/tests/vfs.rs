@@ -57,3 +57,24 @@ fn offsets_are_independent_and_bad_copies_do_not_consume_bytes() {
     assert_eq!(f.read(2, 1, &mut input, |_| true), Err(EBADF));
     assert!(PATH.len() < PATH_MAX);
 }
+
+#[test]
+fn pipe_fds_share_the_file_table_and_require_two_free_slots() {
+    let mut table = Files::new(Some(FILE));
+    let mut pool = pipe::Pipes::new();
+    let (r, w) = pool.pair(false).unwrap();
+    assert_eq!(table.free_pair(), Ok([3, 4]));
+    table.attach(3, r);
+    table.attach(4, w);
+    assert_eq!(table.pipe_end(3), Some(r));
+    assert_eq!(table.ends().collect::<Vec<_>>(), vec![r, w]);
+    assert_eq!(table.seek(3, 0, 0), Err(-29));
+    for i in 5..15 {
+        assert_eq!(table.open(PATH, 0), Ok(i));
+    }
+    assert_eq!(table.free_pair(), Err(-24));
+    table.close(3).unwrap();
+    pool.close(r);
+    assert_eq!(table.free_pair(), Ok([3, 15]));
+    assert_eq!(table.ends().count(), 1);
+}
