@@ -65,6 +65,8 @@ pub(super) fn app_icon(name: &str) -> IconKind {
 
 fn window_icon(kind: WindowKind, title: &str, name: Option<&str>) -> IconKind {
     match kind {
+        WindowKind::Files => IconKind::Folder,
+        WindowKind::Viewer(_) => IconKind::App,
         WindowKind::Run => IconKind::RunPrompt,
         WindowKind::System => IconKind::Computer,
         WindowKind::Monitor => IconKind::OpenUi,
@@ -172,6 +174,7 @@ impl KuiOs {
             win.restore_rect.is_some(),
             win.streaming,
             match win.kind {
+                WindowKind::Files | WindowKind::Viewer(_) => WindowFooter::ResizeOnly,
                 WindowKind::About => WindowFooter::None,
                 WindowKind::Run if controls.is_compact() => WindowFooter::ResizeOnly,
                 _ => WindowFooter::Status,
@@ -198,6 +201,8 @@ impl KuiOs {
         let grip_space = chrome.resize_grip.map_or(0, |rect| rect.w);
         fb.set_clip(Some(chrome.body));
         match win.kind {
+            WindowKind::Files => self.draw_picker(fb, chrome.body, &mut native),
+            WindowKind::Viewer(app) => self.draw_viewer(fb, chrome.body, win, app, &mut native),
             WindowKind::System => {
                 self.shell.inspector.draw_system(fb, chrome.body, &self.state, &mut native);
                 fb.set_clip(None);

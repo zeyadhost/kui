@@ -1,6 +1,7 @@
 .PHONY: check test build icons iso run demo clean
 
 check: test build
+	python3 bridge/test_viewer.py
 	python3 scripts/check-repo.py --self-test
 	python3 scripts/check-repo.py
 
@@ -24,3 +25,8 @@ demo:
 
 clean:
 	rm -rf build target kernel/target
+
+.PHONY: check-kernel
+check-kernel:
+	KUI_SELFTEST=1 ./scripts/build-iso.sh
+	python3 scripts/check-kernel.py

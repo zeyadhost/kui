@@ -10,7 +10,8 @@ use crate::arch::{
 };
 use crate::mm::paging;
 
-const MAX_TASKS: usize = 16;
+// Bound interrupt-time round-robin scans. Grow storage only in spawn context.
+const MAX_TASKS: usize = 256;
 const QUANTUM: u8 = 2;
 const MAX_WRITE: usize = 128;
 const LINUX_CAPTURE_BYTES: usize = 1024;
@@ -144,10 +145,18 @@ impl Scheduler {
         let index = self
             .tasks
             .iter()
-            .position(|t| t.state == TaskState::Exited && (!t.linux || (linux && t.name == name)))
+            .enumerate()
+            .filter(|(_, t)| t.state == TaskState::Exited)
+            // Keep the last output for each executable until we need the slot.
+            .filter(|(_, t)| !t.linux || (linux && t.name == name) || self.tasks.len() >= MAX_TASKS)
+            .min_by_key(|(_, t)| (!(linux && t.linux && t.name == name), t.linux, t.pid))
+            .map(|(i, _)| i)
             .unwrap_or(self.tasks.len());
         if index >= MAX_TASKS {
             return None;
+        }
+        if index == self.tasks.len() {
+            self.tasks.try_reserve(1).ok()?;
         }
         let pid = self.next_pid?;
         let mut task_name = String::new();
@@ -232,7 +241,7 @@ pub fn init() {
         if SCHED_ACTIVE.load(Ordering::Acquire) {
             return;
         }
-        sched.tasks.reserve_exact(MAX_TASKS);
+        sched.tasks.reserve_exact(4);
         let kernel_stack_top = gdt_idt::initial_rsp0();
         sched.tasks.push(TaskSlot {
             pid: 0,
@@ -536,6 +545,8 @@ pub(crate) fn on_linux_syscall(frame_rsp: u64) -> u64 {
         0 => (-9i64) as u64,
         1 if matches!(frame.rdi, 1 | 2) => task.write(frame.rsi, frame.rdx.min(MAX_WRITE as u64)),
         1 => (-9i64) as u64,
+        9 => task.image.as_ref().unwrap().mmap(frame.rsi, frame.rdx, frame.r10, frame.r9),
+        11 => task.image.as_ref().unwrap().munmap(frame.rdi, frame.rsi),
         39 => u64::from(task.pid),
         60 | 231 => {
             task.exit_code = Some(frame.rdi as u8);

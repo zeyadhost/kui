@@ -209,7 +209,7 @@ impl Drop for AddressSpace {
 }
 
 pub(super) struct UserImage {
-    space: AddressSpace,
+    pub(super) space: AddressSpace,
     kernel_stack_phys: u64,
 }
 

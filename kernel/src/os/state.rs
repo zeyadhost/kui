@@ -78,6 +78,8 @@ struct ScheduledTask {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum WindowKind {
+    Files,
+    Viewer(u32),
     OpenUi,
     System,
     Run,
@@ -92,6 +94,7 @@ pub(super) enum WindowKind {
 }
 
 pub(super) struct OsWindow {
+    pub file_view: Option<super::files::FileView>,
     pub id: usize,
     pub kind: WindowKind,
     pub title: String,
@@ -116,6 +119,7 @@ impl OsWindow {
     pub fn new(id: usize, kind: WindowKind, title: &str, rect: Rect) -> Self {
         Self {
             id,
+            file_view: None,
             kind,
             title: title.into(),
             rect,
@@ -306,6 +310,8 @@ impl KernelState {
                     state.widgets.generation()
                 ));
                 state.theme_history = saved.themes;
+                #[cfg(feature = "selftest")]
+                crate::serial_println!("KUI_TEST app_generation={}", saved.apps.generation());
                 state.installed_apps = saved.apps;
                 if state.installed_apps.get(MIXER_ID).is_some() {
                     state.apply_mixer_output();
@@ -403,6 +409,8 @@ impl KernelState {
             self.widgets = widgets;
         }
     }
+
+    pub(super) fn has_state_disk(&self) -> bool { self.desktop_store.is_some() }
 
     pub fn publish_apps(&mut self, next: AppRegistry) -> Result<(), String> {
         if self.installed_apps.generation() == next.generation() {

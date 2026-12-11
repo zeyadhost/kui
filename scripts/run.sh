@@ -4,9 +4,20 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-./scripts/build-iso.sh
+DATA_DISK="${KUI_DATA_DISK:-}"
+if [ -n "$DATA_DISK" ] && { [ ! -f "$DATA_DISK" ] || [ ! -r "$DATA_DISK" ]; }; then
+  echo "Invalid data disk: $DATA_DISK" >&2
+  exit 1
+fi
 
 WIDGET_DISK="${KUI_WIDGET_DISK:-${XDG_DATA_HOME:-$HOME/.local/share}/kui/widgets.img}"
+if [ -n "$DATA_DISK" ] && { [ "$DATA_DISK" -ef "$WIDGET_DISK" ] || [ "$DATA_DISK" -ef build/kui.iso ]; }; then
+  echo "Select a separate data image, distinct from the state and boot disks." >&2
+  exit 1
+fi
+
+./scripts/build-iso.sh
+
 python3 - "$WIDGET_DISK" <<'PY'
 import os
 import sys
@@ -53,8 +64,8 @@ fi
 QEMU_ARGS=(
   -smp 4
   -m 512M
-  -cdrom build/kui.iso
-  -boot order=d
+  -drive file=build/kui.iso,format=raw,if=none,id=boot,readonly=on,media=cdrom
+  -device ide-cd,drive=boot,bus=ide.1,unit=0,bootindex=1
   -drive "file=${WIDGET_DISK//,/,,},format=raw,if=none,id=widget-state"
   -device ide-hd,drive=widget-state,bus=ide.0,unit=1,serial=kui-widget-state
   -vga std
@@ -64,6 +75,13 @@ QEMU_ARGS=(
   -serial "unix:${SOCK},server,nowait"
   -no-reboot
 )
+
+if [ -n "$DATA_DISK" ]; then
+  QEMU_ARGS+=(
+    -drive "file=${DATA_DISK//,/,,},format=raw,readonly=on,if=none,id=kui-data"
+    -device ide-cd,drive=kui-data,bus=ide.0,unit=0,serial=kui-data
+  )
+fi
 
 if [ -n "${KUI_QMP_SOCK:-}" ]; then
   QEMU_ARGS+=(-qmp "unix:${KUI_QMP_SOCK},server=on,wait=off")

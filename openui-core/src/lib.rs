@@ -10,6 +10,7 @@ pub mod eval;
 pub mod parser;
 pub mod themes;
 pub mod value;
+pub mod viewer;
 pub mod vm;
 pub mod widgets;
 

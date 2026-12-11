@@ -6,6 +6,7 @@ description = "no_std streaming OpenUI Lang 1.0 parser, reactive evaluator, and 
 
 [dependencies]
 libm = "0.2"
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
 
 [dev-dependencies]
 spin = "0.9"

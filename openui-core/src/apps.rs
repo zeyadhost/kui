@@ -10,7 +10,9 @@ use crate::parser::{parse_bounded_statement, starts_root_call};
 use crate::themes::ThemeDefinition;
 use crate::Expr;
 
+mod files;
 mod snapshot;
+pub use files::{FileApp, FILTER_BYTES};
 
 pub const WATCH_ID: &str = "network-watch";
 pub const MIXER_ID: &str = "room-mixer";
@@ -452,6 +454,7 @@ pub struct LinkEvent {
 #[derive(Clone, Default)]
 pub struct AppRegistry {
     apps: Vec<InstalledApp>,
+    viewers: Vec<FileApp>,
     events: Vec<LinkEvent>,
     generation: u32,
 }

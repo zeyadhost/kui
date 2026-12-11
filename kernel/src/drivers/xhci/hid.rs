@@ -16,7 +16,7 @@ pub(super) struct DmaPage(u64);
 
 impl DmaPage {
     pub(super) fn new() -> Option<Self> {
-        pmm::alloc_frame().map(Self)
+        pmm::alloc_dma32(1).map(Self)
     }
 
     pub(super) fn phys(&self) -> u64 {

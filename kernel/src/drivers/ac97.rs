@@ -268,11 +268,11 @@ pub fn init(pci_devices: &[PciDevice]) -> Ac97Info {
     let nabm = bar1.base as u16;
 
     // Allocate 1 page for 32-entry BDL and 16 contiguous pages (64 KiB) for PCM DMA buffer.
-    let Some(bdl_phys64) = pmm::alloc_frame() else {
+    let Some(bdl_phys64) = pmm::alloc_dma32(1) else {
         crate::serial_println!("[kui] AC97: failed to allocate BDL DMA frame");
         return info();
     };
-    let Some(pcm_phys64) = pmm::alloc_contiguous(PCM_DMA_PAGES) else {
+    let Some(pcm_phys64) = pmm::alloc_dma32(PCM_DMA_PAGES) else {
         pmm::free_contiguous(bdl_phys64, 1);
         crate::serial_println!("[kui] AC97: failed to allocate 64 KiB PCM DMA buffer");
         return info();

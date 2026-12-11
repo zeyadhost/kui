@@ -11,3 +11,4 @@ pub mod rtc;
 pub mod serial;
 pub mod touchpad;
 pub mod xhci;
+pub mod data;

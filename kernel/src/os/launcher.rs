@@ -105,6 +105,7 @@ impl KuiOs {
                     Entry::new("Run...", RunPrompt, Window(WindowKind::Run)),
                     Entry::new("Apps", Folder, Action::Page(Page::Apps)),
                     Entry::new("Examples", IconKind::App, Action::Page(Page::Examples)),
+                    Entry::new("Open file...", Folder, Window(WindowKind::Files)),
                     Entry::new("Event Recorder", Events, App("events".into())),
                     Entry::new("OpenUI", OpenUi, Window(WindowKind::Monitor)),
                     Entry::new("Gateway setup", Gateway, Window(WindowKind::Gateway)),
@@ -120,23 +121,21 @@ impl KuiOs {
                 entries.push(Entry::new("Power", Power, Action::Page(Page::Power)));
                 entries
             }
-            Page::Apps => self
-                .apps()
-                .into_iter()
-                .map(|app| {
-                    let title = self.app_title(&app).into();
-                    let icon = self
-                        .pinned_icons
-                        .get(&app)
-                        .copied()
-                        .unwrap_or_else(|| app_icon(&app));
+            Page::Apps => {
+                let mut entries: Vec<_> = self.state.installed_apps.viewers().iter().map(|app| {
                     Entry {
-                        label: title,
-                        icon,
-                        action: App(app),
+                        label: alloc::format!("{} - {}", app.definition().title, app.name()),
+                        icon: IconKind::App,
+                        action: Window(WindowKind::Viewer(app.id())),
                     }
-                })
-                .collect(),
+                }).collect();
+                entries.extend(self.apps().into_iter().map(|app| {
+                    let title = self.app_title(&app).into();
+                    let icon = self.pinned_icons.get(&app).copied().unwrap_or_else(|| app_icon(&app));
+                    Entry { label: title, icon, action: App(app) }
+                }));
+                entries
+            }
             Page::Examples => DEMOS
                 .iter()
                 .map(|(label, command, icon)| Entry::new(label, *icon, Prompt(command)))

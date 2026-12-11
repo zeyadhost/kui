@@ -1,0 +1,63 @@
+# Static Linux x86-64 test executable. No libc, kui symbols or kernel linkage.
+.global _start
+.macro map size, prot=3
+    mov $9, %eax
+    xor %edi, %edi
+    mov $\size, %esi
+    mov $\prot, %edx
+    mov $0x22, %r10d
+    mov $-1, %r8
+    xor %r9d, %r9d
+    syscall
+.endm
+.text
+_start:
+    cmpq $3, (%rsp)
+    jne allocate
+spin:
+    pause
+    jmp spin
+allocate:
+    map 12288
+    test %rax, %rax
+    js fail
+    mov %rax, %rbx
+    movb $1, (%rbx)
+    movb $2, 4096(%rbx)
+    movb $3, 8192(%rbx)
+    lea 4096(%rbx), %rdi
+    mov $1, %esi
+    mov $11, %eax
+    syscall
+    test %rax, %rax
+    jne fail
+    map 4096
+    lea 4096(%rbx), %rdi
+    cmp %rdi, %rax
+    jne fail
+    cmpb $0, (%rax)
+    jne fail
+    cmpb $1, (%rbx)
+    jne fail
+    cmpb $3, 8192(%rbx)
+    jne fail
+    map 2097152
+    cmp $-12, %rax
+    jne fail
+    map 4096, 7
+    cmp $-22, %rax
+    jne fail
+    cmpq $1, (%rsp)
+    je pass
+    map 4096, 1
+    test %rax, %rax
+    js fail
+    movb $4, (%rax)  # Expected user-mode page fault.
+fail:
+    mov $1, %edi
+    jmp exit
+pass:
+    xor %edi, %edi
+exit:
+    mov $60, %eax
+    syscall

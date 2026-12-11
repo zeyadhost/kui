@@ -5,6 +5,7 @@ pub mod sched;
 mod user;
 mod stopwatch;
 mod elf;
+mod anonymous;
 
 pub use sched::{context_switches, init, kill_user, snapshot, spawn_user_worker, total_syscalls};
 pub use sched::{stopwatch_command, stopwatch_snapshot, stop_stopwatch};

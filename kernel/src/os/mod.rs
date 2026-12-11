@@ -4,6 +4,7 @@ mod control;
 mod desktop;
 mod desktop_store;
 mod events;
+pub(crate) mod files;
 mod installed_apps;
 mod launcher;
 pub(crate) mod system_inspector;
@@ -91,6 +92,7 @@ impl SliderDrag {
 }
 
 struct DesktopShell {
+    picker: files::Picker,
     inspector: Inspector,
     windows: Vec<OsWindow>, // back to front
     next_id: usize,
@@ -125,6 +127,8 @@ struct DesktopShell {
 }
 
 pub struct KuiOs {
+    data: Result<crate::drivers::data::Volume, &'static str>,
+    file_request: u64,
     state: KernelState,
     shell: DesktopShell,
     chrome_style: ChromeStyle,
@@ -147,6 +151,7 @@ pub struct KuiOs {
 impl DesktopShell {
     fn new(mouse_down: bool) -> Self {
         Self {
+            picker: files::Picker::default(),
             inspector: Inspector::default(),
             windows: Vec::new(),
             next_id: 1,
@@ -194,6 +199,8 @@ impl KuiOs {
         chrome_style: ChromeStyle,
     ) -> Self {
         let mut os = Self {
+            data: crate::drivers::data::mount(&pci_devices),
+            file_request: 0,
             state: KernelState::new(pci_devices, linux, linux_text, ps2_ports, serial_present),
             shell: DesktopShell::new(ps2::mouse_state().left),
             chrome_style,
@@ -298,6 +305,14 @@ impl KuiOs {
             return;
         }
         let (title, rect) = match kind {
+            WindowKind::Files => {
+                self.shell.picker = files::Picker::default();
+                ("Open with a viewer", self.center_window(536, 320))
+            }
+            WindowKind::Viewer(id) => {
+                self.open_viewer(id);
+                return;
+            }
             WindowKind::Run => ("Run", Rect::new(116, 434, 540, 174)),
             WindowKind::System => {
                 self.shell.inspector = Inspector::default();
@@ -785,6 +800,10 @@ impl KuiOs {
     }
 
     fn handle_serial_line(&mut self, line: &str) {
+        if let Some(reply) = line.strip_prefix("KUI_VIEWER_REPLY:") {
+            self.viewer_reply(reply);
+            return;
+        }
         if let Some(result) = line.strip_prefix("KUI_HOST_RESULT:") {
             self.host_result(result);
             return;
@@ -1197,6 +1216,12 @@ impl KuiOs {
                     .and_then(|win| win.runtime.vars.get_mut(name)) else {
                     return false;
                 };
+                if name == "@filter" {
+                    let id = *id;
+                    let handled = self.shell.text_edit.key(value, key, openui_core::apps::FILTER_BYTES);
+                    if handled { self.filter_viewer(id, false); }
+                    return handled;
+                }
                 return self.shell.text_edit.key(value, key, crate::task::LINUX_INPUT_BYTES);
             }
         }
@@ -1239,9 +1264,16 @@ impl KuiOs {
             if let Some(win) = self.shell.windows.iter_mut().find(|win| win.id == id) {
                 let max_w = self.area.w - win.rect.x;
                 let max_h = self.area.h - win.rect.y;
-                win.rect.w = (m.x + dx).clamp(320.min(max_w), max_w);
+                let min_w = match win.kind {
+                    WindowKind::Files => 536,
+                    WindowKind::Viewer(_) => 480,
+                    _ => 320,
+                };
+                win.rect.w = (m.x + dx).clamp(min_w.min(max_w), max_w);
                 let min_h = match win.kind {
                     WindowKind::Run if self.chrome_style == ChromeStyle::Compact => compact::RUN_MIN_HEIGHT,
+                    WindowKind::Files => 320,
+                    WindowKind::Viewer(_) => 240,
                     WindowKind::System => system_inspector::MIN_HEIGHT,
                     _ => 96,
                 };
@@ -1262,6 +1294,7 @@ impl KuiOs {
             return;
         };
         match hit {
+            HitKind::File(target) => self.file_action(id, target),
             HitKind::Inspector(target) => self.inspector_action(id, target),
             HitKind::Action(actions) => {
                 let stopwatch = win.installed_id.as_deref() == Some(STOPWATCH_ID);
@@ -1425,7 +1458,7 @@ impl KuiOs {
             }
             let activate = match &target.kind {
                 HitKind::Inspector(action) if !action.on_release() => down,
-                HitKind::Inspector(_) => up && self.shell.pressed.is_some_and(|(window, x, y)| {
+                HitKind::File(_) | HitKind::Inspector(_) => up && self.shell.pressed.is_some_and(|(window, x, y)| {
                     window == id && target.rect.contains(x, y)
                 }),
                 HitKind::Pin if self.chrome_style == ChromeStyle::Classic => down,

@@ -31,6 +31,7 @@ fn graph(fb: &mut Framebuffer, r: Rect, controls: ControlStyle) {
 
 #[derive(Debug, Clone)]
 pub enum HitKind {
+    File(crate::os::files::Target),
     Inspector(crate::os::system_inspector::InspectorTarget),
     RunInput(FieldView),
     RunSubmit,

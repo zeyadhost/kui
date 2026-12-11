@@ -156,3 +156,28 @@ pub fn map_user_page(
     }
     map_page(pml4_phys, virt, phys, flags)
 }
+
+/// Remove a private 4 KiB leaf in the current process. Empty intermediate
+/// tables stay with the address space until exit, ready for another mapping.
+pub(crate) fn remove_user_leaf(root: u64, virt: u64) -> Option<u64> {
+    if virt >= 1 << 47 || virt % 4096 != 0 || root != current_cr3() & ADDR_MASK {
+        return None;
+    }
+    let mut table = root;
+    unsafe {
+        for shift in [39, 30, 21, 12] {
+            let entry = &mut table_at(table)[((virt >> shift) & 511) as usize];
+            if *entry & (PTE_PRESENT | PTE_USER) != (PTE_PRESENT | PTE_USER)
+                || (shift != 12 && *entry & PTE_HUGE != 0)
+            {
+                return None;
+            }
+            table = *entry & ADDR_MASK;
+            if shift == 12 {
+                *entry = 0;
+                invlpg(virt);
+            }
+        }
+    }
+    Some(table)
+}

@@ -7,6 +7,7 @@ Zero external dependencies (Python 3 stdlib only).
 
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -443,6 +444,191 @@ def stream_openui_gateway(sock: socket.socket, prompt: str, os_ctx: str) -> None
         send_line(sock, "KUI_END")
 
 
+VIEWER_TITLE_MAX_LEN = 24
+VIEWER_MAX_RESPONSE_BYTES = 16384
+VIEWER_TIMEOUT_SECONDS = 30
+VIEWER_FIXTURES = {
+    "log": 'root = FileViewer("Log viewer", Lines(), [Search(), ErrorsOnly()])',
+    "csv": 'root = FileViewer("CSV viewer", Csv(), [Search()])',
+}
+VIEWER_SPECS = {
+    "log": (
+        re.compile(
+            r'^root *= *FileViewer\( *"([^"\\]{1,24})" *, *Lines\( *\) *, *\[ *Search\( *\) *, *ErrorsOnly\( *\) *\] *\)$'
+        ),
+        "Lines(), [Search(), ErrorsOnly()]",
+    ),
+    "csv": (
+        re.compile(
+            r'^root *= *FileViewer\( *"([^"\\]{1,24})" *, *Csv\( *\) *, *\[ *Search\( *\) *\] *\)$'
+        ),
+        "Csv(), [Search()]",
+    ),
+}
+VIEWER_SYSTEM_PROMPT = (
+    "You write one single-line OpenUI Lang 1.0 FileViewer definition for kui.\n"
+    "Output ONLY one line. No markdown fences, no prose, no explanations, no extra statements.\n"
+    "Exact allowed forms:\n"
+    '- log: root = FileViewer("<title>", Lines(), [Search(), ErrorsOnly()])\n'
+    '- csv: root = FileViewer("<title>", Csv(), [Search()])\n'
+    "Title rules: 1 to 24 printable ASCII characters, no quotes or slashes."
+)
+VIEWER_USER_PROMPTS = {
+    "log": 'Generate one FileViewer definition for kind "log".',
+    "csv": 'Generate one FileViewer definition for kind "csv".',
+}
+
+
+def is_safe_viewer_title(title: str) -> bool:
+    return (
+        1 <= len(title) <= VIEWER_TITLE_MAX_LEN
+        and title == title.strip()
+        and all(0x20 <= ord(ch) <= 0x7E and ch not in ('"', "\\", "/") for ch in title)
+    )
+
+
+def parse_viewer_request(line: str) -> tuple[str, str] | None:
+    if not line.startswith("KUI_VIEWER:"):
+        return None
+    request_id, sep, kind = line.removeprefix("KUI_VIEWER:").partition(":")
+    if sep != ":" or not (request_id.isascii() and request_id.isdecimal() and len(request_id) <= 20):
+        return None
+    return request_id, kind
+
+
+def validate_viewer_source(kind: str, raw_text: str) -> str | None:
+    spec = VIEWER_SPECS.get(kind)
+    if spec is None or not isinstance(raw_text, str):
+        return None
+    text = raw_text.strip()
+    if not text:
+        return None
+    lines = text.splitlines()
+    if (
+        len(lines) == 3
+        and lines[0].strip().startswith("```")
+        and lines[2].strip() == "```"
+    ):
+        lines = [lines[1]]
+    if len(lines) != 1:
+        return None
+    candidate = lines[0].strip()
+    pattern, canonical_tail = spec
+    match = pattern.fullmatch(candidate)
+    if match is None:
+        return None
+    title = match.group(1)
+    if not is_safe_viewer_title(title):
+        return None
+    return f'root = FileViewer("{title}", {canonical_tail})'
+
+
+def request_viewer_gateway(kind: str, request_id: str) -> str | None:
+    user_prompt = VIEWER_USER_PROMPTS.get(kind)
+    if user_prompt is None:
+        return None
+    url = f"{BASE_URL}/chat/completions"
+    payload = {
+        "model": MODEL,
+        "stream": False,
+        "temperature": 0.2,
+        "max_tokens": 96,
+        "messages": [
+            {"role": "system", "content": VIEWER_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {API_KEY}",
+            "User-Agent": "kui-Ring0-Bridge/0.1",
+        },
+    )
+    print(f"[BRIDGE][VIEWER] POST {url} model={MODEL} id={request_id} kind={kind}")
+    try:
+        with urllib.request.urlopen(req, timeout=VIEWER_TIMEOUT_SECONDS) as resp:
+            raw_body = resp.read(VIEWER_MAX_RESPONSE_BYTES + 1)
+        if len(raw_body) > VIEWER_MAX_RESPONSE_BYTES:
+            print(f"[BRIDGE][VIEWER][ERR] id={request_id} response exceeded {VIEWER_MAX_RESPONSE_BYTES} bytes")
+            return None
+        body = json.loads(raw_body.decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        e.close()
+        print(f"[BRIDGE][VIEWER][HTTP {e.code}] id={request_id}")
+        return None
+    except Exception as e:
+        print(f"[BRIDGE][VIEWER][ERR] id={request_id} {e}")
+        return None
+
+    if not isinstance(body, dict):
+        print(f"[BRIDGE][VIEWER][ERR] id={request_id} non-object JSON response")
+        return None
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        print(f"[BRIDGE][VIEWER][ERR] id={request_id} missing choices")
+        return None
+    choice = choices[0]
+    finish_reason = choice.get("finish_reason")
+    if finish_reason not in (None, "stop"):
+        print(f"[BRIDGE][VIEWER][ERR] id={request_id} incomplete finish_reason={finish_reason!r}")
+        return None
+    message = choice.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    validated = validate_viewer_source(kind, content) if isinstance(content, str) else None
+    if validated is None:
+        print(f"[BRIDGE][VIEWER][ERR] id={request_id} rejected invalid viewer definition for kind={kind}")
+        return None
+    print(f"[BRIDGE][VIEWER] id={request_id} kind={kind} -> {validated}")
+    return validated
+
+
+def build_viewer_reply(request_id: str, kind: str) -> str:
+    if kind not in VIEWER_FIXTURES:
+        print(f"[BRIDGE][VIEWER][ERR] id={request_id} rejected unsupported viewer kind")
+        return f"KUI_VIEWER_REPLY:{request_id}:ERROR"
+    if DEMO_MODE:
+        source = VIEWER_FIXTURES[kind]
+        print(f"[BRIDGE][DEMO][VIEWER] id={request_id} kind={kind} fixture: {source}")
+        return f"KUI_VIEWER_REPLY:{request_id}:{source}"
+    source = request_viewer_gateway(kind, request_id)
+    if source is None:
+        return f"KUI_VIEWER_REPLY:{request_id}:ERROR"
+    return f"KUI_VIEWER_REPLY:{request_id}:{source}"
+
+
+def handle_serial_line(sock: socket.socket, line: str) -> None:
+    if line == "KUI_HELLO" or line == "KUI_PING":
+        send_line(sock, "KUI_PONG")
+    elif line.startswith("KUI_SYNC:"):
+        send_line(sock, "KUI_SYNCED:" + line.removeprefix("KUI_SYNC:"))
+    elif line.startswith("KUI_HOST_CABLE:"):
+        sequence, _, up = line.removeprefix("KUI_HOST_CABLE:").partition(":")
+        if sequence.isascii() and sequence.isdecimal() and len(sequence) <= 20 and up in ("0", "1"):
+            result = set_virtual_cable(up == "1")
+            send_line(sock, f"KUI_HOST_RESULT:{sequence}:{result}")
+    elif line.startswith("KUI_VIEWER:"):
+        parsed = parse_viewer_request(line)
+        if parsed is None:
+            print("[BRIDGE][VIEWER][ERR] Ignoring malformed viewer request")
+            return
+        request_id, kind = parsed
+        send_line(sock, build_viewer_reply(request_id, kind))
+    elif line.startswith("KUI_PROMPT:"):
+        rest = line[len("KUI_PROMPT:") :]
+        if "|||" in rest:
+            prompt, os_ctx = rest.split("|||", 1)
+        else:
+            prompt, os_ctx = rest, ""
+        stream_openui_gateway(sock, prompt, os_ctx)
+    else:
+        print(f"[KERNEL] {line}")
+
+
 def main() -> None:
     mode = f"LIVE OpenUI Gateway ({MODEL} @ {BASE_URL})" if not DEMO_MODE else "DEMO MODE (set OPENUI_API_KEY for live OpenUI Gateway)"
     print(f"[BRIDGE] kui /dev/ai0 Serial Bridge starting — {mode}")
@@ -478,24 +664,7 @@ def main() -> None:
                 line = raw.decode("utf-8", errors="ignore").strip()
                 if not line:
                     continue
-                if line == "KUI_HELLO" or line == "KUI_PING":
-                    send_line(sock, "KUI_PONG")
-                elif line.startswith("KUI_SYNC:"):
-                    send_line(sock, "KUI_SYNCED:" + line.removeprefix("KUI_SYNC:"))
-                elif line.startswith("KUI_HOST_CABLE:"):
-                    sequence, _, up = line.removeprefix("KUI_HOST_CABLE:").partition(":")
-                    if sequence.isascii() and sequence.isdecimal() and len(sequence) <= 20 and up in ("0", "1"):
-                        result = set_virtual_cable(up == "1")
-                        send_line(sock, f"KUI_HOST_RESULT:{sequence}:{result}")
-                elif line.startswith("KUI_PROMPT:"):
-                    rest = line[len("KUI_PROMPT:") :]
-                    if "|||" in rest:
-                        prompt, os_ctx = rest.split("|||", 1)
-                    else:
-                        prompt, os_ctx = rest, ""
-                    stream_openui_gateway(sock, prompt, os_ctx)
-                else:
-                    print(f"[KERNEL] {line}")
+                handle_serial_line(sock, line)
         except KeyboardInterrupt:
             break
         except OSError as e:

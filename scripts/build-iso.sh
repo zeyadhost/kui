@@ -11,11 +11,18 @@ if [ ! -d "limine" ] || [ ! -f "limine/BOOTX64.EFI" ]; then
 fi
 
 echo "==> Building kui bare-metal x86_64 kernel..."
-(cd kernel && cargo build --release)
 
 KERNEL_ELF="kernel/target/x86_64-unknown-none/release/kui-kernel"
 ISO_ROOT="build/iso_root"
 OUT_ISO="build/kui.iso"
+features=()
+if [[ ${KUI_SELFTEST:-0} == 1 ]]; then
+  ISO_ROOT=build/check-root
+  OUT_ISO=build/kui-check.iso
+  features=(--features selftest --target-dir ../build/check-target)
+  KERNEL_ELF=build/check-target/x86_64-unknown-none/release/kui-kernel
+fi
+(cd kernel && cargo build --release --locked "${features[@]}")
 
 rm -rf "$ISO_ROOT"
 mkdir -p "$ISO_ROOT/boot/limine" "$ISO_ROOT/EFI/BOOT"
@@ -24,8 +31,9 @@ cp "$KERNEL_ELF" "$ISO_ROOT/boot/kui-kernel"
 if [ -n "${KUI_LINUX_ELF:-}" ]; then
   cp -- "$KUI_LINUX_ELF" "$ISO_ROOT/boot/linux-demo.elf"
 else
-  as --64 -o build/linux-demo.o scripts/linux-demo.S
-  ld -m elf_x86_64 -static -o "$ISO_ROOT/boot/linux-demo.elf" build/linux-demo.o
+  as --64 -o "$ISO_ROOT/linux-demo.o" scripts/linux-demo.S
+  ld -m elf_x86_64 -static -o "$ISO_ROOT/boot/linux-demo.elf" "$ISO_ROOT/linux-demo.o"
+  rm "$ISO_ROOT/linux-demo.o"
 fi
 cc -Os -mgeneral-regs-only -fno-builtin -fno-stack-protector -fno-pie \
   -fno-asynchronous-unwind-tables -nostdlib -static -no-pie -Wl,-z,separate-code \
@@ -40,6 +48,11 @@ mkdir -p "$ISO_ROOT/font-source/assets/fonts/compact-ui" "$ISO_ROOT/font-source/
 cp assets/fonts/compact-ui/{OFL.txt,source.json} "$ISO_ROOT/font-source/assets/fonts/compact-ui/"
 cp scripts/pack-ui-font.py "$ISO_ROOT/font-source/scripts/"
 cp kernel/limine.conf "$ISO_ROOT/boot/limine/limine.conf"
+if [[ ${KUI_SELFTEST:-0} == 1 ]]; then
+  as --64 -o build/memory-probe.o scripts/memory-probe.S
+  ld -m elf_x86_64 -static -o "$ISO_ROOT/boot/memory-probe.elf" build/memory-probe.o
+  sed -i '/module_path: .*linux-text.elf/a\    module_path: boot():/boot/memory-probe.elf' "$ISO_ROOT/boot/limine/limine.conf"
+fi
 cp limine/limine-bios.sys "$ISO_ROOT/boot/limine/"
 cp limine/limine-bios-cd.bin "$ISO_ROOT/boot/limine/"
 cp limine/limine-uefi-cd.bin "$ISO_ROOT/boot/limine/"

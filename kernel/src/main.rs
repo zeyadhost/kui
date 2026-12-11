@@ -10,6 +10,8 @@ mod mm;
 mod net;
 mod os;
 mod task;
+#[cfg(feature = "selftest")]
+mod selftest;
 mod ui;
 
 use crate::arch::{gdt_idt, pic_pit, smp};
@@ -148,9 +150,10 @@ pub extern "C" fn _start() -> ! {
         &mut fb,
         &mut row,
         &format!(
-            "mm: {} MiB usable, {} MiB heap",
+            "mm: {} MiB usable, {} MiB heap, {} page frames",
             ram_kb / 1024,
-            heap_kb / 1024
+            heap_kb / 1024,
+            mm::pmm::stats().1
         ),
     );
 
@@ -178,7 +181,7 @@ pub extern "C" fn _start() -> ! {
         &mut fb,
         &mut row,
         &format!(
-            "smp: {}/{} CPUs online, BSP APIC ID {}",
+            "smp: {}/{} CPUs initialized, 1 scheduling, BSP APIC ID {}",
             smp.online_cpus, smp.total_cpus, smp.bsp_lapic_id
         ),
     );
@@ -247,6 +250,8 @@ pub extern "C" fn _start() -> ! {
     desktop.render_and_interact(&mut fb);
     fb.present();
     task::init();
+    #[cfg(feature = "selftest")]
+    selftest::run();
     let mut last_frame_tick = pic_pit::ticks();
     let mut last_left = false;
     loop {

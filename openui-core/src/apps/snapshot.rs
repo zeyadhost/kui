@@ -34,6 +34,18 @@ impl AppRegistry {
                 bytes.extend(seconds.to_le_bytes());
             }
         }
+        if !self.viewers.is_empty() {
+            bytes.extend(b"FV01");
+            bytes.push(self.viewers.len() as u8);
+            for v in &self.viewers {
+                bytes.extend(v.id.to_le_bytes());
+                for field in [&v.source, &v.volume, &v.name, &v.filter] {
+                    put_text(&mut bytes, field);
+                }
+                bytes.extend(v.digest);
+                bytes.push(v.errors as u8);
+            }
+        }
         bytes
     }
 
@@ -97,7 +109,33 @@ impl AppRegistry {
                 },
             });
         }
+        let mut viewers = Vec::<FileApp>::new();
+        if !reader.0.is_empty() {
+            if reader.take::<4>()? != *b"FV01" {
+                return None;
+            }
+            for _ in 0..reader.count(files::MAX_VIEWERS)? {
+                let app = FileApp {
+                    id: u32::from_le_bytes(reader.take()?),
+                    source: reader.text(256)?.into(),
+                    volume: reader.text(32)?.into(),
+                    name: reader.text(64)?.into(),
+                    filter: reader.text(FILTER_BYTES)?.into(),
+                    digest: reader.take()?,
+                    errors: match reader.take()? {
+                        [0] => false,
+                        [1] => true,
+                        _ => return None,
+                    },
+                };
+                if !app.valid() || app.id > generation || viewers.iter().any(|v| v.id == app.id) {
+                    return None;
+                }
+                viewers.push(app);
+            }
+        }
         reader.0.is_empty().then_some(Self {
+            viewers,
             apps,
             events,
             generation,

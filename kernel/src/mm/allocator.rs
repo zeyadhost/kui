@@ -27,8 +27,10 @@ pub fn init(memmap: &MemoryMapResponse, hhdm: &HhdmResponse) -> (usize, usize) {
         }
     }
 
-    // Reserve up to 64 MiB for the Ring-0 heap; hand the remainder of usable memory to the PMM.
-    let heap_size = (best_len as usize).min(64 * 1024 * 1024);
+    // Keep at least half the largest extent for frames on small machines.
+    let target = (total_usable / 8).clamp(32 << 20, 512 << 20);
+    let heap_size = target.min(best_len / 2) as usize & !4095;
+    assert!(heap_size >= 4096, "No usable heap extent");
     let heap_virt = (best_base + hhdm_offset) as *mut u8;
 
     unsafe {

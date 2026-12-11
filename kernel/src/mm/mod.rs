@@ -1,3 +1,4 @@
+mod frames;
 pub mod allocator;
 pub mod paging;
 pub mod pmm;
