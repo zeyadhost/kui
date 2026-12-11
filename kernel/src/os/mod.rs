@@ -1,8 +1,8 @@
 //! Desktop event loop, window lifecycle, and the line-framed /dev/ai0 connection.
 
 mod desktop;
+mod desktop_store;
 mod state;
-mod widget_store;
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -17,9 +17,14 @@ use crate::drivers::{
     ps2::{self, KeyEvent, MouseState},
     serial,
 };
-use crate::gfx::{icons::IconKind, win95::draw_desktop, Framebuffer, Rect};
+use crate::gfx::{
+    icons::IconKind,
+    win95::{draw_desktop, Win95Palette},
+    Framebuffer, Rect,
+};
 use crate::mm::allocator;
 use crate::ui::renderer::{HitKind, HitTarget};
+use openui_core::themes::{starts_theme_command, ThemeDefinition, MAX_THEME_SOURCE};
 use openui_core::widgets::{starts_widget_command, WidgetCommand, MAX_WIDGET_SOURCE};
 use openui_core::Value;
 
@@ -44,6 +49,17 @@ struct SliderDrag {
     max: f64,
     x: i32,
     width: i32,
+}
+
+struct ThemePreview {
+    id: usize,
+    definition: ThemeDefinition,
+    palette: Win95Palette,
+}
+
+enum ThemeChoice {
+    Keep,
+    Revert,
 }
 
 impl SliderDrag {
@@ -71,6 +87,7 @@ pub struct KuiOs {
     rx_line: Vec<u8>,
     rx_line_overflow: bool,
     widget_error: Option<String>,
+    theme_preview: Option<ThemePreview>,
     prev_left: bool,
     pressed: Option<(usize, i32, i32)>,
     dragging_win: Option<(usize, i32, i32)>,
@@ -105,6 +122,7 @@ impl KuiOs {
             rx_line: Vec::new(),
             rx_line_overflow: false,
             widget_error: None,
+            theme_preview: None,
             prev_left: false,
             pressed: None,
             dragging_win: None,
@@ -181,7 +199,7 @@ impl KuiOs {
                 "OpenUI",
                 Rect::new(self.area.w - 416, 24, 400, 290),
             ),
-            WindowKind::OpenUi => return,
+            WindowKind::OpenUi | WindowKind::ThemePreview => return,
         };
         let window = self.create_window(kind, title, rect);
         self.windows.push(window);
@@ -233,6 +251,10 @@ impl KuiOs {
     }
 
     fn close(&mut self, id: usize) {
+        if self.theme_preview.as_ref().is_some_and(|preview| preview.id == id) {
+            self.theme_preview = None;
+            self.report_theme(Ok("Reverted theme preview".into()));
+        }
         self.windows.retain(|w| w.id != id);
         let prefix = format!("w{}_", id);
         self.active_tabs.retain(|key, _| !key.starts_with(&prefix));
@@ -332,6 +354,18 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             self.report_widget(result);
             return;
         }
+        if matches!(prompt, "/theme undo" | "/theme reset") {
+            if let Some(preview) = &self.theme_preview {
+                self.close(preview.id);
+            }
+            let result = if prompt == "/theme undo" {
+                self.state.undo_theme()
+            } else {
+                self.state.reset_theme()
+            };
+            self.report_theme(result);
+            return;
+        }
         self.hud_status = "Waiting...".into();
         let mut win = self.create_window(
             WindowKind::OpenUi,
@@ -349,8 +383,9 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             .iter()
             .map(|widget| format!("{}@{}", widget.id, widget.revision))
             .collect::<Vec<_>>();
+        let palette = self.palette();
         let ctx = format!(
-            "drivers=[{}];modules=[{}];apps=[{}];widgets=[{}];widget_error=[{}]",
+            "drivers=[{}];modules=[{}];apps=[{}];widgets=[{}];widget_error=[{}];theme=[#{:06x},#{:06x},#{:06x},#{:06x}]",
             self.state.drivers.join(","),
             self.state
                 .modules
@@ -360,7 +395,8 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                 .join(","),
             self.state.vfs.keys().cloned().collect::<Vec<_>>().join(","),
             widgets.join(","),
-            self.widget_error.as_deref().unwrap_or("")
+            self.widget_error.as_deref().unwrap_or(""),
+            palette.desktop, palette.face, palette.title_active_l, palette.text
         );
         crate::serial_println!("KUI_PROMPT:{}|||{}", prompt.replace(['\r', '\n'], " "), ctx);
         self.state
@@ -432,6 +468,48 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
         self.hud_lines.push(self.hud_status.clone());
     }
 
+    fn report_theme(&mut self, result: Result<String, String>) {
+        self.hud_status = result.unwrap_or_else(|error| format!("Error: {}", error));
+        self.state.log(format!("[THEME] {}", self.hud_status));
+        self.hud_lines.push(self.hud_status.clone());
+    }
+
+    fn palette(&self) -> Win95Palette {
+        self.theme_preview.as_ref().map_or(self.state.theme, |preview| preview.palette)
+    }
+
+    fn open_theme_preview(&mut self, id: usize, definition: ThemeDefinition) {
+        if let Some(preview) = &self.theme_preview {
+            self.close(preview.id);
+        }
+        let rect = self.fit_rect(Rect::new(
+            (self.area.w - 400) / 2,
+            (self.area.h - 148) / 2,
+            400,
+            148,
+        ));
+        if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+            win.rect = rect;
+            win.restore_rect = None;
+            win.streaming = false;
+        }
+        let palette = Win95Palette::from(&definition);
+        self.report_theme(Ok(format!("Previewing {}", definition.name)));
+        self.theme_preview = Some(ThemePreview { id, definition, palette });
+        self.focus(id);
+    }
+
+    fn choose_theme(&mut self, choice: ThemeChoice) {
+        if let Some(preview) = self.theme_preview.take() {
+            let result = match choice {
+                ThemeChoice::Keep => self.state.keep_theme(preview.definition),
+                ThemeChoice::Revert => Ok("Reverted theme preview".into()),
+            };
+            self.report_theme(result);
+            self.close(preview.id);
+        }
+    }
+
     fn handle_serial_line(&mut self, line: &str) {
         match line {
             "KUI_PONG" => {}
@@ -471,6 +549,16 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                     }
                     self.hud_status = "Done".into();
                     if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+                        if win.kind == WindowKind::ThemePreview {
+                            match ThemeDefinition::parse(&win.raw_source) {
+                                Ok(theme) => self.open_theme_preview(id, theme),
+                                Err(error) => {
+                                    self.report_theme(Err(error));
+                                    self.close(id);
+                                }
+                            }
+                            return;
+                        }
                         if win.widget_preview.is_some() {
                             let command = WidgetCommand::parse(&win.raw_source);
                             let result =
@@ -526,8 +614,20 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                     if first_statement && starts_widget_command(raw) {
                         win.title = "Widget Preview".into();
                         win.widget_preview = Some("Reading widget definition...".into());
+                    } else if first_statement && starts_theme_command(raw) {
+                        win.kind = WindowKind::ThemePreview;
+                        win.title = "Theme Preview".into();
                     }
                     let start = win.raw_source.len();
+                    if win.kind == WindowKind::ThemePreview {
+                        if start + raw.len() + 1 > MAX_THEME_SOURCE {
+                            self.hud_status = "Error: Theme definition is too long".into();
+                        } else {
+                            win.raw_source.push_str(raw);
+                            win.raw_source.push('\n');
+                        }
+                        return;
+                    }
                     if win.widget_preview.is_some() && start + raw.len() + 1 > MAX_WIDGET_SOURCE {
                         self.hud_status = "Error: Widget definition is too long".into();
                         return;
@@ -566,6 +666,7 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                 }
             }
             KeyEvent::Escape => {
+                self.choose_theme(ThemeChoice::Revert);
                 self.prompt_focused = false;
                 self.menu = None;
             }
@@ -573,6 +674,9 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                 self.open_shell(WindowKind::Run)
             }
             KeyEvent::Enter if self.prompt_focused => self.send_prompt(&self.prompt_input.clone()),
+            KeyEvent::Enter if self.theme_preview.as_ref().is_some_and(|p| self.active_id() == Some(p.id)) => {
+                self.choose_theme(ThemeChoice::Keep);
+            }
             KeyEvent::Backspace if self.prompt_focused => {
                 self.prompt_input.pop();
             }
@@ -654,6 +758,7 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             hits,
             run_request,
             cancel_run,
+            theme_choice,
         } = view;
         let over = |r: Rect| r.contains(m.x, m.y);
         if down {
@@ -685,6 +790,10 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             }
         }
         if up {
+            if let Some(choice) = theme_choice {
+                self.choose_theme(choice);
+                return;
+            }
             if cancel_run {
                 self.close(id);
                 return;
@@ -734,7 +843,7 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                 };
             }
         }
-        draw_desktop(fb, &self.state.theme);
+        draw_desktop(fb, &self.palette());
         let target = self
             .windows
             .iter()

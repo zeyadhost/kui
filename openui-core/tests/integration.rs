@@ -1,3 +1,4 @@
+use openui_core::themes::{ThemeDefinition, ThemeHistory};
 use openui_core::widgets::{WidgetCommand, WidgetRegistry};
 use openui_core::{HostCall, KernelHost, KernelMutation, KuiVm, Runtime, StreamingParser, Value};
 
@@ -241,4 +242,44 @@ mem = Query("sys.mem", {}, {used_kb: 0})"#,
     let empty = WidgetRegistry::decode_snapshot(&restored.encode_snapshot()).unwrap();
     assert!(empty.entries().is_empty());
     assert_eq!(empty.generation(), 4);
+}
+
+#[test]
+fn theme_reply_is_a_single_readable_palette() {
+    let source = r##"root = DesktopTheme("Pine", "#547180", "#D5D1C8", "#254F3E", "#151815")"##;
+    let theme = ThemeDefinition::parse(source).unwrap();
+    assert_eq!(theme.name, "Pine");
+    assert_eq!(theme.desktop, 0x547180);
+    assert!(ThemeDefinition::parse(&format!("{source}\nother = Window(\"Mixed\")")).is_err());
+    assert!(ThemeDefinition::parse(&source.replace("#547180", "#+47180")).is_err());
+    assert!(ThemeDefinition::parse(&source.replace("#151815", "#D5D1C8")).is_err());
+}
+
+#[test]
+fn saved_theme_history_survives_undo_and_reset() {
+    let pine = ThemeDefinition::parse(
+        r##"root = DesktopTheme("Pine", "#547180", "#D5D1C8", "#254F3E", "#151815")"##,
+    )
+    .unwrap();
+    let dusk = ThemeDefinition::parse(
+        r##"root = DesktopTheme("Dusk", "#292740", "#38364D", "#644779", "#F3EFF5")"##,
+    )
+    .unwrap();
+    let mut history = ThemeHistory::default();
+    history.set(Some(pine.clone())).unwrap();
+    history.set(Some(pine.clone())).unwrap();
+    assert_eq!(history.generation(), 1);
+    history.set(Some(dusk.clone())).unwrap();
+    let snapshot = history.encode_snapshot();
+    assert!(ThemeHistory::decode_snapshot(&snapshot[..snapshot.len() - 1]).is_none());
+    let mut reopened = ThemeHistory::decode_snapshot(&snapshot).unwrap();
+    assert_eq!(reopened.active(), Some(&dusk));
+    reopened.undo().unwrap();
+    assert_eq!(reopened.active(), Some(&pine));
+    assert_eq!(reopened.generation(), 3);
+    reopened.set(None).unwrap();
+    let mut reopened = ThemeHistory::decode_snapshot(&reopened.encode_snapshot()).unwrap();
+    assert!(reopened.active().is_none());
+    reopened.undo().unwrap();
+    assert_eq!(reopened.active(), Some(&pine));
 }

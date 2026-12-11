@@ -14,11 +14,12 @@ use crate::net;
 use crate::task;
 use openui_core::eval::{EvalResult, KernelHost, KernelMutation, Runtime};
 use openui_core::parser::StreamingParser;
+use openui_core::themes::{ThemeDefinition, ThemeHistory};
 use openui_core::vm::{HostCall, KuiVm};
 use openui_core::widgets::{WidgetCommand, WidgetRegistry};
 use openui_core::Value;
 
-use super::widget_store::WidgetStore;
+use super::desktop_store::DesktopStore;
 
 const WELCOME_OUI: &str = r#"root = Window("System", 560, 400, [tabs])
 mem = Query("sys.mem", {}, {used_kb: 0, total_kb: 1, ram_mb: 0, history: []})
@@ -64,6 +65,7 @@ pub(super) enum WindowKind {
     OpenUi,
     Run,
     Monitor,
+    ThemePreview,
 }
 
 pub(super) struct OsWindow {
@@ -157,7 +159,8 @@ pub(super) struct KernelState {
     tasks: Vec<ScheduledTask>,
     pub vfs: BTreeMap<String, String>,
     pub widgets: WidgetRegistry,
-    widget_store: Option<WidgetStore>,
+    desktop_store: Option<DesktopStore>,
+    pub theme_history: ThemeHistory,
     pub theme: Win95Palette,
     kernel_log: Vec<String>,
     pub heap_history: Vec<f64>,
@@ -190,7 +193,8 @@ impl KernelState {
             tasks: Vec::new(),
             vfs: BTreeMap::new(),
             widgets: WidgetRegistry::default(),
-            widget_store: None,
+            desktop_store: None,
+            theme_history: ThemeHistory::default(),
             theme: Win95Palette::default(),
             kernel_log: Vec::new(),
             heap_history: vec![12.0; 24],
@@ -199,10 +203,10 @@ impl KernelState {
             "/apps/system.oui".to_string(),
             WELCOME_OUI.to_string(),
         );
-        match WidgetStore::open(&state.pci_devices) {
-            Ok(Some((store, widgets))) => {
+        match DesktopStore::open(&state.pci_devices) {
+            Ok(Some((store, widgets, themes))) => {
                 state.drivers.push("widget-disk".into());
-                state.widget_store = Some(store);
+                state.desktop_store = Some(store);
                 state.widgets = widgets;
                 state.refresh_widgets();
                 state.log(format!(
@@ -210,6 +214,11 @@ impl KernelState {
                     state.widgets.entries().len(),
                     state.widgets.generation()
                 ));
+                state.theme_history = themes;
+                if let Some(theme) = state.theme_history.active() {
+                    state.theme = theme.into();
+                    state.log(format!("[THEME] Loaded {}", theme.name));
+                }
             }
             Ok(None) => {}
             Err(error) => state.log(format!("[WIDGET] Store unavailable: {}", error)),
@@ -239,13 +248,52 @@ impl KernelState {
     pub fn apply_widget(&mut self, command: WidgetCommand) -> Result<String, String> {
         let mut next = self.widgets.clone();
         let status = next.apply(command, self)?;
-        if let Some(store) = &mut self.widget_store {
+        if let Some(store) = &mut self.desktop_store {
             store
-                .save(&next)
+                .save_widgets(&next)
                 .map_err(|error| format!("Widget save failed: {}", error))?;
         }
         self.widgets = next;
         Ok(status)
+    }
+
+    pub fn keep_theme(&mut self, theme: ThemeDefinition) -> Result<String, String> {
+        let status = format!("Kept {}", theme.name);
+        let mut next = self.theme_history.clone();
+        next.set(Some(theme))?;
+        self.apply_theme(next)?;
+        Ok(status)
+    }
+
+    pub fn undo_theme(&mut self) -> Result<String, String> {
+        let mut next = self.theme_history.clone();
+        next.undo()?;
+        let name = next.active().map_or("Classic", |theme| theme.name.as_str());
+        let status = format!("Restored {}", name);
+        self.apply_theme(next)?;
+        Ok(status)
+    }
+
+    pub fn reset_theme(&mut self) -> Result<String, String> {
+        // Restore a usable palette immediately even if the disk cannot be written.
+        self.theme = Win95Palette::default();
+        let mut next = self.theme_history.clone();
+        next.set(None)?;
+        self.apply_theme(next)?;
+        Ok("Reset to Classic".into())
+    }
+
+    fn apply_theme(&mut self, next: ThemeHistory) -> Result<(), String> {
+        if next.generation() != self.theme_history.generation() {
+            if let Some(store) = &mut self.desktop_store {
+                store
+                    .save_theme(&next)
+                    .map_err(|error| format!("Theme save failed: {}", error))?;
+            }
+        }
+        self.theme = next.active().map(Win95Palette::from).unwrap_or_default();
+        self.theme_history = next;
+        Ok(())
     }
 
     pub fn refresh_widgets(&mut self) {

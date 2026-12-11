@@ -7,6 +7,7 @@
 use crate::gfx::font::{CHAR_H, CHAR_W};
 use crate::gfx::icons::draw_icon_16;
 use crate::gfx::{lighten, Framebuffer, Rect};
+use openui_core::themes::ThemeDefinition;
 
 pub use crate::gfx::icons::IconKind;
 
@@ -56,6 +57,22 @@ impl Default for Win95Palette {
             warn: 0xB45309,
             err: 0xB91C1C,
         }
+    }
+}
+
+impl From<&ThemeDefinition> for Win95Palette {
+    fn from(theme: &ThemeDefinition) -> Self {
+        let mut palette = Self::from_theme(theme.desktop, theme.surface, theme.accent, theme.text);
+        let direction = if luma(palette.face) < 112 { 1 } else { -1 };
+        let accent = (0..=255)
+            .step_by(8)
+            .map(|amount| lighten(theme.accent, amount * direction))
+            .find(|&color| {
+                (luma(color) - luma(palette.face)).abs() >= 96
+                    && (luma(color) - luma(palette.field_bg)).abs() >= 96
+            });
+        palette.accent = accent.unwrap_or(palette.text);
+        palette
     }
 }
 

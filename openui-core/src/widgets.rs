@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::parser::parse_widget_statement;
+use crate::parser::{parse_bounded_statement, starts_root_call};
 use crate::{Expr, KernelHost, Program, Runtime, Value};
 
 mod snapshot;
@@ -17,14 +17,7 @@ const MAX_WIDGETS: usize = 3;
 const MAX_UNDO: usize = 4;
 
 pub fn starts_widget_command(line: &str) -> bool {
-    let Some((target, expr)) = line.split_once('=') else {
-        return false;
-    };
-    let name = expr
-        .trim_start()
-        .split(|c: char| c == '(' || c.is_whitespace())
-        .next();
-    target.trim() == "root" && matches!(name, Some("TaskbarWidget" | "UndoWidget"))
+    starts_root_call(line, &["TaskbarWidget", "UndoWidget"])
 }
 
 #[derive(Clone)]
@@ -82,7 +75,7 @@ impl WidgetCommand {
         if !starts_widget_command(line) {
             return Err("Start with a TaskbarWidget or UndoWidget root".into());
         }
-        let root = parse_widget_statement(line)?;
+        let root = parse_bounded_statement(line)?;
         let Expr::Call { name, args } = root.expr else {
             return Err("Expected a widget command".into());
         };
@@ -101,7 +94,7 @@ impl WidgetCommand {
         }
         let mut bindings = Program::default();
         for line in lines {
-            let binding = parse_widget_statement(line)?;
+            let binding = parse_bounded_statement(line)?;
             if content.is_none()
                 || bindings.statements.len() == 4
                 || binding.is_var

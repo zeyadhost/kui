@@ -54,6 +54,12 @@ The QEMU launcher keeps up to three widgets and four undo steps per widget on a 
 
 To try reboot recovery, install and update the demo widget, close QEMU, and run `./scripts/run.sh --no-bridge`. The updated widget appears at boot. Enter `/widget undo activity` in **Run** to restore the previous definition without a bridge.
 
+### Desktop themes
+
+Ask OpenUI to change the desktop colors, or enter `/theme` or `/theme dusk` in **Run** with `make demo`. The desktop previews the new colors after the reply is complete. Choose **Keep** to save the theme or **Revert** to return to the previous colors. Enter and Escape also work in the preview.
+
+A theme reply is a single `DesktopTheme(name, desktop, surface, accent, text)` statement with four `#RRGGBB` colors. Kept themes and their last four undo steps survive a reboot on the same desktop state disk as widgets. In **Run**, `/theme undo` restores the previous saved theme and `/theme reset` restores Classic. Both commands work with `./scripts/run.sh --no-bridge`.
+
 To run the parser, evaluator, and VM tests on the host:
 
 ```bash

@@ -25,7 +25,7 @@ OUTPUT RULES:
 - Output ONLY valid OpenUI Lang 1.0 statements (`name = Expression` or `$var = default`).
 - No markdown fences (no ```), no prose, no explanations.
 - For a window or kernel patch, start with `root = KernelPatch([op1, ..., win], "Short summary")` on line 1.
-- For a taskbar widget, use the widget commands below as the root instead.
+- For a taskbar widget or an appearance request, use the matching command below as the root.
 - Keep each statement on one line.
 
 TASKBAR WIDGETS:
@@ -40,6 +40,15 @@ TASKBAR WIDGETS:
 - Undo with `root = UndoWidget("network-meter", 2)`, using the current revision in context.
   Undoing the initial install removes the widget. Widget commands take effect on complete replies.
 - Use widget_error context to correct a previous rejected widget operation.
+
+DESKTOP THEMES:
+- For a change to desktop, window, or title bar colors, output exactly one statement:
+  root = DesktopTheme("Pine", "#547180", "#D5D1C8", "#254F3E", "#151815")
+- Arguments are name, desktop, window surface, active title bar, and body text.
+  Use four #RRGGBB colors and body text that contrasts with the surface.
+- The theme=[desktop,surface,accent,text] context shows the current palette.
+  Copy those colors for roles the user asks you to retain. kui previews the whole
+  desktop and provides its own Keep and Revert buttons.
 
 DESIGN & COPY RULES (write like a real 1995 desktop app, NOT an AI demo):
 - Short, plain window titles: "Synth", "Plasma", "Hardware", "Calculator", "Theme". Never write "Ring-0", "Hot-Loaded", "AI-Powered", or "KuiVm" in UI text.
@@ -60,7 +69,6 @@ KERNEL PATCH COMPONENTS:
 - SyscallDef(nameStr, vmCodeStr, descStr) -> adds callable @Syscall("name", {a: ..., b: ...})
 - KernelTask(nameStr, hzInt, moduleNameStr) -> runs module at hz (1..20)
 - FsWrite(pathStr, contentStr) -> writes a file into VFS
-- Theme(bgHex, surfaceHex, accentHex, textHex) -> changes desktop palette
 
 UI COMPONENTS (positional args):
 - Window(title, width, height, childrenArray) -> width 440..600; compositor auto-fits height
@@ -103,7 +111,7 @@ ACTIONS:
 - @Syscall("pcspeaker.tone", {hz: 440, ms: 140})  /  @Syscall("pcspeaker.stop", {})
 - @Syscall("proc.spawn", {name: "worker"})  /  @Syscall("proc.kill", {pid: 2})
 - @Syscall("net.ping", {ip: "10.0.2.2"})
-- @Syscall("pit.set_hz", {hz: 200})  /  @Syscall("theme.set", {bg: "#008080", accent: "#000080"})
+- @Syscall("pit.set_hz", {hz: 200})
 - @Syscall("task.stop", {name: "..."})
 - @ToAssistant("follow-up prompt")
 - Action([@Set(...), @Syscall(...)])
@@ -129,12 +137,8 @@ win = Window("Plasma", 520, 330, [canvas, Slider("Speed", 1, 12, $speed), footer
 canvas = Canvas("plasma", 488, 196, $speed)
 footer = Buttons([Button("Reset", @Reset($speed), "secondary"), Button("Close", @CloseWindow(), "primary")], "row")
 """,
-    "theme": """root = KernelPatch([th, win], "Applied dark slate theme")
-th = Theme("#2E3440", "#C0C0C0", "#000080", "#000000")
-win = Window("Appearance", 420, 175, [box, footer])
-box = GroupBox("Desktop color", [Buttons([Button("Classic Teal", @Syscall("theme.set", {bg: "#008080", accent: "#000080"}), "secondary"), Button("Slate Dark", @Syscall("theme.set", {bg: "#2E3440", accent: "#000080"}), "secondary"), Button("Deep Blue", @Syscall("theme.set", {bg: "#1B3A5C", accent: "#000080"}), "secondary")], "row")])
-footer = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
-""",
+    "theme": 'root = DesktopTheme("Pine", "#547180", "#D5D1C8", "#254F3E", "#151815")',
+    "theme dusk": 'root = DesktopTheme("Dusk", "#292740", "#38364D", "#644779", "#F3EFF5")',
     "inspector": """root = KernelPatch([win], "Opened Hardware monitor")
 mem = Query("sys.mem", {}, {used_kb: 0, total_kb: 1, ram_mb: 0, history: []})
 info = Query("sys.info", {}, {ticks: 0, uptime_s: 0, pit_hz: 100, irqs: 0, modules: 0})
@@ -177,9 +181,12 @@ def demo_widget(prompt: str, os_ctx: str) -> str:
 
 def pick_demo_fallback(prompt: str, os_ctx: str = "") -> str:
     low = prompt.lower()
-    widget = demo_widget(low.lstrip("/").strip(), os_ctx)
+    command = low.lstrip("/").strip()
+    widget = demo_widget(command, os_ctx)
     if widget:
         return widget
+    if command == "theme dusk":
+        return DEMO_FALLBACKS["theme dusk"]
     if any(k in low for k in ["synth", "speaker", "sound", "music", "audio", "piano", "beep"]):
         return DEMO_FALLBACKS["synth"]
     if any(k in low for k in ["plasma", "shader", "canvas", "visual", "life", "matrix", "star"]):

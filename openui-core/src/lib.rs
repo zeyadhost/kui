@@ -5,6 +5,7 @@ extern crate alloc;
 pub mod ast;
 pub mod eval;
 pub mod parser;
+pub mod themes;
 pub mod value;
 pub mod vm;
 pub mod widgets;

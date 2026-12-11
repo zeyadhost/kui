@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{state::WindowKind, KuiOs, Menu, KERNEL_APP, TASKBAR_HEIGHT};
+use super::{state::WindowKind, KuiOs, Menu, ThemeChoice, KERNEL_APP, TASKBAR_HEIGHT};
 use crate::arch::pic_pit;
 use crate::drivers::{pcspeaker, ps2::MouseState, rtc};
 use crate::gfx::font::{glyph_16, CHAR_H, CHAR_W};
@@ -35,7 +35,7 @@ const DEMOS: [(&str, &str, IconKind); 4] = [
     ),
     (
         "Theme",
-        "Switch the desktop to a slate dark classic theme with a button to restore teal",
+        "Preview a slate theme with warm gray windows and dark green title bars",
         IconKind::Theme,
     ),
 ];
@@ -47,6 +47,7 @@ pub(super) struct WindowView {
     pub hits: Vec<HitTarget>,
     pub run_request: Option<String>,
     pub cancel_run: bool,
+    pub theme_choice: Option<ThemeChoice>,
 }
 
 pub(super) fn app_icon(name: &str) -> IconKind {
@@ -77,6 +78,7 @@ fn window_icon(kind: WindowKind, title: &str, name: Option<&str>) -> IconKind {
     match kind {
         WindowKind::Run => IconKind::RunPrompt,
         WindowKind::Monitor => IconKind::Console,
+        WindowKind::ThemePreview => IconKind::Theme,
         WindowKind::OpenUi => match app_icon(title) {
             IconKind::App => name.map_or(IconKind::App, app_icon),
             icon => icon,
@@ -105,7 +107,7 @@ impl KuiOs {
         active: bool,
         pointed: bool,
     ) -> WindowView {
-        let p = self.state.theme;
+        let p = self.palette();
         let win = &self.windows[index];
         let id = win.id;
         let chrome = draw_window_frame(
@@ -123,6 +125,7 @@ impl KuiOs {
         let mut pin = None;
         let mut run_request = None;
         let mut cancel_run = false;
+        let mut theme_choice = None;
         let grip_space = if win.restore_rect.is_some() { 0 } else { 16 };
         let press = self
             .pressed
@@ -175,6 +178,31 @@ impl KuiOs {
                     &p,
                 );
                 status_pane(fb, right, "Press Enter", &p);
+            }
+            WindowKind::ThemePreview => {
+                let body = chrome.body;
+                if let Some(preview) = self.theme_preview.as_ref().filter(|p| p.id == id) {
+                    draw_icon_32(fb, body.x + 12, body.y + 12, IconKind::Theme);
+                    fb.draw_text_clipped(body.x + 54, body.y + 12, body.w - 66, &preview.definition.name, p.text, true);
+                    fb.draw_text_clipped(body.x + 54, body.y + 30, body.w - 66, "Keep these desktop colors?", p.text, false);
+                    let revert = Rect::new(body.x + body.w - 88, body.y + body.h - 36, 76, 24);
+                    let keep = Rect::new(revert.x - 82, revert.y, 76, 24);
+                    let hit = |r: Rect| r.contains(mouse.x, mouse.y)
+                        && press.is_some_and(|(x, y)| r.contains(x, y));
+                    draw_button(fb, keep, "Keep", &p, mouse.left && hit(keep), true, false);
+                    draw_button(fb, revert, "Revert", &p, mouse.left && hit(revert), false, false);
+                    if !mouse.left {
+                        if hit(keep) {
+                            theme_choice = Some(ThemeChoice::Keep);
+                        } else if hit(revert) {
+                            theme_choice = Some(ThemeChoice::Revert);
+                        }
+                    }
+                } else {
+                    fb.draw_text_clipped(body.x + 12, body.y + 12, body.w - 24, "Reading theme...", p.text, false);
+                }
+                fb.set_clip(None);
+                status_pane(fb, status, if win.streaming { "Streaming..." } else { "Enter to keep  |  Esc to revert" }, &p);
             }
             WindowKind::OpenUi if win.widget_preview.is_some() => {
                 let body = chrome.body;
@@ -303,6 +331,7 @@ impl KuiOs {
             hits,
             run_request,
             cancel_run,
+            theme_choice,
         }
     }
 
@@ -350,7 +379,7 @@ impl KuiOs {
     }
 
     fn draw_console(&self, fb: &mut Framebuffer, r: Rect) {
-        let p = self.state.theme;
+        let p = self.palette();
         draw_bevel_sunken(fb, r, &p);
         fb.fill_rect(r.x + 2, r.y + 2, r.w - 4, r.h - 4, 0);
         let rows = ((r.h - 8) / CHAR_H).max(0) as usize;
@@ -391,7 +420,7 @@ impl KuiOs {
         mouse: MouseState,
         press: Option<(i32, i32)>,
     ) -> (Option<String>, bool) {
-        let p = self.state.theme;
+        let p = self.palette();
         let pad = 10;
         let x0 = r.x + pad;
         let w = r.w - pad * 2;
@@ -480,7 +509,7 @@ impl KuiOs {
     }
 
     pub(super) fn taskbar(&mut self, fb: &mut Framebuffer, m: MouseState, click: bool) {
-        let p = self.state.theme;
+        let p = self.palette();
         let y = self.area.h;
         fb.fill_rect(0, y, fb.width, TASKBAR_HEIGHT, p.face);
         fb.fill_rect(0, y, fb.width, 1, p.highlight);
@@ -571,7 +600,7 @@ impl KuiOs {
     }
 
     fn draw_tray(&self, fb: &mut Framebuffer, tray: Rect, mouse: MouseState, click: bool) {
-        let p = self.state.theme;
+        let p = self.palette();
         draw_bevel_thin_sunken(fb, tray, &p);
         let x = tray.x + 6;
         let y = tray.y + (tray.h - 16) / 2;
@@ -605,7 +634,7 @@ impl KuiOs {
     }
 
     fn start_menu(&mut self, fb: &mut Framebuffer, page: Menu, mouse: MouseState, click: bool) {
-        let p = self.state.theme;
+        let p = self.palette();
         let entries: Vec<(String, IconKind)> = match page {
             Menu::Apps => self
                 .apps()

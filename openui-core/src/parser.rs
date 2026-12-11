@@ -562,10 +562,21 @@ pub fn parse_statement_str(line: &str) -> Result<Statement, String> {
     parser.parse_statement()
 }
 
-pub(crate) fn parse_widget_statement(line: &str) -> Result<Statement, String> {
+pub(crate) fn starts_root_call(line: &str, names: &[&str]) -> bool {
+    let Some((target, expr)) = line.split_once('=') else {
+        return false;
+    };
+    let name = expr
+        .trim_start()
+        .split(|c: char| c == '(' || c.is_whitespace())
+        .next();
+    target.trim() == "root" && name.is_some_and(|name| names.contains(&name))
+}
+
+pub(crate) fn parse_bounded_statement(line: &str) -> Result<Statement, String> {
     let tokens = tokenize(line)?;
     if tokens.len() > 64 {
-        return Err("widget statement is too complex".into());
+        return Err("OpenUI statement is too complex".into());
     }
     let mut parser = ExprParser::new(tokens);
     let statement = parser.parse_statement()?;
