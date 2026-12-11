@@ -2,6 +2,7 @@
 
 mod desktop;
 mod desktop_store;
+mod installed_apps;
 mod state;
 
 use alloc::collections::BTreeMap;
@@ -24,11 +25,13 @@ use crate::gfx::{
 };
 use crate::mm::allocator;
 use crate::ui::renderer::{HitKind, HitTarget};
+use openui_core::apps::{starts_app_command, AppCommand, MAX_APP_SOURCE};
 use openui_core::themes::{starts_theme_command, ThemeDefinition, MAX_THEME_SOURCE};
 use openui_core::widgets::{starts_widget_command, WidgetCommand, MAX_WIDGET_SOURCE};
 use openui_core::Value;
 
 use desktop::WindowView;
+use installed_apps::AppPreview;
 use state::{KernelState, OsWindow, WindowKind};
 
 const TASKBAR_HEIGHT: i32 = 30;
@@ -88,6 +91,7 @@ pub struct KuiOs {
     rx_line_overflow: bool,
     widget_error: Option<String>,
     theme_preview: Option<ThemePreview>,
+    app_preview: Option<AppPreview>,
     prev_left: bool,
     pressed: Option<(usize, i32, i32)>,
     dragging_win: Option<(usize, i32, i32)>,
@@ -123,6 +127,7 @@ impl KuiOs {
             rx_line_overflow: false,
             widget_error: None,
             theme_preview: None,
+            app_preview: None,
             prev_left: false,
             pressed: None,
             dragging_win: None,
@@ -199,7 +204,7 @@ impl KuiOs {
                 "OpenUI",
                 Rect::new(self.area.w - 416, 24, 400, 290),
             ),
-            WindowKind::OpenUi | WindowKind::ThemePreview => return,
+            WindowKind::OpenUi | WindowKind::ThemePreview | WindowKind::AppPreview => return,
         };
         let window = self.create_window(kind, title, rect);
         self.windows.push(window);
@@ -251,6 +256,10 @@ impl KuiOs {
     }
 
     fn close(&mut self, id: usize) {
+        if self.app_preview.as_ref().is_some_and(|preview| preview.window == id) {
+            self.app_preview = None;
+            self.report_app(Ok("Reverted app preview".into()));
+        }
         if self.theme_preview.as_ref().is_some_and(|preview| preview.id == id) {
             self.theme_preview = None;
             self.report_theme(Ok("Reverted theme preview".into()));
@@ -291,6 +300,10 @@ impl KuiOs {
     }
 
     fn open_app(&mut self, name: &str) {
+        if self.state.installed_apps.get(name).is_some() {
+            self.open_installed_app(name);
+            return;
+        }
         if let Some(id) = self
             .windows
             .iter()
@@ -313,6 +326,8 @@ impl KuiOs {
             .vfs
             .keys()
             .filter_map(|s| Some(s.strip_prefix("/apps/")?.strip_suffix(".oui")?.into()))
+            .filter(|name: &String| self.state.installed_apps.get(name).is_none())
+            .chain(self.state.installed_apps.entries().iter().map(|app| app.id.clone()))
             .collect()
     }
 
@@ -345,6 +360,9 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
         self.open_shell(WindowKind::Monitor);
         self.hud_lines.clear();
         self.hud_lines.push(format!("> {}", prompt));
+        if self.local_app_command(prompt) {
+            return;
+        }
         if let Some(id) = prompt.strip_prefix("/widget undo ") {
             let result = self
                 .state
@@ -366,6 +384,16 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             self.report_theme(result);
             return;
         }
+        let edit_id = if let Some(tail) = prompt.strip_prefix("/app edit ") {
+            let id = tail.split_whitespace().next().unwrap_or_default();
+            if self.state.installed_apps.get(id).is_none() {
+                self.report_app(Err("App is not installed".into()));
+                return;
+            }
+            Some(id)
+        } else {
+            None
+        };
         self.hud_status = "Waiting...".into();
         let mut win = self.create_window(
             WindowKind::OpenUi,
@@ -373,6 +401,7 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             Rect::new(160, 56, 540, 124),
         );
         win.streaming = true;
+        win.edit_app = edit_id.map(String::from);
         self.stream_target = Some(win.id);
         self.windows.push(win);
         self.prompt_focused = false;
@@ -384,8 +413,15 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             .map(|widget| format!("{}@{}", widget.id, widget.revision))
             .collect::<Vec<_>>();
         let palette = self.palette();
+        let installed = self.state.installed_apps.entries().iter()
+            .map(|app| format!("{}@{}", app.id, app.revision))
+            .collect::<Vec<_>>();
+        let edit_source = edit_id
+            .and_then(|id| self.state.installed_apps.get(id))
+            .and_then(|app| app.source().lines().map(str::trim).find(|line| starts_app_command(line)))
+            .unwrap_or("");
         let ctx = format!(
-            "drivers=[{}];modules=[{}];apps=[{}];widgets=[{}];widget_error=[{}];theme=[#{:06x},#{:06x},#{:06x},#{:06x}]",
+            "drivers=[{}];modules=[{}];apps=[{}];widgets=[{}];widget_error=[{}];theme=[#{:06x},#{:06x},#{:06x},#{:06x}];installed=[{}];edit_source=[{}]",
             self.state.drivers.join(","),
             self.state
                 .modules
@@ -396,7 +432,8 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             self.state.vfs.keys().cloned().collect::<Vec<_>>().join(","),
             widgets.join(","),
             self.widget_error.as_deref().unwrap_or(""),
-            palette.desktop, palette.face, palette.title_active_l, palette.text
+            palette.desktop, palette.face, palette.title_active_l, palette.text,
+            installed.join(","), edit_source
         );
         crate::serial_println!("KUI_PROMPT:{}|||{}", prompt.replace(['\r', '\n'], " "), ctx);
         self.state
@@ -421,6 +458,7 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             }
             self.state.heap_history.push(used as f64);
             self.state.refresh_widgets();
+            self.state.sample_network_watch();
         }
         self.poll_serial();
         self.state.run_tasks(now);
@@ -549,6 +587,21 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                     }
                     self.hud_status = "Done".into();
                     if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+                        if win.kind == WindowKind::AppPreview {
+                            let result = AppCommand::parse(&win.raw_source).and_then(|command| {
+                                if win.edit_app.as_deref().is_some_and(|id| command.id() != id) {
+                                    Err("Reply changed the app ID".into())
+                                } else {
+                                    Ok(command)
+                                }
+                            })
+                                .and_then(|command| self.preview_app(id, command));
+                            if let Err(error) = result {
+                                self.report_app(Err(error));
+                                self.close(id);
+                            }
+                            return;
+                        }
                         if win.kind == WindowKind::ThemePreview {
                             match ThemeDefinition::parse(&win.raw_source) {
                                 Ok(theme) => self.open_theme_preview(id, theme),
@@ -611,14 +664,30 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                     if first_statement && (content.starts_with("//") || content.starts_with('#')) {
                         return;
                     }
+                    if first_statement && win.edit_app.is_some() && !starts_app_command(raw) {
+                        self.report_app(Err("An app edit requires a DesktopApp reply".into()));
+                        return;
+                    }
                     if first_statement && starts_widget_command(raw) {
                         win.title = "Widget Preview".into();
                         win.widget_preview = Some("Reading widget definition...".into());
                     } else if first_statement && starts_theme_command(raw) {
                         win.kind = WindowKind::ThemePreview;
                         win.title = "Theme Preview".into();
+                    } else if first_statement && starts_app_command(raw) {
+                        win.kind = WindowKind::AppPreview;
+                        win.title = "App Preview".into();
                     }
                     let start = win.raw_source.len();
+                    if win.kind == WindowKind::AppPreview {
+                        if start + raw.len() + 1 > MAX_APP_SOURCE {
+                            self.hud_status = "Error: App definition is too long".into();
+                        } else {
+                            win.raw_source.push_str(raw);
+                            win.raw_source.push('\n');
+                        }
+                        return;
+                    }
                     if win.kind == WindowKind::ThemePreview {
                         if start + raw.len() + 1 > MAX_THEME_SOURCE {
                             self.hud_status = "Error: Theme definition is too long".into();
@@ -666,6 +735,7 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                 }
             }
             KeyEvent::Escape => {
+                self.choose_app(ThemeChoice::Revert);
                 self.choose_theme(ThemeChoice::Revert);
                 self.prompt_focused = false;
                 self.menu = None;
@@ -674,6 +744,9 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                 self.open_shell(WindowKind::Run)
             }
             KeyEvent::Enter if self.prompt_focused => self.send_prompt(&self.prompt_input.clone()),
+            KeyEvent::Enter if self.app_preview.as_ref().is_some_and(|p| self.active_id() == Some(p.window)) => {
+                self.choose_app(ThemeChoice::Keep);
+            }
             KeyEvent::Enter if self.theme_preview.as_ref().is_some_and(|p| self.active_id() == Some(p.id)) => {
                 self.choose_theme(ThemeChoice::Keep);
             }
@@ -723,6 +796,9 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                         "CloseWindow" => self.close(id),
                         _ => {}
                     }
+                }
+                if self.windows.iter().any(|win| win.id == id) {
+                    self.save_app_settings(id);
                 }
             }
             HitKind::ToggleVar(name, value) => win.runtime.set_var(&name, Value::Bool(value)),
@@ -785,13 +861,17 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                 }
                 return;
             }
-            if over(chrome.body) {
+            if over(chrome.body) || over(chrome.statusbar) {
                 self.pressed = Some((id, m.x, m.y));
             }
         }
         if up {
             if let Some(choice) = theme_choice {
-                self.choose_theme(choice);
+                if self.app_preview.as_ref().is_some_and(|preview| preview.window == id) {
+                    self.choose_app(choice);
+                } else {
+                    self.choose_theme(choice);
+                }
                 return;
             }
             if cancel_run {
@@ -874,6 +954,9 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             self.window_input(view, mouse, down, up);
         }
         if up {
+            if let Some(slider) = &self.dragging_slider {
+                self.save_app_settings(slider.id);
+            }
             self.pressed = None;
             self.dragging_win = None;
             self.dragging_slider = None;

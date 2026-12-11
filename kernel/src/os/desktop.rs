@@ -5,6 +5,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use openui_core::apps::WATCH_ID;
+
 use super::{state::WindowKind, KuiOs, Menu, ThemeChoice, KERNEL_APP, TASKBAR_HEIGHT};
 use crate::arch::pic_pit;
 use crate::drivers::{pcspeaker, ps2::MouseState, rtc};
@@ -17,7 +19,7 @@ use crate::gfx::win95::{
 use crate::gfx::{Framebuffer, Rect};
 use crate::ui::renderer::{estimate_height, render_node, HitTarget, RenderCtx};
 
-const DEMOS: [(&str, &str, IconKind); 4] = [
+const DEMOS: [(&str, &str, IconKind); 6] = [
     (
         "Synth",
         "Build a clean PC speaker synthesizer with piano keys and a note duration slider",
@@ -38,6 +40,8 @@ const DEMOS: [(&str, &str, IconKind); 4] = [
         "Preview a slate theme with warm gray windows and dark green title bars",
         IconKind::Theme,
     ),
+    ("Room Mixer", "/room mixer", IconKind::Synth),
+    ("Network Watch", "/network watch", IconKind::Computer),
 ];
 
 pub(super) struct WindowView {
@@ -52,7 +56,7 @@ pub(super) struct WindowView {
 
 pub(super) fn app_icon(name: &str) -> IconKind {
     let name = name.to_ascii_lowercase();
-    if ["synth", "audio", "speaker"]
+    if ["synth", "audio", "speaker", "mixer"]
         .iter()
         .any(|key| name.contains(key))
     {
@@ -64,7 +68,7 @@ pub(super) fn app_icon(name: &str) -> IconKind {
         IconKind::Shader
     } else if ["theme", "palette"].iter().any(|key| name.contains(key)) {
         IconKind::Theme
-    } else if ["kernel", "system", "hardware", "inspector", "monitor", "about"]
+    } else if ["kernel", "system", "hardware", "inspector", "monitor", "about", "network"]
         .iter()
         .any(|key| name.contains(key))
     {
@@ -79,7 +83,7 @@ fn window_icon(kind: WindowKind, title: &str, name: Option<&str>) -> IconKind {
         WindowKind::Run => IconKind::RunPrompt,
         WindowKind::Monitor => IconKind::Console,
         WindowKind::ThemePreview => IconKind::Theme,
-        WindowKind::OpenUi => match app_icon(title) {
+        WindowKind::OpenUi | WindowKind::AppPreview => match app_icon(title) {
             IconKind::App => name.map_or(IconKind::App, app_icon),
             icon => icon,
         },
@@ -96,6 +100,30 @@ fn status_pane(fb: &mut Framebuffer, r: Rect, label: &str, pal: &Win95Palette) {
         pal.text,
         false,
     );
+}
+
+fn draw_preview_buttons(
+    fb: &mut Framebuffer,
+    keep: Rect,
+    revert: Rect,
+    mouse: MouseState,
+    press: Option<(i32, i32)>,
+    palette: &Win95Palette,
+) -> Option<ThemeChoice> {
+    let hit = |r: Rect| {
+        r.contains(mouse.x, mouse.y) && press.is_some_and(|(x, y)| r.contains(x, y))
+    };
+    draw_button(fb, keep, "Keep", palette, mouse.left && hit(keep), true, false);
+    draw_button(fb, revert, "Revert", palette, mouse.left && hit(revert), false, false);
+    if mouse.left {
+        None
+    } else if hit(keep) {
+        Some(ThemeChoice::Keep)
+    } else if hit(revert) {
+        Some(ThemeChoice::Revert)
+    } else {
+        None
+    }
 }
 
 impl KuiOs {
@@ -187,17 +215,7 @@ impl KuiOs {
                     fb.draw_text_clipped(body.x + 54, body.y + 30, body.w - 66, "Keep these desktop colors?", p.text, false);
                     let revert = Rect::new(body.x + body.w - 88, body.y + body.h - 36, 76, 24);
                     let keep = Rect::new(revert.x - 82, revert.y, 76, 24);
-                    let hit = |r: Rect| r.contains(mouse.x, mouse.y)
-                        && press.is_some_and(|(x, y)| r.contains(x, y));
-                    draw_button(fb, keep, "Keep", &p, mouse.left && hit(keep), true, false);
-                    draw_button(fb, revert, "Revert", &p, mouse.left && hit(revert), false, false);
-                    if !mouse.left {
-                        if hit(keep) {
-                            theme_choice = Some(ThemeChoice::Keep);
-                        } else if hit(revert) {
-                            theme_choice = Some(ThemeChoice::Revert);
-                        }
-                    }
+                    theme_choice = draw_preview_buttons(fb, keep, revert, mouse, press, &p);
                 } else {
                     fb.draw_text_clipped(body.x + 12, body.y + 12, body.w - 24, "Reading theme...", p.text, false);
                 }
@@ -216,9 +234,18 @@ impl KuiOs {
                 fb.set_clip(None);
                 status_pane(fb, status, "Applies when the reply is complete", &p);
             }
-            WindowKind::OpenUi => {
+            WindowKind::AppPreview if win.streaming => {
+                let body = chrome.body;
+                fb.draw_text_clipped(body.x + 12, body.y + 12, body.w - 24, "Reading app...", p.text, false);
+                fb.set_clip(None);
+                status_pane(fb, status, "Streaming...", &p);
+            }
+            WindowKind::OpenUi | WindowKind::AppPreview => {
                 let streaming = win.streaming;
                 let pinned = win.pinned_name.is_some();
+                let preview = win.kind == WindowKind::AppPreview;
+                let installed = win.installed_id.is_some();
+                let watching = win.installed_id.as_deref() == Some(WATCH_ID);
                 let is_system = win.pinned_name.as_deref() == Some(KERNEL_APP);
                 let body = Rect::new(
                     chrome.body.x + 5,
@@ -263,7 +290,13 @@ impl KuiOs {
                     );
                 }
                 fb.set_clip(None);
-                if is_system {
+                if preview {
+                    let revert = Rect::new(status.x + status.w - 66 - grip_space, status.y + (status.h - 16) / 2, 62, 16);
+                    let keep = Rect::new(revert.x - 66, revert.y, revert.w, revert.h);
+                    let left = Rect::new(status.x, status.y, keep.x - status.x - 4, status.h);
+                    status_pane(fb, left, "Enter to keep  |  Esc to revert", &p);
+                    theme_choice = draw_preview_buttons(fb, keep, revert, mouse, press, &p);
+                } else if is_system {
                     let (used_kb, _) = crate::mm::allocator::heap_stats_kb();
                     let right_w = 112;
                     let left = Rect::new(
@@ -284,6 +317,14 @@ impl KuiOs {
                         &p,
                     );
                     status_pane(fb, right, &format!("{} KB heap", used_kb), &p);
+                } else if installed {
+                    let pane = Rect::new(status.x, status.y, status.w - grip_space, status.h);
+                    let label = if watching {
+                        "Recording link changes"
+                    } else {
+                        "Settings saved on release"
+                    };
+                    status_pane(fb, pane, label, &p);
                 } else {
                     let button = Rect::new(
                         status.x + status.w - 64 - grip_space,
@@ -337,9 +378,9 @@ impl KuiOs {
 
     pub(super) fn desktop_icons(&mut self, fb: &mut Framebuffer, mouse: MouseState, click: bool) {
         let mut entries = vec![
-            (String::from("System"), IconKind::Computer),
-            ("Run".into(), IconKind::RunPrompt),
-            ("OpenUI".into(), IconKind::Console),
+            (String::from(KERNEL_APP), String::from("System"), IconKind::Computer),
+            ("run".into(), "Run".into(), IconKind::RunPrompt),
+            ("openui".into(), "OpenUI".into(), IconKind::Console),
         ];
         for name in self.apps() {
             if name != KERNEL_APP {
@@ -348,17 +389,25 @@ impl KuiOs {
                     .get(&name)
                     .copied()
                     .unwrap_or_else(|| app_icon(&name));
-                entries.push((name, icon));
+                let label = self.app_title(&name).into();
+                entries.push((name, label, icon));
             }
         }
         let rows = ((self.area.h - 12) / 76).max(1);
-        for (i, (label, icon)) in entries.into_iter().enumerate() {
+        for (i, (name, label, icon)) in entries.into_iter().enumerate() {
             let x = 4 + i as i32 / rows * 100;
             let y = 10 + i as i32 % rows * 76;
             draw_icon_32(fb, x + 32, y, icon);
             let mut chars = label.chars();
             for line in 0..2 {
-                let text: String = chars.by_ref().take(12).collect();
+                let remaining = chars.as_str();
+                let width = if remaining.is_ascii() && remaining.len() > 12 {
+                    remaining[..=12].rfind(' ').filter(|index| *index != 0).unwrap_or(12)
+                } else {
+                    12
+                };
+                let text: String = chars.by_ref().take(width).collect();
+                chars = chars.as_str().trim_start().chars();
                 if text.is_empty() {
                     break;
                 }
@@ -372,7 +421,7 @@ impl KuiOs {
                     0 => self.open_app(KERNEL_APP),
                     1 => self.open_shell(WindowKind::Run),
                     2 => self.open_shell(WindowKind::Monitor),
-                    _ => self.open_app(&label),
+                    _ => self.open_app(&name),
                 }
             }
         }
@@ -496,7 +545,7 @@ impl KuiOs {
         let gap = 5;
         let each = (quick_w - gap * 3) / 4;
         if each >= 48 {
-            for (i, (label, prompt, _)) in DEMOS.iter().enumerate() {
+            for (i, (label, prompt, _)) in DEMOS.iter().take(4).enumerate() {
                 let bx = x0 + i as i32 * (each + gap);
                 let btn = Rect::new(bx, y + 2, each, 24);
                 draw_button(fb, btn, label, &p, hit(btn) && mouse.left, false, false);
@@ -535,11 +584,23 @@ impl KuiOs {
         let tray_width = 6 * 6 + 3 * 16 + 2 + 8 * CHAR_W;
         let tray = Rect::new(fb.width - tray_width - 3, y + 4, tray_width, 23);
         let tab_x = start.x + start.w + 5;
+        let watch_width = if self.state.installed_apps.get(WATCH_ID).is_some() {
+            124.min((tray.x - tab_x - 96).max(0))
+        } else {
+            0
+        };
+        let widgets_end = tray.x - watch_width;
+        let mut watch_clicked = false;
+        if watch_width > 10 {
+            let pane = Rect::new(widgets_end, y + 4, watch_width - 4, 23);
+            status_pane(fb, pane, &format!("Link: {}", self.state.watch_status()), &p);
+            watch_clicked = click && self.menu.is_none() && pane.contains(m.x, m.y);
+        }
         let widgets = self.state.widgets.entries();
-        let widget_space = (tray.x - tab_x - 96).max(0);
+        let widget_space = (widgets_end - tab_x - 96).max(0);
         let shown = widgets.len().min((widget_space / 104) as usize);
         let widget_width = (widget_space / shown.max(1) as i32).min(184);
-        let widget_x = tray.x - shown as i32 * widget_width;
+        let widget_x = widgets_end - shown as i32 * widget_width;
         for (i, widget) in widgets.iter().take(shown).enumerate() {
             let pane = Rect::new(widget_x + i as i32 * widget_width, y + 4, widget_width - 4, 23);
             status_pane(
@@ -592,6 +653,9 @@ impl KuiOs {
             }
         }
         self.draw_tray(fb, tray, m, click);
+        if watch_clicked {
+            self.open_installed_app(WATCH_ID);
+        }
         if click && start.contains(m.x, m.y) {
             self.menu = if pressed { None } else { Some(Menu::Start) };
         } else if let Some(page) = self.menu {
@@ -635,17 +699,16 @@ impl KuiOs {
 
     fn start_menu(&mut self, fb: &mut Framebuffer, page: Menu, mouse: MouseState, click: bool) {
         let p = self.palette();
+        let apps = if matches!(page, Menu::Apps) { self.apps() } else { Vec::new() };
         let entries: Vec<(String, IconKind)> = match page {
-            Menu::Apps => self
-                .apps()
-                .into_iter()
+            Menu::Apps => apps.iter()
                 .map(|name| {
                     let icon = self
                         .pinned_icons
-                        .get(&name)
+                        .get(name)
                         .copied()
-                        .unwrap_or_else(|| app_icon(&name));
-                    (name, icon)
+                        .unwrap_or_else(|| app_icon(name));
+                    (self.app_title(name).into(), icon)
                 })
                 .collect(),
             Menu::Demos => DEMOS
@@ -693,7 +756,7 @@ impl KuiOs {
             if over && click {
                 self.menu = None;
                 match page {
-                    Menu::Apps => self.open_app(label),
+                    Menu::Apps => self.open_app(&apps[i]),
                     Menu::Demos => self.send_prompt(DEMOS[i].1),
                     Menu::Start => match i {
                         0 => self.open_shell(WindowKind::Run),

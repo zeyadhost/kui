@@ -719,14 +719,21 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
         }
         "LogView" => {
             let lines = extract_str_array(node.args.first());
-            let h = (lines.len().clamp(3, 10) as i32 * 16 + 14).min(bounds.h);
+            let header = node.str_arg(1);
+            let header_height = if header.is_some() { CHAR_H + 4 } else { 0 };
+            let h = (lines.len().clamp(3, 10) as i32 * CHAR_H + header_height + 14).min(bounds.h);
             draw_bevel_sunken(ctx.fb, r(h), &p);
             ctx.fb
                 .fill_rect(bounds.x + 2, bounds.y + 2, bounds.w - 4, h - 4, 0);
+            if let Some(header) = header {
+                ctx.fb.draw_text_clipped(
+                    bounds.x + 8, bounds.y + 7, bounds.w - 16, header, 0xC0C0C0, false,
+                );
+            }
             for (i, line) in lines.iter().take(10).enumerate() {
                 ctx.fb.draw_text_clipped(
                     bounds.x + 8,
-                    bounds.y + 7 + (i as i32) * 16,
+                    bounds.y + 7 + header_height + i as i32 * CHAR_H,
                     bounds.w - 16,
                     line,
                     0x00FF00,
@@ -961,7 +968,10 @@ pub fn estimate_height(node: &UiNode, width: i32) -> i32 {
             .max()
             .map_or(0, |rows| 32 + 18 * rows.min(5) as i32),
         "Canvas" => node.num_arg(2).unwrap_or(160.0).clamp(1.0, 260.0) as i32 + 6,
-        "LogView" => array_len(node.args.first()).clamp(3, 10) as i32 * CHAR_H + 18,
+        "LogView" => {
+            let header_height = if node.str_arg(1).is_some() { CHAR_H + 4 } else { 0 };
+            array_len(node.args.first()).clamp(3, 10) as i32 * CHAR_H + header_height + 18
+        }
         "Tabs" => children
             .iter()
             .map(|item| match item.args.get(2) {

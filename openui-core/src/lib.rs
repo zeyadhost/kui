@@ -3,6 +3,7 @@
 extern crate alloc;
 
 pub mod ast;
+pub mod apps;
 pub mod eval;
 pub mod parser;
 pub mod themes;

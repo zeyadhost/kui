@@ -25,7 +25,7 @@ OUTPUT RULES:
 - Output ONLY valid OpenUI Lang 1.0 statements (`name = Expression` or `$var = default`).
 - No markdown fences (no ```), no prose, no explanations.
 - For a window or kernel patch, start with `root = KernelPatch([op1, ..., win], "Short summary")` on line 1.
-- For a taskbar widget or an appearance request, use the matching command below as the root.
+- For a taskbar widget, appearance request, or installed desktop app use the matching command below as the root.
 - Keep each statement on one line.
 
 TASKBAR WIDGETS:
@@ -49,6 +49,23 @@ DESKTOP THEMES:
 - The theme=[desktop,surface,accent,text] context shows the current palette.
   Copy those colors for roles the user asks you to retain. kui previews the whole
   desktop and provides its own Keep and Revert buttons.
+
+INSTALLED DESKTOP APPS:
+- Use one statement for Room Mixer and Network Watch installations or edits. Examples:
+  root = DesktopApp("room-mixer", 0, Mixer("Room Mixer", [Fader("level", "Output Level", 0, 100, 25)]))
+  root = DesktopApp("network-watch", 0, NetworkWatch("Network Watch", false))
+- Install with revision 0. For an edit, including `/app edit ID ...`, take the ID and current revision
+  from installed=[id@revision,...] and use edit_source=[current statement] in context when available.
+  Output the full updated definition. Keep the ID, layout kind, and existing fader keys.
+- A Mixer is a saved set of controls, with one to three faders. Fader arguments are key, label,
+  integer minimum, maximum, and default. Keys are lowercase letters, digits and underscores,
+  start with a letter, and are at most 16 characters. Bounds are within -1000..1000.
+  To add balance use Fader("balance", "Balance", -100, 100, 0) alongside the existing fader.
+  Room Mixer's "level" and "balance" control AC'97 output. Keep these ranges and keys.
+- NetworkWatch tracks real link changes while the window is closed. Its second argument enables
+  a downtime column measured in minutes. Keep the ID "network-watch". The kernel stores the log separately.
+- Use short plain ASCII titles and labels. The desktop provides Keep and Revert and retains settings
+  and history across edits. Ordinary temporary apps continue to use KernelPatch.
 
 DESIGN & COPY RULES (write like a real 1995 desktop app, NOT an AI demo):
 - Short, plain window titles: "Synth", "Plasma", "Hardware", "Calculator", "Theme". Never write "Ring-0", "Hot-Loaded", "AI-Powered", or "KuiVm" in UI text.
@@ -89,7 +106,7 @@ UI COMPONENTS (positional args):
 - Toggle(label, $var)
 - Tabs([TabItem(val, label, contentNode), ...])
 - Canvas(moduleName, width, height, paramExpr?)
-- LogView(linesArray)
+- LogView(linesArray, header?)
 
 KERNEL QUERIES:
 - Query("sys.mem", {}, {used_kb: 0, total_kb: 1, free_kb: 0, ram_mb: 0, history: []})
@@ -156,16 +173,21 @@ SYSTEM_PROMPT += "\nPC-Speaker Synth example\n" + DEMO_FALLBACKS["synth"]
 SYSTEM_PROMPT += "\nLive pixel shader example\n" + DEMO_FALLBACKS["plasma"]
 
 
+def current_revision(os_ctx: str, registry: str, app_id: str) -> str:
+    prefix = f"{registry}=["
+    for part in os_ctx.split(";"):
+        if part.startswith(prefix) and part.endswith("]"):
+            for entry in part[len(prefix):-1].split(","):
+                name, _, version = entry.partition("@")
+                if name == app_id and version.isascii() and version.isdecimal():
+                    return version
+    return "0"
+
+
 def demo_widget(prompt: str, os_ctx: str) -> str:
     if prompt not in ("widget", "widget memory", "widget undo"):
         return ""
-    revision = "0"
-    for part in os_ctx.split(";"):
-        if part.startswith("widgets=[") and part.endswith("]"):
-            for entry in part[len("widgets=["):-1].split(","):
-                name, _, version = entry.partition("@")
-                if name == "activity" and version.isascii() and version.isdecimal():
-                    revision = version
+    revision = current_revision(os_ctx, "widgets", "activity")
     if prompt == "widget undo":
         return f'root = UndoWidget("activity", {revision})'
     if prompt == "widget memory":
@@ -179,12 +201,31 @@ def demo_widget(prompt: str, os_ctx: str) -> str:
     )
 
 
+def demo_app(prompt: str, os_ctx: str) -> str:
+    if prompt in ("room mixer", "app edit room-mixer add a balance slider"):
+        faders = 'Fader("level", "Output Level", 0, 100, 25)'
+        revision = "0"
+        if prompt.startswith("app edit"):
+            revision = current_revision(os_ctx, "installed", "room-mixer")
+            faders += ', Fader("balance", "Balance", -100, 100, 0)'
+        return f'root = DesktopApp("room-mixer", {revision}, Mixer("Room Mixer", [{faders}]))'
+    if prompt in ("network watch", "app edit network-watch show downtime in minutes"):
+        editing = prompt.startswith("app edit")
+        revision = current_revision(os_ctx, "installed", "network-watch") if editing else "0"
+        downtime = "true" if editing else "false"
+        return f'root = DesktopApp("network-watch", {revision}, NetworkWatch("Network Watch", {downtime}))'
+    return ""
+
+
 def pick_demo_fallback(prompt: str, os_ctx: str = "") -> str:
     low = prompt.lower()
     command = low.lstrip("/").strip()
     widget = demo_widget(command, os_ctx)
     if widget:
         return widget
+    app = demo_app(command, os_ctx)
+    if app:
+        return app
     if command == "theme dusk":
         return DEMO_FALLBACKS["theme dusk"]
     if any(k in low for k in ["synth", "speaker", "sound", "music", "audio", "piano", "beep"]):

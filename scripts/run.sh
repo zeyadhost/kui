@@ -51,12 +51,16 @@ QEMU_ARGS=(
   -drive "file=${WIDGET_DISK//,/,,},format=raw,if=none,id=widget-state"
   -device ide-hd,drive=widget-state,bus=ide.0,unit=1,serial=kui-widget-state
   -vga std
-  -nic user,model=e1000
+  -nic user,model=e1000,id=kui-net
   -device qemu-xhci,id=xhci
   -device usb-hub,bus=xhci.0
   -serial "unix:${SOCK},server,nowait"
   -no-reboot
 )
+
+if [ -n "${KUI_QMP_SOCK:-}" ]; then
+  QEMU_ARGS+=(-qmp "unix:${KUI_QMP_SOCK},server=on,wait=off")
+fi
 
 if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
   QEMU_ARGS+=(-enable-kvm -cpu host)

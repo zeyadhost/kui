@@ -1,3 +1,4 @@
+use openui_core::apps::{AppCommand, AppRegistry, LinkEvent, LinkTracker, MAX_LINK_EVENTS, MIXER_ID, WATCH_ID};
 use openui_core::themes::{ThemeDefinition, ThemeHistory};
 use openui_core::widgets::{WidgetCommand, WidgetRegistry};
 use openui_core::{HostCall, KernelHost, KernelMutation, KuiVm, Runtime, StreamingParser, Value};
@@ -5,6 +6,62 @@ use openui_core::{HostCall, KernelHost, KernelMutation, KuiVm, Runtime, Streamin
 struct MockHost {
     syscalls: Vec<(String, Value)>,
     used_kb: f64,
+}
+
+#[test]
+fn desktop_app_keeps_settings_when_revised_rebooted_and_undone() {
+    let install = r#"root = DesktopApp("room-mixer", 0, Mixer("Room Mixer", [Fader("level", "Output Level", 0, 100, 25)]))"#;
+    let update = r#"root = DesktopApp("room-mixer", 1, Mixer("Room Mixer", [Fader("level", "Output Level", 0, 100, 25), Fader("balance", "Balance", -100, 100, 0), Fader("test", "Test", -100, 100, -20)]))"#;
+    let mut apps = AppRegistry::default();
+    assert_eq!(apps.apply(AppCommand::parse(install).unwrap()).unwrap(), 1);
+    apps.set_settings(MIXER_ID, &[("level".into(), 67.5)]).unwrap();
+    assert_eq!(apps.get(MIXER_ID).unwrap().revision, 1);
+    assert!(apps.apply(AppCommand::parse(install).unwrap()).is_err());
+    assert!(AppCommand::parse(&format!("{update}\nextra = Window(\"Extra\")")).is_err());
+    apps.apply(AppCommand::parse(update).unwrap()).unwrap();
+
+    let mut apps = AppRegistry::decode_snapshot(&apps.encode_snapshot()).unwrap();
+    let mixer = apps.get(MIXER_ID).unwrap();
+    assert_eq!(mixer.setting_by_key("level"), Some(67.5));
+    assert_eq!(mixer.setting_by_key("balance"), Some(0.0));
+    assert_eq!(mixer.setting_by_key("test"), Some(-20.0));
+    apps.undo(MIXER_ID).unwrap();
+    let mixer = apps.get(MIXER_ID).unwrap();
+    assert_eq!(mixer.setting_by_key("level"), Some(67.5));
+    assert_eq!(mixer.setting_by_key("balance"), None);
+}
+
+#[test]
+fn network_watch_logs_debounced_transitions_and_keeps_the_last_ten() {
+    let mut tracker = LinkTracker::default();
+    assert_eq!(tracker.observe(Some(true), 1), None);
+    assert_eq!(tracker.observe(Some(true), 1), None);
+    assert_eq!(tracker.status(), Some(true));
+    assert_eq!(tracker.observe(Some(false), 2), None);
+    assert_eq!(tracker.observe(Some(true), 2), None);
+    assert_eq!(tracker.observe(Some(false), 3), None);
+    assert_eq!(tracker.observe(Some(false), 3), Some((false, None)));
+    assert_eq!(tracker.observe(Some(true), 14), None);
+    assert_eq!(tracker.observe(Some(true), 14), Some((true, Some(11))));
+
+    let mut apps = AppRegistry::default();
+    apps.apply(AppCommand::parse(r#"root = DesktopApp("network-watch", 0, NetworkWatch("Network Watch", false))"#).unwrap()).unwrap();
+    for index in 0..(MAX_LINK_EVENTS + 2) {
+        apps.record(LinkEvent {
+            time: format!("2026-12-11 12:00:{index:02}"),
+            up: index % 2 == 1,
+            downtime_seconds: (index % 2 == 1).then_some(11),
+        }).unwrap();
+    }
+    apps.apply(AppCommand::parse(r#"root = DesktopApp("network-watch", 1, NetworkWatch("Network Watch", true))"#).unwrap()).unwrap();
+    let mut apps = AppRegistry::decode_snapshot(&apps.encode_snapshot()).unwrap();
+    assert_eq!(apps.events().len(), MAX_LINK_EVENTS);
+    assert_eq!(apps.events().first().unwrap().time, "2026-12-11 12:00:02");
+    assert_eq!(apps.events().last().unwrap().downtime_seconds, Some(11));
+    apps.undo(WATCH_ID).unwrap();
+    assert_eq!(apps.events().len(), MAX_LINK_EVENTS);
+    apps.remove(WATCH_ID).unwrap();
+    assert!(apps.events().is_empty());
 }
 
 impl KernelHost for MockHost {

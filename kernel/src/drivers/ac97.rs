@@ -361,6 +361,39 @@ pub fn init(pci_devices: &[PciDevice]) -> Ac97Info {
     snapshot
 }
 
+/// Set the native stereo master gain. AC'97 uses attenuation in 1.5 dB steps.
+pub fn set_output(level: u8, balance: i8) -> Option<u16> {
+    let level = u32::from(level.min(100));
+    let balance = i32::from(balance.clamp(-100, 100));
+    let left = level * (100 - balance.max(0)) as u32;
+    let right = level * (100 + balance.min(0)) as u32;
+    let register = if level == 0 {
+        0x8000
+    } else {
+        (master_attenuation(left) << 8) | master_attenuation(right)
+    };
+    without_interrupts(|| {
+        let st = STATE.lock();
+        st.present.then(|| unsafe {
+            let port = st.nam_base + NAM_MASTER_VOL;
+            outw(port, register);
+            inw(port)
+        })
+    })
+}
+
+fn master_attenuation(gain: u32) -> u16 {
+    let gain = gain * 100;
+    let mut threshold = 917_276; // Half a 1.5 dB step below unity gain.
+    for step in 0..31 {
+        if gain >= threshold {
+            return step;
+        }
+        threshold = threshold * 841 / 1000;
+    }
+    31
+}
+
 /// Synthesizes and plays a 48 kHz 16-bit stereo PCM tone or chord via AC'97 bus-master DMA.
 ///
 /// `waveform`: `0` = sine, `1` = triangle, `2` = square, `3` = major triad chord.

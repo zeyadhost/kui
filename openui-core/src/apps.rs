@@ -1,0 +1,464 @@
+//! Bounded, declarative desktop apps. App definitions and user data have separate histories.
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::ast::UnaryOp;
+use crate::parser::{parse_bounded_statement, starts_root_call};
+use crate::Expr;
+
+mod snapshot;
+
+pub const WATCH_ID: &str = "network-watch";
+pub const MIXER_ID: &str = "room-mixer";
+pub const MAX_APP_SOURCE: usize = 1024;
+const MAX_APPS: usize = 4;
+const MAX_UNDO: usize = 4;
+const MAX_FADERS: usize = 3;
+pub const MAX_LINK_EVENTS: usize = 10;
+pub const MAX_APP_SNAPSHOT: usize = 28 * 1024;
+
+pub fn starts_app_command(line: &str) -> bool {
+    starts_root_call(line, &["DesktopApp"])
+}
+
+#[derive(Clone, Debug)]
+pub struct Fader {
+    pub key: String,
+    pub label: String,
+    pub min: i32,
+    pub max: i32,
+    pub default: i32,
+}
+
+#[derive(Clone, Debug)]
+pub enum AppLayout {
+    Mixer { title: String, faders: Vec<Fader> },
+    NetworkWatch { title: String, downtime: bool },
+}
+
+impl AppLayout {
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Mixer { title, .. } | Self::NetworkWatch { title, .. } => title,
+        }
+    }
+
+    pub fn faders(&self) -> &[Fader] {
+        match self {
+            Self::Mixer { faders, .. } => faders,
+            Self::NetworkWatch { .. } => &[],
+        }
+    }
+
+    /// Render only built-in controls and local actions. The model describes the layout.
+    pub fn window_source(&self) -> String {
+        match self {
+            Self::Mixer { title, faders } => {
+                let mut source =
+                    format!("root = Window({:?}, 460, 260, [controls, footer])\n", title);
+                let mut controls = Vec::new();
+                let mut variables = Vec::new();
+                for (i, fader) in faders.iter().enumerate() {
+                    let var = format!("${}", fader.key);
+                    source.push_str(&format!(
+                        "{var} = {}\nfader{i} = Slider({:?}, {}, {}, {var})\n",
+                        fader.default, fader.label, fader.min, fader.max
+                    ));
+                    controls.push(format!("fader{i}"));
+                    variables.push(var);
+                }
+                source.push_str(&format!(
+                    "controls = GroupBox(\"Channels\", [{}])\nfooter = Buttons([Button(\"Reset\", @Reset({}), \"secondary\"), Button(\"Close\", @CloseWindow(), \"primary\")], \"row\")\n",
+                    controls.join(", "), variables.join(", ")
+                ));
+                source
+            }
+            Self::NetworkWatch { title, downtime } => {
+                let heading = if *downtime {
+                    "Time                 Link     Downtime"
+                } else {
+                    "Time                 Link"
+                };
+                format!(
+                    "root = Window({title:?}, 490, 300, [current, history, footer])\n\
+                     watch = Query(\"sys.network-watch\", {{downtime: {downtime}}}, {{}})\n\
+                     current = Stat(\"Link\", watch.status)\n\
+                     history = GroupBox(\"Last ten transitions\", [LogView(watch.lines, {heading:?})])\n\
+                     footer = Button(\"Close\", @CloseWindow(), \"primary\")\n"
+                )
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Definition {
+    layout: AppLayout,
+    source: String,
+}
+
+#[derive(Debug)]
+pub struct AppCommand {
+    id: String,
+    expected: u32,
+    definition: Definition,
+}
+
+impl AppCommand {
+    pub fn parse(source: &str) -> Result<Self, String> {
+        if source.len() > MAX_APP_SOURCE {
+            return Err("App definition is too long".into());
+        }
+        let mut lines = source
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("//") && !line.starts_with('#'));
+        let root = lines.next().ok_or("Missing desktop app")?;
+        if !starts_app_command(root) || lines.next().is_some() {
+            return Err("Use one DesktopApp command".into());
+        }
+        let statement = parse_bounded_statement(root)?;
+        let Expr::Call { args, .. } = statement.expr else {
+            return Err("Expected DesktopApp".into());
+        };
+        let [Expr::Str(id), Expr::Num(expected), Expr::Call { name, args }] = args.as_slice()
+        else {
+            return Err("Provide an app ID, revision, and layout".into());
+        };
+        if !valid_name(id, b'-') || id == "system" || *expected != f64::from(*expected as u32) {
+            return Err("Use a lowercase app ID and a non-negative revision".into());
+        }
+        let layout = match (id.as_str(), name.as_str(), args.as_slice()) {
+            (WATCH_ID, "NetworkWatch", [Expr::Str(title), Expr::Bool(downtime)])
+                if valid_label(title) =>
+            {
+                AppLayout::NetworkWatch {
+                    title: title.clone(),
+                    downtime: *downtime,
+                }
+            }
+            (id, "Mixer", [Expr::Str(title), Expr::Array(items)])
+                if id != WATCH_ID && valid_label(title) =>
+            {
+                if !(1..=MAX_FADERS).contains(&items.len()) {
+                    return Err("Use one to three faders".into());
+                }
+                let mut faders = Vec::<Fader>::new();
+                for item in items {
+                    let fader = parse_fader(item)?;
+                    if faders.iter().any(|old| old.key == fader.key) {
+                        return Err("Fader keys must be unique".into());
+                    }
+                    faders.push(fader);
+                }
+                AppLayout::Mixer {
+                    title: title.clone(),
+                    faders,
+                }
+            }
+            _ => return Err("Use Mixer or NetworkWatch with the documented arguments".into()),
+        };
+        Ok(Self {
+            id: id.clone(),
+            expected: *expected as u32,
+            definition: Definition {
+                layout,
+                source: root.into(),
+            },
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn layout(&self) -> &AppLayout {
+        &self.definition.layout
+    }
+}
+
+fn parse_fader(expr: &Expr) -> Result<Fader, &'static str> {
+    let Expr::Call { name, args } = expr else {
+        return Err("Use Fader for mixer controls");
+    };
+    let [Expr::Str(key), Expr::Str(label), min, max, default] = args.as_slice() else {
+        return Err("Fader needs a key, label, minimum, maximum, and default");
+    };
+    if name != "Fader" || key.len() > 16 || !valid_name(key, b'_') || !valid_label(label) {
+        return Err("Check the fader key and label");
+    }
+    let min = small_integer(min)?;
+    let max = small_integer(max)?;
+    let default = small_integer(default)?;
+    if min >= max || !(min..=max).contains(&default) {
+        return Err("Fader default is outside its range");
+    }
+    Ok(Fader {
+        key: key.clone(),
+        label: label.clone(),
+        min,
+        max,
+        default,
+    })
+}
+
+fn small_integer(expr: &Expr) -> Result<i32, &'static str> {
+    let value = match expr {
+        Expr::Num(value) => *value,
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => match expr.as_ref() {
+            Expr::Num(value) => -*value,
+            _ => return Err("Use integer fader values"),
+        },
+        _ => return Err("Use integer fader values"),
+    };
+    if !(-1000.0..=1000.0).contains(&value) || value != f64::from(value as i32) {
+        return Err("Fader values must be integers from -1000 to 1000");
+    }
+    Ok(value as i32)
+}
+
+fn valid_name(name: &str, separator: u8) -> bool {
+    (1..=24).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == separator)
+}
+
+fn valid_label(label: &str) -> bool {
+    !label.trim().is_empty()
+        && label.len() <= 32
+        && label.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+}
+
+#[derive(Clone)]
+pub struct InstalledApp {
+    pub id: String,
+    pub revision: u32,
+    definition: Definition,
+    history: Vec<Definition>,
+    settings: BTreeMap<String, f64>,
+}
+
+impl InstalledApp {
+    pub fn layout(&self) -> &AppLayout {
+        &self.definition.layout
+    }
+
+    pub fn source(&self) -> &str {
+        &self.definition.source
+    }
+
+    pub fn setting(&self, fader: &Fader) -> f64 {
+        self.settings
+            .get(&fader.key)
+            .copied()
+            .unwrap_or(f64::from(fader.default))
+            .clamp(f64::from(fader.min), f64::from(fader.max))
+    }
+
+    pub fn setting_by_key(&self, key: &str) -> Option<f64> {
+        self.layout()
+            .faders()
+            .iter()
+            .find(|fader| fader.key == key)
+            .map(|fader| self.setting(fader))
+    }
+
+    fn prune_settings(&mut self) {
+        let faders = core::iter::once(&self.definition).chain(&self.history);
+        self.settings.retain(|key, _| {
+            faders
+                .clone()
+                .any(|d| d.layout.faders().iter().any(|f| f.key == *key))
+        });
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkEvent {
+    pub time: String,
+    pub up: bool,
+    pub downtime_seconds: Option<u32>,
+}
+
+#[derive(Clone, Default)]
+pub struct AppRegistry {
+    apps: Vec<InstalledApp>,
+    events: Vec<LinkEvent>,
+    generation: u32,
+}
+
+impl AppRegistry {
+    pub fn entries(&self) -> &[InstalledApp] {
+        &self.apps
+    }
+    pub fn events(&self) -> &[LinkEvent] {
+        &self.events
+    }
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    pub fn get(&self, id: &str) -> Option<&InstalledApp> {
+        self.apps.iter().find(|app| app.id == id)
+    }
+
+    pub fn check(&self, command: &AppCommand) -> Result<(), String> {
+        let revision = self.get(command.id()).map_or(0, |app| app.revision);
+        if revision != command.expected {
+            return Err(format!(
+                "{} is at revision {}, expected {}",
+                command.id(),
+                revision,
+                command.expected
+            ));
+        }
+        if revision == 0 && self.apps.len() == MAX_APPS {
+            return Err("Desktop app limit reached".into());
+        }
+        Ok(())
+    }
+
+    fn next_generation(&self) -> Result<u32, &'static str> {
+        self.generation
+            .checked_add(1)
+            .ok_or("App storage revision limit reached")
+    }
+
+    pub fn apply(&mut self, command: AppCommand) -> Result<u32, String> {
+        self.check(&command)?;
+        let revision = self.next_generation()?;
+        if let Some(app) = self.apps.iter_mut().find(|app| app.id == command.id) {
+            if app.history.len() == MAX_UNDO {
+                app.history.remove(0);
+            }
+            app.history
+                .push(core::mem::replace(&mut app.definition, command.definition));
+            app.revision = revision;
+            app.prune_settings();
+        } else {
+            self.apps.push(InstalledApp {
+                id: command.id,
+                revision,
+                definition: command.definition,
+                history: Vec::new(),
+                settings: BTreeMap::new(),
+            });
+        }
+        self.generation = revision;
+        Ok(revision)
+    }
+
+    pub fn undo(&mut self, id: &str) -> Result<u32, &'static str> {
+        let revision = self.next_generation()?;
+        let app = self
+            .apps
+            .iter_mut()
+            .find(|app| app.id == id)
+            .ok_or("App is not installed")?;
+        app.definition = app.history.pop().ok_or("No earlier app layout")?;
+        app.revision = revision;
+        app.prune_settings();
+        self.generation = revision;
+        Ok(revision)
+    }
+
+    pub fn remove(&mut self, id: &str) -> Result<(), &'static str> {
+        let index = self
+            .apps
+            .iter()
+            .position(|app| app.id == id)
+            .ok_or("App is not installed")?;
+        self.generation = self.next_generation()?;
+        self.apps.remove(index);
+        if id == WATCH_ID {
+            self.events.clear();
+        }
+        Ok(())
+    }
+
+    pub fn set_settings(&mut self, id: &str, values: &[(String, f64)]) -> Result<(), &'static str> {
+        let generation = self.next_generation()?;
+        let app = self
+            .apps
+            .iter_mut()
+            .find(|app| app.id == id)
+            .ok_or("App is not installed")?;
+        let mut changed = false;
+        for (key, value) in values {
+            if let Some(fader) = app.layout().faders().iter().find(|fader| fader.key == *key) {
+                if value.is_finite() {
+                    let value = value.clamp(f64::from(fader.min), f64::from(fader.max));
+                    if app.setting(fader) != value {
+                        app.settings.insert(key.clone(), value);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.generation = generation;
+        }
+        Ok(())
+    }
+
+    pub fn record(&mut self, event: LinkEvent) -> Result<(), &'static str> {
+        if self.get(WATCH_ID).is_none() {
+            return Err("Network Watch is not installed");
+        }
+        if !valid_label(&event.time) || (event.downtime_seconds.is_some() && !event.up) {
+            return Err("Invalid link event");
+        }
+        self.generation = self.next_generation()?;
+        if self.events.len() == MAX_LINK_EVENTS {
+            self.events.remove(0);
+        }
+        self.events.push(event);
+        Ok(())
+    }
+}
+
+/// Debounce link polling. The first stable reading of each boot is a baseline.
+#[derive(Clone, Default)]
+pub struct LinkTracker {
+    candidate: Option<bool>,
+    stable: Option<bool>,
+    down_since: Option<u64>,
+}
+
+impl LinkTracker {
+    pub fn status(&self) -> Option<bool> {
+        self.stable
+    }
+
+    pub fn observe(&mut self, link: Option<bool>, seconds: u64) -> Option<(bool, Option<u32>)> {
+        let Some(up) = link else {
+            *self = Self::default();
+            return None;
+        };
+        if self.candidate.replace(up) != Some(up) {
+            return None;
+        }
+        let before = self.stable.replace(up)?;
+        if before == up {
+            return None;
+        }
+        if up {
+            let duration = self
+                .down_since
+                .take()
+                .map(|before| seconds.saturating_sub(before).min(u64::from(u32::MAX)) as u32);
+            Some((true, duration))
+        } else {
+            self.down_since = Some(seconds);
+            Some((false, None))
+        }
+    }
+}

@@ -1,6 +1,7 @@
-//! Independent two-slot journals for widgets and desktop themes.
+//! Independent two-slot journals for widgets, desktop themes, and installed apps.
 
 use alloc::vec::Vec;
+use openui_core::apps::{AppRegistry, MAX_APP_SNAPSHOT};
 
 use crate::drivers::{
     ata::{WidgetDisk, SECTOR_SIZE},
@@ -24,18 +25,28 @@ const THEME_LAYOUT: Layout = Layout {
     min_sectors: 135,
     max_payload: MAX_THEME_SNAPSHOT,
 };
-const _: () = assert!(MAX_WIDGET_SNAPSHOT <= 64 * SECTOR_SIZE && MAX_THEME_SNAPSHOT <= SECTOR_SIZE);
+const APP_LAYOUT: Layout = Layout {
+    name: "APP",
+    magic: b"KUIAPP01",
+    slots: [135, 195],
+    min_sectors: 255,
+    max_payload: MAX_APP_SNAPSHOT,
+};
+const _: () = assert!(MAX_WIDGET_SNAPSHOT <= 64 * SECTOR_SIZE
+    && MAX_THEME_SNAPSHOT <= SECTOR_SIZE
+    && MAX_APP_SNAPSHOT <= 59 * SECTOR_SIZE);
 
 pub(super) struct DesktopStore {
     disk: WidgetDisk,
     widgets: Journal,
     themes: Option<Journal>,
+    apps: Option<Journal>,
 }
 
 impl DesktopStore {
     pub fn open(
         devices: &[PciDevice],
-    ) -> Result<Option<(Self, WidgetRegistry, ThemeHistory)>, &'static str> {
+    ) -> Result<Option<(Self, WidgetRegistry, ThemeHistory, AppRegistry)>, &'static str> {
         let Some(mut disk) = WidgetDisk::probe(devices) else {
             return Ok(None);
         };
@@ -54,14 +65,23 @@ impl DesktopStore {
         } else {
             (None, ThemeHistory::default())
         };
+        let (apps, installed) = if disk.sectors() >= APP_LAYOUT.min_sectors {
+            let (journal, installed) =
+                Journal::load(&mut disk, APP_LAYOUT, AppRegistry::decode_snapshot);
+            (Some(journal), installed)
+        } else {
+            (None, AppRegistry::default())
+        };
         Ok(Some((
             Self {
                 disk,
                 widgets,
                 themes,
+                apps,
             },
             registry,
             history,
+            installed,
         )))
     }
 
@@ -82,6 +102,13 @@ impl DesktopStore {
                 history.generation(),
                 &history.encode_snapshot(),
             )
+    }
+
+    pub fn save_apps(&mut self, registry: &AppRegistry) -> Result<(), &'static str> {
+        self.apps
+            .as_mut()
+            .ok_or("Desktop state disk is too small for apps")?
+            .save(&mut self.disk, registry.generation(), &registry.encode_snapshot())
     }
 }
 

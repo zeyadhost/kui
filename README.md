@@ -60,6 +60,32 @@ Ask OpenUI to change the desktop colors, or enter `/theme` or `/theme dusk` in *
 
 A theme reply is a single `DesktopTheme(name, desktop, surface, accent, text)` statement with four `#RRGGBB` colors. Kept themes and their last four undo steps survive a reboot on the same desktop state disk as widgets. In **Run**, `/theme undo` restores the previous saved theme and `/theme reset` restores Classic. Both commands work with `./scripts/run.sh --no-bridge`.
 
+### Installed desktop apps
+
+Start `make demo` and choose **Start → Examples**, or enter the slash commands in **Run**. With the OpenUI Gateway connected, you can also ask to install Room Mixer or to watch the network link. The desktop opens a preview with **Keep** and **Revert**. Confirm an install to add its icon to the desktop and Start menu.
+
+**Room Mixer**
+
+1. Enter `/room mixer` and choose **Keep**. Move **Output Level** to change the guest AC’97 volume. **Play Chord** in **System** gives you a sound to check the level.
+2. Enter `/app edit room-mixer add a balance slider`. The preview shows the new slider next to the saved output setting. Choose **Keep**, then try the balance control.
+3. Reboot with `./scripts/run.sh --no-bridge`. Reopen Room Mixer from the desktop or enter `/app open room-mixer`. To return to the previous layout while keeping the output level, enter `/app undo room-mixer`.
+
+**Network Watch**
+
+1. Enter `/network watch` and choose **Keep**. Close its window. The link indicator by the clock stays visible, and the kernel records link changes in the background. Click the indicator to reopen the log.
+2. Enter `/app edit network-watch show downtime in minutes` and choose **Keep**. The log shows the last ten events. A reconnect includes the downtime if the kernel observed the disconnect in the same boot.
+3. Reboot with `./scripts/run.sh --no-bridge`. The saved log and link indicator return, and recording continues without OpenUI. Enter `/app remove network-watch` to stop recording, remove the indicator, and clear the log.
+
+To generate a real link change in QEMU, launch with `KUI_QMP_SOCK=/tmp/kui-qmp.sock make demo`, connect a QMP client to the socket, and send these commands. Leave the link down for at least a second before bringing it back up. The same environment variable works with `./scripts/run.sh --no-bridge`.
+
+```json
+{"execute":"qmp_capabilities"}
+{"execute":"set_link","arguments":{"name":"kui-net","up":false}}
+{"execute":"set_link","arguments":{"name":"kui-net","up":true}}
+```
+
+The gateway sends one `DesktopApp` statement per install or edit. An install uses revision `0`. Edits use the current revision and get the saved definition when you use `/app edit ID …`. The app journal keeps layouts, up to four undo steps per app, mixer settings, and Network Watch’s log on the same desktop state disk as widgets and themes.
+
 To run the parser, evaluator, and VM tests on the host:
 
 ```bash

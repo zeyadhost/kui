@@ -12,6 +12,7 @@ use crate::gfx::{win95::Win95Palette, Rect};
 use crate::mm::allocator;
 use crate::net;
 use crate::task;
+use openui_core::apps::{AppRegistry, LinkEvent, LinkTracker, MAX_LINK_EVENTS, MIXER_ID, WATCH_ID};
 use openui_core::eval::{EvalResult, KernelHost, KernelMutation, Runtime};
 use openui_core::parser::StreamingParser;
 use openui_core::themes::{ThemeDefinition, ThemeHistory};
@@ -66,6 +67,7 @@ pub(super) enum WindowKind {
     Run,
     Monitor,
     ThemePreview,
+    AppPreview,
 }
 
 pub(super) struct OsWindow {
@@ -81,6 +83,8 @@ pub(super) struct OsWindow {
     pub streaming: bool,
     pub widget_preview: Option<String>,
     pub pinned_name: Option<String>,
+    pub installed_id: Option<String>,
+    pub edit_app: Option<String>,
     pub fit_content: bool,
     pub auto_place: bool,
 }
@@ -100,6 +104,8 @@ impl OsWindow {
             streaming: false,
             widget_preview: None,
             pinned_name: None,
+            installed_id: None,
+            edit_app: None,
             fit_content: false,
             auto_place: true,
         }
@@ -159,6 +165,9 @@ pub(super) struct KernelState {
     tasks: Vec<ScheduledTask>,
     pub vfs: BTreeMap<String, String>,
     pub widgets: WidgetRegistry,
+    pub installed_apps: AppRegistry,
+    pub link_tracker: LinkTracker,
+    watch_save_pending: bool,
     desktop_store: Option<DesktopStore>,
     pub theme_history: ThemeHistory,
     pub theme: Win95Palette,
@@ -193,6 +202,9 @@ impl KernelState {
             tasks: Vec::new(),
             vfs: BTreeMap::new(),
             widgets: WidgetRegistry::default(),
+            installed_apps: AppRegistry::default(),
+            link_tracker: LinkTracker::default(),
+            watch_save_pending: false,
             desktop_store: None,
             theme_history: ThemeHistory::default(),
             theme: Win95Palette::default(),
@@ -204,7 +216,7 @@ impl KernelState {
             WELCOME_OUI.to_string(),
         );
         match DesktopStore::open(&state.pci_devices) {
-            Ok(Some((store, widgets, themes))) => {
+            Ok(Some((store, widgets, themes, installed_apps))) => {
                 state.drivers.push("widget-disk".into());
                 state.desktop_store = Some(store);
                 state.widgets = widgets;
@@ -215,6 +227,16 @@ impl KernelState {
                     state.widgets.generation()
                 ));
                 state.theme_history = themes;
+                state.installed_apps = installed_apps;
+                if state.installed_apps.get(MIXER_ID).is_some() {
+                    state.apply_mixer_output();
+                }
+                if !state.installed_apps.entries().is_empty() {
+                    state.log(format!(
+                        "[APP] Loaded {} from disk",
+                        state.installed_apps.entries().len()
+                    ));
+                }
                 if let Some(theme) = state.theme_history.active() {
                     state.theme = theme.into();
                     state.log(format!("[THEME] Loaded {}", theme.name));
@@ -301,6 +323,77 @@ impl KernelState {
             let mut widgets = core::mem::take(&mut self.widgets);
             widgets.refresh(self);
             self.widgets = widgets;
+        }
+    }
+
+    pub fn publish_apps(&mut self, next: AppRegistry) -> Result<(), String> {
+        if self.installed_apps.generation() == next.generation() {
+            return Ok(());
+        }
+        if let Some(store) = &mut self.desktop_store {
+            store.save_apps(&next).map_err(|error| format!("App save failed: {}", error))?;
+        }
+        if self.installed_apps.get(WATCH_ID).is_some() != next.get(WATCH_ID).is_some() {
+            self.link_tracker = LinkTracker::default();
+            self.watch_save_pending = false;
+        }
+        let output_changed = mixer_output(&self.installed_apps) != mixer_output(&next);
+        self.installed_apps = next;
+        if output_changed {
+            self.apply_mixer_output();
+        }
+        Ok(())
+    }
+
+    fn apply_mixer_output(&mut self) {
+        let (level, balance) = mixer_output(&self.installed_apps);
+        if let Some(register) = ac97::set_output(level, balance) {
+            self.log(format!("[MIXER] Output {}%, balance {} (AC97 {:#06x})", level, balance, register));
+        }
+    }
+
+    pub fn sample_network_watch(&mut self) {
+        if self.installed_apps.get(WATCH_ID).is_none() {
+            return;
+        }
+        let net = net::stats();
+        let mut tracker = self.link_tracker.clone();
+        if let Some((up, downtime_seconds)) = tracker.observe(
+            net.present.then_some(net.link_up),
+            pic_pit::uptime_ms() / 1000,
+        ) {
+            let t = rtc::read_time();
+            let time = format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second);
+            let mut next = self.installed_apps.clone();
+            let result = next.record(LinkEvent { time, up, downtime_seconds })
+                .map_err(String::from)
+                .and_then(|_| self.publish_apps(next));
+            match result {
+                Ok(()) => {
+                    self.watch_save_pending = false;
+                    self.log(format!(
+                        "[WATCH] Link {} ({} recorded)",
+                        if up { "up" } else { "down" },
+                        self.installed_apps.events().len()
+                    ));
+                }
+                Err(error) => {
+                    if !self.watch_save_pending {
+                        self.log(format!("[WATCH] {}", error));
+                    }
+                    self.watch_save_pending = true;
+                    return;
+                }
+            }
+        }
+        self.link_tracker = tracker;
+    }
+
+    pub fn watch_status(&self) -> &'static str {
+        match self.link_tracker.status() {
+            Some(true) => "Up",
+            Some(false) => "Down",
+            None => "Waiting",
         }
     }
 
@@ -402,6 +495,13 @@ impl KernelState {
             }
         }
     }
+}
+
+fn mixer_output(registry: &AppRegistry) -> (u8, i8) {
+    let mixer = registry.get(MIXER_ID);
+    let level = mixer.and_then(|app| app.setting_by_key("level")).unwrap_or(100.0);
+    let balance = mixer.and_then(|app| app.setting_by_key("balance")).unwrap_or(0.0);
+    (level.clamp(0.0, 100.0) as u8, balance.clamp(-100.0, 100.0) as i8)
 }
 
 impl KernelHost for KernelState {
@@ -546,6 +646,30 @@ impl KernelHost for KernelState {
                     ("arp", Value::Num(st.arp_entries as f64)),
                     ("ping_ms", Value::Num(st.last_ping_ms.unwrap_or(0) as f64)),
                     ("ping_label", Value::Str(ping_label)),
+                ]))
+            }
+            "sys.network-watch" => {
+                let show_downtime = matches!(args.get_field("downtime"), Value::Bool(true));
+                let mut lines = Vec::with_capacity(MAX_LINK_EVENTS);
+                for event in self.installed_apps.events() {
+                    let link = if event.up { "Up" } else { "Down" };
+                    let line = if show_downtime {
+                        let duration = event.downtime_seconds
+                            .map(|seconds| format!("{:.2} min", f64::from(seconds) / 60.0))
+                            .unwrap_or_else(|| "--".into());
+                        format!("{}  {:<7}  {}", event.time, link, duration)
+                    } else {
+                        format!("{}  {}", event.time, link)
+                    };
+                    lines.push(Value::Str(line));
+                }
+                if lines.is_empty() {
+                    lines.push(Value::Str("No transitions yet".into()));
+                }
+                lines.resize_with(MAX_LINK_EVENTS, || Value::Str(String::new()));
+                Some(Value::object_from(vec![
+                    ("status", Value::Str(self.watch_status().into())),
+                    ("lines", Value::Array(lines)),
                 ]))
             }
             "sys.hw" => {
