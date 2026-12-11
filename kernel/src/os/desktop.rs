@@ -10,7 +10,7 @@ use openui_core::system_change::SystemChange;
 
 use super::{state::WindowKind, KuiOs, Menu, ThemeChoice, KERNEL_APP, TASKBAR_HEIGHT};
 use crate::arch::pic_pit;
-use crate::drivers::{pcspeaker, ps2::MouseState, rtc};
+use crate::drivers::{battery, pcspeaker, ps2::MouseState, rtc};
 use crate::gfx::font::{glyph_16, CHAR_H, CHAR_W};
 use crate::gfx::icons::{self, draw_icon_16, draw_icon_32, IconKind};
 use crate::gfx::win95::{
@@ -631,7 +631,8 @@ impl KuiOs {
         );
 
         // 6px end margins and gutters, three icons, a two-tone etched rule, and eight clock digits.
-        let tray_width = 6 * 6 + 3 * 16 + 2 + 8 * CHAR_W;
+        let battery = battery::reading();
+        let tray_width = 6 * 6 + 3 * 16 + 2 + 8 * CHAR_W + if battery.is_some() { 48 } else { 0 };
         let tray = Rect::new(fb.width - tray_width - 3, y + 4, tray_width, 23);
         let tab_x = start.x + start.w + 5;
         let watch_width = if self.state.installed_apps.get(WATCH_ID).is_some() {
@@ -702,7 +703,7 @@ impl KuiOs {
                 self.shell.menu = None;
             }
         }
-        self.draw_tray(fb, tray, m, click);
+        self.draw_tray(fb, tray, m, click, battery);
         if watch_clicked {
             self.open_installed_app(WATCH_ID);
         }
@@ -713,7 +714,14 @@ impl KuiOs {
         }
     }
 
-    fn draw_tray(&self, fb: &mut Framebuffer, tray: Rect, mouse: MouseState, click: bool) {
+    fn draw_tray(
+        &self,
+        fb: &mut Framebuffer,
+        tray: Rect,
+        mouse: MouseState,
+        click: bool,
+        battery: Option<battery::Battery>,
+    ) {
         let p = self.palette();
         draw_bevel_thin_sunken(fb, tray, &p);
         let x = tray.x + 6;
@@ -737,10 +745,21 @@ impl KuiOs {
         icons::draw_tray_meter(fb, x + 44, y, self.state.modules.len().min(4));
         fb.fill_rect(x + 66, y, 1, 16, p.shadow);
         fb.fill_rect(x + 67, y, 1, 16, p.highlight);
+        let mut text_x = x + 74;
+        let text_y = tray.y + (tray.h - CHAR_H) / 2;
+        if let Some(battery) = battery {
+            let label = if battery.charging {
+                format!("{}%+", battery.percent)
+            } else {
+                format!("{}%", battery.percent)
+            };
+            fb.draw_text(text_x, text_y, &label, p.text, false);
+            text_x += 48;
+        }
         let t = rtc::read_time();
         fb.draw_text(
-            x + 74,
-            tray.y + (tray.h - CHAR_H) / 2,
+            text_x,
+            text_y,
             &format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second),
             p.text,
             false,

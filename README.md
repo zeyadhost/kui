@@ -122,7 +122,9 @@ The scheduler gives each Ring-3 process its own four-level page tables, switches
 
 The Intel 82540EM (`e1000`) driver uses DMA. The network stack handles Ethernet II, ARP, IPv4, ICMP ping, UDP, DHCPv4, and DNS A-record lookups. It also has a small TCP/HTTP client. See `kernel/src/drivers/e1000.rs` and `kernel/src/net/`.
 
-Limine brings up the additional CPU cores (`kernel/src/arch/smp.rs`). The xHCI driver sets up the PCI USB 3.0 host controller and detects connections at the root hub. The Intel ICH AC97 driver synthesizes 48 kHz, 16-bit stereo PCM and plays it over DMA, with the PC speaker as a fallback. See `kernel/src/drivers/{xhci,ac97}.rs`.
+Limine brings up the additional CPU cores (`kernel/src/arch/smp.rs`). USB boot keyboards and mice work on xHCI root ports, including composite receivers with both boot interfaces. The Intel ICH AC97 driver synthesizes 48 kHz, 16-bit stereo PCM and plays it over DMA, with the PC speaker as a fallback.
+
+The taskbar shows battery percentage when kui recognizes the Dell Latitude 5450 BIOS 1.24.0 battery controller and can read its charge. A `+` after the percentage means the battery is charging. Laptop touchpads that use I²C HID need a separate driver.
 
 ## Layout
 

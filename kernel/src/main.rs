@@ -13,7 +13,7 @@ mod task;
 mod ui;
 
 use crate::arch::{gdt_idt, pic_pit, smp};
-use crate::drivers::{ac97, pci, pcspeaker, ps2, rtc, serial, xhci};
+use crate::drivers::{ac97, battery, pci, pcspeaker, ps2, rtc, serial, xhci};
 use crate::gfx::Framebuffer;
 use crate::mm::allocator;
 use crate::os::KuiOs;
@@ -24,7 +24,7 @@ use core::panic::PanicInfo;
 
 use limine::request::{
     FramebufferRequest, HhdmRequest, MemoryMapRequest, ModuleRequest, MpRequest, RequestsEndMarker,
-    RequestsStartMarker,
+    RequestsStartMarker, RsdpRequest,
 };
 use limine::BaseRevision;
 
@@ -55,6 +55,10 @@ static MP_REQUEST: MpRequest = MpRequest::new();
 #[used]
 #[link_section = ".requests"]
 static MODULE_REQUEST: ModuleRequest = ModuleRequest::new();
+
+#[used]
+#[link_section = ".requests"]
+static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
 
 fn linux_executable() -> Option<&'static [u8]> {
     let file = MODULE_REQUEST.get_response()?.modules().iter()
@@ -102,6 +106,9 @@ pub extern "C" fn _start() -> ! {
     let hhdm = HHDM_REQUEST.get_response().expect("no limine hhdm");
 
     let (ram_kb, heap_kb) = allocator::init(memmap, hhdm);
+    if let Some(rsdp) = RSDP_REQUEST.get_response() {
+        battery::init(rsdp.address() as u64, memmap);
+    }
 
     let width = fb_info.width() as usize;
     let height = fb_info.height() as usize;
@@ -259,6 +266,7 @@ pub extern "C" fn _start() -> ! {
     loop {
         net::poll();
         xhci::poll();
+        battery::poll();
         ac97::poll();
         desktop.tick();
         let now = pic_pit::ticks();

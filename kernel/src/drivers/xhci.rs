@@ -4,6 +4,8 @@
 //! MMIO BAR0 uncacheable, resets and initializes DCBAA, Command Ring, Event Ring + ERST,
 //! starts the host controller, scans all Root Hub `PORTSC` registers, and polls the Event Ring.
 
+mod hid;
+
 use alloc::vec::Vec;
 use core::hint::spin_loop;
 use core::ptr::{read_volatile, write_volatile};
@@ -12,7 +14,9 @@ use spin::Mutex;
 
 use crate::arch::gdt_idt::without_interrupts;
 use crate::drivers::pci::PciDevice;
-use crate::mm::{paging, phys_to_virt, pmm};
+use crate::drivers::ps2;
+use crate::mm::{paging, phys_to_virt};
+use hid::{DmaPage, HidDevice, Ring};
 
 const XHCI_MMIO_MAP_SIZE: usize = 64 * 1024;
 const EVENT_RING_SIZE: usize = 64;
@@ -30,7 +34,6 @@ const OP_PORTSC_BASE: u64 = 0x400;
 // USBCMD bits
 const CMD_RS: u32 = 1 << 0;
 const CMD_HCRST: u32 = 1 << 1;
-const CMD_INTE: u32 = 1 << 2;
 
 // USBSTS bits
 const STS_HCH: u32 = 1 << 0;
@@ -45,7 +48,6 @@ const IR_ERSTBA: u64 = 0x10;
 const IR_ERDP: u64 = 0x18;
 
 const IMAN_IP: u32 = 1 << 0;
-const IMAN_IE: u32 = 1 << 1;
 const ERDP_EHB: u64 = 1 << 3;
 
 #[repr(C)]
@@ -59,7 +61,6 @@ struct ErstEntry {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-#[allow(dead_code)]
 struct Trb {
     param: u64,
     status: u32,
@@ -88,7 +89,6 @@ pub struct XhciInfo {
 }
 
 struct XhciState {
-    present: bool,
     op_base: u64,
     ir0_base: u64,
     hci_version: u16,
@@ -96,6 +96,14 @@ struct XhciState {
     max_ports: u8,
     running: bool,
     evt_ring_phys: u64,
+    command: Ring,
+    dcbaa: u64,
+    doorbells: u64,
+    context_size: usize,
+    enabled_slots: u8,
+    hid_devices: Vec<HidDevice>,
+    probed: [bool; MAX_TRACKED_PORTS],
+    hid_stopped: bool,
     evt_dequeue: usize,
     evt_ccs: bool,
     events_seen: u64,
@@ -123,24 +131,6 @@ impl PortSnapshot {
 }
 
 impl XhciState {
-    const fn empty() -> Self {
-        Self {
-            present: false,
-            op_base: 0,
-            ir0_base: 0,
-            hci_version: 0,
-            max_slots: 0,
-            max_ports: 0,
-            running: false,
-            evt_ring_phys: 0,
-            evt_dequeue: 0,
-            evt_ccs: true,
-            events_seen: 0,
-            port_count: 0,
-            ports: [PortSnapshot::empty(); MAX_TRACKED_PORTS],
-        }
-    }
-
     fn scan_ports(&mut self) -> u8 {
         let count = (self.max_ports as usize).min(MAX_TRACKED_PORTS);
         self.port_count = count;
@@ -164,42 +154,28 @@ impl XhciState {
         connected_ports
     }
 
-    fn drain_events(&mut self) {
-        if !self.present || self.evt_ring_phys == 0 {
-            return;
+    fn pop_event(&mut self) -> Option<Trb> {
+        let pointer =
+            unsafe { (phys_to_virt(self.evt_ring_phys) as *const Trb).add(self.evt_dequeue) };
+        let control = unsafe { read_volatile(core::ptr::addr_of!((*pointer).control)) };
+        if (control & 1 != 0) != self.evt_ccs {
+            return None;
         }
-        let ring_ptr = phys_to_virt(self.evt_ring_phys) as *const Trb;
-        let mut advanced = false;
-
-        // Bound to one full ring pass per poll so a misbehaving controller can never hang.
-        for _ in 0..EVENT_RING_SIZE {
-            let trb = unsafe { read_volatile(ring_ptr.add(self.evt_dequeue)) };
-            let trb_cycle = (trb.control & 1) != 0;
-            if trb_cycle != self.evt_ccs {
-                break;
-            }
-            self.events_seen = self.events_seen.saturating_add(1);
-            self.evt_dequeue += 1;
-            if self.evt_dequeue >= EVENT_RING_SIZE {
-                self.evt_dequeue = 0;
-                self.evt_ccs = !self.evt_ccs;
-            }
-            advanced = true;
+        fence(Ordering::Acquire);
+        let event = unsafe { read_volatile(pointer) };
+        self.events_seen = self.events_seen.saturating_add(1);
+        self.evt_dequeue += 1;
+        if self.evt_dequeue == EVENT_RING_SIZE {
+            self.evt_dequeue = 0;
+            self.evt_ccs = !self.evt_ccs;
         }
-
-        if advanced {
-            let new_erdp = self.evt_ring_phys + (self.evt_dequeue as u64) * 16;
-            unsafe {
-                // Write updated dequeue pointer and clear Event Handler Busy (EHB, RW1C).
-                mmio_write64(self.ir0_base + IR_ERDP, (new_erdp & !0xF) | ERDP_EHB);
-                // Clear USBSTS.EINT (RW1C) and IMAN.IP (RW1C) while preserving IMAN.IE.
-                let sts = mmio_read32(self.op_base + OP_USBSTS);
-                if (sts & STS_EINT) != 0 {
-                    mmio_write32(self.op_base + OP_USBSTS, STS_EINT);
-                }
-                mmio_write32(self.ir0_base + IR_IMAN, IMAN_IP | IMAN_IE);
-            }
+        let address = self.evt_ring_phys + (self.evt_dequeue as u64) * 16;
+        unsafe {
+            mmio_write64(self.ir0_base + IR_ERDP, address | ERDP_EHB);
+            mmio_write32(self.op_base + OP_USBSTS, STS_EINT);
+            mmio_write32(self.ir0_base + IR_IMAN, IMAN_IP);
         }
+        Some(event)
     }
 
     fn to_info(&self) -> XhciInfo {
@@ -219,7 +195,7 @@ impl XhciState {
             });
         }
         XhciInfo {
-            present: self.present,
+            present: true,
             hci_version: self.hci_version,
             max_slots: self.max_slots,
             max_ports: self.max_ports,
@@ -231,7 +207,7 @@ impl XhciState {
     }
 }
 
-static STATE: Mutex<XhciState> = Mutex::new(XhciState::empty());
+static STATE: Mutex<Vec<XhciState>> = Mutex::new(Vec::new());
 
 #[inline(always)]
 unsafe fn mmio_read32(addr: u64) -> u32 {
@@ -273,14 +249,20 @@ fn wait_until<F: Fn() -> bool>(cond: F) -> bool {
 
 /// Discovers, resets, and initializes an xHCI USB 3.0 Host Controller on PCI.
 pub fn init(pci_devices: &[PciDevice]) -> XhciInfo {
-    let Some(dev) = pci_devices
+    let mut controllers = Vec::new();
+    for device in pci_devices
         .iter()
-        .find(|d| d.class_code == 0x0C && d.subclass == 0x03 && d.prog_if == 0x30)
-    else {
-        crate::serial_println!("[kui] xHCI: no USB 3.0 xHCI controller found on PCI");
-        return info();
-    };
+        .filter(|d| d.class_code == 0x0C && d.subclass == 0x03 && d.prog_if == 0x30)
+    {
+        if let Some(controller) = init_controller(device) {
+            controllers.push(controller);
+        }
+    }
+    *STATE.lock() = controllers;
+    info()
+}
 
+fn init_controller(dev: &PciDevice) -> Option<XhciState> {
     dev.enable_bus_master_mmio();
     let bar0 = dev.read_bar(0);
     if bar0.is_io || bar0.base == 0 {
@@ -291,7 +273,7 @@ pub fn init(pci_devices: &[PciDevice]) -> XhciInfo {
             dev.vendor_id,
             dev.device_id
         );
-        return info();
+        return None;
     }
 
     let base = paging::map_mmio(bar0.base, XHCI_MMIO_MAP_SIZE);
@@ -313,18 +295,32 @@ pub fn init(pci_devices: &[PciDevice]) -> XhciInfo {
             cap_length,
             hci_version
         );
-        return info();
+        return None;
     }
 
     let op = base + cap_length;
     let ir0 = base + rtsoff + 0x20;
+    let hcs2 = unsafe { mmio_read32(base + 0x08) };
+    let hcc = unsafe { mmio_read32(base + 0x10) };
+    let doorbells = base + u64::from(unsafe { mmio_read32(base + 0x14) } & !0x3);
+    let context_size = if hcc & (1 << 2) != 0 { 64 } else { 32 };
+    if max_slots == 0
+        || ir0 + 0x20 > base + XHCI_MMIO_MAP_SIZE as u64
+        || doorbells + 4 * (u64::from(max_slots) + 1) > base + XHCI_MMIO_MAP_SIZE as u64
+        || op + OP_PORTSC_BASE + 16 * u64::from(max_ports) > base + XHCI_MMIO_MAP_SIZE as u64
+        || !firmware_handoff(base, hcc)
+    {
+        return None;
+    }
 
     // 1. Halt host controller (clear USBCMD.RS) and wait for USBSTS.HCH == 1.
     unsafe {
         let cmd = mmio_read32(op + OP_USBCMD);
         mmio_write32(op + OP_USBCMD, cmd & !CMD_RS);
     }
-    let _ = wait_until(|| unsafe { (mmio_read32(op + OP_USBSTS) & STS_HCH) != 0 });
+    if !wait_until(|| unsafe { (mmio_read32(op + OP_USBSTS) & STS_HCH) != 0 }) {
+        return None;
+    }
 
     // 2. Reset host controller (set USBCMD.HCRST) and wait for HCRST == 0 && CNR == 0.
     unsafe {
@@ -336,19 +332,34 @@ pub fn init(pci_devices: &[PciDevice]) -> XhciInfo {
             && (mmio_read32(op + OP_USBSTS) & STS_CNR) == 0
     });
     if !reset_ok {
-        crate::serial_println!("[kui] xHCI: warning: controller reset timed out");
+        crate::serial_println!("[kui] xHCI: controller reset timed out");
+        return None;
     }
 
     // 3. Allocate zeroed 4 KiB DMA structures: DCBAA, Command Ring, Event Ring, ERST.
-    let (Some(dcbaa_phys), Some(cmd_ring_phys), Some(evt_ring_phys), Some(erst_phys)) = (
-        pmm::alloc_frame(),
-        pmm::alloc_frame(),
-        pmm::alloc_frame(),
-        pmm::alloc_frame(),
-    ) else {
-        crate::serial_println!("[kui] xHCI: failed to allocate DMA frames");
-        return info();
-    };
+    if unsafe { mmio_read32(op + 0x08) } & 1 == 0 {
+        return None; // This driver uses 4 KiB DMA pages.
+    }
+    let dcbaa = DmaPage::new()?;
+    let command = Ring::new()?;
+    let event_ring = DmaPage::new()?;
+    let erst = DmaPage::new()?;
+    let mut scratchpads = Vec::new();
+    let count = ((hcs2 >> 16) & 0x3e0) | (hcs2 >> 27);
+    if count > 0 {
+        let array = DmaPage::new()?;
+        for index in 0..count as usize {
+            let page = DmaPage::new()?;
+            array.set_u64(index, page.phys());
+            scratchpads.push(page);
+        }
+        dcbaa.set_u64(0, array.phys());
+        scratchpads.push(array);
+    }
+    let dcbaa_phys = dcbaa.phys();
+    let cmd_ring_phys = command.phys();
+    let evt_ring_phys = event_ring.phys();
+    let erst_phys = erst.phys();
 
     // Populate ERST entry 0 pointing to the Event Ring (64 TRBs).
     unsafe {
@@ -378,10 +389,10 @@ pub fn init(pci_devices: &[PciDevice]) -> XhciInfo {
         mmio_write32(ir0 + IR_ERSTSZ, 1);
         mmio_write64(ir0 + IR_ERDP, evt_ring_phys & !0xF);
         mmio_write64(ir0 + IR_ERSTBA, erst_phys & !0x3F);
-        mmio_write32(ir0 + IR_IMAN, IMAN_IP | IMAN_IE);
+        mmio_write32(ir0 + IR_IMAN, IMAN_IP);
 
-        // 5. Start controller (RS | INTE) and wait for HCH == 0.
-        mmio_write32(op + OP_USBCMD, CMD_RS | CMD_INTE);
+        // 5. Start controller with polled events and wait for HCH == 0.
+        mmio_write32(op + OP_USBCMD, CMD_RS);
     }
     let running = wait_until(|| unsafe { (mmio_read32(op + OP_USBSTS) & STS_HCH) == 0 });
 
@@ -390,23 +401,32 @@ pub fn init(pci_devices: &[PciDevice]) -> XhciInfo {
         spin_loop();
     }
 
-    let snapshot = without_interrupts(|| {
-        let mut st = STATE.lock();
-        st.present = true;
-        st.op_base = op;
-        st.ir0_base = ir0;
-        st.hci_version = hci_version;
-        st.max_slots = max_slots;
-        st.max_ports = max_ports;
-        st.running = running;
-        st.evt_ring_phys = evt_ring_phys;
-        st.evt_dequeue = 0;
-        st.evt_ccs = true;
-        st.events_seen = 0;
-        st.drain_events();
-        let _ = st.scan_ports();
-        st.to_info()
-    });
+    // The host may still own DMA when startup times out. Keep its pages pinned.
+    core::mem::forget((dcbaa, event_ring, erst, scratchpads));
+    let mut state = XhciState {
+        op_base: op,
+        ir0_base: ir0,
+        hci_version,
+        max_slots,
+        max_ports,
+        running,
+        evt_ring_phys,
+        command,
+        dcbaa: dcbaa_phys,
+        doorbells,
+        context_size,
+        enabled_slots,
+        hid_devices: Vec::new(),
+        probed: [false; MAX_TRACKED_PORTS],
+        hid_stopped: false,
+        evt_dequeue: 0,
+        evt_ccs: true,
+        events_seen: 0,
+        port_count: 0,
+        ports: [PortSnapshot::empty(); MAX_TRACKED_PORTS],
+    };
+    state.scan_ports();
+    let snapshot = state.to_info();
 
     crate::serial_println!(
         "[kui] xHCI: {:04x}:{:04x} v{:x}.{:02x} @ {:#x} | slots={} ports={} connected={} running={} events={}",
@@ -432,23 +452,66 @@ pub fn init(pci_devices: &[PciDevice]) -> XhciInfo {
         }
     }
 
-    snapshot
+    Some(state)
 }
 
-/// Polls root hub port status registers and drains any pending Event Ring TRBs.
-pub fn poll() {
-    without_interrupts(|| {
-        let mut st = STATE.lock();
-        if !st.present {
-            return;
+// xHCI USB Legacy Support is an extended capability. Claim ownership before reset.
+fn firmware_handoff(base: u64, hcc: u32) -> bool {
+    let mut offset = u64::from(hcc >> 16) * 4;
+    while offset != 0 && offset + 8 <= XHCI_MMIO_MAP_SIZE as u64 {
+        let header = unsafe { mmio_read32(base + offset) };
+        if header & 0xFF == 1 {
+            unsafe { mmio_write32(base + offset, header | (1 << 24)) };
+            if !wait_until(|| unsafe { mmio_read32(base + offset) } & (1 << 16) == 0) {
+                return false;
+            }
+            // Keep reserved bits and clear the pending legacy SMI events.
+            let preserve = (7 << 1) | (0xff << 5) | (7 << 17);
+            let status = unsafe { mmio_read32(base + offset + 4) };
+            unsafe { mmio_write32(base + offset + 4, (status & preserve) | (7 << 29)) };
+            break;
         }
-        st.running = unsafe { (mmio_read32(st.op_base + OP_USBSTS) & STS_HCH) == 0 };
-        st.drain_events();
-        let _ = st.scan_ports();
-    });
+        let next = u64::from((header >> 8) & 0xFF) * 4;
+        if next == 0 {
+            break;
+        }
+        offset += next;
+    }
+    true
 }
 
-/// Returns a snapshot of the xHCI controller and root hub port state.
+/// Service input endpoints and look for root-port hotplug.
+pub fn poll() {
+    let mut buttons = 0;
+    for controller in STATE.lock().iter_mut() {
+        buttons |= controller.poll_hid();
+    }
+    ps2::usb_mouse_buttons(buttons);
+}
+
 pub fn info() -> XhciInfo {
-    without_interrupts(|| STATE.lock().to_info())
+    without_interrupts(|| {
+        let controllers = STATE.lock();
+        let mut info = XhciInfo {
+            present: !controllers.is_empty(),
+            hci_version: 0,
+            max_slots: 0,
+            max_ports: 0,
+            connected_ports: 0,
+            running: false,
+            events_seen: 0,
+            ports: Vec::new(),
+        };
+        for controller in controllers.iter() {
+            let current = controller.to_info();
+            info.hci_version = info.hci_version.max(current.hci_version);
+            info.max_slots = info.max_slots.saturating_add(current.max_slots);
+            info.max_ports = info.max_ports.saturating_add(current.max_ports);
+            info.connected_ports = info.connected_ports.saturating_add(current.connected_ports);
+            info.running |= current.running;
+            info.events_seen += current.events_seen;
+            info.ports.extend(current.ports);
+        }
+        info
+    })
 }

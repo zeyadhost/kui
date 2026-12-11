@@ -40,6 +40,7 @@ struct InputState {
     mouse: MouseState,
     mouse_cycle: u8,
     mouse_pkt: [u8; 3],
+    usb_buttons: u8,
     max_x: i32,
     max_y: i32,
 }
@@ -62,6 +63,7 @@ impl InputState {
             },
             mouse_cycle: 0,
             mouse_pkt: [0; 3],
+            usb_buttons: 0,
             max_x: 1279,
             max_y: 719,
         }
@@ -259,7 +261,52 @@ pub fn pop_key() -> Option<KeyEvent> {
 }
 
 pub fn mouse_state() -> MouseState {
-    without_interrupts(|| INPUT.lock().mouse)
+    without_interrupts(|| {
+        let input = INPUT.lock();
+        let mut mouse = input.mouse;
+        mouse.left |= input.usb_buttons & 1 != 0;
+        mouse.right |= input.usb_buttons & 2 != 0;
+        mouse.middle |= input.usb_buttons & 4 != 0;
+        mouse
+    })
+}
+
+pub(super) fn usb_mouse_motion(dx: i8, dy: i8) {
+    without_interrupts(|| {
+        let mut input = INPUT.lock();
+        input.mouse.x = (input.mouse.x + i32::from(dx)).clamp(0, input.max_x);
+        input.mouse.y = (input.mouse.y + i32::from(dy)).clamp(0, input.max_y);
+    });
+}
+
+pub(super) fn usb_mouse_buttons(buttons: u8) {
+    without_interrupts(|| INPUT.lock().usb_buttons = buttons);
+}
+
+pub(super) fn usb_key(usage: u8, modifiers: u8) {
+    use KeyEvent::*;
+    let shift = modifiers & 0x22 != 0;
+    let key = match usage {
+        0x04..=0x1D => Char(char::from(if shift { b'A' } else { b'a' } + usage - 4)),
+        0x1E..=0x27 => Char(scancode_to_char(usage - 0x1C, shift).unwrap()),
+        0x28 | 0x58 => Enter,
+        0x29 => Escape,
+        0x2A => Backspace,
+        0x2B => Tab,
+        0x2C => Char(' '),
+        0x2D..=0x31 => Char(scancode_to_char([0x0C, 0x0D, 0x1A, 0x1B, 0x2B][(usage - 0x2D) as usize], shift).unwrap()),
+        0x33..=0x38 => Char(scancode_to_char([0x27, 0x28, 0x29, 0x33, 0x34, 0x35][(usage - 0x33) as usize], shift).unwrap()),
+        0x3A => F1,
+        0x3B => F2,
+        0x3C => F3,
+        0x3E => F5,
+        0x4F => Right,
+        0x50 => Left,
+        0x51 => Down,
+        0x52 => Up,
+        _ => return,
+    };
+    without_interrupts(|| INPUT.lock().push_key(key));
 }
 
 fn scancode_to_char(sc: u8, shift: bool) -> Option<char> {
