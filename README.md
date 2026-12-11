@@ -2,7 +2,13 @@
 
 `kui` is a small x86_64 kernel written in Rust that draws its desktop directly to a linear framebuffer using OpenUI Lang 1.0.
 
-When you type a request into the Run window, the kernel sends it over COM1 (`0x3F8`) to a host bridge talking to OpenUI Gateway. The streamed OpenUI Lang response creates windows, wires controls to kernel queries and syscalls (memory stats, PCI devices, PIT timer, PC speaker), changes the palette, or compiles and loads small bytecode modules into the kernel VM. Saved apps live in `/apps/*.oui` and reopen locally without calling the model again.
+When you type a request into the Run window, the kernel sends it over COM1 (`0x3F8`) to a host bridge talking to OpenUI Gateway. The streamed OpenUI Lang response creates windows, wires controls to kernel queries and syscalls (memory, Ring-3 processes, e1000 network, PCI devices, PIT timer, AC97 audio), changes the palette, or compiles and loads small bytecode modules into the kernel VM. Saved apps live in `/apps/*.oui` and reopen locally without calling the model again.
+
+## What's in the kernel
+
+- **Ring-3 userspace and preemptive multitasking (`kernel/src/task/`, `kernel/src/arch/gdt_idt.rs`):** 64-bit GDT with TSS and user code/data segments, isolated per-process 4-level CR3 page tables, IRQ0 preemptive round-robin context switching, `int 0x80` syscall gate (`write`, `yield`, `getpid`, `ticks`, `beep`, `exit`), and user-fault isolation.
+- **Native networking (`kernel/src/drivers/e1000.rs`, `kernel/src/net/`):** Intel 82540EM (`e1000`) DMA driver with Ethernet II, ARP, IPv4, ICMP ping, UDP, DHCPv4 client, DNS A-record lookup, and a minimal TCP/HTTP client.
+- **SMP, USB xHCI, and AC97 audio (`kernel/src/arch/smp.rs`, `kernel/src/drivers/{xhci,ac97}.rs`):** Limine multi-core AP bootstrap, PCI USB 3.0 xHCI host controller setup and root-hub port detection, and Intel ICH AC97 48 kHz 16-bit stereo PCM audio synthesis over DMA (with PC speaker fallback).
 
 Built for [Burn The Chat](https://www.burnthechat.com/) (Wildcard track).
 

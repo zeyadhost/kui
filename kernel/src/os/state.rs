@@ -6,25 +6,39 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::arch::pic_pit;
-use crate::drivers::{pci::PciDevice, pcspeaker, rtc};
+use crate::arch::{pic_pit, smp};
+use crate::drivers::{ac97, pci::PciDevice, pcspeaker, rtc, xhci};
 use crate::gfx::{win95::Win95Palette, Rect};
 use crate::mm::allocator;
+use crate::net;
+use crate::task;
 use openui_core::eval::{EvalResult, KernelHost, KernelMutation, Runtime};
 use openui_core::parser::StreamingParser;
 use openui_core::vm::{HostCall, KuiVm};
 use openui_core::Value;
 
-const WELCOME_OUI: &str = r#"root = Window("System", 540, 390, [tabs])
+const WELCOME_OUI: &str = r#"root = Window("System", 560, 400, [tabs])
 mem = Query("sys.mem", {}, {used_kb: 0, total_kb: 1, ram_mb: 0, history: []})
 sys = Query("sys.info", {}, {ticks: 0, uptime_s: 0, pit_hz: 100, irqs: 0, drivers: 0, modules: 0})
 pci = Query("sys.pci", {}, {vendors: [], classes: [], ids: []})
-tabs = Tabs([tab_ov, tab_hw])
+procs = Query("sys.procs", {}, {pids: [], names: [], rings: [], ticks: [], syscalls: [], switches: 0, total_syscalls: 0})
+netinfo = Query("sys.net", {}, {ip: "0.0.0.0", gateway: "0.0.0.0", mac: "-", rx: 0, tx: 0, ping_label: "Not tested"})
+hw = Query("sys.hw", {}, {cpus_online: 1, cpus_total: 1, usb_ports: 0, usb_connected: 0, audio_name: "PC Speaker"})
+tabs = Tabs([tab_ov, tab_proc, tab_net, tab_hw])
 tab_ov = TabItem("overview", "General", Stack([stats, mem_box, actions]))
-stats = Row([Stat("Memory", mem.used_kb + " KB", mem.ram_mb + " MB total"), Stat("Uptime", sys.uptime_s + "s", sys.pit_hz + " Hz timer"), Stat("Loaded", sys.drivers + " drv", sys.modules + " modules")])
+stats = Row([Stat("Memory", mem.used_kb + " KB", mem.ram_mb + " MB total"), Stat("CPUs", hw.cpus_online + "/" + hw.cpus_total, "SMP online"), Stat("Audio", hw.audio_name, sys.pit_hz + " Hz timer")])
 mem_box = GroupBox("Heap usage", [Progress("Allocated", mem.used_kb, mem.total_kb), Sparkline(mem.history)])
-actions = Buttons([Button("Beep", @Syscall("pcspeaker.tone", {hz: 523, ms: 110}), "secondary"), Button("Open Synth", @ToAssistant("Build a clean PC speaker synthesizer with piano keys and a note duration slider"), "primary")], "row")
-tab_hw = TabItem("hardware", "Hardware", Stack([pci_tbl, timer_box]))
+actions = Buttons([Button("Play Chord", @Syscall("audio.play", {hz: 523, ms: 220, wave: 3}), "secondary"), Button("Open Synth", @ToAssistant("Build a clean stereo synthesizer with piano keys, waveform selector, and note duration slider"), "primary")], "row")
+tab_proc = TabItem("procs", "Processes", Stack([pstats, ptbl, pbtns]))
+pstats = Row([Stat("Context switches", procs.switches, "IRQ0 preemptive"), Stat("int 0x80 calls", procs.total_syscalls, "Ring-3 ABI")])
+ptbl = Table([Col("PID", procs.pids), Col("Name", procs.names), Col("Ring", procs.rings), Col("Ticks", procs.ticks), Col("Syscalls", procs.syscalls)])
+pbtns = Buttons([Button("Spawn User Task", @Syscall("proc.spawn", {name: "worker"}), "primary")], "row")
+tab_net = TabItem("net", "Network", Stack([nstats, nbox, nbtns]))
+nstats = Row([Stat("IP Address", netinfo.ip, "e1000 NIC"), Stat("Gateway", netinfo.gateway, netinfo.ping_label), Stat("Packets", netinfo.rx + " / " + netinfo.tx, "RX / TX")])
+nbox = GroupBox("Interface", [TextContent("MAC: " + netinfo.mac, "normal")])
+nbtns = Buttons([Button("Ping Gateway", @Syscall("net.ping", {ip: "10.0.2.2"}), "primary")], "row")
+tab_hw = TabItem("hardware", "Hardware", Stack([hw_stats, pci_tbl, timer_box]))
+hw_stats = Row([Stat("USB xHCI", hw.usb_connected + "/" + hw.usb_ports, "ports active"), Stat("Drivers", sys.drivers, sys.modules + " VM modules")])
 pci_tbl = Table([Col("Vendor", pci.vendors), Col("Device", pci.classes), Col("ID", pci.ids)])
 timer_box = GroupBox("System timer", [Buttons([Button("100 Hz", @Syscall("pit.set_hz", {hz: 100}), "secondary"), Button("250 Hz", @Syscall("pit.set_hz", {hz: 250}), "secondary")], "row")])
 "#;
@@ -139,16 +153,26 @@ pub(super) struct KernelState {
 
 impl KernelState {
     pub fn new(pci_devices: Vec<PciDevice>) -> Self {
+        let mut drivers = vec![
+            "framebuffer".to_string(),
+            "ps2-kbd".to_string(),
+            "ps2-mouse".to_string(),
+            "pit-8254".to_string(),
+            "cmos-rtc".to_string(),
+            "uart-com1".to_string(),
+        ];
+        if net::stats().present {
+            drivers.push("intel-e1000".to_string());
+        }
+        if xhci::info().present {
+            drivers.push("usb-xhci".to_string());
+        }
+        if ac97::info().present {
+            drivers.push("intel-ac97".to_string());
+        }
         let mut state = Self {
             pci_devices,
-            drivers: vec![
-                "framebuffer".to_string(),
-                "ps2-kbd".to_string(),
-                "ps2-mouse".to_string(),
-                "pit-8254".to_string(),
-                "cmos-rtc".to_string(),
-                "uart-com1".to_string(),
-            ],
+            drivers,
             modules: BTreeMap::new(),
             custom_syscalls: BTreeMap::new(),
             tasks: Vec::new(),
@@ -366,6 +390,86 @@ impl KernelHost for KernelState {
                     ("runs", Value::Array(runs)),
                 ]))
             }
+            "sys.procs" => {
+                let procs = task::snapshot();
+                let pids = procs
+                    .iter()
+                    .map(|p| Value::Str(format!("{}", p.pid)))
+                    .collect();
+                let names = procs.iter().map(|p| Value::Str(p.name.clone())).collect();
+                let rings = procs
+                    .iter()
+                    .map(|p| Value::Str(format!("Ring {}", p.ring)))
+                    .collect();
+                let states = procs
+                    .iter()
+                    .map(|p| Value::Str(p.state.to_string()))
+                    .collect();
+                let ticks = procs
+                    .iter()
+                    .map(|p| Value::Str(format!("{}", p.ticks)))
+                    .collect();
+                let syscalls = procs
+                    .iter()
+                    .map(|p| Value::Str(format!("{}", p.syscalls)))
+                    .collect();
+                let msgs = procs
+                    .iter()
+                    .map(|p| Value::Str(p.last_msg.clone()))
+                    .collect();
+                Some(Value::object_from(vec![
+                    ("count", Value::Num(procs.len() as f64)),
+                    ("pids", Value::Array(pids)),
+                    ("names", Value::Array(names)),
+                    ("rings", Value::Array(rings)),
+                    ("states", Value::Array(states)),
+                    ("ticks", Value::Array(ticks)),
+                    ("syscalls", Value::Array(syscalls)),
+                    ("msgs", Value::Array(msgs)),
+                    ("switches", Value::Num(task::context_switches() as f64)),
+                    ("total_syscalls", Value::Num(task::total_syscalls() as f64)),
+                ]))
+            }
+            "sys.net" => {
+                let st = net::stats();
+                let ping_label = match st.last_ping_ms {
+                    Some(ms) => format!("Ping {} ms", ms),
+                    None => "Not tested".to_string(),
+                };
+                Some(Value::object_from(vec![
+                    ("present", Value::Bool(st.present)),
+                    ("link", Value::Bool(st.link_up)),
+                    ("mac", Value::Str(net::format_mac(st.mac))),
+                    ("ip", Value::Str(net::format_ipv4(st.ip))),
+                    ("gateway", Value::Str(net::format_ipv4(st.gateway))),
+                    ("dns", Value::Str(net::format_ipv4(st.dns))),
+                    ("dhcp", Value::Bool(st.dhcp_bound)),
+                    ("rx", Value::Num(st.rx_packets as f64)),
+                    ("tx", Value::Num(st.tx_packets as f64)),
+                    ("arp", Value::Num(st.arp_entries as f64)),
+                    ("ping_ms", Value::Num(st.last_ping_ms.unwrap_or(0) as f64)),
+                    ("ping_label", Value::Str(ping_label)),
+                ]))
+            }
+            "sys.hw" => {
+                let s = smp::info();
+                let u = xhci::info();
+                let a = ac97::info();
+                Some(Value::object_from(vec![
+                    ("cpus_online", Value::Num(s.online_cpus as f64)),
+                    ("cpus_total", Value::Num(s.total_cpus as f64)),
+                    ("usb_present", Value::Bool(u.present)),
+                    ("usb_ports", Value::Num(u.max_ports as f64)),
+                    ("usb_connected", Value::Num(u.connected_ports as f64)),
+                    ("usb_ver", Value::Str(format!("{:#x}", u.hci_version))),
+                    ("ac97", Value::Bool(a.present)),
+                    (
+                        "audio_name",
+                        Value::Str(if a.present { "AC97 PCM" } else { "PC Speaker" }.to_string()),
+                    ),
+                    ("audio_rate", Value::Num(a.sample_rate as f64)),
+                ]))
+            }
             "sys.logs" => Some(Value::Array(
                 self.kernel_log
                     .iter()
@@ -382,15 +486,45 @@ impl KernelHost for KernelState {
 
     fn syscall(&mut self, name: &str, args: &Value) -> Value {
         match name {
-            "pcspeaker.tone" | "speaker.beep" | "sys.beep" => {
+            "pcspeaker.tone" | "speaker.beep" | "sys.beep" | "audio.play" => {
                 let hz = args.get_field("hz").as_i64().max(40) as u32;
-                let ms = args.get_field("ms").as_i64().clamp(20, 2000) as u32;
-                pcspeaker::play_tone(hz, ms);
+                let ms = args.get_field("ms").as_i64().clamp(20, 1200) as u32;
+                let wave = args.get_field("wave").as_i64().clamp(0, 3) as u8;
+                if !ac97::play_tone(hz, ms, wave) {
+                    pcspeaker::play_tone(hz, ms);
+                }
                 Value::Bool(true)
             }
-            "pcspeaker.stop" => {
+            "pcspeaker.stop" | "audio.stop" => {
+                ac97::stop();
                 pcspeaker::stop();
                 Value::Bool(true)
+            }
+            "proc.spawn" => {
+                let wname = args.get_field("name").to_display_string();
+                let label = if wname.is_empty() { "worker" } else { wname.as_str() };
+                if let Some(pid) = task::spawn_user_worker(label) {
+                    self.log(format!("[PROC] Spawned Ring-3 PID {} '{}'", pid, label));
+                    Value::Num(pid as f64)
+                } else {
+                    Value::Null
+                }
+            }
+            "proc.kill" => {
+                let pid = args.get_field("pid").as_i64().max(1) as u32;
+                let ok = task::kill_user(pid);
+                Value::Bool(ok)
+            }
+            "net.ping" => {
+                let ip_str = args.get_field("ip").to_display_string();
+                let target = net::parse_ipv4(&ip_str).unwrap_or(net::stats().gateway);
+                if let Some(ms) = net::ping(target) {
+                    self.log(format!("[NET] Ping {} -> {} ms", net::format_ipv4(target), ms));
+                    Value::Num(ms as f64)
+                } else {
+                    self.log(format!("[NET] Ping {} timed out", net::format_ipv4(target)));
+                    Value::Null
+                }
             }
             "pit.set_hz" => {
                 let hz = args.get_field("hz").as_i64().clamp(20, 1000) as u32;

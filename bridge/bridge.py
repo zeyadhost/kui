@@ -75,11 +75,18 @@ KERNEL QUERIES:
 - Query("sys.rtc", {}, {time: "00:00:00", date: "2026-12-10"})
 - Query("sys.pci", {}, {count: 0, vendors: [], classes: [], ids: []})
 - Query("sys.tasks", {}, {names: [], hz: [], runs: []})
+- Query("sys.procs", {}, {pids: [], names: [], rings: [], ticks: [], syscalls: [], switches: 0, total_syscalls: 0})
+- Query("sys.net", {}, {ip: "0.0.0.0", gateway: "0.0.0.0", mac: "-", rx: 0, tx: 0, ping_label: "Not tested"})
+- Query("sys.hw", {}, {cpus_online: 1, cpus_total: 1, usb_ports: 0, usb_connected: 0, audio_name: "AC97 PCM"})
 - Query("sys.logs", {}, [])
 
 ACTIONS:
 - @Set($var, value)  /  @Reset($var)  /  @CloseWindow()
+- @Syscall("audio.play", {hz: 440, ms: 200, wave: 0}) -> wave: 0=sine, 1=triangle, 2=square, 3=chord (Intel AC97 48kHz stereo PCM, falls back to PC speaker)
+- @Syscall("audio.stop", {})
 - @Syscall("pcspeaker.tone", {hz: 440, ms: 140})  /  @Syscall("pcspeaker.stop", {})
+- @Syscall("proc.spawn", {name: "worker"})  /  @Syscall("proc.kill", {pid: 2})
+- @Syscall("net.ping", {ip: "10.0.2.2"})
 - @Syscall("pit.set_hz", {hz: 200})  /  @Syscall("theme.set", {bg: "#008080", accent: "#000080"})
 - @Syscall("task.stop", {name: "..."})
 - @ToAssistant("follow-up prompt")

@@ -7,11 +7,13 @@ mod arch;
 mod drivers;
 mod gfx;
 mod mm;
+mod net;
 mod os;
+mod task;
 mod ui;
 
-use crate::arch::{gdt_idt, pic_pit};
-use crate::drivers::{pci, pcspeaker, ps2, rtc, serial};
+use crate::arch::{gdt_idt, pic_pit, smp};
+use crate::drivers::{ac97, pci, pcspeaker, ps2, rtc, serial, xhci};
 use crate::gfx::Framebuffer;
 use crate::mm::allocator;
 use crate::os::KuiOs;
@@ -21,7 +23,8 @@ use core::arch::asm;
 use core::panic::PanicInfo;
 
 use limine::request::{
-    FramebufferRequest, HhdmRequest, MemoryMapRequest, RequestsEndMarker, RequestsStartMarker,
+    FramebufferRequest, HhdmRequest, MemoryMapRequest, MpRequest, RequestsEndMarker,
+    RequestsStartMarker,
 };
 use limine::BaseRevision;
 
@@ -46,6 +49,10 @@ static MEMORY_MAP_REQUEST: MemoryMapRequest = MemoryMapRequest::new();
 static HHDM_REQUEST: HhdmRequest = HhdmRequest::new();
 
 #[used]
+#[link_section = ".requests"]
+static MP_REQUEST: MpRequest = MpRequest::new();
+
+#[used]
 #[link_section = ".requests_end_marker"]
 static _END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
 
@@ -59,13 +66,12 @@ fn boot_log_line(fb: &mut Framebuffer, row: &mut i32, tag: &str, msg: &str, col:
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     serial::init();
-    serial_println!("[kui] kui // x86_64 ring-0 openui kernel");
+    serial_println!("[kui] kui // x86_64 openui kernel");
 
     if !BASE_REVISION.is_supported() {
         serial_println!("[kui] ERROR: Limine BaseRevision not supported!");
         halt_forever();
     }
-    serial_println!("[kui] stage 1: limine revision ok");
 
     let fb_resp = FRAMEBUFFER_REQUEST
         .get_response()
@@ -81,11 +87,6 @@ pub extern "C" fn _start() -> ! {
     let hhdm = HHDM_REQUEST.get_response().expect("no limine hhdm");
 
     let (ram_kb, heap_kb) = allocator::init(memmap, hhdm);
-    serial_println!(
-        "[kui] stage 2: heap ok ({}MB ram, {}MB heap)",
-        ram_kb / 1024,
-        heap_kb / 1024
-    );
 
     let width = fb_info.width() as usize;
     let height = fb_info.height() as usize;
@@ -93,24 +94,11 @@ pub extern "C" fn _start() -> ! {
     let fb_addr = fb_info.addr();
 
     let mut fb = unsafe { Framebuffer::new(fb_addr, width, height, pitch) };
-    serial_println!(
-        "[kui] stage 2b: fb alloc ok {}x{} pitch={}",
-        width,
-        height,
-        pitch
-    );
     fb.clear(0x000000);
     fb.draw_text_scaled(36, 22, "kui", 0xFFFFFF, 3);
-    fb.draw_text(
-        36,
-        72,
-        "kui // x86_64 ring-0 openui kernel",
-        0xC0C0C0,
-        false,
-    );
+    fb.draw_text(36, 72, "kui // x86_64 openui kernel", 0xC0C0C0, false);
     fb.fill_rect(36, 90, 560, 2, 0x808080);
     fb.present();
-    serial_println!("[kui] stage 2c: first present ok");
 
     let mut row = 112;
     boot_log_line(
@@ -118,17 +106,10 @@ pub extern "C" fn _start() -> ! {
         &mut row,
         "[ OK ]",
         &format!(
-            "Linear Framebuffer {}x{}x32 @ {:#x}",
-            width, height, fb_addr as usize
-        ),
-        0x22C55E,
-    );
-    boot_log_line(
-        &mut fb,
-        &mut row,
-        "[ OK ]",
-        &format!(
-            "Physical Memory: {} MB usable | Ring-0 Heap: {} MB",
+            "Framebuffer {}x{}x32 @ {:#x} | RAM {} MB (Heap {} MB)",
+            width,
+            height,
+            fb_addr as usize,
             ram_kb / 1024,
             heap_kb / 1024
         ),
@@ -138,35 +119,69 @@ pub extern "C" fn _start() -> ! {
     gdt_idt::init();
     pic_pit::init_pic();
     pic_pit::init_pit(100);
-    serial_println!("[kui] stage 3: gdt/idt/pic/pit ok");
     boot_log_line(
         &mut fb,
         &mut row,
         "[ OK ]",
-        "64-bit GDT, IDT (256 vectors), 8259 PIC, 8254 PIT @ 100Hz",
+        "GDT + TSS + Ring-3 segments, IDT (int 0x80), 8259 PIC, PIT 100Hz",
+        0x22C55E,
+    );
+
+    let smp_info = smp::init(MP_REQUEST.get_response());
+    boot_log_line(
+        &mut fb,
+        &mut row,
+        "[ OK ]",
+        &format!(
+            "SMP multi-core: {}/{} CPU cores online (BSP LAPIC {})",
+            smp_info.online_cpus, smp_info.total_cpus, smp_info.bsp_lapic_id
+        ),
         0x22C55E,
     );
 
     ps2::init(width as i32, height as i32);
-    serial_println!("[kui] stage 4: ps2 ok");
-    boot_log_line(
-        &mut fb,
-        &mut row,
-        "[ OK ]",
-        "PS/2 Keyboard & Mouse controllers enabled (IRQ1 + IRQ12)",
-        0x22C55E,
-    );
-
     let pci_devs = pci::scan_bus0();
     boot_log_line(
         &mut fb,
         &mut row,
         "[ OK ]",
         &format!(
-            "PCI Bus 0 enumerated: {} hardware devices found",
+            "PS/2 input + PCI bus 0 ({} devices)",
             pci_devs.len()
         ),
         0x22C55E,
+    );
+
+    let usb_info = xhci::init(&pci_devs);
+    boot_log_line(
+        &mut fb,
+        &mut row,
+        if usb_info.present { "[ OK ]" } else { "[ -- ]" },
+        &if usb_info.present {
+            format!(
+                "USB xHCI v{:#x}: {} ports ({} connected)",
+                usb_info.hci_version, usb_info.max_ports, usb_info.connected_ports
+            )
+        } else {
+            format!("USB xHCI: controller not attached")
+        },
+        if usb_info.present { 0x22C55E } else { 0x94A3B8 },
+    );
+
+    let audio_info = ac97::init(&pci_devs);
+    boot_log_line(
+        &mut fb,
+        &mut row,
+        if audio_info.present { "[ OK ]" } else { "[ -- ]" },
+        &if audio_info.present {
+            format!(
+                "Intel AC97 audio @ {:#x}/{:#x} ({} Hz 16-bit stereo PCM)",
+                audio_info.nam_base, audio_info.nabm_base, audio_info.sample_rate
+            )
+        } else {
+            format!("Audio: PC speaker fallback (no AC97 PCI device)")
+        },
+        if audio_info.present { 0x22C55E } else { 0x94A3B8 },
     );
 
     let t = rtc::read_time();
@@ -175,43 +190,61 @@ pub extern "C" fn _start() -> ! {
         &mut row,
         "[ OK ]",
         &format!(
-            "CMOS RTC Wall Clock: {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+            "CMOS RTC {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC | COM1 /dev/ai0 ready",
             t.year, t.month, t.day, t.hour, t.minute, t.second
         ),
         0x22C55E,
     );
 
+    // Enable interrupts before DHCP / audio chime / preemptive multitasking
+    gdt_idt::enable_interrupts();
+
+    let net_ok = net::init(&pci_devs);
+    let nst = net::stats();
     boot_log_line(
         &mut fb,
         &mut row,
-        "[ OK ]",
-        "COM1 UART (/dev/ai0) @ 115200 baud -> OpenUI Gateway Link",
-        0x38BDF8,
+        if net_ok { "[ OK ]" } else { "[ -- ]" },
+        &if net_ok {
+            format!(
+                "Intel e1000 {} | IP {} (gw {})",
+                net::format_mac(nst.mac),
+                net::format_ipv4(nst.ip),
+                net::format_ipv4(nst.gateway)
+            )
+        } else {
+            format!("Network: no e1000 NIC detected")
+        },
+        if net_ok { 0x38BDF8 } else { 0x94A3B8 },
     );
+
+    // Boot Ring-3 userspace & preemptive IRQ0 scheduler
+    task::init();
     boot_log_line(
         &mut fb,
         &mut row,
         "[ OK ]",
-        "Ring-0 OpenUI Lang 1.0 Streaming Runtime + KuiVm online",
+        "Preemptive scheduler + Ring-3 userspace (isolated CR3, int 0x80)",
         0xFF5A1F,
     );
 
-    gdt_idt::enable_interrupts();
-    serial_println!("[kui] stage 5: sti ok");
-    // Friendly dual-tone boot chime via real PC speaker hardware!
-    pcspeaker::play_tone(523, 80);
-    pic_pit::sleep_ms(110);
-    pcspeaker::play_tone(784, 100);
-    pic_pit::sleep_ms(500);
-    serial_println!("[kui] stage 6: boot chime ok, starting KuiOs");
+    // Warm AC97 chord chime (falls back to PC speaker)
+    if !ac97::play_tone(523, 180, 3) {
+        pcspeaker::play_tone(523, 80);
+        pic_pit::sleep_ms(110);
+        pcspeaker::play_tone(784, 100);
+    }
+    pic_pit::sleep_ms(350);
 
     let mut desktop = KuiOs::new(pci_devs, fb.width, fb.height);
     let mut last_frame_tick = 0u64;
 
     loop {
+        net::poll();
+        xhci::poll();
+        ac97::poll();
         desktop.tick();
         let now = pic_pit::ticks();
-        // ~33-50 FPS smooth bare-metal redraw
         if now.saturating_sub(last_frame_tick) >= 2 {
             last_frame_tick = now;
             desktop.render_and_interact(&mut fb);

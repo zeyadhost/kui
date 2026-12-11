@@ -390,6 +390,16 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             "KUI_BEGIN" => {
                 self.in_stream = true;
                 self.hud_status = "Streaming...".into();
+                if self.stream_target.is_none() {
+                    let mut win = self.create_window(
+                        WindowKind::OpenUi,
+                        "Loading...",
+                        Rect::new(160, 56, 540, 124),
+                    );
+                    win.streaming = true;
+                    self.stream_target = Some(win.id);
+                    self.windows.push(win);
+                }
             }
             "KUI_END" => {
                 self.in_stream = false;
