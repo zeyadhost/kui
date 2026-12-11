@@ -16,6 +16,11 @@ pub(super) struct AppPreview {
 
 impl KuiOs {
     pub(super) fn app_title<'a>(&'a self, id: &'a str) -> &'a str {
+        match id {
+            "events" => return "Event Recorder",
+            "linux-demo" => return "Linux Program",
+            _ => {}
+        }
         self.state
             .installed_apps
             .get(id)
@@ -23,9 +28,9 @@ impl KuiOs {
     }
 
     pub(super) fn report_app(&mut self, result: Result<String, String>) {
-        self.hud_status = result.unwrap_or_else(|error| format!("Error: {}", error));
-        self.state.log(format!("[APP] {}", self.hud_status));
-        self.hud_lines.push(self.hud_status.clone());
+        self.shell.hud_status = result.unwrap_or_else(|error| format!("Error: {}", error));
+        self.state.log(format!("[APP] {}", self.shell.hud_status));
+        self.shell.hud_lines.push(self.shell.hud_status.clone());
     }
 
     pub(super) fn local_app_command(&mut self, prompt: &str) -> bool {
@@ -78,7 +83,7 @@ impl KuiOs {
     }
 
     fn installed_window(&self, id: &str) -> Option<usize> {
-        self.windows
+        self.shell.windows
             .iter()
             .find(|win| win.installed_id.as_deref() == Some(id))
             .map(|win| win.id)
@@ -109,7 +114,7 @@ impl KuiOs {
             win.installed_id = Some(id.into());
             win.pinned_name = Some(id.into());
             let window = win.id;
-            self.windows.push(win);
+            self.shell.windows.push(win);
             window
         };
         self.load_app_window(window_id, id, &layout);
@@ -117,7 +122,7 @@ impl KuiOs {
     }
 
     fn load_app_window(&mut self, window_id: usize, app_id: &str, layout: &AppLayout) {
-        let Some(win) = self.windows.iter_mut().find(|win| win.id == window_id) else {
+        let Some(win) = self.shell.windows.iter_mut().find(|win| win.id == window_id) else {
             return;
         };
         win.title = layout.title().into();
@@ -140,18 +145,18 @@ impl KuiOs {
 
     pub(super) fn preview_app(&mut self, window: usize, command: AppCommand) -> Result<(), String> {
         self.state.installed_apps.check(&command)?;
-        if let Some(preview) = &self.app_preview {
+        if let Some(preview) = &self.shell.app_preview {
             self.close(preview.window);
         }
         self.load_app_window(window, command.id(), command.layout());
         self.report_app(Ok(format!("Previewing {}", command.layout().title())));
-        self.app_preview = Some(AppPreview { window, command });
+        self.shell.app_preview = Some(AppPreview { window, command });
         self.focus(window);
         Ok(())
     }
 
     pub(super) fn choose_app(&mut self, choice: ThemeChoice) {
-        let Some(preview) = self.app_preview.take() else {
+        let Some(preview) = self.shell.app_preview.take() else {
             return;
         };
         self.close(preview.window);
@@ -176,7 +181,7 @@ impl KuiOs {
     }
 
     pub(super) fn save_app_settings(&mut self, window: usize) {
-        let Some(win) = self.windows.iter().find(|win| win.id == window) else {
+        let Some(win) = self.shell.windows.iter().find(|win| win.id == window) else {
             return;
         };
         let Some(id) = win.installed_id.clone() else {

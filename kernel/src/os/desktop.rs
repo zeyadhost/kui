@@ -5,7 +5,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use openui_core::apps::WATCH_ID;
+use openui_core::apps::{STOPWATCH_ID, WATCH_ID};
+use openui_core::system_change::SystemChange;
 
 use super::{state::WindowKind, KuiOs, Menu, ThemeChoice, KERNEL_APP, TASKBAR_HEIGHT};
 use crate::arch::pic_pit;
@@ -19,7 +20,7 @@ use crate::gfx::win95::{
 use crate::gfx::{Framebuffer, Rect};
 use crate::ui::renderer::{estimate_height, render_node, HitTarget, RenderCtx};
 
-const DEMOS: [(&str, &str, IconKind); 6] = [
+const DEMOS: [(&str, &str, IconKind); 7] = [
     (
         "Synth",
         "Build a clean PC speaker synthesizer with piano keys and a note duration slider",
@@ -42,6 +43,7 @@ const DEMOS: [(&str, &str, IconKind); 6] = [
     ),
     ("Room Mixer", "/room mixer", IconKind::Synth),
     ("Network Watch", "/network watch", IconKind::Computer),
+    ("Stopwatch", "/stopwatch", IconKind::App),
 ];
 
 pub(super) struct WindowView {
@@ -83,6 +85,7 @@ fn window_icon(kind: WindowKind, title: &str, name: Option<&str>) -> IconKind {
         WindowKind::Run => IconKind::RunPrompt,
         WindowKind::Monitor => IconKind::Console,
         WindowKind::ThemePreview => IconKind::Theme,
+        WindowKind::ControlPreview => IconKind::Computer,
         WindowKind::OpenUi | WindowKind::AppPreview => match app_icon(title) {
             IconKind::App => name.map_or(IconKind::App, app_icon),
             icon => icon,
@@ -136,7 +139,7 @@ impl KuiOs {
         pointed: bool,
     ) -> WindowView {
         let p = self.palette();
-        let win = &self.windows[index];
+        let win = &self.shell.windows[index];
         let id = win.id;
         let chrome = draw_window_frame(
             fb,
@@ -156,7 +159,7 @@ impl KuiOs {
         let mut theme_choice = None;
         let grip_space = if win.restore_rect.is_some() { 0 } else { 16 };
         let press = self
-            .pressed
+            .shell.pressed
             .filter(|(w, _, _)| *w == id && pointed)
             .map(|(_, x, y)| (x, y));
         fb.set_clip(Some(chrome.body));
@@ -172,11 +175,11 @@ impl KuiOs {
                     status.h,
                 );
                 let right = Rect::new(left.x + left.w + 3, status.y, right_w, status.h);
-                status_pane(fb, left, &self.hud_status, &p);
+                status_pane(fb, left, &self.shell.hud_status, &p);
                 status_pane(
                     fb,
                     right,
-                    &format!("{} lines", self.hud_lines.len()),
+                    &format!("{} lines", self.shell.hud_lines.len()),
                     &p,
                 );
             }
@@ -196,7 +199,7 @@ impl KuiOs {
                 status_pane(
                     fb,
                     left,
-                    if self.stream_target.is_some() {
+                    if self.shell.stream_target.is_some() {
                         "Building..."
                     } else if self.ai_linked {
                         "Gateway connected"
@@ -209,7 +212,7 @@ impl KuiOs {
             }
             WindowKind::ThemePreview => {
                 let body = chrome.body;
-                if let Some(preview) = self.theme_preview.as_ref().filter(|p| p.id == id) {
+                if let Some(preview) = self.shell.theme_preview.as_ref().filter(|p| p.id == id) {
                     draw_icon_32(fb, body.x + 12, body.y + 12, IconKind::Theme);
                     fb.draw_text_clipped(body.x + 54, body.y + 12, body.w - 66, &preview.definition.name, p.text, true);
                     fb.draw_text_clipped(body.x + 54, body.y + 30, body.w - 66, "Keep these desktop colors?", p.text, false);
@@ -221,6 +224,26 @@ impl KuiOs {
                 }
                 fb.set_clip(None);
                 status_pane(fb, status, if win.streaming { "Streaming..." } else { "Enter to keep  |  Esc to revert" }, &p);
+            }
+            WindowKind::ControlPreview => {
+                let body = chrome.body;
+                if let Some((_, change)) = self.shell.control_preview.filter(|(window, _)| *window == id) {
+                    let label = match change {
+                        SystemChange::Timer(hz) => format!("Kernel timer: {} Hz to {hz} Hz", pic_pit::pit_hz()),
+                        SystemChange::Cable(up) => {
+                            let action = if up { "Connect" } else { "Disconnect" };
+                            format!("{action} this VM's network cable")
+                        }
+                    };
+                    draw_icon_32(fb, body.x + 12, body.y + 12, IconKind::Computer);
+                    fb.draw_text_clipped(body.x + 54, body.y + 19, body.w - 66, &label, p.text, true);
+                    let revert = Rect::new(body.x + body.w - 88, body.y + body.h - 36, 76, 24);
+                    let keep = Rect::new(revert.x - 82, revert.y, 76, 24);
+                    theme_choice = draw_preview_buttons(fb, keep, revert, mouse, press, &p);
+                }
+                fb.set_clip(None);
+                let label = if win.streaming { "Reading proposal..." } else { "Enter to keep  |  Esc to revert" };
+                status_pane(fb, status, label, &p);
             }
             WindowKind::OpenUi if win.widget_preview.is_some() => {
                 let body = chrome.body;
@@ -246,6 +269,7 @@ impl KuiOs {
                 let preview = win.kind == WindowKind::AppPreview;
                 let installed = win.installed_id.is_some();
                 let watching = win.installed_id.as_deref() == Some(WATCH_ID);
+                let stopwatch = win.installed_id.as_deref() == Some(STOPWATCH_ID);
                 let is_system = win.pinned_name.as_deref() == Some(KERNEL_APP);
                 let body = Rect::new(
                     chrome.body.x + 5,
@@ -253,18 +277,18 @@ impl KuiOs {
                     chrome.body.w - 10,
                     chrome.body.h - 8,
                 );
-                let result = self.windows[index].evaluate(&mut self.state);
+                let result = self.shell.windows[index].evaluate(&mut self.state);
                 if let Some(root) = &result.root {
-                    let win = &self.windows[index];
+                    let win = &self.shell.windows[index];
                     if win.fit_content && !streaming && win.restore_rect.is_none() {
                         let height = estimate_height(root, body.w) + win.rect.h - body.h + 4;
                         let fitted = Rect::new(win.rect.x, win.rect.y, win.rect.w, height.max(96));
-                        self.windows[index].rect = if win.auto_place {
+                        self.shell.windows[index].rect = if win.auto_place {
                             self.place_app(fitted)
                         } else {
                             self.fit_rect(fitted)
                         };
-                        self.windows[index].fit_content = false;
+                        self.shell.windows[index].fit_content = false;
                     }
                     let mut ctx = RenderCtx {
                         fb,
@@ -274,7 +298,7 @@ impl KuiOs {
                         mouse_y: mouse.y,
                         hits: &mut hits,
                         modules: &mut self.state.modules,
-                        active_tabs: &self.active_tabs,
+                        active_tabs: &self.shell.active_tabs,
                         ticks: pic_pit::ticks() as u32,
                         window_id: id,
                     };
@@ -321,6 +345,8 @@ impl KuiOs {
                     let pane = Rect::new(status.x, status.y, status.w - grip_space, status.h);
                     let label = if watching {
                         "Recording link changes"
+                    } else if stopwatch {
+                        "Native stopwatch"
                     } else {
                         "Settings saved on release"
                     };
@@ -433,9 +459,9 @@ impl KuiOs {
         fb.fill_rect(r.x + 2, r.y + 2, r.w - 4, r.h - 4, 0);
         let rows = ((r.h - 8) / CHAR_H).max(0) as usize;
         for (i, line) in self
-            .hud_lines
+            .shell.hud_lines
             .iter()
-            .skip(self.hud_lines.len().saturating_sub(rows))
+            .skip(self.shell.hud_lines.len().saturating_sub(rows))
             .enumerate()
         {
             let color = if line.contains("KernelPatch") {
@@ -498,9 +524,9 @@ impl KuiOs {
             input.h - 4,
             p.field_bg,
         );
-        let mut shown = self.prompt_input.clone();
-        let placeholder = shown.is_empty() && !self.prompt_focused;
-        if self.prompt_focused {
+        let mut shown = self.shell.prompt_input.clone();
+        let placeholder = shown.is_empty() && !self.shell.prompt_focused;
+        if self.shell.prompt_focused {
             if pic_pit::uptime_ms() / 400 % 2 == 0 {
                 shown.push('_');
             }
@@ -537,7 +563,7 @@ impl KuiOs {
             false,
         );
         if hit(ok_btn) && !mouse.left {
-            request = Some(self.prompt_input.clone());
+            request = Some(self.shell.prompt_input.clone());
         }
         let cancel = hit(cancel_btn) && !mouse.left;
 
@@ -563,7 +589,7 @@ impl KuiOs {
         fb.fill_rect(0, y, fb.width, TASKBAR_HEIGHT, p.face);
         fb.fill_rect(0, y, fb.width, 1, p.highlight);
         let start = Rect::new(3, y + 4, 82, 23);
-        let pressed = self.menu.is_some();
+        let pressed = self.shell.menu.is_some();
         draw_button(fb, start, "", &p, pressed, false, false);
         let offset = i32::from(pressed);
         draw_icon_16(
@@ -594,7 +620,7 @@ impl KuiOs {
         if watch_width > 10 {
             let pane = Rect::new(widgets_end, y + 4, watch_width - 4, 23);
             status_pane(fb, pane, &format!("Link: {}", self.state.watch_status()), &p);
-            watch_clicked = click && self.menu.is_none() && pane.contains(m.x, m.y);
+            watch_clicked = click && self.shell.menu.is_none() && pane.contains(m.x, m.y);
         }
         let widgets = self.state.widgets.entries();
         let widget_space = (widgets_end - tab_x - 96).max(0);
@@ -610,13 +636,13 @@ impl KuiOs {
                 &p,
             );
         }
-        let mut ids: Vec<_> = self.windows.iter().map(|w| w.id).collect();
+        let mut ids: Vec<_> = self.shell.windows.iter().map(|w| w.id).collect();
         ids.sort_unstable();
         let active = self.active_id();
         let width = ((widget_x - tab_x - 3) / ids.len().max(1) as i32).clamp(1, 156);
         for (i, id) in ids.into_iter().enumerate() {
             let r = Rect::new(tab_x + i as i32 * width, y + 4, width - 2, 23);
-            let Some(win) = self.windows.iter().find(|w| w.id == id) else {
+            let Some(win) = self.shell.windows.iter().find(|w| w.id == id) else {
                 continue;
             };
             let selected = active == Some(id);
@@ -649,7 +675,7 @@ impl KuiOs {
                 } else {
                     self.focus(id);
                 }
-                self.menu = None;
+                self.shell.menu = None;
             }
         }
         self.draw_tray(fb, tray, m, click);
@@ -657,8 +683,8 @@ impl KuiOs {
             self.open_installed_app(WATCH_ID);
         }
         if click && start.contains(m.x, m.y) {
-            self.menu = if pressed { None } else { Some(Menu::Start) };
-        } else if let Some(page) = self.menu {
+            self.shell.menu = if pressed { None } else { Some(Menu::Start) };
+        } else if let Some(page) = self.shell.menu {
             self.start_menu(fb, page, m, click);
         }
     }
@@ -721,6 +747,8 @@ impl KuiOs {
                 ("Examples  >".into(), IconKind::App),
                 ("OpenUI Stream".into(), IconKind::Console),
                 ("About kui".into(), IconKind::Computer),
+                ("Restart Desktop".into(), IconKind::Computer),
+                ("Event Recorder".into(), IconKind::Console),
             ],
         };
         let h = (entries.len() as i32 * 27 + 6).max(60);
@@ -754,23 +782,25 @@ impl KuiOs {
                 false,
             );
             if over && click {
-                self.menu = None;
+                self.shell.menu = None;
                 match page {
                     Menu::Apps => self.open_app(&apps[i]),
                     Menu::Demos => self.send_prompt(DEMOS[i].1),
                     Menu::Start => match i {
                         0 => self.open_shell(WindowKind::Run),
-                        1 => self.menu = Some(Menu::Apps),
-                        2 => self.menu = Some(Menu::Demos),
+                        1 => self.shell.menu = Some(Menu::Apps),
+                        2 => self.shell.menu = Some(Menu::Demos),
                         3 => self.open_shell(WindowKind::Monitor),
-                        _ => self.system_info(),
+                        4 => self.system_info(),
+                        5 => self.restart_shell(),
+                        _ => self.open_app("events"),
                     },
                 }
                 return;
             }
         }
         if click {
-            self.menu = None;
+            self.shell.menu = None;
         }
     }
 }

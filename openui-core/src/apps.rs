@@ -13,6 +13,7 @@ mod snapshot;
 
 pub const WATCH_ID: &str = "network-watch";
 pub const MIXER_ID: &str = "room-mixer";
+pub const STOPWATCH_ID: &str = "stopwatch";
 pub const MAX_APP_SOURCE: usize = 1024;
 const MAX_APPS: usize = 4;
 const MAX_UNDO: usize = 4;
@@ -35,21 +36,34 @@ pub struct Fader {
 
 #[derive(Clone, Debug)]
 pub enum AppLayout {
-    Mixer { title: String, faders: Vec<Fader> },
-    NetworkWatch { title: String, downtime: bool },
+    Mixer {
+        title: String,
+        faders: Vec<Fader>,
+    },
+    NetworkWatch {
+        title: String,
+        downtime: bool,
+    },
+    Stopwatch {
+        title: String,
+        elapsed: String,
+        buttons: [String; 3],
+    },
 }
 
 impl AppLayout {
     pub fn title(&self) -> &str {
         match self {
-            Self::Mixer { title, .. } | Self::NetworkWatch { title, .. } => title,
+            Self::Mixer { title, .. }
+            | Self::NetworkWatch { title, .. }
+            | Self::Stopwatch { title, .. } => title,
         }
     }
 
     pub fn faders(&self) -> &[Fader] {
         match self {
             Self::Mixer { faders, .. } => faders,
-            Self::NetworkWatch { .. } => &[],
+            Self::NetworkWatch { .. } | Self::Stopwatch { .. } => &[],
         }
     }
 
@@ -90,6 +104,12 @@ impl AppLayout {
                      footer = Button(\"Close\", @CloseWindow(), \"primary\")\n"
                 )
             }
+            Self::Stopwatch { title, elapsed, buttons: [start, pause, reset] } => format!(
+                "root = Window({title:?}, 400, 180, [display, controls])\n\
+                 clock = Query(\"sys.stopwatch\", {{}}, {{}})\n\
+                 display = Stat({elapsed:?}, clock.elapsed, clock.state)\n\
+                 controls = Buttons([Button({start:?}, @NativeStopwatch(1), \"primary\"), Button({pause:?}, @NativeStopwatch(2)), Button({reset:?}, @NativeStopwatch(3))], \"row\")\n"
+            ),
         }
     }
 }
@@ -128,7 +148,10 @@ impl AppCommand {
         else {
             return Err("Provide an app ID, revision, and layout".into());
         };
-        if !valid_name(id, b'-') || id == "system" || *expected != f64::from(*expected as u32) {
+        if !valid_name(id, b'-')
+            || matches!(id.as_str(), "system" | "events" | "linux-demo")
+            || *expected != f64::from(*expected as u32)
+        {
             return Err("Use a lowercase app ID and a non-negative revision".into());
         }
         let layout = match (id.as_str(), name.as_str(), args.as_slice()) {
@@ -140,8 +163,22 @@ impl AppCommand {
                     downtime: *downtime,
                 }
             }
+            (
+                STOPWATCH_ID,
+                "Stopwatch",
+                [Expr::Str(title), Expr::Str(elapsed), Expr::Str(start), Expr::Str(pause), Expr::Str(reset)],
+            ) if [title, elapsed, start, pause, reset]
+                .iter()
+                .all(|label| valid_label(label)) =>
+            {
+                AppLayout::Stopwatch {
+                    title: title.clone(),
+                    elapsed: elapsed.clone(),
+                    buttons: [start.clone(), pause.clone(), reset.clone()],
+                }
+            }
             (id, "Mixer", [Expr::Str(title), Expr::Array(items)])
-                if id != WATCH_ID && valid_label(title) =>
+                if !matches!(id, WATCH_ID | STOPWATCH_ID) && valid_label(title) =>
             {
                 if !(1..=MAX_FADERS).contains(&items.len()) {
                     return Err("Use one to three faders".into());
@@ -159,7 +196,11 @@ impl AppCommand {
                     faders,
                 }
             }
-            _ => return Err("Use Mixer or NetworkWatch with the documented arguments".into()),
+            _ => {
+                return Err(
+                    "Use Mixer, NetworkWatch, or Stopwatch with the documented arguments".into(),
+                )
+            }
         };
         Ok(Self {
             id: id.clone(),

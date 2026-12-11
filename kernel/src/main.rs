@@ -23,7 +23,7 @@ use core::arch::asm;
 use core::panic::PanicInfo;
 
 use limine::request::{
-    FramebufferRequest, HhdmRequest, MemoryMapRequest, MpRequest, RequestsEndMarker,
+    FramebufferRequest, HhdmRequest, MemoryMapRequest, ModuleRequest, MpRequest, RequestsEndMarker,
     RequestsStartMarker,
 };
 use limine::BaseRevision;
@@ -51,6 +51,21 @@ static HHDM_REQUEST: HhdmRequest = HhdmRequest::new();
 #[used]
 #[link_section = ".requests"]
 static MP_REQUEST: MpRequest = MpRequest::new();
+
+#[used]
+#[link_section = ".requests"]
+static MODULE_REQUEST: ModuleRequest = ModuleRequest::new();
+
+fn linux_executable() -> Option<&'static [u8]> {
+    let file = MODULE_REQUEST.get_response()?.modules().iter()
+        .find(|file| file.path().to_bytes().ends_with(b"/linux-demo.elf"))?;
+    let len = usize::try_from(file.size()).ok()?;
+    if !(64..=2 * 1024 * 1024).contains(&len) || file.addr().is_null() {
+        return None;
+    }
+    // The bootloader's module region is outside kui's frame pool.
+    Some(unsafe { core::slice::from_raw_parts(file.addr(), len) })
+}
 
 #[used]
 #[link_section = ".requests_end_marker"]
@@ -236,7 +251,7 @@ pub extern "C" fn _start() -> ! {
     }
     pic_pit::sleep_ms(350);
 
-    let mut desktop = KuiOs::new(pci_devs, fb.width, fb.height);
+    let mut desktop = KuiOs::new(pci_devs, fb.width, fb.height, linux_executable());
     let mut last_frame_tick = 0u64;
 
     loop {

@@ -12,7 +12,7 @@ use crate::gfx::{win95::Win95Palette, Rect};
 use crate::mm::allocator;
 use crate::net;
 use crate::task;
-use openui_core::apps::{AppRegistry, LinkEvent, LinkTracker, MAX_LINK_EVENTS, MIXER_ID, WATCH_ID};
+use openui_core::apps::{AppRegistry, LinkEvent, LinkTracker, MAX_LINK_EVENTS, MIXER_ID, STOPWATCH_ID, WATCH_ID};
 use openui_core::eval::{EvalResult, KernelHost, KernelMutation, Runtime};
 use openui_core::parser::StreamingParser;
 use openui_core::themes::{ThemeDefinition, ThemeHistory};
@@ -21,6 +21,20 @@ use openui_core::widgets::{WidgetCommand, WidgetRegistry};
 use openui_core::Value;
 
 use super::desktop_store::DesktopStore;
+use super::events::{DesktopEvent, EventRecorder};
+
+const EVENT_VIEW: &str = r#"root = Window("Event Recorder", 520, 330, [filters, log])
+$filter = "all"
+filters = Buttons([Button("All", @Set($filter, "all")), Button("Shell", @Set($filter, "shell")), Button("Network", @Set($filter, "network")), Button("Processes", @Set($filter, "process"))], "row")
+events = Query("sys.events", {filter: $filter, limit: 10}, {lines: []})
+log = LogView(events.lines, "Uptime     Event (latest first)")
+"#;
+
+const LINUX_VIEW: &str = r#"root = Window("Linux Program", 520, 210, [status, log])
+app = Query("sys.linux", {}, {})
+status = Stat("Linux x86-64", app.status)
+log = LogView(app.lines, "Standard output")
+"#;
 
 const WELCOME_OUI: &str = r#"root = Window("System", 560, 400, [tabs])
 mem = Query("sys.mem", {}, {used_kb: 0, total_kb: 1, ram_mb: 0, history: []})
@@ -68,6 +82,7 @@ pub(super) enum WindowKind {
     Monitor,
     ThemePreview,
     AppPreview,
+    ControlPreview,
 }
 
 pub(super) struct OsWindow {
@@ -85,6 +100,7 @@ pub(super) struct OsWindow {
     pub pinned_name: Option<String>,
     pub installed_id: Option<String>,
     pub edit_app: Option<String>,
+    pub expect_control: bool,
     pub fit_content: bool,
     pub auto_place: bool,
 }
@@ -106,6 +122,7 @@ impl OsWindow {
             pinned_name: None,
             installed_id: None,
             edit_app: None,
+            expect_control: false,
             fit_content: false,
             auto_place: true,
         }
@@ -166,6 +183,10 @@ pub(super) struct KernelState {
     pub vfs: BTreeMap<String, String>,
     pub widgets: WidgetRegistry,
     pub installed_apps: AppRegistry,
+    pub events: EventRecorder,
+    event_link: LinkTracker,
+    linux_image: Option<&'static [u8]>,
+    linux_pid: Option<u32>,
     pub link_tracker: LinkTracker,
     watch_save_pending: bool,
     desktop_store: Option<DesktopStore>,
@@ -176,7 +197,7 @@ pub(super) struct KernelState {
 }
 
 impl KernelState {
-    pub fn new(pci_devices: Vec<PciDevice>) -> Self {
+    pub fn new(pci_devices: Vec<PciDevice>, linux_image: Option<&'static [u8]>) -> Self {
         let mut drivers = vec![
             "framebuffer".to_string(),
             "ps2-kbd".to_string(),
@@ -203,6 +224,10 @@ impl KernelState {
             vfs: BTreeMap::new(),
             widgets: WidgetRegistry::default(),
             installed_apps: AppRegistry::default(),
+            events: EventRecorder::default(),
+            event_link: LinkTracker::default(),
+            linux_image,
+            linux_pid: None,
             link_tracker: LinkTracker::default(),
             watch_save_pending: false,
             desktop_store: None,
@@ -215,6 +240,10 @@ impl KernelState {
             "/apps/system.oui".to_string(),
             WELCOME_OUI.to_string(),
         );
+        state.vfs.insert("/apps/events.oui".into(), EVENT_VIEW.into());
+        if linux_image.is_some() {
+            state.vfs.insert("/apps/linux-demo.oui".into(), LINUX_VIEW.into());
+        }
         match DesktopStore::open(&state.pci_devices) {
             Ok(Some((store, widgets, themes, installed_apps))) => {
                 state.drivers.push("widget-disk".into());
@@ -245,6 +274,7 @@ impl KernelState {
             Ok(None) => {}
             Err(error) => state.log(format!("[WIDGET] Store unavailable: {}", error)),
         }
+        state.events.push(DesktopEvent::Boot);
         state.log("kui booted".to_string());
 
         state
@@ -312,6 +342,7 @@ impl KernelState {
                     .save_theme(&next)
                     .map_err(|error| format!("Theme save failed: {}", error))?;
             }
+            self.events.push(DesktopEvent::ThemeChanged);
         }
         self.theme = next.active().map(Win95Palette::from).unwrap_or_default();
         self.theme_history = next;
@@ -337,12 +368,64 @@ impl KernelState {
             self.link_tracker = LinkTracker::default();
             self.watch_save_pending = false;
         }
+        if self.installed_apps.entries().iter().map(|app| (&app.id, app.revision))
+            .ne(next.entries().iter().map(|app| (&app.id, app.revision))) {
+            self.events.push(DesktopEvent::AppChanged);
+        }
         let output_changed = mixer_output(&self.installed_apps) != mixer_output(&next);
+        if self.installed_apps.get(STOPWATCH_ID).is_some() && next.get(STOPWATCH_ID).is_none() {
+            if let Some(pid) = task::stop_stopwatch() {
+                self.events.push(DesktopEvent::ProcessStopped(pid));
+            }
+        }
         self.installed_apps = next;
         if output_changed {
             self.apply_mixer_output();
         }
         Ok(())
+    }
+
+    pub fn control_stopwatch(&mut self, command: u8) -> Result<(), String> {
+        let Some((pid, started)) = task::stopwatch_command(command) else {
+            return Err("Stopwatch process is busy or unavailable".into());
+        };
+        if started {
+            self.events.push(DesktopEvent::ProcessStarted(pid));
+        }
+        self.log(format!("[NATIVE] Stopwatch PID {pid} queued command {command}"));
+        Ok(())
+    }
+
+    pub fn sample_link_event(&mut self) {
+        let net = net::stats();
+        if let Some((up, _)) = self.event_link.observe(net.present.then_some(net.link_up), pic_pit::uptime_ms() / 1000) {
+            self.events.push(DesktopEvent::Link(up));
+        }
+    }
+
+    pub fn run_linux(&mut self) -> Result<(), &'static str> {
+        if self.linux_pid.is_some() {
+            return Ok(());
+        }
+        let image = self.linux_image.ok_or("No Linux executable on the boot image")?;
+        let pid = task::run_linux(image).ok_or("Could not launch this static x86-64 ELF")?;
+        self.linux_pid = Some(pid);
+        self.events.push(DesktopEvent::ProcessStarted(pid));
+        self.log(format!("[LINUX] Started ELF as Ring-3 PID {pid}"));
+        Ok(())
+    }
+
+    pub fn sample_linux(&mut self) {
+        let Some(pid) = self.linux_pid else { return; };
+        if let Some((_, "exited", status, _)) = task::linux_snapshot().filter(|result| result.0 == pid) {
+            self.linux_pid = None;
+            self.events.push(DesktopEvent::ProcessStopped(pid));
+            if let Some(code) = status {
+                self.log(format!("[LINUX] PID {pid} exited with status {code}"));
+            } else {
+                self.log(format!("[LINUX] PID {pid} stopped before exit"));
+            }
+        }
     }
 
     fn apply_mixer_output(&mut self) {
@@ -398,7 +481,8 @@ impl KernelState {
     }
 
     pub fn log(&mut self, msg: String) {
-        crate::serial_println!("[kui] {}", msg);
+        // Keep free-form log text out of the serial bridge's line-framed protocol.
+        crate::serial_println!("[kui] {}", msg.replace(['\r', '\n'], " "));
         if self.kernel_log.len() >= 24 {
             self.kernel_log.remove(0);
         }
@@ -475,6 +559,11 @@ impl KernelState {
                 ));
             }
             KernelMutation::FsWrite { path, content } => {
+                if path.strip_prefix("/apps/").and_then(|name| name.strip_suffix(".oui"))
+                    .is_some_and(super::is_system_app) {
+                    self.log("[VFS] Built-in windows are read-only".into());
+                    return;
+                }
                 self.vfs.insert(path.clone(), content);
                 self.log(format!("[VFS] Wrote {}", path));
             }
@@ -507,6 +596,35 @@ fn mixer_output(registry: &AppRegistry) -> (u8, i8) {
 impl KernelHost for KernelState {
     fn query(&mut self, name: &str, args: &Value) -> Option<Value> {
         match name {
+            "sys.events" => Some(self.events.query(
+                &args.get_field("filter").to_display_string(),
+                args.get_field("limit").as_i64().clamp(1, 64) as usize,
+            )),
+            "sys.linux" => {
+                let (status, lines) = if let Some((pid, state, exit, output)) = task::linux_snapshot() {
+                    let status = match exit {
+                        Some(code) => format!("PID {pid}: exit {code}"),
+                        None => format!("PID {pid}: {state}"),
+                    };
+                    let lines = output.lines().map(|line| Value::Str(line.into())).collect();
+                    (status, lines)
+                } else {
+                    ("Use /linux to start".into(), Vec::new())
+                };
+                Some(Value::object_from(vec![("status", Value::Str(status)), ("lines", Value::Array(lines))]))
+            }
+            "sys.stopwatch" => {
+                let (pid, ms, running) = task::stopwatch_snapshot().unwrap_or_default();
+                let state = match (pid, running) {
+                    (0, _) => "Ready".into(),
+                    (_, true) => format!("Running · PID {pid}"),
+                    (_, false) => format!("Paused · PID {pid}"),
+                };
+                Some(Value::object_from(vec![
+                    ("elapsed", Value::Str(format!("{:02}:{:02}.{:02}", ms / 60_000, ms / 1000 % 60, ms / 10 % 100))),
+                    ("state", Value::Str(state)),
+                ]))
+            }
             "sys.mem" => {
                 let (used_kb, total_kb) = allocator::heap_stats_kb();
                 let ram_mb = allocator::total_ram_kb() / 1024;
@@ -757,6 +875,7 @@ impl KernelHost for KernelState {
                 let wname = args.get_field("name").to_display_string();
                 let label = if wname.is_empty() { "worker" } else { wname.as_str() };
                 if let Some(pid) = task::spawn_user_worker(label) {
+                    self.events.push(DesktopEvent::ProcessStarted(pid));
                     self.log(format!("[PROC] Spawned Ring-3 PID {} '{}'", pid, label));
                     Value::Num(pid as f64)
                 } else {
@@ -766,6 +885,9 @@ impl KernelHost for KernelState {
             "proc.kill" => {
                 let pid = args.get_field("pid").as_i64().max(1) as u32;
                 let ok = task::kill_user(pid);
+                if ok {
+                    self.events.push(DesktopEvent::ProcessStopped(pid));
+                }
                 Value::Bool(ok)
             }
             "net.ping" => {
@@ -782,6 +904,7 @@ impl KernelHost for KernelState {
             "pit.set_hz" => {
                 let hz = args.get_field("hz").as_i64().clamp(20, 1000) as u32;
                 pic_pit::init_pit(hz);
+                self.events.push(DesktopEvent::KernelProfile(hz));
                 self.log(format!("[PIT] Hardware timer reconfigured to {} Hz", hz));
                 Value::Num(hz as f64)
             }

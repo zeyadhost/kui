@@ -18,6 +18,7 @@ BASE_URL = os.environ.get("OPENUI_BASE_URL", "https://api.thesys.dev/v1").rstrip
 MODEL = os.environ.get("OPENUI_MODEL", "google/gemini-4-neon-free")
 API_KEY = os.environ.get("OPENUI_API_KEY", "").strip()
 DEMO_MODE = "--demo" in sys.argv or (not API_KEY)
+HOST_QMP = os.environ.get("KUI_HOST_QMP", "")
 
 SYSTEM_PROMPT = r"""You write OpenUI Lang 1.0 programs for kui, an x86_64 kernel with a classic Win95 desktop compositor.
 
@@ -25,7 +26,7 @@ OUTPUT RULES:
 - Output ONLY valid OpenUI Lang 1.0 statements (`name = Expression` or `$var = default`).
 - No markdown fences (no ```), no prose, no explanations.
 - For a window or kernel patch, start with `root = KernelPatch([op1, ..., win], "Short summary")` on line 1.
-- For a taskbar widget, appearance request, or installed desktop app use the matching command below as the root.
+- For a taskbar widget, appearance request, installed desktop app, or system change use the matching command below as the root.
 - Keep each statement on one line.
 
 TASKBAR WIDGETS:
@@ -64,8 +65,19 @@ INSTALLED DESKTOP APPS:
   Room Mixer's "level" and "balance" control AC'97 output. Keep these ranges and keys.
 - NetworkWatch tracks real link changes while the window is closed. Its second argument enables
   a downtime column measured in minutes. Keep the ID "network-watch". The kernel stores the log separately.
+- For a native stopwatch front end, use:
+  root = DesktopApp("stopwatch", 0, Stopwatch("Stopwatch", "Elapsed", "Start", "Pause", "Reset"))
+  The arguments are the window title, elapsed time label, and the labels for start, pause, and reset.
+  The controls call a native Ring-3 process. A layout edit can change the labels while that process runs.
 - Use short plain ASCII titles and labels. The desktop provides Keep and Revert and retains settings
   and history across edits. Ordinary temporary apps continue to use KernelPatch.
+
+SYSTEM CHANGES:
+- To change the kernel PIT timer, output exactly one statement such as `root = SystemChange("timer", 250)`.
+  Supported rates are 100 and 250 Hz. The desktop reviews the change before applying it.
+- To connect or disconnect this VM's virtual Ethernet cable, output exactly one statement
+  `root = SystemChange("cable", true)` for connect or `root = SystemChange("cable", false)` for disconnect.
+  The host supports this when its QEMU control connection is enabled. Never include another operation.
 
 DESIGN & COPY RULES (write like a real 1995 desktop app, NOT an AI demo):
 - Short, plain window titles: "Synth", "Plasma", "Hardware", "Calculator", "Theme". Never write "Ring-0", "Hot-Loaded", "AI-Powered", or "KuiVm" in UI text.
@@ -202,6 +214,11 @@ def demo_widget(prompt: str, os_ctx: str) -> str:
 
 
 def demo_app(prompt: str, os_ctx: str) -> str:
+    if prompt == "stopwatch":
+        return 'root = DesktopApp("stopwatch", 0, Stopwatch("Stopwatch", "Elapsed", "Start", "Pause", "Reset"))'
+    if prompt == "app edit stopwatch rename the controls":
+        revision = current_revision(os_ctx, "installed", "stopwatch")
+        return f'root = DesktopApp("stopwatch", {revision}, Stopwatch("Stopwatch", "Time elapsed", "Go", "Hold", "Clear"))'
     if prompt in ("room mixer", "app edit room-mixer add a balance slider"):
         faders = 'Fader("level", "Output Level", 0, 100, 25)'
         revision = "0"
@@ -220,6 +237,11 @@ def demo_app(prompt: str, os_ctx: str) -> str:
 def pick_demo_fallback(prompt: str, os_ctx: str = "") -> str:
     low = prompt.lower()
     command = low.lstrip("/").strip()
+    if command in ("timer 100", "timer 250"):
+        return f'root = SystemChange("timer", {command.split()[1]})'
+    if command in ("cable connect", "cable disconnect"):
+        up = "true" if command == "cable connect" else "false"
+        return f'root = SystemChange("cable", {up})'
     widget = demo_widget(command, os_ctx)
     if widget:
         return widget
@@ -239,6 +261,45 @@ def pick_demo_fallback(prompt: str, os_ctx: str = "") -> str:
 
 def send_line(sock: socket.socket, text: str) -> None:
     sock.sendall((text + "\n").encode("utf-8", errors="ignore"))
+
+
+def set_virtual_cable(up: bool) -> str:
+    if not HOST_QMP:
+        return "disabled"
+    try:
+        with socket.socket(socket.AF_UNIX) as qmp:
+            qmp.settimeout(2)
+            qmp.connect(HOST_QMP)
+            with qmp.makefile("rb") as incoming:
+                def receive():
+                    raw = incoming.readline(8192)
+                    if not raw:
+                        raise ValueError("QMP closed the connection")
+                    return json.loads(raw)
+
+                def execute(name, arguments=None):
+                    request = {"execute": name, "id": name}
+                    if arguments is not None:
+                        request["arguments"] = arguments
+                    send_line(qmp, json.dumps(request))
+                    for _ in range(16):
+                        response = receive()
+                        if response.get("id") != name:
+                            continue
+                        if "return" in response:
+                            return response["return"]
+                        break
+                    raise ValueError(f"QMP command failed: {name}")
+
+                if "QMP" not in receive():
+                    return "failed"
+                execute("qmp_capabilities")
+                kvm = execute("query-kvm").get("enabled", False)
+                execute("set_link", {"name": "kui-net", "up": up})
+                return "kvm" if kvm else "tcg"
+    except (OSError, ValueError) as error:
+        print(f"[BRIDGE][QMP] {error}")
+        return "failed"
 
 
 def stream_openui_gateway(sock: socket.socket, prompt: str, os_ctx: str) -> None:
@@ -367,6 +428,13 @@ def main() -> None:
                     continue
                 if line == "KUI_HELLO" or line == "KUI_PING":
                     send_line(sock, "KUI_PONG")
+                elif line.startswith("KUI_SYNC:"):
+                    send_line(sock, "KUI_SYNCED:" + line.removeprefix("KUI_SYNC:"))
+                elif line.startswith("KUI_HOST_CABLE:"):
+                    sequence, _, up = line.removeprefix("KUI_HOST_CABLE:").partition(":")
+                    if sequence.isascii() and sequence.isdecimal() and len(sequence) <= 20 and up in ("0", "1"):
+                        result = set_virtual_cable(up == "1")
+                        send_line(sock, f"KUI_HOST_RESULT:{sequence}:{result}")
                 elif line.startswith("KUI_PROMPT:"):
                     rest = line[len("KUI_PROMPT:") :]
                     if "|||" in rest:

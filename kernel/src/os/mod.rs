@@ -1,7 +1,9 @@
 //! Desktop event loop, window lifecycle, and the line-framed /dev/ai0 connection.
 
+mod control;
 mod desktop;
 mod desktop_store;
+mod events;
 mod installed_apps;
 mod state;
 
@@ -25,18 +27,24 @@ use crate::gfx::{
 };
 use crate::mm::allocator;
 use crate::ui::renderer::{HitKind, HitTarget};
-use openui_core::apps::{starts_app_command, AppCommand, MAX_APP_SOURCE};
+use openui_core::apps::{starts_app_command, AppCommand, MAX_APP_SOURCE, STOPWATCH_ID};
+use openui_core::system_change::SystemChange;
 use openui_core::themes::{starts_theme_command, ThemeDefinition, MAX_THEME_SOURCE};
 use openui_core::widgets::{starts_widget_command, WidgetCommand, MAX_WIDGET_SOURCE};
 use openui_core::Value;
 
 use desktop::WindowView;
+use events::DesktopEvent;
 use installed_apps::AppPreview;
 use state::{KernelState, OsWindow, WindowKind};
 
 const TASKBAR_HEIGHT: i32 = 30;
 const KERNEL_APP: &str = "system";
 const MAX_SERIAL_LINE: usize = 4096;
+
+fn is_system_app(name: &str) -> bool {
+    matches!(name, KERNEL_APP | "events" | "linux-demo")
+}
 
 #[derive(Clone, Copy)]
 enum Menu {
@@ -72,44 +80,50 @@ impl SliderDrag {
     }
 }
 
-pub struct KuiOs {
-    state: KernelState,
-    area: Rect,
+struct DesktopShell {
     windows: Vec<OsWindow>, // back to front
     next_id: usize,
     menu: Option<Menu>,
-    pinned_icons: BTreeMap<String, IconKind>,
     active_tabs: BTreeMap<String, String>,
     prompt_focused: bool,
     prompt_input: String,
     hud_lines: Vec<String>,
     hud_status: String,
-    ai_linked: bool,
     stream_target: Option<usize>,
     in_stream: bool,
-    rx_line: Vec<u8>,
-    rx_line_overflow: bool,
-    widget_error: Option<String>,
     theme_preview: Option<ThemePreview>,
     app_preview: Option<AppPreview>,
+    control_preview: Option<(usize, SystemChange)>,
     prev_left: bool,
     pressed: Option<(usize, i32, i32)>,
     dragging_win: Option<(usize, i32, i32)>,
     dragging_slider: Option<SliderDrag>,
+}
+
+pub struct KuiOs {
+    state: KernelState,
+    shell: DesktopShell,
+    generation: u64,
+    bridge_sync_pending: bool,
+    host_request_id: u64,
+    host_request: Option<(u64, bool, u64)>,
+    area: Rect,
+    pinned_icons: BTreeMap<String, IconKind>,
+    ai_linked: bool,
+    rx_line: Vec<u8>,
+    rx_line_overflow: bool,
+    widget_error: Option<String>,
     last_ping_tick: u64,
     last_rx_tick: u64,
     last_sample_tick: u64,
 }
 
-impl KuiOs {
-    pub fn new(pci_devices: Vec<PciDevice>, width: i32, height: i32) -> Self {
-        let mut os = Self {
-            state: KernelState::new(pci_devices),
-            area: Rect::new(0, 0, width, (height - TASKBAR_HEIGHT).max(1)),
+impl DesktopShell {
+    fn new(mouse_down: bool) -> Self {
+        Self {
             windows: Vec::new(),
             next_id: 1,
             menu: None,
-            pinned_icons: BTreeMap::new(),
             active_tabs: BTreeMap::new(),
             prompt_focused: false,
             prompt_input: String::new(),
@@ -120,32 +134,68 @@ impl KuiOs {
                 "pci = Query(\"sys.pci\", {}, ...)".into(),
             ],
             hud_status: "Idle".into(),
-            ai_linked: false,
             stream_target: None,
             in_stream: false,
-            rx_line: Vec::new(),
-            rx_line_overflow: false,
-            widget_error: None,
             theme_preview: None,
             app_preview: None,
-            prev_left: false,
+            control_preview: None,
+            prev_left: mouse_down,
             pressed: None,
             dragging_win: None,
             dragging_slider: None,
+        }
+    }
+}
+
+impl KuiOs {
+    pub fn new(pci_devices: Vec<PciDevice>, width: i32, height: i32, linux: Option<&'static [u8]>) -> Self {
+        let mut os = Self {
+            state: KernelState::new(pci_devices, linux),
+            shell: DesktopShell::new(ps2::mouse_state().left),
+            generation: 1,
+            bridge_sync_pending: false,
+            host_request_id: 0,
+            host_request: None,
+            area: Rect::new(0, 0, width, (height - TASKBAR_HEIGHT).max(1)),
+            pinned_icons: BTreeMap::new(),
+            ai_linked: false,
+            rx_line: Vec::new(),
+            rx_line_overflow: false,
+            widget_error: None,
             last_ping_tick: 0,
             last_rx_tick: 0,
             last_sample_tick: 0,
         };
-        os.open_shell(WindowKind::Monitor);
-        os.open_shell(WindowKind::Run);
-        os.open_app(KERNEL_APP);
+        os.open_default_windows();
         crate::serial_println!("KUI_HELLO");
         os
     }
 
+    fn open_default_windows(&mut self) {
+        self.open_shell(WindowKind::Monitor);
+        self.open_shell(WindowKind::Run);
+        self.open_app(KERNEL_APP);
+    }
+
+    fn restart_shell(&mut self) {
+        self.shell = DesktopShell::new(ps2::mouse_state().left);
+        self.generation += 1;
+        self.bridge_sync_pending = true;
+        self.send_bridge_sync();
+        self.open_default_windows();
+        self.shell.hud_status = "Desktop restarted".into();
+        self.state.events.push(DesktopEvent::ShellRestart(self.generation));
+        self.state.log(format!("[SHELL] Restarted generation {} at {} ms ({} context switches)",
+            self.generation, pic_pit::uptime_ms(), crate::task::context_switches()));
+    }
+
+    fn send_bridge_sync(&self) {
+        crate::serial_println!("KUI_SYNC:{}", self.generation);
+    }
+
     fn create_window(&mut self, kind: WindowKind, title: &str, rect: Rect) -> OsWindow {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.shell.next_id;
+        self.shell.next_id += 1;
         OsWindow::new(id, kind, title, self.fit_rect(rect))
     }
 
@@ -161,7 +211,7 @@ impl KuiOs {
     fn place_app(&self, rect: Rect) -> Rect {
         let mut r = self.fit_rect(rect);
         if let Some(run) = self
-            .windows
+            .shell.windows
             .iter()
             .find(|w| w.kind == WindowKind::Run && !w.minimized)
         {
@@ -189,12 +239,12 @@ impl KuiOs {
         win.read_window_spec(&result, self.area);
         win.rect = self.place_app(win.rect);
         win.fit_content = true;
-        self.windows.push(win);
-        self.prompt_focused = false;
+        self.shell.windows.push(win);
+        self.shell.prompt_focused = false;
     }
 
     fn open_shell(&mut self, kind: WindowKind) {
-        if let Some(id) = self.windows.iter().find(|w| w.kind == kind).map(|w| w.id) {
+        if let Some(id) = self.shell.windows.iter().find(|w| w.kind == kind).map(|w| w.id) {
             self.focus(id);
             return;
         }
@@ -204,15 +254,15 @@ impl KuiOs {
                 "OpenUI",
                 Rect::new(self.area.w - 416, 24, 400, 290),
             ),
-            WindowKind::OpenUi | WindowKind::ThemePreview | WindowKind::AppPreview => return,
+            WindowKind::OpenUi | WindowKind::ThemePreview | WindowKind::AppPreview | WindowKind::ControlPreview => return,
         };
         let window = self.create_window(kind, title, rect);
-        self.windows.push(window);
-        self.prompt_focused = kind == WindowKind::Run;
+        self.shell.windows.push(window);
+        self.shell.prompt_focused = kind == WindowKind::Run;
     }
 
     fn active_id(&self) -> Option<usize> {
-        self.windows
+        self.shell.windows
             .iter()
             .rev()
             .find(|w| !w.minimized)
@@ -220,17 +270,17 @@ impl KuiOs {
     }
 
     fn focus(&mut self, id: usize) {
-        if let Some(i) = self.windows.iter().position(|w| w.id == id) {
-            let mut win = self.windows.remove(i);
+        if let Some(i) = self.shell.windows.iter().position(|w| w.id == id) {
+            let mut win = self.shell.windows.remove(i);
             win.minimized = false;
-            self.prompt_focused = win.kind == WindowKind::Run;
-            self.windows.push(win);
+            self.shell.prompt_focused = win.kind == WindowKind::Run;
+            self.shell.windows.push(win);
         }
     }
 
     fn sync_focus(&mut self) {
-        self.prompt_focused = self
-            .windows
+        self.shell.prompt_focused = self
+            .shell.windows
             .iter()
             .rev()
             .find(|w| !w.minimized)
@@ -238,14 +288,14 @@ impl KuiOs {
     }
 
     fn minimize(&mut self, id: usize) {
-        if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+        if let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == id) {
             win.minimized = true;
             self.sync_focus();
         }
     }
 
     fn maximize_or_restore(&mut self, id: usize) {
-        if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+        if let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == id) {
             if let Some(normal) = win.restore_rect.take() {
                 win.rect = normal;
             } else {
@@ -256,25 +306,29 @@ impl KuiOs {
     }
 
     fn close(&mut self, id: usize) {
-        if self.app_preview.as_ref().is_some_and(|preview| preview.window == id) {
-            self.app_preview = None;
+        if self.shell.control_preview.is_some_and(|(window, _)| window == id) {
+            self.shell.control_preview = None;
+            self.report_control("Canceled system change".into());
+        }
+        if self.shell.app_preview.as_ref().is_some_and(|preview| preview.window == id) {
+            self.shell.app_preview = None;
             self.report_app(Ok("Reverted app preview".into()));
         }
-        if self.theme_preview.as_ref().is_some_and(|preview| preview.id == id) {
-            self.theme_preview = None;
+        if self.shell.theme_preview.as_ref().is_some_and(|preview| preview.id == id) {
+            self.shell.theme_preview = None;
             self.report_theme(Ok("Reverted theme preview".into()));
         }
-        self.windows.retain(|w| w.id != id);
+        self.shell.windows.retain(|w| w.id != id);
         let prefix = format!("w{}_", id);
-        self.active_tabs.retain(|key, _| !key.starts_with(&prefix));
-        self.dragging_win = None;
-        self.dragging_slider = None;
-        self.pressed = None;
+        self.shell.active_tabs.retain(|key, _| !key.starts_with(&prefix));
+        self.shell.dragging_win = None;
+        self.shell.dragging_slider = None;
+        self.shell.pressed = None;
         self.sync_focus();
     }
 
     fn pin_window(&mut self, id: usize, name: Option<String>) {
-        let Some(w) = self.windows.iter_mut().find(|w| w.id == id) else {
+        let Some(w) = self.shell.windows.iter_mut().find(|w| w.id == id) else {
             return;
         };
         if w.streaming || w.kind != WindowKind::OpenUi {
@@ -287,6 +341,10 @@ impl KuiOs {
                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
                 .collect()
         });
+        if is_system_app(&slug) {
+            self.report_app(Err("That name belongs to a built-in window".into()));
+            return;
+        }
         let path = format!("/apps/{}.oui", slug);
         self.state.vfs.insert(path.clone(), w.raw_source.clone());
         let icon = match desktop::app_icon(&w.title) {
@@ -305,7 +363,7 @@ impl KuiOs {
             return;
         }
         if let Some(id) = self
-            .windows
+            .shell.windows
             .iter()
             .find(|w| w.pinned_name.as_deref() == Some(name))
             .map(|w| w.id)
@@ -340,7 +398,7 @@ stats = Row([Stat("Memory", mem.ram_mb + " MB"), Stat("Drivers", info.drivers), 
 foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
 "#;
         if let Some(id) = self
-            .windows
+            .shell.windows
             .iter()
             .find(|w| w.raw_source == SOURCE)
             .map(|w| w.id)
@@ -353,14 +411,29 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
 
     fn send_prompt(&mut self, prompt: &str) {
         let prompt = prompt.trim();
-        if prompt.is_empty() || self.stream_target.is_some() {
+        if prompt == "/shell restart" {
+            self.restart_shell();
             return;
         }
-        self.prompt_input.clear();
+        if prompt.is_empty() || self.shell.stream_target.is_some() {
+            return;
+        }
+        self.shell.prompt_input.clear();
         self.open_shell(WindowKind::Monitor);
-        self.hud_lines.clear();
-        self.hud_lines.push(format!("> {}", prompt));
+        self.shell.hud_lines.clear();
+        self.shell.hud_lines.push(format!("> {}", prompt));
         if self.local_app_command(prompt) {
+            return;
+        }
+        if prompt == "/events" {
+            self.open_app("events");
+            return;
+        }
+        if prompt == "/linux" {
+            match self.state.run_linux() {
+                Ok(()) => self.open_app("linux-demo"),
+                Err(error) => self.report_app(Err(error.into())),
+            }
             return;
         }
         if let Some(id) = prompt.strip_prefix("/widget undo ") {
@@ -373,7 +446,7 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             return;
         }
         if matches!(prompt, "/theme undo" | "/theme reset") {
-            if let Some(preview) = &self.theme_preview {
+            if let Some(preview) = &self.shell.theme_preview {
                 self.close(preview.id);
             }
             let result = if prompt == "/theme undo" {
@@ -394,7 +467,12 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
         } else {
             None
         };
-        self.hud_status = "Waiting...".into();
+        if self.bridge_sync_pending {
+            self.shell.hud_status = "Waiting for bridge after restart".into();
+            self.send_bridge_sync();
+            return;
+        }
+        self.shell.hud_status = "Waiting...".into();
         let mut win = self.create_window(
             WindowKind::OpenUi,
             "Loading...",
@@ -402,9 +480,10 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
         );
         win.streaming = true;
         win.edit_app = edit_id.map(String::from);
-        self.stream_target = Some(win.id);
-        self.windows.push(win);
-        self.prompt_focused = false;
+        win.expect_control = prompt.starts_with("/timer ") || prompt.starts_with("/cable ");
+        self.shell.stream_target = Some(win.id);
+        self.shell.windows.push(win);
+        self.shell.prompt_focused = false;
         let widgets = self
             .state
             .widgets
@@ -435,7 +514,11 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             palette.desktop, palette.face, palette.title_active_l, palette.text,
             installed.join(","), edit_source
         );
-        crate::serial_println!("KUI_PROMPT:{}|||{}", prompt.replace(['\r', '\n'], " "), ctx);
+        crate::serial_println!(
+            "KUI_PROMPT:{}|||{}",
+            prompt.replace(['\r', '\n'], " "),
+            ctx.replace(['\r', '\n'], " ")
+        );
         self.state
             .log(format!("[AI] Sent prompt -> /dev/ai0: {}", prompt));
     }
@@ -446,7 +529,10 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
         if now.saturating_sub(self.last_ping_tick) >= 2 * hz {
             self.last_ping_tick = now;
             crate::serial_println!("KUI_PING");
-            if now.saturating_sub(self.last_rx_tick) > 8 * hz && !self.in_stream {
+            if self.bridge_sync_pending {
+                self.send_bridge_sync();
+            }
+            if now.saturating_sub(self.last_rx_tick) > 8 * hz && !self.shell.in_stream {
                 self.ai_linked = false;
             }
         }
@@ -458,7 +544,10 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             }
             self.state.heap_history.push(used as f64);
             self.state.refresh_widgets();
+            self.state.sample_link_event();
             self.state.sample_network_watch();
+            self.state.sample_linux();
+            self.check_control_timeout();
         }
         self.poll_serial();
         self.state.run_tasks(now);
@@ -475,8 +564,8 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                 Some(b'\n') if self.rx_line_overflow => {
                     self.rx_line.clear();
                     self.rx_line_overflow = false;
-                    if self.in_stream {
-                        self.hud_status = "Error: OpenUI line is too long".into();
+                    if self.shell.in_stream {
+                        self.shell.hud_status = "Error: OpenUI line is too long".into();
                     }
                 }
                 Some(b'\n') => {
@@ -492,7 +581,7 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
     }
 
     fn report_widget(&mut self, result: Result<String, String>) {
-        self.hud_status = match result {
+        self.shell.hud_status = match result {
             Ok(status) => {
                 self.widget_error = None;
                 status
@@ -502,22 +591,22 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                 format!("Error: {}", error)
             }
         };
-        self.state.log(format!("[WIDGET] {}", self.hud_status));
-        self.hud_lines.push(self.hud_status.clone());
+        self.state.log(format!("[WIDGET] {}", self.shell.hud_status));
+        self.shell.hud_lines.push(self.shell.hud_status.clone());
     }
 
     fn report_theme(&mut self, result: Result<String, String>) {
-        self.hud_status = result.unwrap_or_else(|error| format!("Error: {}", error));
-        self.state.log(format!("[THEME] {}", self.hud_status));
-        self.hud_lines.push(self.hud_status.clone());
+        self.shell.hud_status = result.unwrap_or_else(|error| format!("Error: {}", error));
+        self.state.log(format!("[THEME] {}", self.shell.hud_status));
+        self.shell.hud_lines.push(self.shell.hud_status.clone());
     }
 
     fn palette(&self) -> Win95Palette {
-        self.theme_preview.as_ref().map_or(self.state.theme, |preview| preview.palette)
+        self.shell.theme_preview.as_ref().map_or(self.state.theme, |preview| preview.palette)
     }
 
     fn open_theme_preview(&mut self, id: usize, definition: ThemeDefinition) {
-        if let Some(preview) = &self.theme_preview {
+        if let Some(preview) = &self.shell.theme_preview {
             self.close(preview.id);
         }
         let rect = self.fit_rect(Rect::new(
@@ -526,19 +615,19 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             400,
             148,
         ));
-        if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+        if let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == id) {
             win.rect = rect;
             win.restore_rect = None;
             win.streaming = false;
         }
         let palette = Win95Palette::from(&definition);
         self.report_theme(Ok(format!("Previewing {}", definition.name)));
-        self.theme_preview = Some(ThemePreview { id, definition, palette });
+        self.shell.theme_preview = Some(ThemePreview { id, definition, palette });
         self.focus(id);
     }
 
     fn choose_theme(&mut self, choice: ThemeChoice) {
-        if let Some(preview) = self.theme_preview.take() {
+        if let Some(preview) = self.shell.theme_preview.take() {
             let result = match choice {
                 ThemeChoice::Keep => self.state.keep_theme(preview.definition),
                 ThemeChoice::Revert => Ok("Reverted theme preview".into()),
@@ -549,44 +638,69 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
     }
 
     fn handle_serial_line(&mut self, line: &str) {
+        if let Some(result) = line.strip_prefix("KUI_HOST_RESULT:") {
+            self.host_result(result);
+            return;
+        }
+        if let Some(generation) = line.strip_prefix("KUI_SYNCED:") {
+            if generation.parse() == Ok(self.generation) {
+                self.bridge_sync_pending = false;
+                self.ai_linked = true;
+                self.last_rx_tick = pic_pit::ticks();
+            }
+            return;
+        }
+        if self.bridge_sync_pending && line != "KUI_PONG" {
+            return;
+        }
         match line {
             "KUI_PONG" => {}
             "KUI_BEGIN" => {
                 // A fresh reply must not inherit a previously interrupted definition.
-                if self.in_stream || self.hud_status.starts_with("Error") {
-                    if let Some(id) = self.stream_target.take() {
+                if self.shell.in_stream || self.shell.hud_status.starts_with("Error") {
+                    if let Some(id) = self.shell.stream_target.take() {
                         self.close(id);
                     }
                 }
-                self.in_stream = true;
-                self.hud_status = "Streaming...".into();
-                if self.stream_target.is_none() {
+                self.shell.in_stream = true;
+                self.shell.hud_status = "Streaming...".into();
+                if self.shell.stream_target.is_none() {
                     let mut win = self.create_window(
                         WindowKind::OpenUi,
                         "Loading...",
                         Rect::new(160, 56, 540, 124),
                     );
                     win.streaming = true;
-                    self.stream_target = Some(win.id);
-                    self.windows.push(win);
+                    self.shell.stream_target = Some(win.id);
+                    self.shell.windows.push(win);
                 }
             }
             "KUI_END" => {
-                self.in_stream = false;
-                if let Some(id) = self.stream_target.take() {
-                    if self.hud_status.starts_with("Error") {
+                self.shell.in_stream = false;
+                if let Some(id) = self.shell.stream_target.take() {
+                    if self.shell.hud_status.starts_with("Error") {
                         if self
-                            .windows
+                            .shell.windows
                             .iter()
                             .any(|w| w.id == id && w.widget_preview.is_some())
                         {
-                            self.widget_error = Some(self.hud_status.clone());
+                            self.widget_error = Some(self.shell.hud_status.clone());
                         }
                         self.close(id);
                         return;
                     }
-                    self.hud_status = "Done".into();
-                    if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+                    self.shell.hud_status = "Done".into();
+                    if let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == id) {
+                        if win.kind == WindowKind::ControlPreview || win.expect_control {
+                            match SystemChange::parse(&win.raw_source) {
+                                Ok(change) => self.preview_control(id, change),
+                                Err(error) => {
+                                    self.report_control(format!("Error: {error}"));
+                                    self.close(id);
+                                }
+                            }
+                            return;
+                        }
                         if win.kind == WindowKind::AppPreview {
                             let result = AppCommand::parse(&win.raw_source).and_then(|command| {
                                 if win.edit_app.as_deref().is_some_and(|id| command.id() != id) {
@@ -636,14 +750,14 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             }
             _ if line.starts_with("KUI_ERR:") => {
                 let message = &line["KUI_ERR:".len()..];
-                self.in_stream = false;
-                self.hud_status = format!("Error: {}", message);
+                self.shell.in_stream = false;
+                self.shell.hud_status = format!("Error: {}", message);
                 self.state.log(format!("[AI ERR] {}", message));
             }
             _ => {
                 let Some(raw) = line
                     .strip_prefix("OUI:")
-                    .filter(|_| self.in_stream && !self.hud_status.starts_with("Error"))
+                    .filter(|_| self.shell.in_stream && !self.shell.hud_status.starts_with("Error"))
                 else {
                     return;
                 };
@@ -651,14 +765,14 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                 if content.is_empty() || content.starts_with("```") {
                     return;
                 }
-                if self.hud_lines.len() >= 18 {
-                    self.hud_lines.remove(1);
+                if self.shell.hud_lines.len() >= 18 {
+                    self.shell.hud_lines.remove(1);
                 }
-                self.hud_lines.push(raw.to_string());
+                self.shell.hud_lines.push(raw.to_string());
                 if let Some(win) = self
-                    .windows
+                    .shell.windows
                     .iter_mut()
-                    .find(|w| Some(w.id) == self.stream_target)
+                    .find(|w| Some(w.id) == self.shell.stream_target)
                 {
                     let first_statement = win.raw_source.is_empty();
                     if first_statement && (content.starts_with("//") || content.starts_with('#')) {
@@ -666,6 +780,10 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                     }
                     if first_statement && win.edit_app.is_some() && !starts_app_command(raw) {
                         self.report_app(Err("An app edit requires a DesktopApp reply".into()));
+                        return;
+                    }
+                    if first_statement && win.expect_control && !SystemChange::starts(raw) {
+                        self.report_control("Error: Expected a SystemChange reply".into());
                         return;
                     }
                     if first_statement && starts_widget_command(raw) {
@@ -677,11 +795,14 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                     } else if first_statement && starts_app_command(raw) {
                         win.kind = WindowKind::AppPreview;
                         win.title = "App Preview".into();
+                    } else if first_statement && SystemChange::starts(raw) {
+                        win.kind = WindowKind::ControlPreview;
+                        win.title = "Review System Change".into();
                     }
                     let start = win.raw_source.len();
-                    if win.kind == WindowKind::AppPreview {
+                    if matches!(win.kind, WindowKind::AppPreview | WindowKind::ControlPreview) {
                         if start + raw.len() + 1 > MAX_APP_SOURCE {
-                            self.hud_status = "Error: App definition is too long".into();
+                            self.shell.hud_status = "Error: App definition is too long".into();
                         } else {
                             win.raw_source.push_str(raw);
                             win.raw_source.push('\n');
@@ -690,7 +811,7 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                     }
                     if win.kind == WindowKind::ThemePreview {
                         if start + raw.len() + 1 > MAX_THEME_SOURCE {
-                            self.hud_status = "Error: Theme definition is too long".into();
+                            self.shell.hud_status = "Error: Theme definition is too long".into();
                         } else {
                             win.raw_source.push_str(raw);
                             win.raw_source.push('\n');
@@ -698,7 +819,7 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                         return;
                     }
                     if win.widget_preview.is_some() && start + raw.len() + 1 > MAX_WIDGET_SOURCE {
-                        self.hud_status = "Error: Widget definition is too long".into();
+                        self.shell.hud_status = "Error: Widget definition is too long".into();
                         return;
                     }
                     win.raw_source.push_str(raw);
@@ -722,9 +843,10 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
 
     fn handle_key(&mut self, key: KeyEvent) {
         match key {
+            KeyEvent::F5 => self.restart_shell(),
             KeyEvent::F2 => {
                 if let Some(id) = self
-                    .windows
+                    .shell.windows
                     .iter()
                     .find(|w| w.kind == WindowKind::Monitor && !w.minimized)
                     .map(|w| w.id)
@@ -735,52 +857,57 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                 }
             }
             KeyEvent::Escape => {
+                self.choose_control(ThemeChoice::Revert);
                 self.choose_app(ThemeChoice::Revert);
                 self.choose_theme(ThemeChoice::Revert);
-                self.prompt_focused = false;
-                self.menu = None;
+                self.shell.prompt_focused = false;
+                self.shell.menu = None;
             }
-            KeyEvent::Char('/') | KeyEvent::Tab if !self.prompt_focused => {
+            KeyEvent::Char('/') | KeyEvent::Tab if !self.shell.prompt_focused => {
                 self.open_shell(WindowKind::Run)
             }
-            KeyEvent::Enter if self.prompt_focused => self.send_prompt(&self.prompt_input.clone()),
-            KeyEvent::Enter if self.app_preview.as_ref().is_some_and(|p| self.active_id() == Some(p.window)) => {
+            KeyEvent::Enter if self.shell.prompt_focused => self.send_prompt(&self.shell.prompt_input.clone()),
+            KeyEvent::Enter if self.shell.control_preview.is_some_and(|(id, _)| self.active_id() == Some(id)) => {
+                self.choose_control(ThemeChoice::Keep);
+            }
+            KeyEvent::Enter if self.shell.app_preview.as_ref().is_some_and(|p| self.active_id() == Some(p.window)) => {
                 self.choose_app(ThemeChoice::Keep);
             }
-            KeyEvent::Enter if self.theme_preview.as_ref().is_some_and(|p| self.active_id() == Some(p.id)) => {
+            KeyEvent::Enter if self.shell.theme_preview.as_ref().is_some_and(|p| self.active_id() == Some(p.id)) => {
                 self.choose_theme(ThemeChoice::Keep);
             }
-            KeyEvent::Backspace if self.prompt_focused => {
-                self.prompt_input.pop();
+            KeyEvent::Backspace if self.shell.prompt_focused => {
+                self.shell.prompt_input.pop();
             }
-            KeyEvent::Char(c) if self.prompt_focused && self.prompt_input.len() < 180 => {
-                self.prompt_input.push(c)
+            KeyEvent::Char(c) if self.shell.prompt_focused && self.shell.prompt_input.len() < 180 => {
+                self.shell.prompt_input.push(c)
             }
             _ => {}
         }
     }
 
     fn drag(&mut self, m: MouseState) {
-        if let Some((id, dx, dy)) = self.dragging_win {
-            if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+        if let Some((id, dx, dy)) = self.shell.dragging_win {
+            if let Some(w) = self.shell.windows.iter_mut().find(|w| w.id == id) {
                 w.rect.x = (m.x - dx).clamp(0, (self.area.w - w.rect.w).max(0));
                 w.rect.y = (m.y - dy).clamp(0, (self.area.h - w.rect.h).max(0));
                 w.auto_place = false;
             }
         }
-        if let Some(slider) = &self.dragging_slider {
-            if let Some(w) = self.windows.iter_mut().find(|w| w.id == slider.id) {
+        if let Some(slider) = &self.shell.dragging_slider {
+            if let Some(w) = self.shell.windows.iter_mut().find(|w| w.id == slider.id) {
                 w.runtime.set_var(&slider.variable, slider.value(m.x));
             }
         }
     }
 
     fn dispatch_widget(&mut self, id: usize, hit: HitKind, x: i32) {
-        let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
+        let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == id) else {
             return;
         };
         match hit {
             HitKind::Action(actions) => {
+                let stopwatch = win.installed_id.as_deref() == Some(STOPWATCH_ID);
                 for action in
                     win.runtime
                         .run_actions(&actions, &win.parser.program, &mut self.state)
@@ -794,10 +921,18 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                         }
                         "InstallApp" | "PinApp" => self.pin_window(id, arg),
                         "CloseWindow" => self.close(id),
+                        "NativeStopwatch" if stopwatch => {
+                            let command = action.args.first().map(Value::as_i64).unwrap_or_default();
+                            if (1..=3).contains(&command) {
+                                if let Err(error) = self.state.control_stopwatch(command as u8) {
+                                    self.report_app(Err(error));
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
-                if self.windows.iter().any(|win| win.id == id) {
+                if self.shell.windows.iter().any(|win| win.id == id) {
                     self.save_app_settings(id);
                 }
             }
@@ -818,10 +953,10 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                     width: track_w,
                 };
                 win.runtime.set_var(&slider.variable, slider.value(x));
-                self.dragging_slider = Some(slider);
+                self.shell.dragging_slider = Some(slider);
             }
             HitKind::TabSelect { tab_group, value } => {
-                self.active_tabs.insert(tab_group, value);
+                self.shell.active_tabs.insert(tab_group, value);
             }
         }
     }
@@ -856,18 +991,20 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                 return;
             }
             if over(chrome.titlebar) {
-                if let Some(w) = self.windows.last().filter(|w| w.restore_rect.is_none()) {
-                    self.dragging_win = Some((id, m.x - w.rect.x, m.y - w.rect.y));
+                if let Some(w) = self.shell.windows.last().filter(|w| w.restore_rect.is_none()) {
+                    self.shell.dragging_win = Some((id, m.x - w.rect.x, m.y - w.rect.y));
                 }
                 return;
             }
             if over(chrome.body) || over(chrome.statusbar) {
-                self.pressed = Some((id, m.x, m.y));
+                self.shell.pressed = Some((id, m.x, m.y));
             }
         }
         if up {
             if let Some(choice) = theme_choice {
-                if self.app_preview.as_ref().is_some_and(|preview| preview.window == id) {
+                if self.shell.control_preview.is_some_and(|(window, _)| window == id) {
+                    self.choose_control(choice);
+                } else if self.shell.app_preview.as_ref().is_some_and(|preview| preview.window == id) {
                     self.choose_app(choice);
                 } else {
                     self.choose_theme(choice);
@@ -888,7 +1025,7 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                 let activate = match &kind {
                     HitKind::Action(_) => {
                         up && self
-                            .pressed
+                            .shell.pressed
                             .is_some_and(|(wid, x, y)| wid == id && rect.contains(x, y))
                     }
                     _ => down,
@@ -903,20 +1040,20 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
 
     pub fn render_and_interact(&mut self, fb: &mut Framebuffer) {
         let mouse = ps2::mouse_state();
-        let down = mouse.left && !self.prev_left;
-        let up = !mouse.left && self.prev_left;
-        self.prev_left = mouse.left;
+        let down = mouse.left && !self.shell.prev_left;
+        let up = !mouse.left && self.shell.prev_left;
+        self.shell.prev_left = mouse.left;
         if mouse.left || up {
             self.drag(mouse);
         }
         // Streaming Window statements can change dimensions between frames.
         if let Some(i) = self
-            .stream_target
-            .and_then(|id| self.windows.iter().position(|w| w.id == id))
+            .shell.stream_target
+            .and_then(|id| self.shell.windows.iter().position(|w| w.id == id))
         {
-            let w = &self.windows[i];
+            let w = &self.shell.windows[i];
             if w.restore_rect.is_none() {
-                self.windows[i].rect = if w.auto_place {
+                self.shell.windows[i].rect = if w.auto_place {
                     self.place_app(w.rect)
                 } else {
                     self.fit_rect(w.rect)
@@ -925,20 +1062,20 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
         }
         draw_desktop(fb, &self.palette());
         let target = self
-            .windows
+            .shell.windows
             .iter()
             .rev()
             .find(|w| !w.minimized && w.rect.contains(mouse.x, mouse.y))
             .map(|w| w.id);
-        let desktop_input = mouse.y < self.area.h && self.menu.is_none();
+        let desktop_input = mouse.y < self.area.h && self.shell.menu.is_none();
         self.desktop_icons(fb, mouse, down && desktop_input && target.is_none());
         let active = self.active_id();
         let mut input = None;
-        for i in 0..self.windows.len() {
-            if self.windows[i].minimized {
+        for i in 0..self.shell.windows.len() {
+            if self.shell.windows[i].minimized {
                 continue;
             }
-            let id = self.windows[i].id;
+            let id = self.shell.windows[i].id;
             let view = self.draw_window(
                 fb,
                 i,
@@ -954,12 +1091,12 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             self.window_input(view, mouse, down, up);
         }
         if up {
-            if let Some(slider) = &self.dragging_slider {
+            if let Some(slider) = &self.shell.dragging_slider {
                 self.save_app_settings(slider.id);
             }
-            self.pressed = None;
-            self.dragging_win = None;
-            self.dragging_slider = None;
+            self.shell.pressed = None;
+            self.shell.dragging_win = None;
+            self.shell.dragging_slider = None;
         }
         self.taskbar(fb, mouse, down);
         fb.draw_cursor(mouse.x, mouse.y);

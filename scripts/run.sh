@@ -62,6 +62,14 @@ if [ -n "${KUI_QMP_SOCK:-}" ]; then
   QEMU_ARGS+=(-qmp "unix:${KUI_QMP_SOCK},server=on,wait=off")
 fi
 
+HOST_QMP_DIR=""
+unset KUI_HOST_QMP
+if [ "${KUI_ENABLE_HOST_CONTROLS:-0}" = 1 ] && [ "${1:-}" != "--no-bridge" ]; then
+  HOST_QMP_DIR="$(mktemp -d /tmp/kui-host.XXXXXXXX)"
+  export KUI_HOST_QMP="$HOST_QMP_DIR/qmp.sock"
+  QEMU_ARGS+=(-qmp "unix:${KUI_HOST_QMP},server=on,wait=off")
+fi
+
 if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
   QEMU_ARGS+=(-enable-kvm -cpu host)
 fi
@@ -82,7 +90,15 @@ echo "==> Launching kui in QEMU..."
 qemu-system-x86_64 "${QEMU_ARGS[@]}" &
 QEMU_PID=$!
 
-trap 'kill "$QEMU_PID" 2>/dev/null || true; rm -f "$SOCK"' EXIT
+cleanup() {
+  kill "$QEMU_PID" 2>/dev/null || true
+  rm -f -- "$SOCK"
+  if [ -n "$HOST_QMP_DIR" ]; then
+    rm -f -- "$KUI_HOST_QMP"
+    rmdir -- "$HOST_QMP_DIR"
+  fi
+}
+trap cleanup EXIT
 
 if [ "${1:-}" != "--no-bridge" ]; then
   sleep 0.5

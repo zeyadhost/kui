@@ -21,6 +21,12 @@ rm -rf "$ISO_ROOT"
 mkdir -p "$ISO_ROOT/boot/limine" "$ISO_ROOT/EFI/BOOT"
 
 cp "$KERNEL_ELF" "$ISO_ROOT/boot/kui-kernel"
+if [ -n "${KUI_LINUX_ELF:-}" ]; then
+  cp -- "$KUI_LINUX_ELF" "$ISO_ROOT/boot/linux-demo.elf"
+else
+  as --64 -o build/linux-demo.o scripts/linux-demo.S
+  ld -m elf_x86_64 -static -o "$ISO_ROOT/boot/linux-demo.elf" build/linux-demo.o
+fi
 cp kernel/limine.conf "$ISO_ROOT/boot/limine/limine.conf"
 cp limine/limine-bios.sys "$ISO_ROOT/boot/limine/"
 cp limine/limine-bios-cd.bin "$ISO_ROOT/boot/limine/"

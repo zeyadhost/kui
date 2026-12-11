@@ -19,7 +19,7 @@ Built for [Burn The Chat](https://www.burnthechat.com/) (Wildcard track).
 
 ## Running it
 
-You need Rust with the `x86_64-unknown-none` target, QEMU, `xorriso`, Python 3, and OVMF (optional, for UEFI boot).
+You need Rust with the `x86_64-unknown-none` target, QEMU, `xorriso`, Python 3, and GNU binutils. OVMF is optional for UEFI boot.
 
 ```bash
 rustup target add x86_64-unknown-none
@@ -85,6 +85,26 @@ To generate a real link change in QEMU, launch with `KUI_QMP_SOCK=/tmp/kui-qmp.s
 ```
 
 The gateway sends one `DesktopApp` statement per install or edit. An install uses revision `0`. Edits use the current revision and get the saved definition when you use `/app edit ID …`. The app journal keeps layouts, up to four undo steps per app, mixer settings, and Network Watch’s log on the same desktop state disk as widgets and themes.
+
+### Restart the desktop and inspect events
+
+Press **F5**, choose **Start → Restart Desktop**, or enter `/shell restart` in **Run**. The shell rebuilds its windows, menus and input state. The scheduler, hardware drivers, installed apps, saved settings, and background services continue running. An unconfirmed preview closes and the bridge discards any reply interrupted by restart.
+
+Open **Start → Event Recorder** or enter `/events`. The kernel keeps the most recent 64 events for this boot. The recorder shows shell restarts, real network link changes, app and theme changes, process actions, and approved system changes. Use the filters to narrow the view. The recorder continues when its window closes or the shell restarts.
+
+### Native Stopwatch
+
+In `make demo`, enter `/stopwatch`, choose **Keep**, and click **Start**. A native Ring-3 process measures elapsed time from the kernel’s monotonic clock. Close or restart the desktop and reopen Stopwatch to see the same process. Enter `/app edit stopwatch rename the controls` to generate a different front end while the process runs. The front end is saved to disk. The active timer lasts for this boot.
+
+### Run a Linux executable
+
+Enter `/linux` to run the ISO’s static Linux x86-64 ELF in Ring 3. The window shows the first 1 KiB of captured output and the exit status. To supply a different executable, launch with `KUI_LINUX_ELF=/absolute/path/to/program ./scripts/run.sh --no-bridge`. The current loader supports small, static, non-PIE `ET_EXEC` binaries whose program segments use separate pages. It provides `write` to stdout or stderr, `getpid`, `exit`, and `exit_group`. The bundled executable builds with GNU `as` and `ld` and runs unchanged on Linux. Floating-point and SIMD context switching, dynamic linking, libc startup, and a Linux filesystem ABI are future work.
+
+### Review OpenUI system changes
+
+In `make demo`, enter `/timer 250` to propose a kernel PIT change. Choose **Keep** to apply it or **Revert** to discard it. Use `/timer 100` to restore the default rate.
+
+Launch with `KUI_ENABLE_HOST_CONTROLS=1 make demo` to enable a second demo. Enter `/cable disconnect` and choose **Keep**. The host bridge asks QEMU to unplug this VM’s virtual NIC, and the guest detects the real link change. Enter `/cable connect` to restore it. Network Watch and Event Recorder show the transition separately from the host acknowledgement. The bridge uses a private QMP socket and reports whether the VM is running with KVM or TCG. This is the first host-side virtualization control. Kernel and VM operations in this path are limited to the supported proposals and require confirmation in the guest.
 
 To run the parser, evaluator, and VM tests on the host:
 

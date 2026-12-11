@@ -17,6 +17,7 @@ pub enum KeyEvent {
     F1,
     F2,
     F3,
+    F5,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -222,6 +223,7 @@ pub fn on_keyboard_irq() {
         0x3B => Some(KeyEvent::F1),
         0x3C => Some(KeyEvent::F2),
         0x3D => Some(KeyEvent::F3),
+        0x3F => Some(KeyEvent::F5),
         _ => scancode_to_char(scancode, st.shift).map(KeyEvent::Char),
     };
     if let Some(e) = ev {

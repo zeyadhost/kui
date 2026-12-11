@@ -1,11 +1,29 @@
 use openui_core::apps::{AppCommand, AppRegistry, LinkEvent, LinkTracker, MAX_LINK_EVENTS, MIXER_ID, WATCH_ID};
 use openui_core::themes::{ThemeDefinition, ThemeHistory};
+use openui_core::system_change::SystemChange;
 use openui_core::widgets::{WidgetCommand, WidgetRegistry};
 use openui_core::{HostCall, KernelHost, KernelMutation, KuiVm, Runtime, StreamingParser, Value};
 
 struct MockHost {
     syscalls: Vec<(String, Value)>,
     used_kb: f64,
+}
+
+#[test]
+fn system_change_accepts_only_one_supported_proposal() {
+    assert_eq!(SystemChange::parse(r#"root = SystemChange("timer", 250)"#).unwrap(), SystemChange::Timer(250));
+    assert_eq!(SystemChange::parse(r#"root = SystemChange("cable", false)"#).unwrap(), SystemChange::Cable(false));
+    assert!(SystemChange::parse(r#"root = SystemChange("timer", 1000)"#).is_err());
+    assert!(SystemChange::parse("root = SystemChange(\"cable\", true)\nother = Window(\"test\")").is_err());
+    assert!(SystemChange::parse(r#"root = SystemChange("write-msr", 0)"#).is_err());
+}
+
+#[test]
+fn stopwatch_layout_keeps_native_actions_and_rejects_generated_actions() {
+    let layout = AppCommand::parse(r#"root = DesktopApp("stopwatch", 0, Stopwatch("Clock", "Time elapsed", "Go", "Hold", "Clear"))"#).unwrap();
+    let source = layout.layout().window_source();
+    assert!(source.contains(r#"Button("Hold", @NativeStopwatch(2))"#));
+    assert!(AppCommand::parse(r#"root = DesktopApp("stopwatch", 0, Stopwatch("Clock", "Elapsed", @Syscall("proc.spawn", {}), "Pause", "Reset"))"#).is_err());
 }
 
 #[test]

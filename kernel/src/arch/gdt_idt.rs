@@ -35,6 +35,7 @@ pub fn without_interrupts<F: FnOnce() -> R, R>(f: F) -> R {
 
 pub const USER_CS: u64 = 0x23;
 pub const USER_SS: u64 = 0x1B;
+const LINUX_SYSCALL_VECTOR: u64 = 256;
 
 #[repr(C, packed)]
 struct DescriptorTablePtr {
@@ -82,6 +83,9 @@ static mut TSS: Tss64 = Tss64 {
 struct InterruptStack([u8; 16 * 1024]);
 static mut INITIAL_STACK: InterruptStack = InterruptStack([0; 16 * 1024]);
 static mut DOUBLE_FAULT_STACK: InterruptStack = InterruptStack([0; 16 * 1024]);
+static mut NMI_STACK: InterruptStack = InterruptStack([0; 16 * 1024]);
+static mut SYSCALL_STACK_TOP: u64 = 0;
+static mut SYSCALL_USER_RSP: u64 = 0;
 
 pub fn initial_rsp0() -> u64 {
     addr_of!(INITIAL_STACK) as u64 + size_of::<InterruptStack>() as u64
@@ -89,7 +93,41 @@ pub fn initial_rsp0() -> u64 {
 
 /// The BSP updates its privilege-transition stack with interrupts masked.
 pub fn set_tss_rsp0(rsp0: u64) {
-    unsafe { addr_of_mut!(TSS.rsp0).write_unaligned(rsp0) };
+    unsafe {
+        addr_of_mut!(TSS.rsp0).write_unaligned(rsp0);
+        addr_of_mut!(SYSCALL_STACK_TOP).write(rsp0);
+    }
+}
+
+pub fn set_linux_fp_disabled(disabled: bool) {
+    // Linux ELF tasks require an FP context before they may use x87 or SSE.
+    let mut cr0: u64;
+    unsafe {
+        asm!("mov {}, cr0", out(reg) cr0, options(nostack));
+        let next = if disabled { cr0 | (1 << 3) } else { cr0 & !(1 << 3) };
+        if next != cr0 {
+            asm!("mov cr0, {}", in(reg) next, options(nostack));
+        }
+    }
+}
+
+pub fn init_syscall() -> bool {
+    use core::arch::x86_64::__cpuid;
+    if __cpuid(0x8000_0000).eax < 0x8000_0001 || __cpuid(0x8000_0001).edx & (1 << 11) == 0 {
+        return false;
+    }
+    unsafe fn write_msr(msr: u32, value: u64) {
+        asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nostack));
+    }
+    unsafe {
+        write_msr(0xc000_0081, 0x08 << 32); // STAR: enter kernel CS 0x08, SS 0x10.
+        write_msr(0xc000_0082, linux_syscall_entry as *const () as u64);
+        write_msr(0xc000_0084, (1 << 8) | (1 << 9) | (1 << 10) | (1 << 14) | (1 << 18));
+        let (lo, hi): (u32, u32);
+        asm!("rdmsr", in("ecx") 0xc000_0080u32, out("eax") lo, out("edx") hi, options(nostack));
+        write_msr(0xc000_0080, (u64::from(hi) << 32) | u64::from(lo | 1));
+    }
+    true
 }
 
 #[repr(C)]
@@ -177,6 +215,19 @@ global_asm!(
     .endr
     ISR_NOERR 128
 
+    .global linux_syscall_entry
+    linux_syscall_entry:
+        // Userspace is scheduled on the BSP. Do not touch its stack after SYSCALL.
+        mov [rip + {user_rsp}], rsp
+        mov rsp, [rip + {stack_top}]
+        push {user_ss}
+        push qword ptr [rip + {user_rsp}]
+        push r11
+        push {user_cs}
+        push rcx
+        push 0
+        push {linux_vector}
+
     isr_common_stub:
         push rax
         push rbx
@@ -224,18 +275,25 @@ global_asm!(
         .quad isr_stub_\n
     .endr
     .popsection
-"#
+"#,
+    user_rsp = sym SYSCALL_USER_RSP,
+    stack_top = sym SYSCALL_STACK_TOP,
+    user_ss = const USER_SS,
+    user_cs = const USER_CS,
+    linux_vector = const LINUX_SYSCALL_VECTOR,
 );
 
 extern "C" {
     static kui_isr_handlers: [unsafe extern "C" fn(); 48];
     fn isr_stub_128();
+    fn linux_syscall_entry();
 }
 
 #[no_mangle]
 extern "C" fn rust_isr_dispatch(frame_rsp: u64) -> u64 {
     let frame = unsafe { &*(frame_rsp as *const TrapFrame) };
     match frame.vector {
+        2 => return frame_rsp, // NMI runs on its own stack during a syscall transition.
         0..=31 => {
             let cr2: u64;
             unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
@@ -279,6 +337,7 @@ extern "C" fn rust_isr_dispatch(frame_rsp: u64) -> u64 {
         }
         32..=47 => crate::arch::pic_pit::send_eoi((frame.vector - 32) as u8),
         128 => return crate::task::sched::on_syscall(frame_rsp),
+        LINUX_SYSCALL_VECTOR => return crate::task::sched::on_linux_syscall(frame_rsp),
         _ => {}
     }
     frame_rsp
@@ -288,7 +347,9 @@ pub fn init() {
     without_interrupts(|| unsafe {
         set_tss_rsp0(initial_rsp0());
         let ist1 = addr_of!(DOUBLE_FAULT_STACK) as u64 + size_of::<InterruptStack>() as u64;
+        let ist2 = addr_of!(NMI_STACK) as u64 + size_of::<InterruptStack>() as u64;
         addr_of_mut!(TSS.ist).cast::<u64>().write_unaligned(ist1);
+        addr_of_mut!(TSS.ist).cast::<u64>().add(1).write_unaligned(ist2);
 
         let base = addr_of!(TSS) as u64;
         GDT[5] = (size_of::<Tss64>() as u64 - 1)
@@ -320,7 +381,8 @@ pub fn init() {
         );
 
         for (vec, handler) in kui_isr_handlers.iter().enumerate() {
-            IDT[vec] = IdtEntry::new(*handler as usize as u64, 0x8E, u8::from(vec == 8));
+            let ist = match vec { 8 => 1, 2 => 2, _ => 0 };
+            IDT[vec] = IdtEntry::new(*handler as usize as u64, 0x8E, ist);
         }
         IDT[128] = IdtEntry::new(isr_stub_128 as *const () as u64, 0xEE, 0);
         let idt_ptr = DescriptorTablePtr {

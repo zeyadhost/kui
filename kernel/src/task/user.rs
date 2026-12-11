@@ -8,15 +8,17 @@ use crate::mm::{paging, phys_to_virt, pmm};
 
 const CODE: u64 = 0x0040_0000;
 const DATA: u64 = 0x0040_1000;
-const STACK: u64 = 0x7fff_f000;
+pub(super) const STACK: u64 = 0x7fff_f000;
 const STACK_PAGES: usize = 4;
-const PAGE_SIZE: u64 = pmm::PAGE_SIZE as u64;
+pub(super) const PAGE_SIZE: u64 = pmm::PAGE_SIZE as u64;
 const PHYS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const USER_END: u64 = 0x0000_8000_0000_0000;
 
-pub(super) enum Program {
+pub(super) enum Program<'a> {
     Counter,
     Heartbeat,
+    Stopwatch,
+    Linux(&'a [u8]),
 }
 
 // All branches and calls stay inside the copied image. Each decimal routine
@@ -124,6 +126,8 @@ extern "C" {
     static kui_counter_end: u8;
     static kui_heartbeat_start: u8;
     static kui_heartbeat_end: u8;
+    static kui_stopwatch_start: u8;
+    static kui_stopwatch_end: u8;
 }
 
 fn enable_nx() -> bool {
@@ -142,10 +146,10 @@ fn enable_nx() -> bool {
     true
 }
 
-struct AddressSpace(u64);
+pub(super) struct AddressSpace(u64);
 
 impl AddressSpace {
-    fn map_fresh(&self, virt: u64, writable: bool, executable: bool) -> Option<u64> {
+    pub(super) fn map_fresh(&self, virt: u64, writable: bool, executable: bool) -> Option<u64> {
         let phys = pmm::alloc_frame()?;
         if paging::map_user_page(self.0, virt, phys, writable, executable) {
             Some(phys)
@@ -157,7 +161,7 @@ impl AddressSpace {
 
     // The hardware checks U/S and Present at every level. Use the same checks
     // before copying through the supervisor direct map; SMAP can stay enabled.
-    fn translate_user(&self, addr: u64) -> Option<u64> {
+    pub(super) fn translate_user(&self, addr: u64) -> Option<u64> {
         let mut phys = self.0;
         for shift in [39, 30, 21, 12] {
             let index = ((addr >> shift) & 511) as usize;
@@ -202,39 +206,44 @@ pub(super) struct UserImage {
 }
 
 impl UserImage {
-    pub(super) fn new(program: Program) -> Option<Self> {
+    pub(super) fn new(program: Program<'_>) -> Option<Self> {
         if !enable_nx() {
             return None;
         }
-        let (start, end) = match program {
-            Program::Counter => (addr_of!(kui_counter_start), addr_of!(kui_counter_end)),
-            Program::Heartbeat => (addr_of!(kui_heartbeat_start), addr_of!(kui_heartbeat_end)),
-        };
-        let len = (end as usize).checked_sub(start as usize)?;
-        if len == 0 || len > pmm::PAGE_SIZE {
-            return None;
-        }
         let space = AddressSpace(paging::create_user_address_space()?);
-        let code = space.map_fresh(CODE, false, true)?;
-        space.map_fresh(DATA, true, false)?;
-        space.map_fresh(STACK, true, false)?;
-        unsafe { copy_nonoverlapping(start, phys_to_virt(code), len) };
+        let (rip, rsp) = if let Program::Linux(bytes) = program {
+            super::elf::load_elf(&space, bytes)?
+        } else {
+            Self::load_builtin(&space, program)?;
+            (CODE, STACK + PAGE_SIZE - 32)
+        };
         let image = Self {
             space,
             kernel_stack_phys: pmm::alloc_contiguous(STACK_PAGES)?,
         };
         let frame = image.initial_frame() as *mut TrapFrame;
         unsafe {
-            frame.write(TrapFrame {
-                rip: CODE,
-                cs: USER_CS,
-                rflags: 0x202,
-                rsp: STACK + PAGE_SIZE - 32,
-                ss: USER_SS,
-                ..TrapFrame::default()
-            });
+            frame.write(TrapFrame { rip, cs: USER_CS, rflags: 0x202, rsp, ss: USER_SS, ..TrapFrame::default() });
         }
         Some(image)
+    }
+
+    fn load_builtin(space: &AddressSpace, program: Program<'_>) -> Option<()> {
+        let (start, end) = match program {
+            Program::Counter => (addr_of!(kui_counter_start), addr_of!(kui_counter_end)),
+            Program::Heartbeat => (addr_of!(kui_heartbeat_start), addr_of!(kui_heartbeat_end)),
+            Program::Stopwatch => (addr_of!(kui_stopwatch_start), addr_of!(kui_stopwatch_end)),
+            Program::Linux(_) => return None,
+        };
+        let len = (end as usize).checked_sub(start as usize)?;
+        if len == 0 || len > pmm::PAGE_SIZE {
+            return None;
+        }
+        let code = space.map_fresh(CODE, false, true)?;
+        space.map_fresh(DATA, true, false)?;
+        space.map_fresh(STACK, true, false)?;
+        unsafe { copy_nonoverlapping(start, phys_to_virt(code), len) };
+        Some(())
     }
 
     pub(super) fn cr3(&self) -> u64 {

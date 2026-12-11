@@ -3,14 +3,21 @@ use alloc::string::String;
 
 pub mod sched;
 mod user;
+mod stopwatch;
+mod elf;
 
 pub use sched::{context_switches, init, kill_user, snapshot, spawn_user_worker, total_syscalls};
+pub use sched::{stopwatch_command, stopwatch_snapshot, stop_stopwatch};
+pub use sched::{run_linux, linux_snapshot};
 
 const SYS_WRITE: u64 = 1;
 const SYS_YIELD: u64 = 2;
 const SYS_GETPID: u64 = 3;
 const SYS_TICKS: u64 = 4;
 const SYS_BEEP: u64 = 5;
+const SYS_MONOTONIC_MS: u64 = 6;
+const SYS_STOPWATCH_COMMAND: u64 = 7;
+const SYS_STOPWATCH_REPORT: u64 = 8;
 const SYS_EXIT: u64 = 60;
 
 #[derive(Clone, Debug)]

@@ -1,9 +1,9 @@
-use alloc::{string::String, vec::Vec};
+use alloc::{collections::VecDeque, string::String, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 
 use super::user::{Program, UserImage};
-use super::{ProcSnapshot, SYS_BEEP, SYS_EXIT, SYS_GETPID, SYS_TICKS, SYS_WRITE, SYS_YIELD};
+use super::{ProcSnapshot, SYS_BEEP, SYS_EXIT, SYS_GETPID, SYS_MONOTONIC_MS, SYS_STOPWATCH_COMMAND, SYS_STOPWATCH_REPORT, SYS_TICKS, SYS_WRITE, SYS_YIELD};
 use crate::arch::{
     gdt_idt::{self, TrapFrame},
     pic_pit,
@@ -13,6 +13,14 @@ use crate::mm::paging;
 const MAX_TASKS: usize = 16;
 const QUANTUM: u8 = 2;
 const MAX_WRITE: usize = 128;
+const LINUX_CAPTURE_BYTES: usize = 1024;
+const STOPWATCH_QUEUE: usize = 8;
+
+struct Stopwatch {
+    pending: VecDeque<u8>,
+    elapsed_ms: u64,
+    running: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TaskState {
@@ -43,6 +51,9 @@ struct TaskSlot {
     syscalls: u64,
     last_msg: String,
     image: Option<UserImage>,
+    stopwatch: Option<Stopwatch>,
+    linux: bool,
+    exit_code: Option<u8>,
 }
 
 impl TaskSlot {
@@ -62,8 +73,14 @@ impl TaskSlot {
 
         // Spawn reserves enough space for even one replacement character per
         // input byte. IRQ/syscall paths must never acquire the kernel heap lock.
-        self.last_msg.clear();
+        if !self.linux {
+            self.last_msg.clear();
+        }
         for chunk in bytes.utf8_chunks() {
+            let needed = chunk.valid().len() + usize::from(!chunk.invalid().is_empty()) * 3;
+            if self.linux && self.last_msg.len() + needed > LINUX_CAPTURE_BYTES {
+                break;
+            }
             self.last_msg.push_str(chunk.valid());
             if !chunk.invalid().is_empty() {
                 self.last_msg.push(char::REPLACEMENT_CHARACTER);
@@ -91,14 +108,16 @@ static SCHED: Mutex<Scheduler> = Mutex::new(Scheduler {
 static SCHED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static SYSCALLS: AtomicU64 = AtomicU64::new(0);
+static LINUX_ABI: AtomicBool = AtomicBool::new(false);
 
 impl Scheduler {
-    fn spawn(&mut self, name: &str, program: Program) -> Option<u32> {
+    fn spawn(&mut self, name: &str, program: Program<'_>) -> Option<u32> {
         self.reap();
+        let linux = matches!(program, Program::Linux(_));
         let index = self
             .tasks
             .iter()
-            .position(|t| t.state == TaskState::Exited)
+            .position(|t| t.state == TaskState::Exited && (!t.linux || linux))
             .unwrap_or(self.tasks.len());
         if index >= MAX_TASKS {
             return None;
@@ -108,7 +127,12 @@ impl Scheduler {
         task_name.try_reserve_exact(name.len()).ok()?;
         task_name.push_str(name);
         let mut msg = String::new();
-        msg.try_reserve_exact(3 * MAX_WRITE).ok()?;
+        msg.try_reserve_exact(if linux { LINUX_CAPTURE_BYTES } else { 3 * MAX_WRITE }).ok()?;
+        let stopwatch = matches!(program, Program::Stopwatch).then(|| Stopwatch {
+            pending: VecDeque::with_capacity(STOPWATCH_QUEUE),
+            elapsed_ms: 0,
+            running: false,
+        });
         let image = UserImage::new(program)?;
         let task = TaskSlot {
             pid,
@@ -122,6 +146,9 @@ impl Scheduler {
             syscalls: 0,
             last_msg: msg,
             image: Some(image),
+            stopwatch,
+            linux,
+            exit_code: None,
         };
         if index == self.tasks.len() {
             self.tasks.push(task);
@@ -157,6 +184,7 @@ impl Scheduler {
         if next != current {
             SWITCHES.fetch_add(1, Ordering::Relaxed);
             gdt_idt::set_tss_rsp0(task.kernel_stack_top);
+            gdt_idt::set_linux_fp_disabled(task.linux);
             unsafe { paging::switch_cr3(task.cr3) };
         }
         task.saved_rsp
@@ -188,8 +216,12 @@ pub fn init() {
             syscalls: 0,
             last_msg: String::new(),
             image: None,
+            stopwatch: None,
+            linux: false,
+            exit_code: None,
         });
         gdt_idt::set_tss_rsp0(kernel_stack_top);
+        LINUX_ABI.store(gdt_idt::init_syscall(), Ordering::Release);
         for (name, program) in [
             ("counter", Program::Counter),
             ("heartbeat", Program::Heartbeat),
@@ -207,6 +239,57 @@ pub fn spawn_user_worker(name: &str) -> Option<u32> {
         return None;
     }
     gdt_idt::without_interrupts(|| SCHED.lock().spawn(name, Program::Heartbeat))
+}
+
+pub fn run_linux(bytes: &[u8]) -> Option<u32> {
+    if !LINUX_ABI.load(Ordering::Acquire) {
+        return None;
+    }
+    gdt_idt::without_interrupts(|| SCHED.lock().spawn("linux-demo", Program::Linux(bytes)))
+}
+
+pub fn linux_snapshot() -> Option<(u32, &'static str, Option<u8>, String)> {
+    gdt_idt::without_interrupts(|| {
+        let sched = SCHED.lock();
+        let task = sched.tasks.iter().filter(|task| task.linux).max_by_key(|task| task.pid)?;
+        Some((task.pid, task.state.as_str(), task.exit_code, task.last_msg.clone()))
+    })
+}
+
+pub fn stopwatch_command(command: u8) -> Option<(u32, bool)> {
+    gdt_idt::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        let index = sched.tasks.iter().position(|task| {
+            task.state != TaskState::Exited && task.stopwatch.is_some()
+        });
+        let (task, started) = if let Some(index) = index {
+            (&mut sched.tasks[index], false)
+        } else {
+            let pid = sched.spawn("stopwatch", Program::Stopwatch)?;
+            (sched.tasks.iter_mut().find(|task| task.pid == pid)?, true)
+        };
+        let stopwatch = task.stopwatch.as_mut()?;
+        if stopwatch.pending.len() == STOPWATCH_QUEUE {
+            return None;
+        }
+        stopwatch.pending.push_back(command);
+        Some((task.pid, started))
+    })
+}
+
+pub fn stopwatch_snapshot() -> Option<(u32, u64, bool)> {
+    gdt_idt::without_interrupts(|| {
+        SCHED.lock().tasks.iter().find_map(|task| {
+            (task.state != TaskState::Exited).then_some(())?;
+            let stopwatch = task.stopwatch.as_ref()?;
+            Some((task.pid, stopwatch.elapsed_ms, stopwatch.running))
+        })
+    })
+}
+
+pub fn stop_stopwatch() -> Option<u32> {
+    let (pid, _, _) = stopwatch_snapshot()?;
+    kill_user(pid).then_some(pid)
 }
 
 pub fn kill_user(pid: u32) -> bool {
@@ -290,6 +373,10 @@ pub(crate) fn on_syscall(frame_rsp: u64) -> u64 {
     sched.reap();
     let current = sched.current;
     let task = &mut sched.tasks[current];
+    if task.linux {
+        frame.rax = (-38i64) as u64;
+        return frame_rsp;
+    }
     task.syscalls += 1;
     SYSCALLS.fetch_add(1, Ordering::Relaxed);
     frame.rax = match frame.rax {
@@ -300,12 +387,47 @@ pub(crate) fn on_syscall(frame_rsp: u64) -> u64 {
         }
         SYS_GETPID => u64::from(task.pid),
         SYS_TICKS => pic_pit::ticks(),
+        SYS_MONOTONIC_MS => pic_pit::uptime_ms(),
+        SYS_STOPWATCH_COMMAND => task.stopwatch.as_mut()
+            .and_then(|stopwatch| stopwatch.pending.pop_front()).map_or(0, u64::from),
+        SYS_STOPWATCH_REPORT => {
+            if let Some(stopwatch) = &mut task.stopwatch {
+                stopwatch.elapsed_ms = frame.rdi;
+                stopwatch.running = frame.rsi != 0;
+            }
+            0
+        }
         SYS_BEEP => {
             crate::drivers::pcspeaker::play_tone(frame.rdi as u32, frame.rsi as u32);
             0
         }
         SYS_EXIT => return sched.exit(frame_rsp),
         _ => (-38i64) as u64, // ENOSYS
+    };
+    frame_rsp
+}
+
+pub(crate) fn on_linux_syscall(frame_rsp: u64) -> u64 {
+    let frame = unsafe { &mut *(frame_rsp as *mut TrapFrame) };
+    let mut sched = SCHED.lock();
+    sched.reap();
+    let current = sched.current;
+    let task = &mut sched.tasks[current];
+    if !task.linux {
+        frame.rax = (-38i64) as u64;
+        return frame_rsp;
+    }
+    task.syscalls += 1;
+    SYSCALLS.fetch_add(1, Ordering::Relaxed);
+    frame.rax = match frame.rax {
+        1 if matches!(frame.rdi, 1 | 2) => task.write(frame.rsi, frame.rdx.min(MAX_WRITE as u64)),
+        1 => (-9i64) as u64,
+        39 => u64::from(task.pid),
+        60 | 231 => {
+            task.exit_code = Some(frame.rdi as u8);
+            return sched.exit(frame_rsp);
+        }
+        _ => (-38i64) as u64,
     };
     frame_rsp
 }
