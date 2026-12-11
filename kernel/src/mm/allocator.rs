@@ -11,6 +11,8 @@ static HEAP_TOTAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 pub fn init(memmap: &MemoryMapResponse, hhdm: &HhdmResponse) -> (usize, usize) {
     let hhdm_offset = hhdm.offset();
+    super::set_hhdm_offset(hhdm_offset);
+
     let mut total_usable: u64 = 0;
     let mut best_base: u64 = 0;
     let mut best_len: u64 = 0;
@@ -25,13 +27,17 @@ pub fn init(memmap: &MemoryMapResponse, hhdm: &HhdmResponse) -> (usize, usize) {
         }
     }
 
-    // Reserve up to 64 MiB for the Ring-0 heap (plenty for 1280x720 backbuffer + apps + VM)
+    // Reserve up to 64 MiB for the Ring-0 heap; hand the remainder of usable memory to the PMM.
     let heap_size = (best_len as usize).min(64 * 1024 * 1024);
     let heap_virt = (best_base + hhdm_offset) as *mut u8;
 
     unsafe {
         ALLOCATOR.lock().init(heap_virt, heap_size);
     }
+
+    // Initialize physical frame allocator from remaining usable physical memory
+    super::pmm::init(memmap, best_base, best_base + heap_size as u64);
+    super::paging::init();
 
     TOTAL_USABLE_KB.store((total_usable / 1024) as usize, Ordering::Relaxed);
     HEAP_TOTAL_BYTES.store(heap_size, Ordering::Relaxed);
