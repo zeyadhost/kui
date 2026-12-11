@@ -202,3 +202,43 @@ fn widget_command_rejects_mixed_or_incomplete_programs() {
         WidgetCommand::parse(r#"root = TaskbarWidget("clock", 0, "Clock", clock.time)"#).is_err()
     );
 }
+
+#[test]
+fn widget_snapshot_restores_live_queries_and_undo_history() {
+    let mut host = MockHost {
+        syscalls: vec![],
+        used_kb: 4096.0,
+    };
+    let mut widgets = WidgetRegistry::default();
+    for source in [
+        r#"root = TaskbarWidget("activity", 0, "Memory", mem.used_kb + " KB")
+mem = Query("sys.mem", {}, {used_kb: 0})"#,
+        r#"root = TaskbarWidget("activity", 1, "Status", "Running")"#,
+    ] {
+        widgets
+            .apply(WidgetCommand::parse(source).unwrap(), &mut host)
+            .unwrap();
+    }
+
+    let snapshot = widgets.encode_snapshot();
+    for len in 0..snapshot.len() {
+        assert!(WidgetRegistry::decode_snapshot(&snapshot[..len]).is_none());
+    }
+    let mut restored = WidgetRegistry::decode_snapshot(&snapshot).unwrap();
+    assert_eq!(restored.generation(), 2);
+    assert_eq!(restored.entries()[0].revision, 2);
+    restored.refresh(&mut host);
+    assert_eq!(restored.entries()[0].label(), "Status");
+    assert_eq!(restored.entries()[0].value, "Running");
+
+    host.used_kb = 8192.0;
+    let undo = restored.undo_command("activity").unwrap();
+    restored.apply(undo, &mut host).unwrap();
+    assert_eq!(restored.entries()[0].revision, 3);
+    assert_eq!(restored.entries()[0].value, "8192 KB");
+    let undo = restored.undo_command("activity").unwrap();
+    restored.apply(undo, &mut host).unwrap();
+    let empty = WidgetRegistry::decode_snapshot(&restored.encode_snapshot()).unwrap();
+    assert!(empty.entries().is_empty());
+    assert_eq!(empty.generation(), 4);
+}

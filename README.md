@@ -48,7 +48,11 @@ root = TaskbarWidget("activity", 0, "Net", net.rx + " RX")
 net = Query("sys.net", {}, {rx: 0})
 ```
 
-`UndoWidget(id, revision)` restores a previous definition. Undoing the first install removes it while that revision is in history. A widget can read live system data, and its definition takes effect after the complete response passes validation. Apps can reuse a widget's current value with `Query("sys.widget", {id: "activity"}, {value: "--"})`. The current session can hold up to three widgets and four undo steps per widget in memory.
+`UndoWidget(id, revision)` restores a previous definition. Undoing the first install removes it while that revision is in history. A widget can read live system data, and its definition takes effect after the complete response passes validation. Apps can reuse a widget's current value with `Query("sys.widget", {id: "activity"}, {value: "--"})`.
+
+The QEMU launcher keeps up to three widgets and four undo steps per widget on a dedicated disk image at `$XDG_DATA_HOME/kui/widgets.img` or `~/.local/share/kui/widgets.img`. Set `KUI_WIDGET_DISK` to use another image. The kernel loads widgets at startup and falls back to the previous valid save if the latest one is incomplete. Widgets use RAM when there is no widget disk attached.
+
+To try reboot recovery, install and update the demo widget, close QEMU, and run `./scripts/run.sh --no-bridge`. The updated widget appears at boot. Enter `/widget undo activity` in **Run** to restore the previous definition without a bridge.
 
 To run the parser, evaluator, and VM tests on the host:
 

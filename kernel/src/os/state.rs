@@ -18,6 +18,8 @@ use openui_core::vm::{HostCall, KuiVm};
 use openui_core::widgets::{WidgetCommand, WidgetRegistry};
 use openui_core::Value;
 
+use super::widget_store::WidgetStore;
+
 const WELCOME_OUI: &str = r#"root = Window("System", 560, 400, [tabs])
 mem = Query("sys.mem", {}, {used_kb: 0, total_kb: 1, ram_mb: 0, history: []})
 sys = Query("sys.info", {}, {ticks: 0, uptime_s: 0, pit_hz: 100, irqs: 0, drivers: 0, modules: 0})
@@ -155,6 +157,7 @@ pub(super) struct KernelState {
     tasks: Vec<ScheduledTask>,
     pub vfs: BTreeMap<String, String>,
     pub widgets: WidgetRegistry,
+    widget_store: Option<WidgetStore>,
     pub theme: Win95Palette,
     kernel_log: Vec<String>,
     pub heap_history: Vec<f64>,
@@ -187,6 +190,7 @@ impl KernelState {
             tasks: Vec::new(),
             vfs: BTreeMap::new(),
             widgets: WidgetRegistry::default(),
+            widget_store: None,
             theme: Win95Palette::default(),
             kernel_log: Vec::new(),
             heap_history: vec![12.0; 24],
@@ -195,6 +199,21 @@ impl KernelState {
             "/apps/system.oui".to_string(),
             WELCOME_OUI.to_string(),
         );
+        match WidgetStore::open(&state.pci_devices) {
+            Ok(Some((store, widgets))) => {
+                state.drivers.push("widget-disk".into());
+                state.widget_store = Some(store);
+                state.widgets = widgets;
+                state.refresh_widgets();
+                state.log(format!(
+                    "[WIDGET] Loaded {} from disk (generation {})",
+                    state.widgets.entries().len(),
+                    state.widgets.generation()
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => state.log(format!("[WIDGET] Store unavailable: {}", error)),
+        }
         state.log("kui booted".to_string());
 
         state
@@ -218,11 +237,15 @@ impl KernelState {
     }
 
     pub fn apply_widget(&mut self, command: WidgetCommand) -> Result<String, String> {
-        // Let the registry sample live queries through the rest of kernel state.
-        let mut widgets = core::mem::take(&mut self.widgets);
-        let outcome = widgets.apply(command, self);
-        self.widgets = widgets;
-        outcome
+        let mut next = self.widgets.clone();
+        let status = next.apply(command, self)?;
+        if let Some(store) = &mut self.widget_store {
+            store
+                .save(&next)
+                .map_err(|error| format!("Widget save failed: {}", error))?;
+        }
+        self.widgets = next;
+        Ok(status)
     }
 
     pub fn refresh_widgets(&mut self) {

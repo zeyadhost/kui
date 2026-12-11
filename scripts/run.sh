@@ -6,6 +6,33 @@ cd "$ROOT_DIR"
 
 ./scripts/build-iso.sh
 
+WIDGET_DISK="${KUI_WIDGET_DISK:-${XDG_DATA_HOME:-$HOME/.local/share}/kui/widgets.img}"
+python3 - "$WIDGET_DISK" <<'PY'
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+disk = Path(sys.argv[1])
+magic = b"kui-widget-state-v1\n"
+disk.parent.mkdir(parents=True, exist_ok=True)
+if not disk.exists():
+    with tempfile.NamedTemporaryFile(dir=disk.parent) as image:
+        image.write(magic)
+        image.truncate(128 * 1024)
+        image.flush()
+        os.fsync(image.fileno())
+        try:
+            os.link(image.name, disk)
+        except FileExistsError:
+            pass
+if not disk.is_file() or disk.stat().st_size < 128 * 1024:
+    sys.exit(f"Invalid widget disk: {disk}")
+with disk.open("rb") as image:
+    if image.read(len(magic)) != magic:
+        sys.exit(f"Not a kui widget disk: {disk}")
+PY
+
 SOCK="${KUI_SOCK:-/tmp/kui-ai.sock}"
 rm -f "$SOCK"
 
@@ -20,6 +47,9 @@ QEMU_ARGS=(
   -smp 4
   -m 512M
   -cdrom build/kui.iso
+  -boot order=d
+  -drive "file=${WIDGET_DISK//,/,,},format=raw,if=none,id=widget-state"
+  -device ide-hd,drive=widget-state,bus=ide.0,unit=1,serial=kui-widget-state
   -vga std
   -nic user,model=e1000
   -device qemu-xhci,id=xhci
@@ -50,7 +80,9 @@ QEMU_PID=$!
 
 trap 'kill "$QEMU_PID" 2>/dev/null || true; rm -f "$SOCK"' EXIT
 
-sleep 0.5
-python3 bridge/bridge.py "$@"
+if [ "${1:-}" != "--no-bridge" ]; then
+  sleep 0.5
+  python3 bridge/bridge.py "$@"
+fi
 
 wait "$QEMU_PID" 2>/dev/null || true

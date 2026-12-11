@@ -2,6 +2,7 @@
 
 mod desktop;
 mod state;
+mod widget_store;
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -322,6 +323,15 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
         self.open_shell(WindowKind::Monitor);
         self.hud_lines.clear();
         self.hud_lines.push(format!("> {}", prompt));
+        if let Some(id) = prompt.strip_prefix("/widget undo ") {
+            let result = self
+                .state
+                .widgets
+                .undo_command(id.trim())
+                .and_then(|command| self.state.apply_widget(command));
+            self.report_widget(result);
+            return;
+        }
         self.hud_status = "Waiting...".into();
         let mut win = self.create_window(
             WindowKind::OpenUi,
@@ -407,6 +417,21 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
         }
     }
 
+    fn report_widget(&mut self, result: Result<String, String>) {
+        self.hud_status = match result {
+            Ok(status) => {
+                self.widget_error = None;
+                status
+            }
+            Err(error) => {
+                self.widget_error = Some(error.clone());
+                format!("Error: {}", error)
+            }
+        };
+        self.state.log(format!("[WIDGET] {}", self.hud_status));
+        self.hud_lines.push(self.hud_status.clone());
+    }
+
     fn handle_serial_line(&mut self, line: &str) {
         match line {
             "KUI_PONG" => {}
@@ -450,18 +475,7 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                             let command = WidgetCommand::parse(&win.raw_source);
                             let result =
                                 command.and_then(|command| self.state.apply_widget(command));
-                            self.hud_status = match result {
-                                Ok(status) => {
-                                    self.widget_error = None;
-                                    status
-                                }
-                                Err(error) => {
-                                    self.widget_error = Some(error.clone());
-                                    format!("Error: {}", error)
-                                }
-                            };
-                            self.state.log(format!("[WIDGET] {}", self.hud_status));
-                            self.hud_lines.push(self.hud_status.clone());
+                            self.report_widget(result);
                             self.close(id);
                             return;
                         }

@@ -8,6 +8,10 @@ use alloc::vec::Vec;
 use crate::parser::parse_widget_statement;
 use crate::{Expr, KernelHost, Program, Runtime, Value};
 
+mod snapshot;
+
+pub use snapshot::MAX_WIDGET_SNAPSHOT;
+
 pub const MAX_WIDGET_SOURCE: usize = 2048;
 const MAX_WIDGETS: usize = 3;
 const MAX_UNDO: usize = 4;
@@ -23,7 +27,9 @@ pub fn starts_widget_command(line: &str) -> bool {
     target.trim() == "root" && matches!(name, Some("TaskbarWidget" | "UndoWidget"))
 }
 
+#[derive(Clone)]
 struct Definition {
+    source: String,
     label: String,
     value: Expr,
     bindings: Program,
@@ -119,6 +125,7 @@ impl WidgetCommand {
                 return Err("Use a scalar value or a field from a read-only query".into());
             }
             Some(Definition {
+                source: source.into(),
                 label: label.clone(),
                 value: value.clone(),
                 bindings,
@@ -206,6 +213,7 @@ fn collect_fields(
     }
 }
 
+#[derive(Clone)]
 pub struct InstalledWidget {
     pub id: String,
     pub revision: u32,
@@ -220,7 +228,7 @@ impl InstalledWidget {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct WidgetRegistry {
     entries: Vec<InstalledWidget>,
     last_revision: u32,
@@ -229,6 +237,23 @@ pub struct WidgetRegistry {
 impl WidgetRegistry {
     pub fn entries(&self) -> &[InstalledWidget] {
         &self.entries
+    }
+
+    pub fn generation(&self) -> u32 {
+        self.last_revision
+    }
+
+    pub fn undo_command(&self, id: &str) -> Result<WidgetCommand, String> {
+        let widget = self
+            .entries
+            .iter()
+            .find(|widget| widget.id == id)
+            .ok_or_else(|| format!("No installed widget named {}", id))?;
+        Ok(WidgetCommand {
+            id: widget.id.clone(),
+            expected: widget.revision,
+            definition: None,
+        })
     }
 
     pub fn refresh(&mut self, host: &mut dyn KernelHost) {
