@@ -23,7 +23,29 @@ fn stopwatch_layout_keeps_native_actions_and_rejects_generated_actions() {
     let layout = AppCommand::parse(r#"root = DesktopApp("stopwatch", 0, Stopwatch("Clock", "Time elapsed", "Go", "Hold", "Clear"))"#).unwrap();
     let source = layout.layout().window_source();
     assert!(source.contains(r#"Button("Hold", @NativeStopwatch(2))"#));
+    assert!(!layout.layout().recovers_stopwatch());
     assert!(AppCommand::parse(r#"root = DesktopApp("stopwatch", 0, Stopwatch("Clock", "Elapsed", @Syscall("proc.spawn", {}), "Pause", "Reset"))"#).is_err());
+}
+
+#[test]
+fn desktop_rules_survive_a_snapshot_and_reject_invalid_arguments() {
+    let stopwatch = r#"root = DesktopApp("stopwatch", 0, Stopwatch("Process Rescue", "Elapsed", "Start", "Pause", "Reset", true))"#;
+    let watch = r###"root = DesktopApp("network-watch", 0, NetworkWatch("Offline Desk", true, DesktopTheme("Offline Desk", "#381D27", "#382D36", "#962D40", "#FFF1E4")))"###;
+
+    let mut apps = AppRegistry::default();
+    apps.apply(AppCommand::parse(stopwatch).unwrap()).unwrap();
+    apps.apply(AppCommand::parse(watch).unwrap()).unwrap();
+    let apps = AppRegistry::decode_snapshot(&apps.encode_snapshot()).unwrap();
+    let clock = apps.get("stopwatch").unwrap().layout();
+    assert!(clock.recovers_stopwatch());
+    assert!(clock.window_source().contains("@TestStopwatchFault()"));
+    let watch_layout = apps.get(WATCH_ID).unwrap().layout();
+    assert_eq!(watch_layout.offline_theme().unwrap().name, "Offline Desk");
+
+    let bad_clock = stopwatch.replace("true", "1");
+    let bad_watch = watch.replace("\"#FFF1E4\"", "\"#000000\"");
+    assert!(AppCommand::parse(&bad_clock).is_err());
+    assert!(AppCommand::parse(&bad_watch).is_err());
 }
 
 #[test]

@@ -106,6 +106,13 @@ Open **Event Recorder** from **Start** or enter `/events`. The kernel keeps the 
 
 In `make demo`, enter `/stopwatch`, choose **Keep**, and click **Start**. A Ring-3 process reads the kernel's monotonic clock. Close the window or restart the shell, then reopen Stopwatch. You'll see the same timer running. Try `/app edit stopwatch rename the controls` while it runs. The front end persists on disk, and the timer runs for the current boot.
 
+### Desktop rules
+
+- With Stopwatch running, enter `/protect stopwatch` and choose **Keep**. **Test crash** makes the stopwatch process execute `ud2`. The kernel relaunches it under a new PID from the last elapsed-time report. **Event Recorder** shows the fault and recovery.
+- Enter `/workspace offline` and choose **Keep**, then close Offline Desk. Drop the QEMU Ethernet link using the QMP command above. The desktop switches to the saved offline palette and opens the link log. Reconnect to get the previous palette back.
+
+Both rules stay on the desktop state disk. With the gateway connected, ask “If this stopwatch crashes, bring it back where it left off” or “When Ethernet drops, open an offline workspace. Restore my desktop when it comes back.”
+
 ### Run a Linux executable
 
 Enter `/linux` to run the bundled Linux x86-64 ELF in Ring 3. The window shows up to 1 KiB of captured output and the exit status. The example builds with GNU `as` and `ld` and runs unchanged on Linux.

@@ -22,6 +22,14 @@ struct Stopwatch {
     running: bool,
 }
 
+#[derive(Clone, Copy)]
+pub struct StopwatchFault {
+    pub pid: u32,
+    pub vector: u8,
+    pub elapsed_ms: u64,
+    running: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TaskState {
     Ready,
@@ -96,6 +104,7 @@ struct Scheduler {
     elapsed: u8,
     next_pid: Option<u32>,
     pending_reap: Option<usize>,
+    stopwatch_fault: Option<StopwatchFault>,
 }
 
 static SCHED: Mutex<Scheduler> = Mutex::new(Scheduler {
@@ -104,6 +113,7 @@ static SCHED: Mutex<Scheduler> = Mutex::new(Scheduler {
     elapsed: 0,
     next_pid: Some(1),
     pending_reap: None,
+    stopwatch_fault: None,
 });
 static SCHED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
@@ -287,6 +297,50 @@ pub fn stopwatch_snapshot() -> Option<(u32, u64, bool)> {
     })
 }
 
+pub fn test_stopwatch_fault() -> Option<u32> {
+    gdt_idt::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        let task = sched.tasks.iter_mut().find(|task| {
+            task.state != TaskState::Exited
+                && task.stopwatch.as_ref().is_some_and(|clock| clock.running)
+        })?;
+        let clock = task.stopwatch.as_mut()?;
+        if clock.pending.len() == STOPWATCH_QUEUE
+            || clock.pending.contains(&super::STOPWATCH_TEST_FAULT)
+        {
+            return None;
+        }
+        clock.pending.push_back(super::STOPWATCH_TEST_FAULT);
+        Some(task.pid)
+    })
+}
+
+pub fn take_stopwatch_fault() -> Option<StopwatchFault> {
+    gdt_idt::without_interrupts(|| SCHED.lock().stopwatch_fault.take())
+}
+
+pub fn resume_stopwatch(checkpoint: StopwatchFault) -> Option<u32> {
+    gdt_idt::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        if sched.tasks.iter().any(|task| {
+            task.state != TaskState::Exited && task.stopwatch.is_some()
+        }) {
+            return None;
+        }
+        let pid = sched.spawn("stopwatch", Program::Stopwatch)?;
+        let task = sched.tasks.iter_mut().find(|task| task.pid == pid)?;
+        let clock = task.stopwatch.as_mut()?;
+        clock.elapsed_ms = checkpoint.elapsed_ms;
+        clock.running = checkpoint.running;
+        // This task has never run. Seed the registers its entry point uses.
+        let frame = unsafe { &mut *(task.saved_rsp as *mut TrapFrame) };
+        frame.r12 = checkpoint.elapsed_ms;
+        frame.r13 = pic_pit::uptime_ms();
+        frame.r14 = u64::from(checkpoint.running);
+        Some(pid)
+    })
+}
+
 pub fn stop_stopwatch() -> Option<u32> {
     let (pid, _, _) = stopwatch_snapshot()?;
     kill_user(pid).then_some(pid)
@@ -357,9 +411,18 @@ pub(crate) fn on_timer_tick(frame_rsp: u64) -> u64 {
     }
 }
 
-pub(crate) fn kill_current_and_switch(frame_rsp: u64) -> u64 {
+pub(crate) fn kill_current_and_switch(frame_rsp: u64, vector: u8) -> u64 {
     let mut sched = SCHED.lock();
     sched.reap();
+    let task = &sched.tasks[sched.current];
+    if let Some(clock) = &task.stopwatch {
+        sched.stopwatch_fault = Some(StopwatchFault {
+            pid: task.pid,
+            vector,
+            elapsed_ms: clock.elapsed_ms,
+            running: clock.running,
+        });
+    }
     sched.exit(frame_rsp)
 }
 

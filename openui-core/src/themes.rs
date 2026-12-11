@@ -42,8 +42,12 @@ impl ThemeDefinition {
         let Expr::Call { args, .. } = statement.expr else {
             return Err("Expected a DesktopTheme command".into());
         };
+        Self::from_args(&args)
+    }
+
+    pub(crate) fn from_args(args: &[Expr]) -> Result<Self, String> {
         let [Expr::Str(name), Expr::Str(desktop), Expr::Str(surface), Expr::Str(accent), Expr::Str(text)] =
-            args.as_slice()
+            args
         else {
             return Err("Provide a name and four theme colors".into());
         };

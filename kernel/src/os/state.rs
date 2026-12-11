@@ -194,6 +194,7 @@ pub(super) struct KernelState {
     event_link: LinkTracker,
     linux_image: Option<&'static [u8]>,
     linux_pid: Option<u32>,
+    last_recovery: Option<(u64, String)>,
     pub link_tracker: LinkTracker,
     watch_save_pending: bool,
     desktop_store: Option<DesktopStore>,
@@ -250,6 +251,7 @@ impl KernelState {
             event_link: LinkTracker::default(),
             linux_image,
             linux_pid: None,
+            last_recovery: None,
             link_tracker: LinkTracker::default(),
             watch_save_pending: false,
             desktop_store: None,
@@ -403,6 +405,9 @@ impl KernelState {
             }
         }
         self.installed_apps = next;
+        if !self.stopwatch_protected() {
+            self.last_recovery = None;
+        }
         if output_changed {
             self.apply_mixer_output();
         }
@@ -519,6 +524,48 @@ impl KernelState {
         }
         self.log(format!("[NATIVE] Stopwatch PID {pid} queued command {command}"));
         Ok(())
+    }
+
+    pub fn stopwatch_protected(&self) -> bool {
+        self.installed_apps.get(STOPWATCH_ID)
+            .is_some_and(|app| app.layout().recovers_stopwatch())
+    }
+
+    pub fn test_stopwatch_fault(&mut self) -> Result<(), String> {
+        if !self.stopwatch_protected() {
+            return Err("Keep a recovery rule before testing".into());
+        }
+        let pid = task::test_stopwatch_fault().ok_or("Start the stopwatch before testing")?;
+        self.log(format!("Test fault requested for PID {pid}"));
+        Ok(())
+    }
+
+    pub fn poll_stopwatch_recovery(&mut self) {
+        let Some(fault) = task::take_stopwatch_fault() else {
+            return;
+        };
+        self.events.push(DesktopEvent::ProcessFault(fault.pid, fault.vector));
+        if !self.stopwatch_protected() {
+            return;
+        }
+        let now = pic_pit::uptime_ms();
+        let status = if self.last_recovery.as_ref().is_some_and(|(ms, _)| now.saturating_sub(*ms) < 1000) {
+            format!("PID {} faulted again. Start to try again.", fault.pid)
+        } else if let Some(new_pid) = task::resume_stopwatch(fault) {
+            self.events.push(DesktopEvent::ProcessRecovered(fault.pid, new_pid, fault.elapsed_ms));
+            format!("PID {} -> {} at {} ms", fault.pid, new_pid, fault.elapsed_ms)
+        } else {
+            format!("Could not restart PID {}", fault.pid)
+        };
+        self.log(format!("Stopwatch recovery: {status}"));
+        self.last_recovery = Some((now, status));
+    }
+
+    pub fn offline_theme(&self) -> Option<&ThemeDefinition> {
+        if self.event_link.status() != Some(false) {
+            return None;
+        }
+        self.installed_apps.get(WATCH_ID)?.layout().offline_theme()
     }
 
     pub fn sample_link_event(&mut self) {
@@ -748,6 +795,10 @@ impl KernelHost for KernelState {
                 Some(Value::object_from(vec![
                     ("elapsed", Value::Str(format!("{:02}:{:02}.{:02}", ms / 60_000, ms / 1000 % 60, ms / 10 % 100))),
                     ("state", Value::Str(state)),
+                    ("recovery", Value::Str(self.last_recovery.as_ref()
+                        .map(|(_, status)| status.as_str()).unwrap_or_else(|| {
+                            if self.stopwatch_protected() { "Armed" } else { "Keep to arm the rule" }
+                        }).into())),
                 ]))
             }
             "sys.mem" => {

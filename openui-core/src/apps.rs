@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 
 use crate::ast::UnaryOp;
 use crate::parser::{parse_bounded_statement, starts_root_call};
+use crate::themes::ThemeDefinition;
 use crate::Expr;
 
 mod snapshot;
@@ -43,11 +44,13 @@ pub enum AppLayout {
     NetworkWatch {
         title: String,
         downtime: bool,
+        offline: Option<ThemeDefinition>,
     },
     Stopwatch {
         title: String,
         elapsed: String,
         buttons: [String; 3],
+        recover: bool,
     },
 }
 
@@ -64,6 +67,17 @@ impl AppLayout {
         match self {
             Self::Mixer { faders, .. } => faders,
             Self::NetworkWatch { .. } | Self::Stopwatch { .. } => &[],
+        }
+    }
+
+    pub fn recovers_stopwatch(&self) -> bool {
+        matches!(self, Self::Stopwatch { recover: true, .. })
+    }
+
+    pub fn offline_theme(&self) -> Option<&ThemeDefinition> {
+        match self {
+            Self::NetworkWatch { offline, .. } => offline.as_ref(),
+            _ => None,
         }
     }
 
@@ -90,25 +104,46 @@ impl AppLayout {
                 ));
                 source
             }
-            Self::NetworkWatch { title, downtime } => {
+            Self::NetworkWatch { title, downtime, offline } => {
                 let heading = if *downtime {
                     "Time                 Link     Downtime"
                 } else {
                     "Time                 Link"
                 };
+                let (width, height, rule, trigger) = if let Some(theme) = offline {
+                    (
+                        570,
+                        340,
+                        ", rule",
+                        format!(
+                            "rule = GroupBox(\"Local rule\", [Text({:?})])\n",
+                            format!("Ethernet down opens {}. Ethernet up restores your desktop.", theme.name)
+                        ),
+                    )
+                } else {
+                    (490, 300, "", String::new())
+                };
                 format!(
-                    "root = Window({title:?}, 490, 300, [current, history, footer])\n\
+                    "root = Window({title:?}, {width}, {height}, [current{rule}, history, footer])\n\
                      watch = Query(\"sys.network-watch\", {{downtime: {downtime}}}, {{}})\n\
                      current = Stat(\"Link\", watch.status)\n\
+                     {trigger}\
                      history = GroupBox(\"Last ten transitions\", [LogView(watch.lines, {heading:?})])\n\
                      footer = Button(\"Close\", @CloseWindow(), \"primary\")\n"
                 )
             }
-            Self::Stopwatch { title, elapsed, buttons: [start, pause, reset] } => format!(
+            Self::Stopwatch { title, elapsed, buttons: [start, pause, reset], recover: false } => format!(
                 "root = Window({title:?}, 400, 180, [display, controls])\n\
                  clock = Query(\"sys.stopwatch\", {{}}, {{}})\n\
                  display = Stat({elapsed:?}, clock.elapsed, clock.state)\n\
                  controls = Buttons([Button({start:?}, @NativeStopwatch(1), \"primary\"), Button({pause:?}, @NativeStopwatch(2)), Button({reset:?}, @NativeStopwatch(3))], \"row\")\n"
+            ),
+            Self::Stopwatch { title, elapsed, buttons: [start, pause, reset], recover: true } => format!(
+                "root = Window({title:?}, 506, 255, [display, guard, controls])\n\
+                 clock = Query(\"sys.stopwatch\", {{}}, {{}})\n\
+                 display = Stat({elapsed:?}, clock.elapsed, clock.state)\n\
+                 guard = GroupBox(\"Process protection\", [Text(\"On fault: relaunch from the last checkpoint\"), Text(clock.recovery)])\n\
+                 controls = Buttons([Button({start:?}, @NativeStopwatch(1), \"primary\"), Button({pause:?}, @NativeStopwatch(2)), Button({reset:?}, @NativeStopwatch(3)), Button(\"Test crash\", @TestStopwatchFault())], \"row\")\n"
             ),
         }
     }
@@ -155,26 +190,40 @@ impl AppCommand {
             return Err("Use a lowercase app ID and a non-negative revision".into());
         }
         let layout = match (id.as_str(), name.as_str(), args.as_slice()) {
-            (WATCH_ID, "NetworkWatch", [Expr::Str(title), Expr::Bool(downtime)])
+            (WATCH_ID, "NetworkWatch", [Expr::Str(title), Expr::Bool(downtime), rest @ ..])
                 if valid_label(title) =>
             {
+                let offline = match rest {
+                    [] => None,
+                    [Expr::Call { name, args }] if name == "DesktopTheme" => {
+                        Some(ThemeDefinition::from_args(args)?)
+                    }
+                    _ => return Err("An offline workspace needs one DesktopTheme".into()),
+                };
                 AppLayout::NetworkWatch {
                     title: title.clone(),
                     downtime: *downtime,
+                    offline,
                 }
             }
             (
                 STOPWATCH_ID,
                 "Stopwatch",
-                [Expr::Str(title), Expr::Str(elapsed), Expr::Str(start), Expr::Str(pause), Expr::Str(reset)],
+                [Expr::Str(title), Expr::Str(elapsed), Expr::Str(start), Expr::Str(pause), Expr::Str(reset), rest @ ..],
             ) if [title, elapsed, start, pause, reset]
                 .iter()
                 .all(|label| valid_label(label)) =>
             {
+                let recover = match rest {
+                    [] => false,
+                    [Expr::Bool(recover)] => *recover,
+                    _ => return Err("Stopwatch recovery must be true or false".into()),
+                };
                 AppLayout::Stopwatch {
                     title: title.clone(),
                     elapsed: elapsed.clone(),
                     buttons: [start.clone(), pause.clone(), reset.clone()],
+                    recover,
                 }
             }
             (id, "Mixer", [Expr::Str(title), Expr::Array(items)])

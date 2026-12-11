@@ -11,7 +11,7 @@ use crate::gfx::{
     Framebuffer, Rect,
 };
 
-pub(super) const DEMOS: [(&str, &str, IconKind); 8] = [
+pub(super) const DEMOS: [(&str, &str, IconKind); 10] = [
     (
         "Synth",
         "Build a clean PC speaker synthesizer with piano keys and a note duration slider",
@@ -35,6 +35,8 @@ pub(super) const DEMOS: [(&str, &str, IconKind); 8] = [
     ("Room Mixer", "/room mixer", IconKind::Synth),
     ("Network Watch", "/network watch", IconKind::Computer),
     ("Stopwatch", "/stopwatch", IconKind::App),
+    ("Process Rescue", "/protect stopwatch", IconKind::App),
+    ("Offline Desk", "/workspace offline", IconKind::Computer),
     ("Audio Workspace", "/setup audio", IconKind::Theme),
 ];
 

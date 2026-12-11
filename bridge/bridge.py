@@ -78,10 +78,18 @@ INSTALLED DESKTOP APPS:
   Room Mixer's "level" and "balance" control AC'97 output. Keep these ranges and keys.
 - NetworkWatch tracks real link changes while the window is closed. Its second argument enables
   a downtime column measured in minutes. Keep the ID "network-watch". The kernel stores the log separately.
+- To open an offline workspace on Ethernet link loss and restore the desktop on reconnect, include
+  a DesktopTheme as the third NetworkWatch argument:
+  root = DesktopApp("network-watch", 0, NetworkWatch("Offline Desk", true, DesktopTheme("Offline Desk", "#381D27", "#382D36", "#962D40", "#FFF1E4")))
+  This palette applies only while the Ethernet link is down.
 - For a native stopwatch front end, use:
   root = DesktopApp("stopwatch", 0, Stopwatch("Stopwatch", "Elapsed", "Start", "Pause", "Reset"))
   The arguments are the window title, elapsed time label, and the labels for start, pause, and reset.
   The controls call a native Ring-3 process. A layout edit can change the labels while that process runs.
+  To protect that native process against faults, add a final true argument:
+  root = DesktopApp("stopwatch", 0, Stopwatch("Process Rescue", "Elapsed", "Start", "Pause", "Reset", true))
+  The approved rule relaunches the faulted process from its most recent stopwatch report.
+  Use /protect stopwatch for that rule, and /workspace offline for the offline workspace above.
 - Use short plain ASCII titles and labels. The desktop provides Keep and Revert and retains settings
   and history across edits. Ordinary temporary apps continue to use KernelPatch.
 
@@ -227,6 +235,13 @@ def demo_widget(prompt: str, os_ctx: str) -> str:
 
 
 def demo_app(prompt: str, os_ctx: str) -> str:
+    if prompt in ("protect stopwatch", "if this stopwatch crashes, bring it back where it left off."):
+        revision = current_revision(os_ctx, "installed", "stopwatch")
+        return f'root = DesktopApp("stopwatch", {revision}, Stopwatch("Process Rescue", "Elapsed", "Start", "Pause", "Reset", true))'
+    if prompt in ("workspace offline", "when ethernet drops, open an offline workspace. restore my desktop when it comes back."):
+        revision = current_revision(os_ctx, "installed", "network-watch")
+        theme = 'DesktopTheme("Offline Desk", "#381D27", "#382D36", "#962D40", "#FFF1E4")'
+        return f'root = DesktopApp("network-watch", {revision}, NetworkWatch("Offline Desk", true, {theme}))'
     if prompt == "stopwatch":
         return 'root = DesktopApp("stopwatch", 0, Stopwatch("Stopwatch", "Elapsed", "Start", "Pause", "Reset"))'
     if prompt == "app edit stopwatch rename the controls":

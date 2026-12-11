@@ -29,7 +29,7 @@ use crate::gfx::{
 };
 use crate::mm::allocator;
 use crate::ui::renderer::{HitKind, HitTarget};
-use openui_core::apps::{starts_app_command, AppCommand, MAX_APP_SOURCE, STOPWATCH_ID};
+use openui_core::apps::{starts_app_command, AppCommand, MAX_APP_SOURCE, STOPWATCH_ID, WATCH_ID};
 use openui_core::desktop_setup::{DesktopSetup, MAX_SETUP_SOURCE};
 use openui_core::system_change::SystemChange;
 use openui_core::themes::{starts_theme_command, ThemeDefinition, MAX_THEME_SOURCE};
@@ -94,6 +94,8 @@ struct DesktopShell {
     app_preview: Option<AppPreview>,
     control_preview: Option<(usize, SystemChange)>,
     power_error: Option<&'static str>,
+    offline_workspace: bool,
+    offline_window: Option<usize>,
     prev_left: bool,
     pressed: Option<(usize, i32, i32)>,
     dragging_win: Option<(usize, i32, i32)>,
@@ -137,6 +139,8 @@ impl DesktopShell {
             app_preview: None,
             control_preview: None,
             power_error: None,
+            offline_workspace: false,
+            offline_window: None,
             prev_left: mouse_down,
             pressed: None,
             dragging_win: None,
@@ -567,6 +571,8 @@ impl KuiOs {
             self.check_control_timeout();
         }
         self.poll_serial();
+        self.state.poll_stopwatch_recovery();
+        self.sync_offline_workspace();
         self.state.run_tasks(now);
         while let Some(key) = ps2::pop_key() {
             self.handle_key(key);
@@ -622,7 +628,34 @@ impl KuiOs {
         if let Some(preview) = &self.shell.setup_preview {
             return preview.palette;
         }
-        self.shell.theme_preview.as_ref().map_or(self.state.theme, |preview| preview.palette)
+        if let Some(preview) = &self.shell.theme_preview {
+            return preview.palette;
+        }
+        self.state.offline_theme().map_or(self.state.theme, Win95Palette::from)
+    }
+
+    fn sync_offline_workspace(&mut self) {
+        let theme = self.state.offline_theme();
+        let active = theme.is_some();
+        if self.shell.offline_workspace == active {
+            return;
+        }
+        let theme_name = theme.map(|theme| theme.name.clone());
+        self.shell.offline_workspace = active;
+        self.state.events.push(DesktopEvent::OfflineWorkspace(active));
+        if let Some(name) = theme_name {
+            self.state.log(format!("Offline workspace: {}", name));
+            let already_open = self.installed_window(WATCH_ID).is_some();
+            self.open_installed_app(WATCH_ID);
+            if !already_open {
+                self.shell.offline_window = self.installed_window(WATCH_ID);
+            }
+        } else {
+            if let Some(window) = self.shell.offline_window.take() {
+                self.close(window);
+            }
+            self.state.log("Restored previous desktop".into());
+        }
     }
 
     fn open_theme_preview(&mut self, id: usize, definition: ThemeDefinition) {
@@ -959,6 +992,7 @@ impl KuiOs {
         match hit {
             HitKind::Action(actions) => {
                 let stopwatch = win.installed_id.as_deref() == Some(STOPWATCH_ID);
+                let can_test_fault = stopwatch && win.kind == WindowKind::OpenUi;
                 for action in
                     win.runtime
                         .run_actions(&actions, &win.parser.program, &mut self.state)
@@ -978,6 +1012,11 @@ impl KuiOs {
                                 if let Err(error) = self.state.control_stopwatch(command as u8) {
                                     self.report_app(Err(error));
                                 }
+                            }
+                        }
+                        "TestStopwatchFault" if can_test_fault => {
+                            if let Err(error) = self.state.test_stopwatch_fault() {
+                                self.report_app(Err(error));
                             }
                         }
                         _ => {}

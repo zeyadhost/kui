@@ -4,12 +4,13 @@ global_asm!(r#"
     .pushsection .text.kui_user,"ax",@progbits
     .global kui_stopwatch_start, kui_stopwatch_end
     kui_stopwatch_start:
-        xor r12d, r12d                  // accumulated milliseconds
-        xor r13d, r13d                  // start time of current interval
-        xor r14d, r14d                  // running flag
+        // R12 holds saved milliseconds, R13 the interval start, R14 the running flag.
+        // Fresh processes receive zeroed registers from the loader.
     1:
         mov eax, {command}
         int 0x80
+        cmp eax, {test_fault}
+        je 6f
         mov r15, rax
         mov eax, {time}
         int 0x80
@@ -48,6 +49,8 @@ global_asm!(r#"
         mov eax, {yield_cpu}
         int 0x80
         jmp 1b
+    6:
+        ud2
     kui_stopwatch_end:
     .popsection
 "#,
@@ -55,4 +58,5 @@ global_asm!(r#"
     time = const super::SYS_MONOTONIC_MS,
     report = const super::SYS_STOPWATCH_REPORT,
     yield_cpu = const super::SYS_YIELD,
+    test_fault = const super::STOPWATCH_TEST_FAULT,
 );

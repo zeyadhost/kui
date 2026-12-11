@@ -311,7 +311,7 @@ extern "C" fn rust_isr_dispatch(frame_rsp: u64) -> u64 {
                     frame.rip,
                     cr2
                 );
-                return crate::task::sched::kill_current_and_switch(frame_rsp);
+                return crate::task::sched::kill_current_and_switch(frame_rsp, frame.vector as u8);
             }
             crate::fatal(format_args!(
                 "exception: vector={} error={:#x} rip={:#x} cr2={:#x}",

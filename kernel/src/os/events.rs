@@ -16,6 +16,9 @@ pub(super) enum DesktopEvent {
     ThemeChanged,
     ProcessStarted(u32),
     ProcessStopped(u32),
+    ProcessFault(u32, u8),
+    ProcessRecovered(u32, u32, u64),
+    OfflineWorkspace(bool),
     KernelProfile(u32),
     VirtualCable(bool),
 }
@@ -43,9 +46,10 @@ impl EventRecorder {
                 let category = match event {
                     DesktopEvent::Boot | DesktopEvent::KernelProfile(_) => "kernel",
                     DesktopEvent::ShellRestart(_) => "shell",
-                    DesktopEvent::Link(_) | DesktopEvent::VirtualCable(_) => "network",
+                    DesktopEvent::Link(_) | DesktopEvent::VirtualCable(_) | DesktopEvent::OfflineWorkspace(_) => "network",
                     DesktopEvent::AppChanged | DesktopEvent::ThemeChanged => "desktop",
-                    DesktopEvent::ProcessStarted(_) | DesktopEvent::ProcessStopped(_) => "process",
+                    DesktopEvent::ProcessStarted(_) | DesktopEvent::ProcessStopped(_)
+                    | DesktopEvent::ProcessFault(..) | DesktopEvent::ProcessRecovered(..) => "process",
                 };
                 if !filter.is_empty() && filter != "all" && filter != category {
                     return None;
@@ -61,6 +65,10 @@ impl EventRecorder {
                     DesktopEvent::ThemeChanged => "Desktop theme changed".into(),
                     DesktopEvent::ProcessStarted(pid) => format!("Started process {pid}"),
                     DesktopEvent::ProcessStopped(pid) => format!("Stopped process {pid}"),
+                    DesktopEvent::ProcessFault(pid, vector) => format!("Process {pid} faulted (vector {vector})"),
+                    DesktopEvent::ProcessRecovered(old, new, ms) => format!("Restored PID {old} as PID {new} from {ms} ms"),
+                    DesktopEvent::OfflineWorkspace(true) => "Opened offline workspace".into(),
+                    DesktopEvent::OfflineWorkspace(false) => "Restored previous desktop".into(),
                     DesktopEvent::KernelProfile(hz) => format!("Kernel timer set to {hz} Hz"),
                     DesktopEvent::VirtualCable(true) => "Hypervisor connected virtual cable".into(),
                     DesktopEvent::VirtualCable(false) => {
