@@ -176,6 +176,18 @@ impl KuiOs {
                 );
                 status_pane(fb, right, "Press Enter", &p);
             }
+            WindowKind::OpenUi if win.widget_preview.is_some() => {
+                let body = chrome.body;
+                let pane = Rect::new(body.x + 12, body.y + 12, body.w - 24, 25);
+                status_pane(
+                    fb,
+                    pane,
+                    win.widget_preview.as_deref().unwrap_or_default(),
+                    &p,
+                );
+                fb.set_clip(None);
+                status_pane(fb, status, "Applies when the reply is complete", &p);
+            }
             WindowKind::OpenUi => {
                 let streaming = win.streaming;
                 let pinned = win.pinned_name.is_some();
@@ -494,10 +506,24 @@ impl KuiOs {
         let tray_width = 6 * 6 + 3 * 16 + 2 + 8 * CHAR_W;
         let tray = Rect::new(fb.width - tray_width - 3, y + 4, tray_width, 23);
         let tab_x = start.x + start.w + 5;
+        let widgets = self.state.widgets.entries();
+        let widget_space = (tray.x - tab_x - 96).max(0);
+        let shown = widgets.len().min((widget_space / 104) as usize);
+        let widget_width = (widget_space / shown.max(1) as i32).min(184);
+        let widget_x = tray.x - shown as i32 * widget_width;
+        for (i, widget) in widgets.iter().take(shown).enumerate() {
+            let pane = Rect::new(widget_x + i as i32 * widget_width, y + 4, widget_width - 4, 23);
+            status_pane(
+                fb,
+                pane,
+                &format!("{}: {}", widget.label(), widget.value),
+                &p,
+            );
+        }
         let mut ids: Vec<_> = self.windows.iter().map(|w| w.id).collect();
         ids.sort_unstable();
         let active = self.active_id();
-        let width = ((tray.x - tab_x - 3) / ids.len().max(1) as i32).clamp(1, 156);
+        let width = ((widget_x - tab_x - 3) / ids.len().max(1) as i32).clamp(1, 156);
         for (i, id) in ids.into_iter().enumerate() {
             let r = Rect::new(tab_x + i as i32 * width, y + 4, width - 2, 23);
             let Some(win) = self.windows.iter().find(|w| w.id == id) else {

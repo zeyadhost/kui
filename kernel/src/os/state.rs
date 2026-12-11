@@ -15,6 +15,7 @@ use crate::task;
 use openui_core::eval::{EvalResult, KernelHost, KernelMutation, Runtime};
 use openui_core::parser::StreamingParser;
 use openui_core::vm::{HostCall, KuiVm};
+use openui_core::widgets::{WidgetCommand, WidgetRegistry};
 use openui_core::Value;
 
 const WELCOME_OUI: &str = r#"root = Window("System", 560, 400, [tabs])
@@ -24,7 +25,7 @@ pci = Query("sys.pci", {}, {vendors: [], classes: [], ids: []})
 procs = Query("sys.procs", {}, {pids: [], names: [], rings: [], ticks: [], syscalls: [], switches: 0, total_syscalls: 0})
 netinfo = Query("sys.net", {}, {ip: "0.0.0.0", gateway: "0.0.0.0", mac: "-", rx: 0, tx: 0, ping_label: "Not tested"})
 hw = Query("sys.hw", {}, {cpus_online: 1, cpus_total: 1, usb_ports: 0, usb_connected: 0, audio_name: "PC Speaker"})
-tabs = Tabs([tab_ov, tab_proc, tab_net, tab_hw])
+tabs = Tabs([tab_ov, tab_proc, tab_net, tab_hw, tab_widgets])
 tab_ov = TabItem("overview", "General", Stack([stats, mem_box, actions]))
 stats = Row([Stat("Memory", mem.used_kb + " KB", mem.ram_mb + " MB total"), Stat("CPUs", hw.cpus_online + "/" + hw.cpus_total, "SMP online"), Stat("Audio", hw.audio_name, sys.pit_hz + " Hz timer")])
 mem_box = GroupBox("Heap usage", [Progress("Allocated", mem.used_kb, mem.total_kb), Sparkline(mem.history)])
@@ -41,6 +42,11 @@ tab_hw = TabItem("hardware", "Hardware", Stack([hw_stats, pci_tbl, timer_box]))
 hw_stats = Row([Stat("USB xHCI", hw.usb_connected + "/" + hw.usb_ports, "ports active"), Stat("Drivers", sys.drivers, sys.modules + " VM modules")])
 pci_tbl = Table([Col("Vendor", pci.vendors), Col("Device", pci.classes), Col("ID", pci.ids)])
 timer_box = GroupBox("System timer", [Buttons([Button("100 Hz", @Syscall("pit.set_hz", {hz: 100}), "secondary"), Button("250 Hz", @Syscall("pit.set_hz", {hz: 250}), "secondary")], "row")])
+widgets = Query("sys.widgets", {}, {count: 0, ids: [], labels: [], values: [], revisions: []})
+tab_widgets = TabItem("widgets", "Widgets", widgets_page)
+widgets_page = widgets.count > 0 ? widget_table : empty_widgets
+widget_table = Table([Col("ID", widgets.ids), Col("Label", widgets.labels), Col("Value", widgets.values), Col("Revision", widgets.revisions)])
+empty_widgets = TextContent("No taskbar widgets installed.", "muted")
 "#;
 
 struct ScheduledTask {
@@ -69,6 +75,7 @@ pub(super) struct OsWindow {
     pub runtime: Runtime,
     pub raw_source: String,
     pub streaming: bool,
+    pub widget_preview: Option<String>,
     pub pinned_name: Option<String>,
     pub fit_content: bool,
     pub auto_place: bool,
@@ -87,6 +94,7 @@ impl OsWindow {
             runtime: Runtime::new(),
             raw_source: String::new(),
             streaming: false,
+            widget_preview: None,
             pinned_name: None,
             fit_content: false,
             auto_place: true,
@@ -146,6 +154,7 @@ pub(super) struct KernelState {
     custom_syscalls: BTreeMap<String, KuiVm>,
     tasks: Vec<ScheduledTask>,
     pub vfs: BTreeMap<String, String>,
+    pub widgets: WidgetRegistry,
     pub theme: Win95Palette,
     kernel_log: Vec<String>,
     pub heap_history: Vec<f64>,
@@ -177,6 +186,7 @@ impl KernelState {
             custom_syscalls: BTreeMap::new(),
             tasks: Vec::new(),
             vfs: BTreeMap::new(),
+            widgets: WidgetRegistry::default(),
             theme: Win95Palette::default(),
             kernel_log: Vec::new(),
             heap_history: vec![12.0; 24],
@@ -204,6 +214,22 @@ impl KernelState {
                     let _ = vm.run(&[("t", now as i32), ("step", runs)], &mut host, 30_000);
                 }
             }
+        }
+    }
+
+    pub fn apply_widget(&mut self, command: WidgetCommand) -> Result<String, String> {
+        // Let the registry sample live queries through the rest of kernel state.
+        let mut widgets = core::mem::take(&mut self.widgets);
+        let outcome = widgets.apply(command, self);
+        self.widgets = widgets;
+        outcome
+    }
+
+    pub fn refresh_widgets(&mut self) {
+        if !self.widgets.entries().is_empty() {
+            let mut widgets = core::mem::take(&mut self.widgets);
+            widgets.refresh(self);
+            self.widgets = widgets;
         }
     }
 
@@ -308,7 +334,7 @@ impl KernelState {
 }
 
 impl KernelHost for KernelState {
-    fn query(&mut self, name: &str, _args: &Value) -> Option<Value> {
+    fn query(&mut self, name: &str, args: &Value) -> Option<Value> {
         match name {
             "sys.mem" => {
                 let (used_kb, total_kb) = allocator::heap_stats_kb();
@@ -468,6 +494,38 @@ impl KernelHost for KernelState {
                         Value::Str(if a.present { "AC97 PCM" } else { "PC Speaker" }.to_string()),
                     ),
                     ("audio_rate", Value::Num(a.sample_rate as f64)),
+                ]))
+            }
+            "sys.widgets" => {
+                let entries = self.widgets.entries();
+                let mut ids = Vec::with_capacity(entries.len());
+                let mut labels = Vec::with_capacity(entries.len());
+                let mut values = Vec::with_capacity(entries.len());
+                let mut revisions = Vec::with_capacity(entries.len());
+                for widget in entries {
+                    ids.push(Value::Str(widget.id.clone()));
+                    labels.push(Value::Str(widget.label().into()));
+                    values.push(Value::Str(widget.value.clone()));
+                    revisions.push(Value::Str(widget.revision.to_string()));
+                }
+                Some(Value::object_from(vec![
+                    ("count", Value::Num(entries.len() as f64)),
+                    ("ids", Value::Array(ids)),
+                    ("labels", Value::Array(labels)),
+                    ("values", Value::Array(values)),
+                    ("revisions", Value::Array(revisions)),
+                ]))
+            }
+            "sys.widget" => {
+                let id = args.get_field("id");
+                let Value::Str(id) = id else {
+                    return None;
+                };
+                let widget = self.widgets.entries().iter().find(|w| w.id == id)?;
+                Some(Value::object_from(vec![
+                    ("label", Value::Str(widget.label().into())),
+                    ("value", Value::Str(widget.value.clone())),
+                    ("revision", Value::Num(f64::from(widget.revision))),
                 ]))
             }
             "sys.logs" => Some(Value::Array(

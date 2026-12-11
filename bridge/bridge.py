@@ -24,8 +24,22 @@ SYSTEM_PROMPT = r"""You write OpenUI Lang 1.0 programs for kui, an x86_64 kernel
 OUTPUT RULES:
 - Output ONLY valid OpenUI Lang 1.0 statements (`name = Expression` or `$var = default`).
 - No markdown fences (no ```), no prose, no explanations.
-- Start with `root = KernelPatch([op1, ..., win], "Short summary")` on line 1 (forward references work while streaming).
+- For a window or kernel patch, start with `root = KernelPatch([op1, ..., win], "Short summary")` on line 1.
+- For a taskbar widget, use the widget commands below as the root instead.
 - Keep each statement on one line.
+
+TASKBAR WIDGETS:
+- Install with `root = TaskbarWidget("network-meter", 0, "Net", net.rx + " RX")`.
+  On the next line: `net = Query("sys.net", {}, {rx: 0, tx: 0})`.
+- Use a stable lowercase ID (letters, digits, hyphens, up to 24 characters). For an update,
+  reuse the ID and replace 0 with its current revision from the widgets=[id@revision] context.
+  The label is at most 18 characters. Keep the combined label and value short enough for a taskbar.
+- A widget response is one widget command plus up to four named read-only Query bindings.
+  Allowed queries: sys.net, sys.mem, sys.info, sys.rtc and sys.hw. Use empty query args and scalar
+  fallback fields. The value can be a scalar expression referencing fields of these bindings.
+- Undo with `root = UndoWidget("network-meter", 2)`, using the current revision in context.
+  Undoing the initial install removes the widget. Widget commands take effect on complete replies.
+- Use widget_error context to correct a previous rejected widget operation.
 
 DESIGN & COPY RULES (write like a real 1995 desktop app, NOT an AI demo):
 - Short, plain window titles: "Synth", "Plasma", "Hardware", "Calculator", "Theme". Never write "Ring-0", "Hot-Loaded", "AI-Powered", or "KuiVm" in UI text.
@@ -79,6 +93,8 @@ KERNEL QUERIES:
 - Query("sys.net", {}, {ip: "0.0.0.0", gateway: "0.0.0.0", mac: "-", rx: 0, tx: 0, ping_label: "Not tested"})
 - Query("sys.hw", {}, {cpus_online: 1, cpus_total: 1, usb_ports: 0, usb_connected: 0, audio_name: "AC97 PCM"})
 - Query("sys.logs", {}, [])
+- Query("sys.widgets", {}, {count: 0, ids: [], labels: [], values: [], revisions: []})
+- Query("sys.widget", {id: "network-meter"}, {label: "Network", value: "--", revision: 0})
 
 ACTIONS:
 - @Set($var, value)  /  @Reset($var)  /  @CloseWindow()
@@ -136,8 +152,34 @@ SYSTEM_PROMPT += "\nPC-Speaker Synth example\n" + DEMO_FALLBACKS["synth"]
 SYSTEM_PROMPT += "\nLive pixel shader example\n" + DEMO_FALLBACKS["plasma"]
 
 
-def pick_demo_fallback(prompt: str) -> str:
+def demo_widget(prompt: str, os_ctx: str) -> str:
+    if prompt not in ("widget", "widget memory", "widget undo"):
+        return ""
+    revision = "0"
+    for part in os_ctx.split(";"):
+        if part.startswith("widgets=[") and part.endswith("]"):
+            for entry in part[len("widgets=["):-1].split(","):
+                name, _, version = entry.partition("@")
+                if name == "activity" and version.isascii() and version.isdecimal():
+                    revision = version
+    if prompt == "widget undo":
+        return f'root = UndoWidget("activity", {revision})'
+    if prompt == "widget memory":
+        return (
+            f'root = TaskbarWidget("activity", {revision}, "Memory", mem.used_kb + " KB")\n'
+            'mem = Query("sys.mem", {}, {used_kb: 0})'
+        )
+    return (
+        f'root = TaskbarWidget("activity", {revision}, "Net", net.rx + " RX " + net.tx + " TX")\n'
+        'net = Query("sys.net", {}, {rx: 0, tx: 0})'
+    )
+
+
+def pick_demo_fallback(prompt: str, os_ctx: str = "") -> str:
     low = prompt.lower()
+    widget = demo_widget(low.lstrip("/").strip(), os_ctx)
+    if widget:
+        return widget
     if any(k in low for k in ["synth", "speaker", "sound", "music", "audio", "piano", "beep"]):
         return DEMO_FALLBACKS["synth"]
     if any(k in low for k in ["plasma", "shader", "canvas", "visual", "life", "matrix", "star"]):
@@ -155,7 +197,7 @@ def stream_openui_gateway(sock: socket.socket, prompt: str, os_ctx: str) -> None
     if DEMO_MODE:
         print(f"[BRIDGE][DEMO] Streaming local OpenUI Lang demo for {prompt!r}")
         send_line(sock, "KUI_BEGIN")
-        for line in pick_demo_fallback(prompt).splitlines():
+        for line in pick_demo_fallback(prompt, os_ctx).splitlines():
             send_line(sock, "OUI:" + line)
             time.sleep(0.08)
         send_line(sock, "KUI_END")
@@ -189,6 +231,8 @@ def stream_openui_gateway(sock: socket.socket, prompt: str, os_ctx: str) -> None
     print(f"[BRIDGE] POST {url} model={MODEL} prompt={prompt!r}")
     send_line(sock, "KUI_BEGIN")
     line_buf = ""
+    done = False
+    finish_reason = None
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
             for raw_line in resp:
@@ -197,6 +241,7 @@ def stream_openui_gateway(sock: socket.socket, prompt: str, os_ctx: str) -> None
                     continue
                 body = decoded[5:].strip()
                 if body == "[DONE]":
+                    done = True
                     break
                 try:
                     ev = json.loads(body)
@@ -205,6 +250,7 @@ def stream_openui_gateway(sock: socket.socket, prompt: str, os_ctx: str) -> None
                 choices = ev.get("choices") or []
                 if not choices:
                     continue
+                finish_reason = choices[0].get("finish_reason") or finish_reason
                 delta = choices[0].get("delta") or {}
                 chunk = delta.get("content") or ""
                 if not chunk:
@@ -217,6 +263,10 @@ def stream_openui_gateway(sock: socket.socket, prompt: str, os_ctx: str) -> None
                     one_line = one_line.rstrip("\r")
                     if one_line.strip() and not one_line.strip().startswith("```"):
                         send_line(sock, "OUI:" + one_line)
+            if finish_reason not in (None, "stop") or (not done and finish_reason != "stop"):
+                send_line(sock, "KUI_ERR:Incomplete response")
+                send_line(sock, "KUI_END")
+                return
             if line_buf.strip() and not line_buf.strip().startswith("```"):
                 send_line(sock, "OUI:" + line_buf.rstrip("\r"))
         print("\n[BRIDGE] Stream finished -> KUI_END")

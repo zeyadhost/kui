@@ -19,6 +19,7 @@ use crate::drivers::{
 use crate::gfx::{icons::IconKind, win95::draw_desktop, Framebuffer, Rect};
 use crate::mm::allocator;
 use crate::ui::renderer::{HitKind, HitTarget};
+use openui_core::widgets::{starts_widget_command, WidgetCommand, MAX_WIDGET_SOURCE};
 use openui_core::Value;
 
 use desktop::WindowView;
@@ -26,6 +27,7 @@ use state::{KernelState, OsWindow, WindowKind};
 
 const TASKBAR_HEIGHT: i32 = 30;
 const KERNEL_APP: &str = "system";
+const MAX_SERIAL_LINE: usize = 4096;
 
 #[derive(Clone, Copy)]
 enum Menu {
@@ -66,6 +68,8 @@ pub struct KuiOs {
     stream_target: Option<usize>,
     in_stream: bool,
     rx_line: Vec<u8>,
+    rx_line_overflow: bool,
+    widget_error: Option<String>,
     prev_left: bool,
     pressed: Option<(usize, i32, i32)>,
     dragging_win: Option<(usize, i32, i32)>,
@@ -98,6 +102,8 @@ impl KuiOs {
             stream_target: None,
             in_stream: false,
             rx_line: Vec::new(),
+            rx_line_overflow: false,
+            widget_error: None,
             prev_left: false,
             pressed: None,
             dragging_win: None,
@@ -326,8 +332,15 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
         self.stream_target = Some(win.id);
         self.windows.push(win);
         self.prompt_focused = false;
+        let widgets = self
+            .state
+            .widgets
+            .entries()
+            .iter()
+            .map(|widget| format!("{}@{}", widget.id, widget.revision))
+            .collect::<Vec<_>>();
         let ctx = format!(
-            "drivers=[{}];modules=[{}];apps=[{}]",
+            "drivers=[{}];modules=[{}];apps=[{}];widgets=[{}];widget_error=[{}]",
             self.state.drivers.join(","),
             self.state
                 .modules
@@ -335,7 +348,9 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                 .cloned()
                 .collect::<Vec<_>>()
                 .join(","),
-            self.state.vfs.keys().cloned().collect::<Vec<_>>().join(",")
+            self.state.vfs.keys().cloned().collect::<Vec<_>>().join(","),
+            widgets.join(","),
+            self.widget_error.as_deref().unwrap_or("")
         );
         crate::serial_println!("KUI_PROMPT:{}|||{}", prompt.replace(['\r', '\n'], " "), ctx);
         self.state
@@ -359,6 +374,7 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                 self.state.heap_history.remove(0);
             }
             self.state.heap_history.push(used as f64);
+            self.state.refresh_widgets();
         }
         self.poll_serial();
         self.state.run_tasks(now);
@@ -372,14 +388,21 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             match serial::pop_byte() {
                 None => break,
                 Some(b'\r') => {}
+                Some(b'\n') if self.rx_line_overflow => {
+                    self.rx_line.clear();
+                    self.rx_line_overflow = false;
+                    if self.in_stream {
+                        self.hud_status = "Error: OpenUI line is too long".into();
+                    }
+                }
                 Some(b'\n') => {
                     let mut bytes = core::mem::take(&mut self.rx_line);
                     self.handle_serial_line(&String::from_utf8_lossy(&bytes));
                     bytes.clear();
                     self.rx_line = bytes;
                 }
-                Some(b) if self.rx_line.len() < 4096 => self.rx_line.push(b),
-                _ => {}
+                Some(b) if self.rx_line.len() < MAX_SERIAL_LINE => self.rx_line.push(b),
+                Some(_) => self.rx_line_overflow = true,
             }
         }
     }
@@ -388,6 +411,12 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
         match line {
             "KUI_PONG" => {}
             "KUI_BEGIN" => {
+                // A fresh reply must not inherit a previously interrupted definition.
+                if self.in_stream || self.hud_status.starts_with("Error") {
+                    if let Some(id) = self.stream_target.take() {
+                        self.close(id);
+                    }
+                }
                 self.in_stream = true;
                 self.hud_status = "Streaming...".into();
                 if self.stream_target.is_none() {
@@ -403,11 +432,39 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
             }
             "KUI_END" => {
                 self.in_stream = false;
-                if !self.hud_status.starts_with("Error") {
-                    self.hud_status = "Done".into();
-                }
                 if let Some(id) = self.stream_target.take() {
+                    if self.hud_status.starts_with("Error") {
+                        if self
+                            .windows
+                            .iter()
+                            .any(|w| w.id == id && w.widget_preview.is_some())
+                        {
+                            self.widget_error = Some(self.hud_status.clone());
+                        }
+                        self.close(id);
+                        return;
+                    }
+                    self.hud_status = "Done".into();
                     if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+                        if win.widget_preview.is_some() {
+                            let command = WidgetCommand::parse(&win.raw_source);
+                            let result =
+                                command.and_then(|command| self.state.apply_widget(command));
+                            self.hud_status = match result {
+                                Ok(status) => {
+                                    self.widget_error = None;
+                                    status
+                                }
+                                Err(error) => {
+                                    self.widget_error = Some(error.clone());
+                                    format!("Error: {}", error)
+                                }
+                            };
+                            self.state.log(format!("[WIDGET] {}", self.hud_status));
+                            self.hud_lines.push(self.hud_status.clone());
+                            self.close(id);
+                            return;
+                        }
                         win.parser.finish();
                         win.streaming = false;
                         let result = win.evaluate(&mut self.state);
@@ -429,10 +486,14 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                 self.state.log(format!("[AI ERR] {}", message));
             }
             _ => {
-                let Some(raw) = line.strip_prefix("OUI:").filter(|_| self.in_stream) else {
+                let Some(raw) = line
+                    .strip_prefix("OUI:")
+                    .filter(|_| self.in_stream && !self.hud_status.starts_with("Error"))
+                else {
                     return;
                 };
-                if raw.trim().is_empty() || raw.trim().starts_with("```") {
+                let content = raw.trim();
+                if content.is_empty() || content.starts_with("```") {
                     return;
                 }
                 if self.hud_lines.len() >= 18 {
@@ -444,10 +505,28 @@ foot = Buttons([Button("OK", @CloseWindow(), "primary")], "row")
                     .iter_mut()
                     .find(|w| Some(w.id) == self.stream_target)
                 {
+                    let first_statement = win.raw_source.is_empty();
+                    if first_statement && (content.starts_with("//") || content.starts_with('#')) {
+                        return;
+                    }
+                    if first_statement && starts_widget_command(raw) {
+                        win.title = "Widget Preview".into();
+                        win.widget_preview = Some("Reading widget definition...".into());
+                    }
                     let start = win.raw_source.len();
+                    if win.widget_preview.is_some() && start + raw.len() + 1 > MAX_WIDGET_SOURCE {
+                        self.hud_status = "Error: Widget definition is too long".into();
+                        return;
+                    }
                     win.raw_source.push_str(raw);
                     win.raw_source.push('\n');
-                    if !win.parser.push_chunk(&win.raw_source[start..]).is_empty() {
+                    if win.widget_preview.is_some() {
+                        if let Ok(preview) = WidgetCommand::parse(&win.raw_source)
+                            .and_then(|command| command.preview(&mut self.state))
+                        {
+                            win.widget_preview = Some(preview);
+                        }
+                    } else if !win.parser.push_chunk(&win.raw_source[start..]).is_empty() {
                         let result = win.evaluate(&mut self.state);
                         win.read_window_spec(&result, self.area);
                     }

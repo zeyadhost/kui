@@ -7,6 +7,7 @@ pub mod eval;
 pub mod parser;
 pub mod value;
 pub mod vm;
+pub mod widgets;
 
 pub use ast::{ActionExpr, BinaryOp, Expr, Program, Statement, UnaryOp};
 pub use eval::{EvalResult, KernelHost, KernelMutation, Runtime, UiNode};

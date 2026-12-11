@@ -562,6 +562,17 @@ pub fn parse_statement_str(line: &str) -> Result<Statement, String> {
     parser.parse_statement()
 }
 
+pub(crate) fn parse_widget_statement(line: &str) -> Result<Statement, String> {
+    let tokens = tokenize(line)?;
+    if tokens.len() > 64 {
+        return Err("widget statement is too complex".into());
+    }
+    let mut parser = ExprParser::new(tokens);
+    let statement = parser.parse_statement()?;
+    parser.expect(&Token::Eof)?;
+    Ok(statement)
+}
+
 /// Incremental, line-oriented OpenUI Lang 1.0 streaming parser.
 /// Handles multi-line balanced expressions, skips markdown fences/comments,
 /// and commits each complete statement immediately as chunks arrive.

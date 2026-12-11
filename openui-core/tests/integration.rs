@@ -1,14 +1,16 @@
+use openui_core::widgets::{WidgetCommand, WidgetRegistry};
 use openui_core::{HostCall, KernelHost, KernelMutation, KuiVm, Runtime, StreamingParser, Value};
 
 struct MockHost {
     syscalls: Vec<(String, Value)>,
+    used_kb: f64,
 }
 
 impl KernelHost for MockHost {
     fn query(&mut self, name: &str, _args: &Value) -> Option<Value> {
         match name {
             "sys.mem" => Some(Value::object_from(vec![
-                ("used_kb", Value::Num(4096.0)),
+                ("used_kb", Value::Num(self.used_kb)),
                 ("total_kb", Value::Num(32768.0)),
             ])),
             _ => None,
@@ -59,7 +61,10 @@ btn = Button("Boost", Action([@Set($bpm, 180), @Syscall("pcspeaker.tone", {hz: 4
 
     let mut parser = StreamingParser::new();
     let mut rt = Runtime::new();
-    let mut host = MockHost { syscalls: vec![] };
+    let mut host = MockHost {
+        syscalls: vec![],
+        used_kb: 4096.0,
+    };
     let mut mutations = vec![];
 
     // Feed character-by-character chunks to verify live streaming!
@@ -129,4 +134,71 @@ fn kui_vm_compiles_and_runs_sandboxed_module() {
     assert_eq!(r2, 2);
     assert_eq!(host.pixels, 32);
     assert_eq!(host.beeps, vec![(450, 80), (460, 80)]);
+}
+
+#[test]
+fn taskbar_widget_can_be_sampled_updated_and_undone() {
+    let mut host = MockHost {
+        syscalls: vec![],
+        used_kb: 4096.0,
+    };
+    let mut widgets = WidgetRegistry::default();
+    let source = r#"root = TaskbarWidget("activity", 0, "Memory", mem.used_kb + " KB")
+mem = Query("sys.mem", {}, {used_kb: 0})"#;
+    let command = WidgetCommand::parse(source).unwrap();
+    assert_eq!(command.preview(&mut host).unwrap(), "Memory: 4096 KB");
+    assert!(widgets.entries().is_empty());
+    widgets.apply(command, &mut host).unwrap();
+
+    host.used_kb = 5120.0;
+    widgets.refresh(&mut host);
+    assert_eq!(widgets.entries()[0].value, "5120 KB");
+
+    let edit = r#"root = TaskbarWidget("activity", 1, "Status", "Running")"#;
+    widgets
+        .apply(WidgetCommand::parse(edit).unwrap(), &mut host)
+        .unwrap();
+    assert_eq!(widgets.entries().len(), 1);
+    assert_eq!(widgets.entries()[0].label(), "Status");
+    assert!(widgets
+        .apply(WidgetCommand::parse(edit).unwrap(), &mut host)
+        .is_err());
+
+    let missing_field = r#"root = TaskbarWidget("activity", 2, "Memory", mem.used_mb + " MB")
+mem = Query("sys.mem", {}, {used_kb: 0})"#;
+    assert_eq!(
+        widgets.apply(WidgetCommand::parse(missing_field).unwrap(), &mut host),
+        Err("No scalar field mem.used_mb".into())
+    );
+    assert_eq!(widgets.entries()[0].revision, 2);
+
+    let undo = WidgetCommand::parse(r#"root = UndoWidget("activity", 2)"#).unwrap();
+    widgets.apply(undo, &mut host).unwrap();
+    assert_eq!(widgets.entries()[0].revision, 3);
+    assert_eq!(widgets.entries()[0].value, "5120 KB");
+    let undo_install = WidgetCommand::parse(r#"root = UndoWidget("activity", 3)"#).unwrap();
+    widgets.apply(undo_install, &mut host).unwrap();
+    assert!(widgets.entries().is_empty());
+    assert!(host.syscalls.is_empty());
+}
+
+#[test]
+fn widget_command_rejects_mixed_or_incomplete_programs() {
+    let good = r#"root = TaskbarWidget("clock", 0, "Clock", "12:00")"#;
+    for tail in [
+        r##"change = Theme("#000000", "#000000", "#000000", "#000000")"##,
+        r#"root = UndoWidget("clock", 1)"#,
+        r#"clock = Query("sys.widget", {}, {})"#,
+        r#"clock = Query("sys.rtc", {}, "#,
+    ] {
+        assert!(WidgetCommand::parse(&format!("{good}\n{tail}")).is_err());
+    }
+    assert!(WidgetCommand::parse(&format!("{good} extra")).is_err());
+    assert!(WidgetCommand::parse(
+        r#"root = TaskbarWidget("clock", 0, "Clock", @Syscall("proc.spawn"))"#
+    )
+    .is_err());
+    assert!(
+        WidgetCommand::parse(r#"root = TaskbarWidget("clock", 0, "Clock", clock.time)"#).is_err()
+    );
 }

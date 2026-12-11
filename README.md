@@ -37,6 +37,19 @@ Without a key (streams local OpenUI Lang examples over the same serial protocol)
 make demo
 ```
 
+### Taskbar widgets
+
+With the gateway connected, enter “Put a live network packet counter beside the clock” in **Run**. Then ask it to show memory in the same widget or to undo the last edit. In `make demo`, enter `/widget`, `/widget memory`, and `/widget undo` in that order. The **Widgets** tab in **System** shows installed IDs, live values, and revisions.
+
+A widget response starts with `TaskbarWidget(id, revision, label, value)`. Use revision `0` to install a new ID and the current revision to update it. This definition shows incoming packets.
+
+```text
+root = TaskbarWidget("activity", 0, "Net", net.rx + " RX")
+net = Query("sys.net", {}, {rx: 0})
+```
+
+`UndoWidget(id, revision)` restores a previous definition. Undoing the first install removes it while that revision is in history. A widget can read live system data, and its definition takes effect after the complete response passes validation. Apps can reuse a widget's current value with `Query("sys.widget", {id: "activity"}, {value: "--"})`. The current session can hold up to three widgets and four undo steps per widget in memory.
+
 To run the parser, evaluator, and VM tests on the host:
 
 ```bash
