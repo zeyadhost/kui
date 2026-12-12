@@ -4,9 +4,12 @@
 //! GGTT entries, load firmware or submit commands. Those operations stay
 //! disabled until their hardware prerequisites have physical verification.
 mod firmware;
+mod ggtt;
 mod model;
+mod staging;
 
 pub use firmware::Info as GuCInfo;
+pub use ggtt::{BootstrapPlan, FirmwareMapping, Layout as GgttLayout};
 pub use model::IpVersion;
 
 use super::pci::PciDevice;
@@ -16,6 +19,7 @@ use core::{
     sync::atomic::{fence, Ordering},
 };
 use spin::Once;
+use staging::StagedBuffers;
 
 const BAR0_MMIO_BYTES: u64 = 16 << 20;
 const BAR2_MIN_APERTURE_BYTES: u64 = 256 << 20;
@@ -38,23 +42,40 @@ pub struct Inventory {
     pub graphics: Option<IpVersion>,
     pub media: Option<IpVersion>,
     pub firmware: FirmwareStatus,
+    pub ggtt: Option<GgttLayout>,
+    pub firmware_mapping: Option<FirmwareMapping>,
+    pub bootstrap_capacity: bool,
+    pub staged: bool,
 }
 
 static INVENTORY: Once<Inventory> = Once::new();
+static STAGED: Once<StagedBuffers> = Once::new();
 
 pub fn init(devices: &[PciDevice], guc_bytes: Option<&'static [u8]>) -> Option<Inventory> {
     let dev = devices.iter().find(|dev| {
         model::is_meteor_lake(dev.vendor_id, dev.device_id, dev.class_code, dev.subclass)
     })?;
-    let firmware = match guc_bytes {
-        None => FirmwareStatus::Missing,
-        Some(bytes) => match firmware::GuC::parse_meteor_lake(bytes) {
-            Ok(guc) => FirmwareStatus::Ready(guc.info()),
-            Err(_) => FirmwareStatus::Invalid,
-        },
+    let parsed = guc_bytes.and_then(|bytes| firmware::GuC::parse_meteor_lake(bytes).ok());
+    let firmware = match (guc_bytes, parsed) {
+        (None, _) => FirmwareStatus::Missing,
+        (Some(_), None) => FirmwareStatus::Invalid,
+        (Some(_), Some(guc)) => FirmwareStatus::Ready(guc.info()),
     };
     let mmio = dev.read_bar(0);
     let aperture = dev.read_bar(2);
+    let ggtt = GgttLayout::from_gmch(dev.read32(0x50));
+    let firmware_mapping = match (ggtt, firmware) {
+        (Some(layout), FirmwareStatus::Ready(info)) => FirmwareMapping::new(layout, &info),
+        _ => None,
+    };
+    // Linux accepts pre-locked WOPCM layouts up to 8 MiB. If a plan fits at
+    // that maximum bias, the actual smaller locked bias has enough room too.
+    let bootstrap_capacity = match (ggtt, firmware) {
+        (Some(layout), FirmwareStatus::Ready(info)) => {
+            BootstrapPlan::new(layout, 8 << 20, &info).is_some()
+        }
+        _ => false,
+    };
     let mut status = Inventory {
         device_id: dev.device_id,
         revision: dev.read32(0x08) as u8,
@@ -63,6 +84,10 @@ pub fn init(devices: &[PciDevice], guc_bytes: Option<&'static [u8]>) -> Option<I
         graphics: None,
         media: None,
         firmware,
+        ggtt,
+        firmware_mapping,
+        bootstrap_capacity,
+        staged: false,
     };
     // Linux validates these Gen8+ BAR layouts before using the GGTT. Do not
     // touch even read-only registers through an unexpected PCI aperture.
@@ -94,6 +119,17 @@ pub fn init(devices: &[PciDevice], guc_bytes: Option<&'static [u8]>) -> Option<I
             dev.write32(0x04, u32::from(command));
         }
     }
+    // Only pin and populate RAM here. Before a future DMA submission, the
+    // driver must clean CPU caches, read the locked WOPCM bias, and verify
+    // every GGTT write by readback while the device is still quiescent.
+    if STAGED.get().is_none() && status.bootstrap_capacity && status.graphics.is_some() {
+        if let (Some(mapping), Some(guc)) = (status.firmware_mapping, parsed) {
+            if let Some(buffers) = StagedBuffers::new(&mapping, &guc) {
+                STAGED.call_once(|| buffers);
+            }
+        }
+    }
+    status.staged = STAGED.get().is_some();
     let status = *INVENTORY.call_once(|| status);
     crate::serial_println!(
         "[intel-gpu] Meteor Lake {:04x} rev {:02x}, MMIO {:#x}, aperture {:#x}",
@@ -108,9 +144,10 @@ pub fn init(devices: &[PciDevice], guc_bytes: Option<&'static [u8]>) -> Option<I
             graphics.architecture,
             graphics.release,
             graphics.step,
-            media.map_or_else(|| "unavailable".into(), |ip| {
-                alloc::format!("{}.{} step {}", ip.architecture, ip.release, ip.step)
-            })
+            media.map_or_else(
+                || "unavailable".into(),
+                |ip| { alloc::format!("{}.{} step {}", ip.architecture, ip.release, ip.step) }
+            )
         ),
         (None, _) => crate::serial_println!("[intel-gpu] always-on GMD_ID probe failed"),
     }
@@ -134,6 +171,42 @@ pub fn init(devices: &[PciDevice], guc_bytes: Option<&'static [u8]>) -> Option<I
         FirmwareStatus::Missing => crate::serial_println!("[intel-gpu] GuC firmware missing"),
         FirmwareStatus::Invalid => crate::serial_println!("[intel-gpu] GuC firmware rejected"),
     }
+    match status.ggtt {
+        Some(layout) => crate::serial_println!(
+            "[intel-gpu] GGTT {} MiB, {} entries, {} KiB table at BAR0 + 8 MiB",
+            layout.address_bytes >> 20,
+            layout.entries(),
+            layout.table_bytes >> 10
+        ),
+        None => crate::serial_println!("[intel-gpu] GGTT size unavailable"),
+    }
+    if let Some(mapping) = status.firmware_mapping {
+        crate::serial_println!(
+            "[intel-gpu] GuC DMA plan source {:#x}, {} pages, {} bytes; no entries written",
+            mapping.dma.source_ggtt,
+            mapping.image.pages(),
+            mapping.dma.copy_bytes
+        );
+    }
+    if let Some(buffers) = STAGED.get() {
+        crate::serial_println!(
+            "[intel-gpu] staged GuC at {:#x} ({} pages), RSA at {:#x}, scratch at {:#x}",
+            buffers.firmware_physical,
+            buffers.firmware_pages,
+            buffers.rsa_physical,
+            buffers.scratch_physical
+        );
+    } else if status.firmware_mapping.is_some() {
+        crate::serial_println!("[intel-gpu] firmware RAM staging unavailable");
+    }
+    crate::serial_println!(
+        "[intel-gpu] bootstrap capacity {}, locked WOPCM bias read pending",
+        if status.bootstrap_capacity {
+            "validated"
+        } else {
+            "unavailable"
+        }
+    );
     crate::serial_println!("[intel-gpu] native execution disabled; CPU rendering active");
     Some(status)
 }

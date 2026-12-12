@@ -30,8 +30,5 @@ impl IpVersion {
 }
 
 pub fn is_meteor_lake(vendor: u16, device: u16, class: u8, subclass: u8) -> bool {
-    vendor == INTEL_VENDOR
-        && METEOR_LAKE_IDS.contains(&device)
-        && class == 0x03
-        && subclass == 0x00
+    vendor == INTEL_VENDOR && METEOR_LAKE_IDS.contains(&device) && class == 0x03 && subclass == 0x00
 }

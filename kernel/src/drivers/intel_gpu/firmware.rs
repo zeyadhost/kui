@@ -52,9 +52,8 @@ impl<'a> GuC<'a> {
         if bytes.len() < CSS_BYTES {
             return Err(Error::HeaderTruncated);
         }
-        let word = |index: usize| {
-            u32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap())
-        };
+        let word =
+            |index: usize| u32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap());
         let header_dw = word(1);
         let size_dw = word(6);
         let key_dw = word(7);
@@ -97,10 +96,7 @@ impl<'a> GuC<'a> {
             return Err(Error::UnsupportedSubmission);
         }
         let private_bytes = word(30) as usize;
-        if private_bytes == 0
-            || private_bytes > MAX_PRIVATE_BYTES
-            || private_bytes & 0xfff != 0
-        {
+        if private_bytes == 0 || private_bytes > MAX_PRIVATE_BYTES || private_bytes & 0xfff != 0 {
             return Err(Error::UnsupportedPrivateData);
         }
         let info = Info {

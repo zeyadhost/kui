@@ -899,6 +899,7 @@ impl Inspector {
                     |ip| format!("{}.{}", ip.architecture, ip.release),
                 );
                 let guc = match gpu.firmware {
+                    intel_gpu::FirmwareStatus::Ready(_) if gpu.staged => "staged",
                     intel_gpu::FirmwareStatus::Ready(_) => "validated",
                     intel_gpu::FirmwareStatus::Missing => "missing",
                     intel_gpu::FirmwareStatus::Invalid => "rejected",

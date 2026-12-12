@@ -1,5 +1,7 @@
 #[path = "../../kernel/src/drivers/intel_gpu/firmware.rs"]
 mod firmware;
+#[path = "../../kernel/src/drivers/intel_gpu/ggtt.rs"]
+mod ggtt;
 #[path = "../../kernel/src/drivers/intel_gpu/model.rs"]
 mod model;
 
@@ -16,8 +18,22 @@ fn parses_the_pinned_meteor_lake_guc_and_separates_rsa() {
     let guc = GuC::parse_meteor_lake(MTL_GUC).unwrap();
     let info = guc.info();
     assert_eq!(MTL_GUC.len(), 320_320);
-    assert_eq!(info.version, Version { major: 70, minor: 53, patch: 0 });
-    assert_eq!(info.submission, Version { major: 1, minor: 26, patch: 0 });
+    assert_eq!(
+        info.version,
+        Version {
+            major: 70,
+            minor: 53,
+            patch: 0
+        }
+    );
+    assert_eq!(
+        info.submission,
+        Version {
+            major: 1,
+            minor: 26,
+            patch: 0
+        }
+    );
     assert_eq!(info.upload_bytes, 319_936);
     assert_eq!(info.rsa_bytes, 384);
     assert_eq!(info.private_bytes, 0x801000);
@@ -43,32 +59,142 @@ fn register_sized_rsa_uses_the_other_hardware_path() {
 
 #[test]
 fn rejects_truncation_overflow_and_unsupported_abi_data() {
-    assert_eq!(GuC::parse_meteor_lake(&MTL_GUC[..127]).unwrap_err(), Error::HeaderTruncated);
-    assert_eq!(GuC::parse_meteor_lake(&MTL_GUC[..MTL_GUC.len() - 1]).unwrap_err(), Error::PayloadTruncated);
+    assert_eq!(
+        GuC::parse_meteor_lake(&MTL_GUC[..127]).unwrap_err(),
+        Error::HeaderTruncated
+    );
+    assert_eq!(
+        GuC::parse_meteor_lake(&MTL_GUC[..MTL_GUC.len() - 1]).unwrap_err(),
+        Error::PayloadTruncated
+    );
 
     let mut bad = MTL_GUC.to_vec();
     set_word(&mut bad, 1, 32);
-    assert_eq!(GuC::parse_meteor_lake(&bad).unwrap_err(), Error::InvalidHeaderSize);
+    assert_eq!(
+        GuC::parse_meteor_lake(&bad).unwrap_err(),
+        Error::InvalidHeaderSize
+    );
 
     let mut bad = MTL_GUC.to_vec();
     set_word(&mut bad, 7, u32::MAX);
-    assert_eq!(GuC::parse_meteor_lake(&bad).unwrap_err(), Error::InvalidHeaderSize);
+    assert_eq!(
+        GuC::parse_meteor_lake(&bad).unwrap_err(),
+        Error::InvalidHeaderSize
+    );
 
     let mut bad = MTL_GUC.to_vec();
     set_word(&mut bad, 6, 0);
-    assert_eq!(GuC::parse_meteor_lake(&bad).unwrap_err(), Error::InvalidPayloadSize);
+    assert_eq!(
+        GuC::parse_meteor_lake(&bad).unwrap_err(),
+        Error::InvalidPayloadSize
+    );
 
     let mut bad = MTL_GUC.to_vec();
     set_word(&mut bad, 16, 69 << 16);
-    assert_eq!(GuC::parse_meteor_lake(&bad).unwrap_err(), Error::UnsupportedVersion);
+    assert_eq!(
+        GuC::parse_meteor_lake(&bad).unwrap_err(),
+        Error::UnsupportedVersion
+    );
 
     let mut bad = MTL_GUC.to_vec();
     set_word(&mut bad, 17, 0);
-    assert_eq!(GuC::parse_meteor_lake(&bad).unwrap_err(), Error::UnsupportedSubmission);
+    assert_eq!(
+        GuC::parse_meteor_lake(&bad).unwrap_err(),
+        Error::UnsupportedSubmission
+    );
 
     let mut bad = MTL_GUC.to_vec();
     set_word(&mut bad, 30, 1);
-    assert_eq!(GuC::parse_meteor_lake(&bad).unwrap_err(), Error::UnsupportedPrivateData);
+    assert_eq!(
+        GuC::parse_meteor_lake(&bad).unwrap_err(),
+        Error::UnsupportedPrivateData
+    );
+}
+
+#[test]
+fn derives_bounded_ggtt_layouts_and_meteor_lake_ptes() {
+    let one_gib = ggtt::Layout::from_gmch(1 << 6).unwrap();
+    assert_eq!(one_gib.table_bytes, 2 << 20);
+    assert_eq!(one_gib.address_bytes, 1 << 30);
+    assert_eq!(one_gib.entries(), 262_144);
+    let two_gib = ggtt::Layout::from_gmch(2 << 6).unwrap();
+    assert_eq!(two_gib.table_bytes, 4 << 20);
+    assert_eq!(two_gib.address_bytes, 2u64 << 30);
+    let four_gib = ggtt::Layout::from_gmch(3 << 6).unwrap();
+    assert_eq!(four_gib.table_bytes, 8 << 20);
+    assert_eq!(four_gib.address_bytes, 4u64 << 30);
+    assert!(ggtt::TABLE_OFFSET + u64::from(four_gib.table_bytes) <= (16 << 20));
+    assert_eq!(ggtt::Layout::from_gmch(0), None);
+
+    let physical = 0x1234_5000;
+    let uncached = ggtt::encode_pte(physical, ggtt::UNCACHED_PAT).unwrap();
+    assert_eq!(uncached, physical | 1 | (1u64 << 53));
+    assert_eq!(uncached & 2, 0); // system memory, never local memory
+    let writeback = ggtt::encode_pte(physical, 3).unwrap();
+    assert_eq!(
+        writeback & ((1u64 << 53) | (1u64 << 52)),
+        (1u64 << 53) | (1u64 << 52)
+    );
+    assert_eq!(ggtt::encode_pte(physical + 1, 2), None);
+    assert_eq!(ggtt::encode_pte(1u64 << 46, 2), None);
+    assert_eq!(ggtt::encode_pte(physical, 4), None);
+}
+
+#[test]
+fn plans_real_firmware_dma_and_segregates_runtime_buffers() {
+    let info = GuC::parse_meteor_lake(MTL_GUC).unwrap().info();
+    let layout = ggtt::Layout::from_gmch(1 << 6).unwrap();
+    let mapping = ggtt::FirmwareMapping::new(layout, &info).unwrap();
+    assert_eq!(mapping.image.start, 0x3ee0_0000);
+    assert_eq!(mapping.image.bytes, 323_584);
+    assert_eq!(mapping.image.pages(), 79);
+    assert_eq!(mapping.pte_flags, 1 | (1u64 << 53));
+    assert_eq!(
+        mapping.encode_page(0x1234_5000, 0),
+        Some(0x1234_5000 | 1 | (1u64 << 53))
+    );
+    assert_eq!(
+        mapping.encode_page(0x1234_5000, 78),
+        Some(0x1239_3000 | 1 | (1u64 << 53))
+    );
+    assert_eq!(mapping.encode_page(0x1234_5000, 79), None);
+    assert_eq!(mapping.dma.source_ggtt, 0x3ee0_0000);
+    assert_eq!(mapping.dma.destination_wopcm, 0x2000);
+    assert_eq!(mapping.dma.destination_high, 7 << 16);
+    assert_eq!(mapping.dma.copy_bytes, 319_936);
+    assert_eq!(mapping.dma.control, 0x0011_0011);
+
+    let plan = ggtt::BootstrapPlan::new(layout, 0x20_0000, &info).unwrap();
+    assert_eq!(plan.scratch.start, 0x20_0000);
+    assert_eq!(plan.rsa.start, 0x20_1000);
+    assert_eq!(plan.rsa.bytes, 4096);
+    assert_eq!(plan.next_free, 0x20_2000);
+    assert!(plan.rsa.start >= 0x20_0000);
+    assert!(plan.rsa.start + plan.rsa.bytes as u64 <= ggtt::GUC_TOP);
+    assert!(plan.rsa.start + plan.rsa.bytes as u64 <= mapping.image.start);
+    assert!(ggtt::BootstrapPlan::new(layout, 8 << 20, &info).is_some());
+
+    let four_gib = ggtt::Layout::from_gmch(3 << 6).unwrap();
+    let high = ggtt::FirmwareMapping::new(four_gib, &info).unwrap();
+    assert_eq!(high.image.start, ggtt::GUC_TOP);
+}
+
+#[test]
+fn normal_allocator_respects_pin_bias_and_reserved_firmware_window() {
+    let layout = ggtt::Layout::from_gmch(1 << 6).unwrap();
+    let firmware_start = layout.address_bytes - ggtt::FIRMWARE_RESERVE_BYTES;
+    let mut allocator = ggtt::NormalAllocator::new(layout, 0x20_0000).unwrap();
+    let region = allocator.allocate(4097).unwrap();
+    assert_eq!(region.start, 0x20_0000);
+    assert_eq!(region.bytes, 8192);
+    assert_eq!(allocator.next_free(), 0x20_2000);
+    assert_eq!(ggtt::NormalAllocator::new(layout, 0), None);
+    assert_eq!(ggtt::NormalAllocator::new(layout, 0x20_0001), None);
+
+    let mut full = ggtt::NormalAllocator::new(layout, (firmware_start - 4096) as u32).unwrap();
+    assert!(full.allocate(4096).is_some());
+    assert_eq!(full.next_free(), firmware_start);
+    assert_eq!(full.allocate(4096), None);
 }
 
 #[test]
