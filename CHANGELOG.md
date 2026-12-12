@@ -4,18 +4,22 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 ## [Unreleased]
 
+### Fixed
+
+- Compact spaces desktop shortcuts 76 px apart. Generated windows show empty tables, count omitted rows and mark truncated text. Pending status labels and clipped Inter text use the same ellipsis.
+
 ## [0.2.0] - 2026-12-12
 
-The boot ISO grew from 5.35 MB to 28.30 MB. Bundled sources, licenses and build inputs in `/userspace-source` account for 14.75 MB, including 9.37 MB for the glmark2 archive. The guest SDK adds 3.92 MB, the program archive 1.45 MB and Intel firmware 0.32 MB. These files ship on the ISO. A separate data disk is optional.
+The boot ISO grew from 5.35 MB to 28.30 MB. The sources, licenses and build inputs in `/userspace-source` total 14.75 MB. That includes the 9.37 MB glmark2 archive with the models. The guest SDK adds 3.92 MB, the program archive 1.45 MB and Intel firmware 0.32 MB. The data disk remains optional.
 
 ### Added
 
 - Compact now uses a teal desktop, adapted Carbon icons and shared focus, selection and error styles. Start has a single column, keyboard navigation and separate icons for each power action. Classic remains available in Limine.
 - Graphical Files shows hover, press, focus and selection states. The guest SDK includes its icon masks.
-- Added native Meteor Lake discovery, GuC parsing, GGTT/DMA planning, pinned RAM staging, and explicitly gated WOPCM and one-entry GGTT readback/restore probes with results in System → Hardware. The default boot performs no forcewake or GGTT writes; DMA and native execution remain disabled.
-- Added optional host Vulkan desktop composition and OpenGL ES 2 triangle rendering over a private QEMU shared-memory device, with automatic CPU fallback. The kui demo draws glmark2 2023.01 models using client arrays and vertex buffers. Its FPS measures the kui demo alone.
+- System → Hardware shows the results of the Meteor Lake probe. The driver parses GuC firmware, plans GGTT/DMA ranges and stages the image in pinned RAM. The optional diagnostics read WOPCM and test readback and restoration of one GGTT entry. Default boot skips forcewake and GGTT writes. DMA and native GPU execution remain disabled.
+- The optional QEMU helper uses Vulkan for desktop composition and OpenGL ES 2 for triangles over a private shared-memory device. Rendering falls back to the CPU. The kui demo draws glmark2 2023.01 models using client arrays and vertex buffers. Its FPS measures the kui demo alone.
 - The Ring 3 window manager handles hit testing, resizing and visible regions. If it exits, the desktop keeps its windows and starts another instance.
-- Added an interactive BusyBox shell, TinyCC in the guest, signed package catalogs and offline use of installed programs.
+- Use the interactive BusyBox shell and TinyCC in the guest. Install programs from signed package catalogs and run them offline.
 - Run a dynamically linked PIE with `dyncheck` or restart a failed program with `supervise /bin/PROGRAM`.
 - Linux programs can fork, exec, wait for children, handle signals, start shared-memory threads, duplicate descriptors and exchange messages through local socket pairs or private queues.
 - Added demand allocation, copy-on-write memory, anonymous page protection, thread-local storage, futex waits and x87/SSE context switching.
@@ -29,13 +33,13 @@ The boot ISO grew from 5.35 MB to 28.30 MB. Bundled sources, licenses and build 
 ### Changed
 
 - kui sizes its kernel heap at boot, uses multiple regions of available RAM for pages, and grows the task table from four slots to as many as 256. Secondary CPUs run framebuffer jobs and bounded native user tasks, then halt until the next work interrupt. Legacy interrupts use I/O APIC routing with a PIC fallback.
-- Shortened the setup guide for trying the ISO and running demo, live, or offline sessions.
+- The setup guide covers booting the ISO and running demo, live or offline sessions.
 - The ISO now includes the Inter source URL, checksum, and tool versions in `source.json`.
 - The ISO carries the unmodified Intel GuC 70.53.0 firmware with its own license and source metadata.
 
 ### Fixed
 
-- Prepare ACPI wake events before entering S5. QEMU checks distinguish shutdown from reset. Physical shutdown still needs confirmation.
+- Shutdown prepares ACPI wake events before entering S5. QEMU checks distinguish shutdown from reset. Physical shutdown still needs confirmation.
 - Clarified the test described in `0071916`. Only the WOPCM inputs model the register values. GGTT readback and restoration use a RAM-backed shadow table.
 
 ## [0.1.0] - 2026-12-11

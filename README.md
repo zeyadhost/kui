@@ -5,9 +5,11 @@
   </picture>
 </p>
 
-kui is an experimental x86-64 Rust kernel. It renders OpenUI Lang directly in a framebuffer desktop and can keep generated tools on the desktop state disk.
+kui is an experimental x86-64 Rust kernel with a framebuffer desktop. It reads OpenUI Lang, draws the controls and connects them to kernel data.
 
-Download the bootable ISO from [GitHub Releases](https://github.com/zeyadhost/kui/releases). Limine offers the default Compact desktop and a Classic entry.
+**Release v0.2.0** · Download the 28.3 MB BIOS and UEFI ISO from [GitHub Releases](https://github.com/zeyadhost/kui/releases). Limine starts Compact by default and also offers Classic.
+
+The ISO grew from 5.35 MB to 28.30 MB. Of the 14.75 MB in `/userspace-source`, 9.37 MB is the glmark2 archive with the models. The SDK adds 3.92 MB, the program archive 1.45 MB and Intel firmware 0.32 MB.
 
 ## Run from source
 
@@ -18,35 +20,84 @@ rustup target add x86_64-unknown-none
 make demo
 ```
 
-The restartable Ring 3 `kui-wm` service selects the active and pointed window, handles drag and resize constraints, and computes visible regions for overlapping windows. The kernel retains the client state, chrome, widget rasterization and final scanout. It draws directly at startup and if a frame cannot use the service. Killing `kui-wm` leaves clients open and the next frame starts a replacement.
+Choose **Start → Examples → Hardware**. The demo bridge streams a built-in OpenUI program without an API key. The guest shows heap use, uptime, interrupts and PCI devices.
 
-Press **F3** or choose **Start → Terminal** for the native shell. Try `ls /bin`, `echo "hello kui" | uppercase`, or `sleep 30 &` followed by `jobs` and `fg PID`. Ctrl+C stops the foreground job. Type `help` for more commands. The native shell runs in Ring 3 and builds its own pipelines using `pipe`, `fork`, `dup2`, `execve` and `wait4`. The desktop receives PIDs for job display and input routing. File grants, volume controls and terminal UI commands use the desktop interface.
+## OpenUI and the host bridge
+
+The AI layer is thin. Set `OPENUI_API_KEY` on the host and run `make run`. The bridge sends the prompt and kernel context to OpenUI Gateway over HTTPS and streams OpenUI Lang back over COM1. Check the connection under **Start → Gateway setup**.
+
+The guest evaluates the window on redraw. On physical hardware, live prompts require a host bridge on COM1. Input, battery and network support depend on the hardware.
+
+The desktop state disk defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/kui/widgets.img`. Set `KUI_WIDGET_DISK` to use another image. Run `./scripts/run.sh --no-bridge` to reopen installed viewers offline. Saving an ordinary generated window only pins it for the current session.
+
+## Use the shell
+
+Press **F3** or choose **Start → Terminal**. Try `ls /bin`, `echo "hello kui" | uppercase`, or `sleep 30 &` followed by `jobs` and `fg PID`. Type `help` to list commands.
+
+The native shell runs in Ring 3. It builds pipelines with `pipe`, `fork`, `dup2`, `execve` and `wait4`. The desktop receives PIDs for job display and input routing. The shell still special-cases too many commands. For example, `ls /home` requests a listing from the desktop, while `ls -l /home` runs `/bin/ls`. File grants, volume controls and terminal UI commands also go through the desktop.
+
+Pipelines support up to 16 stages. Use `>` for replacement and `>>` for append. Ctrl+C interrupts a foreground job. Ctrl+D sends EOF on an empty line. Ctrl+Z suspends a job and `bg PID` resumes it. A background reader waits for `fg PID`. Programs can use canonical and raw input, PTY pairs, window size queries and a subset of VT control sequences.
 
 Type `login` to enter an interactive BusyBox ash login shell in the current local account. It inherits `PATH=/bin:/home/bin`, supports shell scripts, pipelines, redirection and job control, and returns to the native prompt on `exit`. Try `sleep 30 &`, `jobs`, `fg`, Ctrl+Z, `fg` and Ctrl+C. The ash login mode does not authenticate users.
 
-For file viewers, run `python3 scripts/make-data.py build/data.iso` once, then `KUI_DATA_DISK=build/data.iso make demo`. Choose **Start → Open file...**, select a file and approve the read-only grant. Reuse the same image with `KUI_DATA_DISK=build/data.iso ./scripts/run.sh --no-bridge` and reopen the viewer from **Start → Apps**. Regenerating the image changes its identity.
+### Local permissions
 
-Try `cat /data/server.log | words` or `lines < /data/metrics.csv > /tmp/count`. Pipelines support up to 16 stages. Use `>` for replacement and `>>` for append. Ctrl+D sends EOF, Ctrl+Z suspends the foreground job and `bg PID` resumes it. A background reader waits for `fg PID`. Programs can use canonical and raw input, PTY pairs, window size queries and a subset of VT control sequences.
+The desktop runs programs as kui (UID 1000). Prefix a pipeline with `guest` to run it as UID 1001. Use `runas 1042 COMMAND` to select a numeric identity from 1001 through 65534. Use `give 1042 /tmp/file` to transfer a session-owned file. These commands assume a trusted local operator. There is no login service or authentication.
+
+## Open a file from a data disk
+
+For file viewers, run `python3 scripts/make-data.py build/data.iso` once, then `KUI_DATA_DISK=build/data.iso make demo`. Choose **Start → Open file...**, select a file and approve the read-only grant.
+
+Reuse the same image with `KUI_DATA_DISK=build/data.iso ./scripts/run.sh --no-bridge` and reopen the viewer from **Start → Apps**. Regenerating the image changes its identity.
+
+Try `cat /data/server.log | words` or `lines < /data/metrics.csv > /tmp/count`.
+
+With the data image attached, type `/linux /data/server.log` in Run. The bundled Linux ELF previews the beginning and end of that file offline. The path is a read-only grant for that launch. A program supplied via `KUI_LINUX_ELF` receives the same path in `argv[1]`.
+
+To include a local file, create a separate image with `python3 scripts/make-data.py build/extra.iso --include notes.txt` and set `KUI_DATA_DISK=build/extra.iso`.
+
+In Run, `/linux /data/server.log | words` counts words and `/linux /data/metrics.csv | lines` counts newline characters, including the CSV header. These two commands use the bundled reader and text utility offline. The reader opens the file and the utility reads only from its stdin pipe. Run `make check-kernel` to exercise blocking, peer exit and pipe transfers in QEMU.
 
 ## Files and local programs
 
-The bootloader supplies a read-only USTAR volume mounted at `/bin`. Its directory and executable files come from [pack-bin.py](scripts/pack-bin.py). BusyBox applets share one binary. To add your own compatible ELF programs without editing kernel code, put them in a directory and run `KUI_BIN_DIR=path/to/programs make run`. Names must be unique. The archive accepts up to 256 entries, 1 MiB per executable and 8 MiB total. For installation inside a running system, use `pkg` instead.
+Back up older home images before upgrading. The kernel reads v1 and v2 images. On commit it writes v2 for slots up to 8 MiB and v3 for larger slots. Older kernels may be unable to read the new generation. A nearly full v1 disk may need free space for the new metadata.
 
-`make run` and `make demo` create a separate 4 MiB volume at `${XDG_DATA_HOME:-$HOME/.local/share}/kui/home.img`. Set `KUI_HOME_DISK` to another path or `off`. Only a drive marked by [make-home.py](scripts/make-home.py) can back `/home`. Without a marked drive, home lives in RAM. `mount` shows the active mode. `/tmp` lasts until reboot. Unmount and remount with `umount /home` and `mount /home`. Close open files first.
+`make run` and `make demo` create a separate 4 MiB volume at `${XDG_DATA_HOME:-$HOME/.local/share}/kui/home.img`. Set `KUI_HOME_DISK` to another path or `off`. Only a drive marked by [make-home.py](scripts/make-home.py) can back `/home`. Without a marked drive, home lives in RAM. `mount` shows the active mode. `/tmp` lasts until reboot.
 
-Use `mount --bind /home/docs /tmp/view` with an existing source and an empty, session-owned target. List bindings with `mount` and remove one with `umount /tmp/view`. Open descriptors retain their backing files. The 16 directory bindings last until reboot. If media disappears, use `recover /home/draft /tmp/rescue` for each still-readable file. Recovery requires a new destination, free RAM and all source pages. It cannot fetch uncached pages from a missing disk.
+Unmount and remount with `umount /home` and `mount /home`. Close open files first.
 
-The local shell can use `runas 1042 COMMAND` to drop to a numeric identity from 1001 through 65534, and `give 1042 /tmp/file` to transfer a session-owned file. These commands assume a trusted local operator. There is no login authentication yet.
+Open `files` in the terminal or `files -g` in its own desktop window. Both accept an optional directory. In the window, click an entry to select it and click the selected entry to open it. Use Up to go to the parent and the toolbar for file operations.
 
-Open `files` in the terminal or `files -g` in its own desktop window. Both accept an optional directory. In the window, click an entry to select it and click the selected entry to open it. Use Up to go to the parent and the toolbar for file operations. Use / to find the next match, S to sort by size or name and I for ownership and permissions. Enter opens a directory or previews a file, Backspace goes up, and `m`, `c`, `r`, `d` and `q` create a directory, copy, rename, delete and quit. Use `edit /home/notes` to write a text file. Ctrl+S saves it and Ctrl+Q exits. The desktop session runs programs as kui (UID 1000). Prefix a pipeline with `guest` to run it as UID 1001. This is a local permissions boundary with two fixed identities. There is no login service.
+Use / to find the next match, S to sort by size or name and I for ownership and permissions. Enter opens a directory or previews a file. Backspace goes up. The keys `m`, `c`, `r`, `d` and `q` create a directory, copy, rename, delete and quit. Use `edit /home/notes` to write a text file. Ctrl+S saves it and Ctrl+Q exits.
 
 Both writable directories support hard links to owned regular files, symbolic links and second-resolution access, modification and change times. Try `ln notes backup`, `ln -s notes shortcut` and `readlink shortcut`. Hard links stay on one volume and share contents and permissions. The kernel follows up to 40 symbolic links and supports local executable scripts with a single ELF interpreter such as `#!/bin/sh`.
 
-Back up older home images before upgrading. The kernel reads v1 and v2 images. On commit it writes v2 for slots up to 8 MiB and v3 for larger slots. Older kernels may be unable to read the new generation. A nearly full v1 disk may need free space for the new metadata.
+Use `mount --bind /home/docs /tmp/view` with an existing source and an empty, session-owned target. List bindings with `mount` and remove one with `umount /tmp/view`. Open descriptors retain their backing files. The limit is 16 directory bindings. They last until reboot.
+
+If media disappears, use `recover /home/draft /tmp/rescue` for each still-readable file. Recovery requires a new destination, free RAM and all source pages. It cannot fetch uncached pages from a missing disk.
+
+For removable home storage, attach a tagged USB drive on an xHCI root port with an empty RAM home, then use `mount /home`. Run `umount /home` before unplugging it. Mount refuses to replace a populated RAM home. After `make iso`, `python3 scripts/check-hotplug.py` exercises two different drives in one boot.
 
 To inspect a home image offline, stop the VM and run `python3 scripts/recover-home.py path/to/home.img`. Add `--extract recovered` to copy the newest intact snapshot into a new private directory or `--generation N` to select an older valid snapshot. The tool opens the image read-only and omits guest privileges on extracted files. It recreates validated hard links inside the destination and saves each symbolic link as a regular file containing its target text.
 
-Compile and install a program **inside kui** with the following Terminal commands.
+### Storage limits
+
+| Storage | Behavior and limits |
+| --- | --- |
+| Home | IDE, AHCI, NVMe, VirtIO block and xHCI USB mass storage with 512-byte sectors. Two independent commit slots with flush barriers. Each slot reuses unchanged 4 KiB blocks, checksums each block and stores partial blocks inline with the catalog. Up to 128 MiB per slot depending on volume size. Mount validates pages for rollback. Reads fetch requested pages from disk and cache at most one 4 KiB page per file. Edits retain dirty pages until sync. Sparse extensions read as zeros. KUIHOME1 and KUIHOME2 remain readable. Volumes above the old limit switch to KUIHOME3 on commit. |
+| Writable files | Up to 1,024 entries across home and scratch, 64 names per regular file, 16 MiB per file and 2 MiB of scratch storage. Paths are limited to 255 bytes with 64-byte components. |
+| ISO9660 | `--include` accepts files or nested directories. The image supports 64 entries, 1 MiB per file and 4 MiB total. New images carry the KUI-DATA application ID. Set `KUI_DATA_BUS=virtio` to use a read-only block device, or use the default ATAPI transport, which also accepts legacy images with the kui-data serial. |
+| FAT32 | Set `KUI_IMPORT_DISK` to an image with a FAT32 volume labeled `KUIIMPORT`. It can occupy the entire disk, a primary MBR FAT32 partition or a GPT partition (up to 256 standard 128-byte entries). The launcher attaches it as read-only VirtIO at `/media`. Import preserves valid VFAT long names within the component limit, falling back to lowercase short names. Limits are 64 entries, 1 MiB per file and 4 MiB total. |
+
+### Build and install a program
+
+The bootloader supplies a read-only USTAR volume mounted at `/bin`. Its directory and executable files come from [pack-bin.py](scripts/pack-bin.py). BusyBox applets share one binary. To add your own compatible ELF programs without editing kernel code, put them in a directory and run `KUI_BIN_DIR=path/to/programs make run`. Names must be unique. The archive accepts up to 256 entries, 1 MiB per executable and 8 MiB total. For installation inside a running system, use `pkg` instead.
+
+The SDK includes musl headers, startup objects and a static library. [scripts/kui-cc.sh](scripts/kui-cc.sh) builds the same ABI on the host. Local packages are single x86-64 ELF files stored in `/home/bin`. Only install programs you trust. They get the session's filesystem and network permissions. Built-in commands take precedence.
+
+A program launched directly from `/data` has restricted access. The interactive file browser can read the entire imported image. The viewer picker retains its separate file grants.
+
+In Terminal, run these commands **inside kui**. In the editor, press Ctrl+S to save and Ctrl+Q to return to the shell.
 
 ```sh
 cd /home
@@ -64,33 +115,67 @@ Local exec resolves additional shared libraries in `/home/lib`, including versio
 
 Rebuild the bundled browser with `tcc -static -o /tmp/files /usr/src/files.c` and run `/tmp/files /home`. The test image builds and runs this program from source.
 
+### Check a package before installation
+
+For a local package catalog use `pkg bundle INDEX SHA256 NAME` from the directory containing the binaries. Each line in INDEX is a filename, its SHA-256 and up to eight dependency names separated by spaces. The catalog has a 16 KiB limit and holds up to 64 entries. Obtain its digest independently.
+
+The installer resolves dependencies first and verifies each file as it copies it. Publication is atomic per file. An earlier dependency stays installed if a later file fails. Plain `pkg install FILE NAME` is for trusted local builds.
+
 Use `pkg signed INDEX SIGNATURE PUBLIC_POINT NAME` for a signed local catalog. The signature must be a DER-encoded ECDSA signature over the exact catalog bytes with SHA-256 and P-256. Supply the trusted public point independently as a 65-byte uncompressed binary file. The installer checks the signature before parsing any entries. `make check-package` tests both a good catalog and a modified copy using a disposable test signer.
 
-For a local package catalog use `pkg bundle INDEX SHA256 NAME` from the directory containing the binaries. Each line in INDEX is a filename, its SHA-256 and up to eight dependency names separated by spaces. The catalog has a 16 KiB limit and holds up to 64 entries. Obtain its digest independently. The installer resolves dependencies first and verifies each file as it copies it. Publication is atomic per file. An earlier dependency stays installed if a later file fails. Plain `pkg install FILE NAME` is for trusted local builds.
+To install a trusted binary from a local HTTP server, enter `login` and use `wget http://10.0.2.2:8000/example` in `/home` with QEMU user networking.
 
-The SDK includes musl headers, startup objects and a static library. [scripts/kui-cc.sh](scripts/kui-cc.sh) builds the same ABI on the host. Local packages are single x86-64 ELF files stored in `/home/bin`. Only install programs you trust. They get the session's filesystem and network permissions. Built-in commands take precedence. A program launched directly from `/data` has restricted access. The interactive file browser can read the entire imported image. The viewer picker retains its separate file grants.
+Verify the digest against a value obtained independently, for example `pkg install example hello EXPECTED_SHA256`. Replace the placeholder with the trusted 64-digit hex digest. The bundled wget supports HTTP over IPv4. Use `fetch` for HTTPS. The installed program runs as `hello` after reboot when home is persistent.
 
-### Display and input
+## Display and input
 
-The desktop uses the firmware framebuffer, Bochs page flips or the VMware SVGA II FIFO for solid spans. The SVGA driver checks the changed pixel in video memory before using accelerated drawing. Use `standby` in the native shell to sync home and blank the screen. A key or pointer motion restores the display. Tasks continue running. This command does not suspend the machine.
+The restartable Ring 3 `kui-wm` service selects the active and pointed window, handles drag and resize constraints, and computes visible regions for overlapping windows. The kernel keeps client state, draws the chrome and widgets, and handles final scanout. It draws directly at startup and if a frame cannot use the service. Killing `kui-wm` leaves clients open and the next frame starts a replacement.
+
+The desktop can draw to the firmware framebuffer, flip Bochs display pages or use the VMware SVGA II FIFO for solid spans. The SVGA driver checks the changed pixel in video memory before using accelerated drawing. Use `standby` in the native shell to sync home and blank the screen. A key or pointer motion restores the display. Tasks continue running. This command does not suspend the machine.
+
+Run `paint` for a userspace graphics example. Choose a color on the top strip, draw with the left button, erase with the right, press S to save `/home/sketch.ppm`, and Q to quit.
+
+The application submits a 256 × 144 XRGB8888 surface using [kui.h](userspace/kui.h). The kernel retains window state and scanout while `kui-wm` chooses the pointer target and visible regions. The guest includes the source at `/usr/src/paint.c`.
+
+Use `kui_window` with IDs 0 through 3 to present buffers up to 640 × 480. A new size replaces the old buffer. Use `kui_viewport` to track desktop resizing, `kui_input_for` for each window and `kui_close` to withdraw it. Run `paint check` to exercise the API.
+
+### QEMU graphics
 
 Run `glmark2` to draw the horse with client arrays and then a vertex buffer, or `horse` for an interactive rotating view. Try `glmark2 cat`, `glmark2 cube` or `glmark2 asteroid-low` for other models. This kui demo uses models from glmark2 2023.01 and its own rendering loop inspired by the build scene. The guest includes the model converter, sources and GPLv3 license.
 
-The optional host renderer uses Vulkan compute for desktop layers and OpenGL ES 2 for triangle scenes. `make run` enables it automatically when a render node and `glslangValidator` are available. Building the helper also needs a C++17 compiler and the EGL, GLES2 and Vulkan development libraries. Set `KUI_GPU=on` to require it or `KUI_GPU=off` to disable it. Each VM gets a private 32 MiB shared-memory device. The host accepts only bounded pixel, matrix and mesh data and runs fixed local shaders, never guest-supplied code or host handles.
+The optional host renderer uses Vulkan compute for desktop layers and OpenGL ES 2 for triangle scenes. `make run` enables it automatically when a render node and `glslangValidator` are available. Building the helper also needs a C++17 compiler and the EGL, GLES2 and Vulkan development libraries. Set `KUI_GPU=on` to require it or `KUI_GPU=off` to disable it.
 
-If the helper is unavailable or stops responding, the desktop and 3D application continue with their CPU rasterizers. `make check-gpu` requires hardware acceleration and ImageMagick; it rejects software Vulkan/GLES and tests occluded composition, both horse paths, renderer loss and offline rendering. Reported frame rates include shared-memory transfers, GPU readback and window updates, so they are not comparable with native upstream glmark2 scores.
+Each accelerated VM gets a private 32 MiB shared-memory device. The host accepts only bounded pixel, matrix and mesh data and runs fixed local shaders, never guest-supplied code or host handles.
 
-This is **host GPU acceleration for QEMU**, not bare-metal acceleration. The native Meteor Lake bring-up recognizes the five Intel MTL display IDs, reads the always-on graphics and media IP registers without enabling bus mastering, and validates the pinned GuC 70.53.0 image and its submission ABI. It derives the PCI-reported GGTT layout, bounds the firmware DMA and normal buffer ranges, encodes uncached MTL PTEs, and stages GuC, RSA and scratch pages in pinned system RAM. By default it does not acquire forcewake, read WOPCM, write the GGTT, clean caches for DMA, load GuC or submit native commands. A physical boot therefore continues using the firmware framebuffer and CPU rendering.
+If the helper is unavailable or stops responding, the desktop and 3D application continue with their CPU rasterizers. `make check-gpu` requires hardware acceleration and ImageMagick. It rejects software Vulkan/GLES and tests occluded composition, both horse paths, renderer loss and offline rendering.
+
+Reported frame rates include shared-memory transfers, GPU readback and window updates, so they are not comparable with native upstream glmark2 scores.
+
+### Intel graphics on hardware
+
+**Host GPU acceleration for QEMU** is limited to the VM. On the Intel laptop, kui still draws into the firmware framebuffer on the CPU.
+
+The Meteor Lake driver recognizes the five Intel MTL display IDs, reads the always-on graphics and media IP registers without enabling bus mastering, and validates the pinned GuC 70.53.0 image and its submission ABI. It derives the PCI-reported GGTT layout, bounds the firmware DMA and normal buffer ranges, encodes uncached MTL PTEs, and stages GuC, RSA and scratch pages in pinned system RAM.
+
+By default it does not acquire forcewake, read WOPCM, write the GGTT, clean caches for DMA, load GuC or submit native commands.
 
 **Observed on hardware.** An earlier opt-in probe on Intel `8086:7d45` reported graphics IP 12.70, GuC staged in RAM, an 832 KiB WOPCM region and `GGTT occupied`. The desktop continued rendering on the CPU. The newer search for a free run and successful GGTT restoration remain unverified on that laptop. The [test introduced in 0071916](openui-core/tests/intel_gpu.rs) uses WOPCM register values and a RAM-backed shadow table for GGTT writes and readback.
 
-**Optional diagnostics.** For controlled physical bring-up only, add `intel-wopcm=read` to the Limine kernel command line to acquire GT forcewake with a 50 ms timeout and read the locked WOPCM layout. `intel-ggtt=probe` implies that read and additionally tests one unused firmware-window GGTT entry, verifies readback and restores the original value. It searches only the 512 pages reserved for the root GuC image and requires a consecutive run of zero entries large enough for the whole upload. Every nonzero entry is treated as occupied. This is not a persistent mapping: it does not invalidate GPU TLBs, enable bus mastering or start DMA. Both hardware probes are disabled by default. Probe outcomes appear in the boot log and in System → Hardware after selecting the Intel GPU.
+**Optional hardware diagnostics.** For controlled testing only, add `intel-wopcm=read` to the Limine kernel command line to acquire GT forcewake with a 50 ms timeout and read the locked WOPCM layout. `intel-ggtt=probe` implies that read and additionally tests one unused firmware-window GGTT entry, checks readback and attempts to restore the original value.
 
-**Possible results.** Firmware may lock WOPCM with the GuC privilege bit clear. The probe accepts that layout after checking the lock, valid offset, bounds and firmware capacity. It never reprograms WOPCM. A successful read shows the GuC region size in KiB. `GGTT restored +N` means the probe restored and verified page N relative to the start of the GuC slot. If no run fits, `uniform-present` or `uniform-invalid` identifies a repeated entry. For mixed entries, `busy 500P/12Z` means 500 present entries and a longest run of 12 zeros. If you see `RESTORE-FAIL`, reboot into your usual OS and report the result before trying the probe again.
+It searches only the 512 pages reserved for the root GuC image and requires a consecutive run of zero entries large enough for the whole upload. Every nonzero entry is treated as occupied. The probe does not invalidate GPU TLBs, enable bus mastering or start DMA.
+
+Both hardware probes are disabled by default. Probe outcomes appear in the boot log and in System → Hardware after selecting the Intel GPU.
+
+**Possible results.** Firmware may lock WOPCM with the GuC privilege bit clear. The probe accepts that layout after checking the lock, valid offset, bounds and firmware capacity. It never reprograms WOPCM. A successful read shows the GuC region size in KiB. `GGTT restored +N` means the probe restored and verified page N relative to the start of the GuC slot.
+
+If no run fits, `uniform-present` or `uniform-invalid` identifies a repeated entry. For mixed entries, `busy 500P/12Z` means 500 present entries and a longest run of 12 zeros.
+
+If you see `RESTORE-FAIL`, reboot into your usual OS and report the result before trying the probe again.
 
 `make check-hardware` includes an xHCI absolute USB tablet and a test that wakes the display with pointer motion. Boot diagnostics report constant battery, AC adapter and I²C HID IDs found in ACPI tables. Method-based discovery and generic device initialization remain incomplete. Only the matching Latitude 5450 profile enables its embedded controller battery reader and clickpad driver.
 
-### Audio and networking
+## Audio and networking
 
 Use `audio test` to play a stereo test signal on Intel HD Audio. `audio FILE` accepts up to one second of 48 kHz interleaved signed 16-bit little-endian stereo samples. Playback replaces the previous clip. The C source is at `/usr/src/audio.c`.
 
@@ -98,34 +183,17 @@ Ethernet supports VirtIO, RTL8139 and Intel e1000. `make check-dns` boots both V
 
 ### HTTPS and Wi-Fi
 
-Use `resolve example.org` to look up an IPv4 address or `fetch https://example.org/` to write a verified HTTP 200 response body to stdout. The client uses musl IPv4 lookup with the DHCP nameserver in `/etc/resolv.conf`. Supply `-r IPv4:port` for a direct DNS A query to a private resolver. The BearSSL TLS 1.2 client checks the server name, certificate chain and RTC time. It requires RDRAND. The bundled trust store comes from [curl’s Mozilla CA snapshot](https://curl.se/ca/cacert-2026-12-03.pem). To use a private CA instead, run `fetch -c /home/ca.der https://service.example/`. Jobs with a data grant cannot use the network. Responses need a content length or chunked framing without trailers. Redirects and TLS 1.3 are unsupported. Check the exit status before using a downloaded file.
+Use `resolve example.org` to look up an IPv4 address or `fetch https://example.org/` to write a verified HTTP 200 response body to stdout. The client uses musl IPv4 lookup with the DHCP nameserver in `/etc/resolv.conf`. Supply `-r IPv4:port` for a direct DNS A query to a private resolver.
+
+The BearSSL TLS 1.2 client checks the server name, certificate chain and RTC time. It requires RDRAND. The bundled trust store comes from [curl’s Mozilla CA snapshot](https://curl.se/ca/cacert-2026-12-03.pem). To use a private CA instead, run `fetch -c /home/ca.der https://service.example/`.
+
+Jobs with a data grant cannot use the network. Responses need a content length or chunked framing without trailers. Redirects and TLS 1.3 are unsupported. Check the exit status before using a downloaded file.
 
 The SDK includes `esp_at.h` with station status, DNS and TCP functions. Use `resolve -w example.org` to query the station resolver. Local applications take turns owning the serial interface.
 
 An optional ESP32 with [ESP-AT](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/Wi-Fi_AT_Commands.html) on COM2 at 115200 8N1 can use a previously configured station profile. Use `fetch -w` for status, `fetch -w reconnect` to rejoin and `fetch -w https://example.org/` for HTTPS with module DNS and TCP. The radio must support [passive receive](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/TCP-IP_AT_Commands.html). This transport is specific to fetch. Native PCI/USB Wi-Fi drivers are still missing.
 
 `make check-dns` exercises musl getaddrinfo with DHCP and DNS on an isolated virtual link. `make check-https` runs a local DNS and TLS server with a temporary CA, checks name and trust rejection, then boots without a NIC to test the emulated serial adapter. The test requires OpenSSL and a guest CPU with RDRAND. Physical radio operation remains unverified.
-
-To install a trusted binary from a local HTTP server, enter `login` and use `wget http://10.0.2.2:8000/example` in `/home` with QEMU user networking. Verify the digest against a value obtained independently, for example `pkg install example hello EXPECTED_SHA256`. Replace the placeholder with the trusted 64-digit hex digest. The bundled wget supports HTTP over IPv4. Use `fetch` for HTTPS. The installed program runs as `hello` after reboot when home is persistent.
-
-Run `paint` for a userspace graphics example. Choose a color on the top strip, draw with the left button, erase with the right, press S to save `/home/sketch.ppm`, and Q to quit. The application submits a 256 × 144 XRGB8888 surface using [kui.h](userspace/kui.h). The kernel retains window state and scanout while `kui-wm` chooses the pointer target and visible regions. The guest includes the source at `/usr/src/paint.c`. Use `kui_window` with IDs 0 through 3 to present buffers up to 640 × 480. A new size replaces the old buffer. Use `kui_viewport` to track desktop resizing, `kui_input_for` for each window and `kui_close` to withdraw it. Run `paint check` to exercise the API.
-
-| Storage | Behavior and limits |
-| --- | --- |
-| Home | IDE, AHCI, NVMe, VirtIO block and xHCI USB mass storage with 512-byte sectors. Two independent commit slots with flush barriers. Each slot reuses unchanged 4 KiB blocks, checksums each block and stores partial blocks inline with the catalog. Up to 128 MiB per slot depending on volume size. Mount validates pages for rollback. Reads fetch requested pages from disk and cache at most one 4 KiB page per file. Edits retain dirty pages until sync. Sparse extensions read as zeros. KUIHOME1 and KUIHOME2 remain readable. Volumes above the old limit switch to KUIHOME3 on commit. |
-| Writable files | Up to 1,024 entries across home and scratch, 64 names per regular file, 16 MiB per file and 2 MiB of scratch storage. Paths are limited to 255 bytes with 64-byte components. |
-| ISO9660 | `--include` accepts files or nested directories. The image supports 64 entries, 1 MiB per file and 4 MiB total. New images carry the KUI-DATA application ID. Set `KUI_DATA_BUS=virtio` to use a read-only block device, or use the default ATAPI transport, which also accepts legacy images with the kui-data serial. |
-| FAT32 | Set `KUI_IMPORT_DISK` to an image with a FAT32 volume labeled `KUIIMPORT`. It can occupy the entire disk, a primary MBR FAT32 partition or a GPT partition (up to 256 standard 128-byte entries). The launcher attaches it as read-only VirtIO at `/media`. Import preserves valid VFAT long names within the component limit, falling back to lowercase short names. Limits are 64 entries, 1 MiB per file and 4 MiB total. |
-
-With the data image attached, type `/linux /data/server.log` in Run. The bundled Linux ELF previews the beginning and end of that file offline. The path is a read-only grant for that launch. A program supplied via `KUI_LINUX_ELF` receives the same path in `argv[1]`. To include a local file, create a separate image with `python3 scripts/make-data.py build/extra.iso --include notes.txt` and set `KUI_DATA_DISK=build/extra.iso`.
-
-In Run, `/linux /data/server.log | words` counts words and `/linux /data/metrics.csv | lines` counts newline characters, including the CSV header. These two commands use the bundled reader and text utility offline. The reader opens the file and the utility reads only from its stdin pipe. Run `make check-kernel` to exercise blocking, peer exit and pipe transfers in QEMU.
-
-Start → Examples has demos that run without an API key. For live prompts, set `OPENUI_API_KEY` on the host and run `make run`. The host bridge uses the key to contact OpenUI Gateway over HTTPS and talks to the guest over COM1. Start → Gateway setup shows the connection state. The VM state disk defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/kui/widgets.img`. Set `KUI_WIDGET_DISK` to use a different image.
-
-Use `./scripts/run.sh --no-bridge` to run saved tools offline. On physical hardware, live prompts require a host bridge connected to COM1. Input, battery, and network support depend on the hardware.
-
-`make check` runs the repository checks. `make check-shell` tests the Terminal in QEMU with ImageMagick 7. [Contributor instructions](AGENTS.md) See [Teal workbench](DESIGN.md) for Compact controls and colour roles. `make check-desktop` exercises Start, generated windows, Files and file viewers in QEMU. For icon regeneration use `make icons` with librsvg and ImageMagick. For the Compact font source and tool versions see [source.json](assets/fonts/compact-ui/source.json) and [pack-ui-font.py](scripts/pack-ui-font.py).
 
 ## Processes and memory
 
@@ -137,7 +205,9 @@ supervise /bin/echo recovered
 supervise /bin/dyncheck | uppercase
 ```
 
-`dyncheck` runs a position-independent executable linked against `libkui-demo.so`. The userspace interpreter `/lib/ld-kui.so` resolves symbols and applies eager x86-64 RELA relocations. The kernel maps up to seven named boot libraries and a total of 256 ELF pages including the interpreter. The dynamic ABI supports freestanding programs. Static executables can use musl. The loader runs preinit, dependency constructors and executable constructors after relocation. The test resolves both versions of a function from the same DSO using GNU version requirements and definitions. Library TLS and lazy binding remain unsupported.
+`dyncheck` runs a position-independent executable linked against `libkui-demo.so`. The userspace interpreter `/lib/ld-kui.so` resolves symbols and applies eager x86-64 RELA relocations. The kernel maps up to seven named boot libraries and a total of 256 ELF pages including the interpreter.
+
+The dynamic ABI supports freestanding programs. Static executables can use musl. The loader runs preinit, dependency constructors and executable constructors after relocation. The test resolves both versions of a function from the same DSO using GNU version requirements and definitions. Library TLS and lazy binding remain unsupported.
 
 `supervise` runs a noninteractive command with up to three attempts. It forks, redirects the child's stdout and stderr through a pipe, calls `execve` and collects its status with `wait4`. A missing executable returns 127 immediately. The self-test ISO deliberately faults the first attempt and checks the replacement's output. The desktop ISO runs the command normally.
 
@@ -150,17 +220,25 @@ supervise /bin/dyncheck | uppercase
 | IPC | 64 descriptors per table, local scatter/gather I/O, reference-counted pipes, dup/dup2/dup3, per-descriptor close-on-exec, shared append and nonblocking status with fcntl, local stream, datagram and sequenced-packet socket pairs. Private System V queues support typed send/receive and removal. Each process can hold eight queues of up to 16 messages of 1 KiB each. |
 | Signals | Simple handlers with a userspace restorer, interruptible waits, default termination and ignore. Stop and continue work across process groups within a terminal job. Ordinary signals target the same thread group or direct children. Signal masks, pending queries and up to eight nested handlers are supported. Full POSIX signal frames remain unsupported. |
 
-For removable home storage, attach a tagged USB drive on an xHCI root port with an empty RAM home, then use `mount /home`. Run `umount /home` before unplugging it. Mount refuses to replace a populated RAM home. After `make iso`, `python3 scripts/check-hotplug.py` exercises two different drives in one boot.
+## Run the checks
 
-Run `make check-power` to open the Power menu in disposable QEMU guests and verify cancellation, ACPI shutdown and restart. The kernel uses the firmware's constant `_S5` package and legacy System I/O registers. It masks general-purpose events and clears pending wake status before power-off. It does not execute AML methods such as `_PTS`, so firmware-specific shutdown behavior still needs hardware testing.
+Run `make check` for the repository checks. See the [Contributor instructions](AGENTS.md) and [Teal workbench](DESIGN.md) for Compact controls and colour roles. Use `make icons` with librsvg and ImageMagick to regenerate icons. For the Compact font source and tool versions see [source.json](assets/fonts/compact-ui/source.json) and [pack-ui-font.py](scripts/pack-ui-font.py).
+
+`make check-shell` tests the Terminal in QEMU with ImageMagick 7. `make check-desktop` exercises Start, generated windows, Files and file viewers in QEMU.
 
 Run `make check-boot` with OVMF installed to present the production ISO as a read-only USB drive to BIOS and UEFI guests. The test requires the desktop, all four CPUs, a USB keyboard and the tablet. It uses a temporary copy of the firmware variables. The ISO build installs both the optical and removable-media boot paths.
 
 Run `make check-kernel` to boot the test ISO on one and four CPUs. Use `KUI_TCG=1 make check-kernel` for software emulation. After building the test ISO, `KUI_NO_ACPI=1 python3 scripts/check-kernel.py` exercises the single-CPU PIC fallback. The standard boots check that the timer uses the I/O APIC. The [Linux compatibility issue](https://github.com/zeyadhost/kui/issues/2) tracks remaining executable support.
 
-## Device checks
+Run `make check-power` to open the Power menu in disposable QEMU guests and verify cancellation, ACPI shutdown and restart. The kernel uses the firmware's constant `_S5` package and legacy System I/O registers. It masks general-purpose events and clears pending wake status before power-off. It does not execute AML methods such as `_PTS`, so firmware-specific shutdown behavior still needs hardware testing.
 
-`make check-install` uses an isolated local HTTP endpoint to test the interactive ash shell, compilation, a checksum-verified download, package installation and offline execution after reboot. `make check-home` tests permissions, links, file browsing, compiling, reboot persistence and offline recovery. `make check-fat` uses dosfstools, mtools and sfdisk to test whole volumes, partitioned images and malformed partition tables. `make check-paint` sends pointer and keyboard events and checks the saved image. `make check-hardware` exercises Bochs display page flips, HDA playback, modern VirtIO networking, DHCP and IPv4 TCP client and server connections and UDP datagrams. These desktop checks use QEMU and ImageMagick 7.
+### Device checks
+
+`make check-install` uses an isolated local HTTP endpoint to test the interactive ash shell, compilation, a checksum-verified download, package installation and offline execution after reboot. `make check-home` tests permissions, links, file browsing, compiling, reboot persistence and offline recovery.
+
+`make check-fat` uses dosfstools, mtools and sfdisk to test whole volumes, partitioned images and malformed partition tables. `make check-paint` sends pointer and keyboard events and checks the saved image.
+
+`make check-hardware` exercises Bochs display page flips, HDA playback, modern VirtIO networking, DHCP and IPv4 TCP client and server connections and UDP datagrams. These desktop checks use QEMU and ImageMagick 7.
 
 ## Licenses
 
