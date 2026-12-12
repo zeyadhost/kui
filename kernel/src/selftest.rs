@@ -30,6 +30,7 @@ pub fn run(volume: &'static crate::drivers::data::Volume) {
             .all(|&v| v == 0)
     );
     pmm::free_contiguous(reused, 1);
+    task::sched::compositor::check();
     assert!(!task::kill_user(0));
     for _ in 0..8 {
         let ids: Vec<_> = (0..32)

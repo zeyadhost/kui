@@ -103,6 +103,7 @@ for ram, cpus in [(128, 1), (1024, 4)]:
             "KUI_TEST compiler=ok musl=ok pkg=ok" not in log or
             (os.getenv("KUI_NO_AVX") and "[fpu] FXSAVE + SSE" not in log) or
             "KUI_TEST tls=ok descriptors=ok pthreads=4 mutex=12000" not in log or
+            "KUI_TEST compositor=ok restart=ok" not in log or
             (cpus>1 and "KUI_TEST linux_ap_preemption=ok" not in log) or
             "KUI_TEST ash=ok pipeline=ok redirect=ok" not in log or
             "KUI_TEST vfs=ok" not in log or

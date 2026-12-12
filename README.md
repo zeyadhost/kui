@@ -18,6 +18,8 @@ rustup target add x86_64-unknown-none
 make demo
 ```
 
+The restartable Ring 3 `kui-wm` service selects the active and pointed window, handles drag and resize constraints, and computes visible regions for overlapping windows. The kernel retains the client state, chrome, widget rasterization and final scanout. It draws directly at startup and if a frame cannot use the service. Killing `kui-wm` leaves clients open and the next frame starts a replacement.
+
 Press **F3** or choose **Start → Terminal** for the native shell. Try `ls /bin`, `echo "hello kui" | uppercase`, or `sleep 30 &` followed by `jobs` and `fg PID`. Ctrl+C stops the foreground job. Type `help` for more commands. The native shell runs in Ring 3 and builds its own pipelines using `pipe`, `fork`, `dup2`, `execve` and `wait4`. The desktop receives PIDs for job display and input routing. File grants, volume controls and terminal UI commands use the desktop interface.
 
 Type `login` to enter an interactive BusyBox ash login shell in the current local account. It inherits `PATH=/bin:/home/bin`, supports shell scripts, pipelines, redirection and job control, and returns to the native prompt on `exit`. Try `sleep 30 &`, `jobs`, `fg`, Ctrl+Z, `fg` and Ctrl+C. The ash login mode does not authenticate users.

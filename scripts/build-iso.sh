@@ -52,6 +52,7 @@ cp build/tools/musl-1.2.5/COPYRIGHT "$ISO_ROOT/userspace-source/musl-COPYRIGHT"
 cp build/tools/busybox-1.36.1/{LICENSE,.config} "$ISO_ROOT/userspace-source/"
 cp build/tools/tcc-0.9.27/COPYING "$ISO_ROOT/userspace-source/tcc-COPYING"
 build_program linux-text
+build_program compositor
 build_program linux-cat
 build_program linux-echo
 build_program linux-sleep

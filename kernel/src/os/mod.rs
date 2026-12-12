@@ -1363,8 +1363,10 @@ impl KuiOs {
         self.drag_text(m.x);
         if let Some((id, dx, dy)) = self.shell.dragging_win {
             if let Some(w) = self.shell.windows.iter_mut().find(|w| w.id == id) {
-                w.rect.x = (m.x - dx).clamp(0, (self.area.w - w.rect.w).max(0));
-                w.rect.y = (m.y - dy).clamp(0, (self.area.h - w.rect.h).max(0));
+                (w.rect.x, w.rect.y) = crate::task::sched::compositor::drag(
+                    (m.x, m.y), (-dx, -dy), (0, 0),
+                    ((self.area.w - w.rect.w).max(0), (self.area.h - w.rect.h).max(0)),
+                );
                 w.auto_place = false;
             }
         }
@@ -1377,7 +1379,6 @@ impl KuiOs {
                     WindowKind::Viewer(_) => 480,
                     _ => 320,
                 };
-                win.rect.w = (m.x + dx).clamp(min_w.min(max_w), max_w);
                 let min_h = match win.kind {
                     WindowKind::Run if self.chrome_style == ChromeStyle::Compact => compact::RUN_MIN_HEIGHT,
                     WindowKind::Files => 320,
@@ -1385,7 +1386,9 @@ impl KuiOs {
                     WindowKind::System => system_inspector::MIN_HEIGHT,
                     _ => 96,
                 };
-                win.rect.h = (m.y + dy).clamp(min_h.min(max_h), max_h);
+                (win.rect.w, win.rect.h) = crate::task::sched::compositor::drag(
+                    (m.x, m.y), (dx, dy), (min_w.min(max_w), min_h.min(max_h)), (max_w, max_h),
+                );
                 win.auto_place = false;
                 win.fit_content = false;
             }
@@ -1611,15 +1614,31 @@ impl KuiOs {
             }
         }
         draw_desktop(fb, &self.palette());
-        let target = self
-            .shell.windows
-            .iter()
-            .rev()
-            .find(|w| !w.minimized && w.rect.contains(mouse.x, mouse.y))
-            .map(|w| w.id);
+        let rects: Vec<_> = self.shell.windows.iter().map(|w| {
+            if w.minimized { Rect::new(0, 0, 0, 0) } else { w.rect }
+        }).collect();
+        let mut scene = crate::task::sched::compositor::compose(
+            Rect::new(0, 0, fb.width, fb.height), mouse.x, mouse.y, &rects,
+        );
+        let target = match &scene {
+            Some(s) => s.target.map(|i| self.shell.windows[i].id),
+            None => self.shell.windows.iter().rev()
+                .find(|w| !w.minimized && w.rect.contains(mouse.x, mouse.y))
+                .map(|w| w.id),
+        };
         let desktop_input = mouse.y < self.area.h && self.shell.menu.is_none();
-        self.desktop_icons(fb, mouse, down && desktop_input && target.is_none());
-        let active = self.active_id();
+        let icon_click = down && desktop_input && target.is_none();
+        self.desktop_icons(fb, mouse, icon_click);
+        // Opening an icon may reorder the stack during this frame.
+        if icon_click { scene = None; }
+        let active = match &scene {
+            Some(s) => s.active.map(|i| self.shell.windows[i].id),
+            None => self.active_id(),
+        };
+        let mut output = Vec::new();
+        if scene.is_some() && rects.len() > 1 && output.try_reserve_exact(fb.back.len()).is_ok() {
+            output.extend_from_slice(&fb.back);
+        }
         let mut input = None;
         self.shell.control_hits = None;
         for i in 0..self.shell.windows.len() {
@@ -1634,6 +1653,18 @@ impl KuiOs {
                 active == Some(id),
                 desktop_input && target == Some(id),
             );
+            // Rasterize built-ins with their original chrome, then blit only
+            // the visible spans selected by the userspace display service.
+            if !output.is_empty() {
+                let stride = fb.width as usize;
+                for &(_, r) in scene.as_ref().unwrap().spans.iter().filter(|(owner, _)| *owner == i) {
+                    for y in r.y..r.y + r.h {
+                        let start = y as usize * stride + r.x as usize;
+                        let row = start..start + r.w as usize;
+                        output[row.clone()].copy_from_slice(&fb.back[row]);
+                    }
+                }
+            }
             if (down || up) && desktop_input && target == Some(id) {
                 if self.chrome_style == ChromeStyle::Compact && active == Some(id) {
                     self.shell.control_hits = Some((id, view.hits.clone()));
@@ -1643,6 +1674,7 @@ impl KuiOs {
                 self.shell.control_hits = Some((id, view.hits));
             }
         }
+        if !output.is_empty() { fb.back = output; }
         if down {
             // Build hit targets before dropping focus so a click uses the visible scroll offset.
             self.shell.text_focus = None;

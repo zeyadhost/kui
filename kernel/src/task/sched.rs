@@ -17,6 +17,7 @@ use crate::vfs::{
     pipe::{End, Pipes},
     Files,
 };
+pub mod compositor;
 mod descriptors;
 mod filesystem;
 #[cfg(feature = "selftest")]
@@ -69,6 +70,7 @@ pub struct StopwatchFault {
 enum TaskState {
     Ready,
     Running,
+    Display,
     Blocked(End),
     TtyRead,
     TtyWrite,
@@ -87,6 +89,7 @@ impl TaskState {
         match self {
             Self::Ready => "ready",
             Self::Running => "running",
+            Self::Display => "display",
             Self::TtyRead | Self::TtyWrite | Self::Request | Self::Reply => "tty",
             Self::Inet(_)
             | Self::Message(_)
@@ -325,6 +328,12 @@ impl Scheduler {
                 self.tasks[index].state == TaskState::Ready && !self.tasks[index].stopped
             })
             .expect("no runnable compositor");
+        self.resume(next)
+    }
+
+    fn resume(&mut self, next: usize) -> u64 {
+        self.elapsed = 0;
+        let current = self.current;
         if next != current {
             self.tasks[current].process.fp.save();
         }
@@ -552,6 +561,7 @@ pub fn kill_user(pid: u32) -> bool {
                 && matches!(
                     t.state,
                     TaskState::Ready
+                        | TaskState::Display
                         | TaskState::Inet(_)
                         | TaskState::Message(_)
                         | TaskState::Futex(_)
@@ -666,6 +676,9 @@ pub(crate) fn kill_current_and_switch(frame_rsp: u64, vector: u8) -> u64 {
 
 pub(crate) fn on_syscall(frame_rsp: u64) -> u64 {
     let frame = unsafe { &mut *(frame_rsp as *mut TrapFrame) };
+    if frame.cs & 3 == 0 && frame.rax == 0x4b03 && SCHED_ACTIVE.load(Ordering::Acquire) {
+        return compositor::enter(frame_rsp);
+    }
     if frame.cs & 3 != 3 || !SCHED_ACTIVE.load(Ordering::Acquire) {
         frame.rax = (-1i64) as u64; // EPERM
         return frame_rsp;
@@ -736,6 +749,9 @@ fn linux_dispatch(sched: &mut Scheduler, frame_rsp: u64) -> u64 {
     }
     task.syscalls += 1;
     SYSCALLS.fetch_add(1, Ordering::Relaxed);
+    if frame.rax == 0x4b03 {
+        return compositor::exchange(sched, frame, frame_rsp);
+    }
     if matches!(frame.rax, 19 | 20) {
         match filesystem::iovec(task.image.as_ref().unwrap(), frame) {
             Ok(true) => {}
