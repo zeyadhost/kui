@@ -1,6 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/kui-wordmark-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/kui-wordmark-light.png">
     <img src="assets/kui-wordmark-light.png" width="320" alt="kui">
   </picture>
 </p>
@@ -239,6 +240,12 @@ Run `make check-power` to open the Power menu in disposable QEMU guests and veri
 `make check-fat` uses dosfstools, mtools and sfdisk to test whole volumes, partitioned images and malformed partition tables. `make check-paint` sends pointer and keyboard events and checks the saved image.
 
 `make check-hardware` exercises Bochs display page flips, HDA playback, modern VirtIO networking, DHCP and IPv4 TCP client and server connections and UDP datagrams. These desktop checks use QEMU and ImageMagick 7.
+
+## Website and artwork
+
+The [kui website](https://github.com/zeyadhost/kui-website) has its own repository. Edit the download page, boot guide and site assets there.
+
+This repository’s [assets directory](assets/) is the canonical source for the light and dark `kui-wordmark-*.svg` banners and their 2× PNGs. Update them here first, then copy all four files unchanged to the website.
 
 ## Licenses
 
