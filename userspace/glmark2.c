@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// kui port of glmark2 2023.01 SceneBuild, src/scene-build.cpp.
+// kui demo inspired by glmark2 2023.01 SceneBuild, src/scene-build.cpp.
 // Copyright 2008 Ben Smith, 2010-2011 Linaro Limited.
 // Original authors Ben Smith, Alexandros Frantzis and Jesse Barker.
 #include "kui.h"
@@ -158,7 +158,7 @@ static int run(const char *name, int buffered, int loop) {
         elapsed = now() - start;
     } while (!quit && (loop || elapsed < 5));
     if (elapsed > 0)
-        printf("[build] %s %s %u frames %.1f FPS\n", name,
+        printf("%s %s\nkui demo / %u frames %.1f FPS\n", name,
                depth      ? "CPU"
                : buffered ? "GLES VBO"
                           : "GLES array",
@@ -197,7 +197,7 @@ int main(int argc, char **argv) {
         puts("Could not load model or allocate frame");
         return 1;
     }
-    printf("glmark2 build / %s / %u triangles / %dx%d\n", name, scene.count / 3, W, H);
+    printf("%s / %u tris / %dx%d\n", name, scene.count / 3, W, H);
     int status = run(name, mode == 1, loop);
     if (!status && mode == -1 && !depth)
         status = run(name, 1, 0);

@@ -57,6 +57,9 @@ def rotated(first, second):
 
 def terminal(snap, name, expected):
     text = "\n".join(rows(snap(name)))
+    # Keep both the attribution and rate visible in the default terminal.
+    assert any(line.startswith("kui demo / ") and line.endswith(" FPS")
+               for line in text.splitlines()), text
     for marker in expected:
         assert marker in text, text
     print(text.strip())

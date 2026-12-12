@@ -201,7 +201,8 @@ fn normal_allocator_respects_pin_bias_and_reserved_firmware_window() {
 
 #[test]
 fn accepts_firmware_locked_meteor_lake_wopcm_without_guc_privilege() {
-    // GUC_WOPCM_SIZE, DMA_GUC_WOPCM_OFFSET and GUC_SHIM_CONTROL2 on 8086:7d45.
+    // WOPCM inputs model 8086:7d45. The GGTT below is an initially empty
+    // RAM table. Its contents and readback do not come from the device.
     let locked = wopcm::Wopcm::parse(0x000d_0001, 0x0020_0003, 0x4000_0900).unwrap();
     assert!(!locked.guc_privileged);
     assert_eq!(locked.guc_base, 0x20_0000);
