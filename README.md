@@ -53,7 +53,7 @@ Run `paint` for a userspace graphics example. Choose a color on the top strip, d
 | Home | IDE, AHCI, NVMe, VirtIO block and xHCI USB mass storage with 512-byte sectors. Two alternating, checksummed snapshots with flush barriers. Up to 4 MiB per snapshot depending on volume size. |
 | Writable files | Up to 256 entries across home and scratch, 1 MiB per file and 2 MiB of scratch storage. Paths are limited to 255 bytes with 64-byte components. |
 | ISO9660 | `--include` accepts files or nested directories. The image supports 64 entries, 64 KiB per file and 512 KiB total. |
-| FAT32 | Set `KUI_IMPORT_DISK` to a whole-volume FAT32 image labeled `KUIIMPORT`. The launcher attaches it as read-only VirtIO at `/media`. Import uses lowercase short names, up to 64 entries and 512 KiB total. |
+| FAT32 | Set `KUI_IMPORT_DISK` to an image with a FAT32 volume labeled `KUIIMPORT`. It can occupy the entire disk, a primary MBR FAT32 partition or a GPT partition (up to 256 standard 128-byte entries). The launcher attaches it as read-only VirtIO at `/media`. Import preserves valid VFAT long names within the component limit, falling back to lowercase short names. Limits are 64 entries and 512 KiB total. |
 
 With the data image attached, type `/linux /data/server.log` in Run. The bundled Linux ELF previews the beginning and end of that file offline. The path is a read-only grant for that launch. A program supplied via `KUI_LINUX_ELF` receives the same path in `argv[1]`. To include a local file, create a separate image with `python3 scripts/make-data.py build/extra.iso --include notes.txt` and set `KUI_DATA_DISK=build/extra.iso`.
 
@@ -92,7 +92,7 @@ Run `make check-kernel` to boot the test ISO on one and four CPUs. Use `KUI_TCG=
 
 ## Device checks
 
-`make check-home` tests permissions, file browsing, compiling and reboot persistence. `make check-fat` uses dosfstools and mtools to test a read-only import. `make check-paint` sends pointer and keyboard events and checks the saved image. `make check-hardware` exercises Bochs display page flips, HDA playback, modern VirtIO networking, DHCP and IPv4 TCP client and server connections and UDP datagrams. These desktop checks use QEMU and ImageMagick 7.
+`make check-home` tests permissions, file browsing, compiling and reboot persistence. `make check-fat` uses dosfstools, mtools and sfdisk to test whole volumes, partitioned images and malformed partition tables. `make check-paint` sends pointer and keyboard events and checks the saved image. `make check-hardware` exercises Bochs display page flips, HDA playback, modern VirtIO networking, DHCP and IPv4 TCP client and server connections and UDP datagrams. These desktop checks use QEMU and ImageMagick 7.
 
 ## Licenses
 

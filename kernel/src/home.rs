@@ -671,7 +671,7 @@ impl Tree {
         }
     }
 }
-fn crc(h: &[u8], payload: &[u8]) -> u32 {
+pub(crate) fn crc(h: &[u8], payload: &[u8]) -> u32 {
     let mut c = !0u32;
     for b in h.iter().chain(payload) {
         c ^= *b as u32;

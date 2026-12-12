@@ -4,6 +4,7 @@
 //! rather than reusing a buffer while the controller may still own it.
 mod ahci;
 mod fat;
+mod partition;
 pub use fat::imports;
 mod ata;
 mod nvme;

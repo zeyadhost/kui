@@ -1,4 +1,4 @@
-//! Read-only FAT32 imports. Only whole-volume media marked KUIIMPORT and
+//! Read-only FAT32 imports. Only volumes marked KUIIMPORT and
 //! advertised read-only by the transport qualify. Never issue writes here.
 use super::*;
 use alloc::{format, string::String, vec::Vec};
@@ -9,9 +9,14 @@ pub(super) fn stage(disk: &mut Disk) {
     if !IMPORTS.lock().is_empty() {
         return;
     }
-    if let Some(entries) = Volume::open(disk).and_then(|mut vol| vol.walk()) {
+    for (start, count) in partition::candidates(disk).unwrap_or_default() {
+        let Some(mut volume) = Volume::open(disk, start, count) else {
+            continue;
+        };
+        let Some(entries) = volume.walk() else { return };
         crate::serial_println!("[fat32] /media entries={}", entries.len());
         *IMPORTS.lock() = entries;
+        return;
     }
 }
 pub fn imports() -> Entries {
@@ -33,9 +38,9 @@ struct Volume<'a> {
     budget: usize,
 }
 impl<'a> Volume<'a> {
-    fn open(disk: &'a mut Disk) -> Option<Self> {
+    fn open(disk: &'a mut Disk, start: u64, count: u64) -> Option<Self> {
         let mut b = [0; 512];
-        if !disk.io(0, Request::Read(&mut b))
+        if !disk.io(start, Request::Read(&mut b))
             || &b[71..82] != b"KUIIMPORT  "
             || b[510..] != [0x55, 0xaa]
             || word(&b, 11) != 512
@@ -52,14 +57,14 @@ impl<'a> Volume<'a> {
         let len = u64::from(dword(&b, 36));
         let first = fat + len * u64::from(b[16]);
         let clusters = sectors.checked_sub(first)? / size;
-        if sectors > disk.sectors || fat == 0 || clusters < 65525 || clusters + 2 > len * 128 {
+        if sectors > count || fat == 0 || clusters < 65525 || clusters + 2 > len * 128 {
             return None;
         }
         Some(Self {
             disk,
             root: dword(&b, 44),
-            fat,
-            first,
+            fat: start + fat,
+            first: start + first,
             clusters,
             size,
             budget: 4096,
@@ -110,30 +115,20 @@ impl<'a> Volume<'a> {
         let mut entries = Vec::new();
         let mut left = 512usize * 1024;
         while let Some((base, cluster)) = pending.pop() {
+            let mut long = LongName::default();
             for item in self.read(cluster, None)?.chunks_exact(32) {
                 if item[0] == 0 {
                     break;
                 }
+                if item[11] == 0x0f {
+                    long.part(item);
+                    continue;
+                }
+                let prefix = core::mem::take(&mut long);
                 if matches!(item[0], 0xe5 | b'.') || item[11] & 8 != 0 {
                     continue;
                 }
-                let short = core::str::from_utf8(&item[..11]).ok()?;
-                if !short.is_ascii() {
-                    return None;
-                }
-                let mut name = short[..8].trim_end().to_ascii_lowercase();
-                let ext = short[8..].trim_end();
-                if !ext.is_empty() {
-                    name.push('.');
-                    name.push_str(&ext.to_ascii_lowercase())
-                }
-                if name.is_empty()
-                    || !name
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-                {
-                    return None;
-                }
+                let name = prefix.finish(item).or_else(|| short_name(item))?;
                 let path = format!("{base}/{name}");
                 if path.len() > 255
                     || entries.len() >= 64
@@ -159,4 +154,80 @@ impl<'a> Volume<'a> {
         }
         Some(entries)
     }
+}
+
+// Long entries precede the alias in reverse ordinal order. Trust them only
+// when the complete chain is present and its checksum matches the alias.
+#[derive(Default)]
+struct LongName {
+    expected: u8,
+    checksum: u8,
+    units: Vec<u16>,
+}
+impl LongName {
+    fn part(&mut self, e: &[u8]) {
+        let ordinal = e[0] & 0x3f;
+        if e[0] & 0x40 != 0 && (1..=5).contains(&ordinal) {
+            self.expected = ordinal;
+            self.checksum = e[13];
+            self.units = alloc::vec![0xffff; 13 * ordinal as usize];
+        }
+        if e[0] & 0x80 != 0
+            || ordinal == 0
+            || ordinal != self.expected
+            || e[12] != 0
+            || e[13] != self.checksum
+            || word(e, 26) != 0
+        {
+            *self = Self::default();
+            return;
+        }
+        self.expected -= 1;
+        for (i, offset) in [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+            .into_iter()
+            .enumerate()
+        {
+            self.units[self.expected as usize * 13 + i] = word(e, offset);
+        }
+    }
+    fn finish(self, item: &[u8]) -> Option<String> {
+        let checksum = item[..11]
+            .iter()
+            .fold(0u8, |c, &b| c.rotate_right(1).wrapping_add(b));
+        if self.expected != 0 || self.units.is_empty() || self.checksum != checksum {
+            return None;
+        }
+        let n = self
+            .units
+            .iter()
+            .position(|&u| u == 0)
+            .unwrap_or(self.units.len());
+        if self.units.iter().skip(n + 1).any(|&u| u != 0xffff) || self.units[..n].contains(&0xffff)
+        {
+            return None;
+        }
+        let name = String::from_utf16(&self.units[..n]).ok()?;
+        valid(&name).then_some(name)
+    }
+}
+fn valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.ends_with([' ', '.'])
+        && !name
+            .chars()
+            .any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
+}
+fn short_name(item: &[u8]) -> Option<String> {
+    let short = core::str::from_utf8(&item[..11]).ok()?;
+    if !short.is_ascii() {
+        return None;
+    }
+    let mut name = short[..8].trim_end_matches(' ').to_ascii_lowercase();
+    let ext = short[8..].trim_end_matches(' ');
+    if !ext.is_empty() {
+        name.push('.');
+        name.push_str(&ext.to_ascii_lowercase())
+    }
+    valid(&name).then_some(name)
 }
