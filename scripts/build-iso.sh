@@ -111,4 +111,10 @@ xorriso -as mkisofs \
   -efi-boot-part --efi-boot-image --protective-msdos-label \
   "$ISO_ROOT" -o "$OUT_ISO" >/dev/null 2>&1
 
+# El Torito handles optical boot. Install the legacy disk boot stages
+# into this ISO as well, preserving the EFI partition for USB boot.
+cc -O2 limine/limine.c -o "$OUT_ISO.limine"
+"$OUT_ISO.limine" bios-install --quiet --no-gpt-to-mbr-isohybrid-conversion "$OUT_ISO"
+rm -f "$OUT_ISO.limine"
+
 echo "==> Built $OUT_ISO ($(du -h "$OUT_ISO" | cut -f1))"

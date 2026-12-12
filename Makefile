@@ -27,6 +27,10 @@ demo:
 clean:
 	rm -rf build target kernel/target
 
+.PHONY: check-boot
+check-boot: iso
+	python3 scripts/check-boot.py
+
 .PHONY: check-kernel
 check-kernel:
 	KUI_SELFTEST=1 ./scripts/build-iso.sh
