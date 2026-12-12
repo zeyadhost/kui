@@ -82,10 +82,15 @@ QEMU_ARGS=(
 )
 
 if [ -n "$DATA_DISK" ]; then
-  QEMU_ARGS+=(
-    -drive "file=${DATA_DISK//,/,,},format=raw,readonly=on,if=none,id=kui-data"
-    -device ide-cd,drive=kui-data,bus=ide.0,unit=0,serial=kui-data
-  )
+  case "${KUI_DATA_BUS:-atapi}" in
+    virtio)
+      QEMU_ARGS+=(-drive "file=${DATA_DISK//,/,,},format=raw,readonly=on,if=none,id=kui-data"
+                  -device virtio-blk-pci,drive=kui-data,disable-legacy=on) ;;
+    atapi)
+      QEMU_ARGS+=(-drive "file=${DATA_DISK//,/,,},format=raw,readonly=on,if=none,id=kui-data,media=cdrom"
+                  -device ide-cd,drive=kui-data,bus=ide.0,unit=0,serial=kui-data) ;;
+    *) echo "KUI_DATA_BUS must be atapi or virtio" >&2; exit 1 ;;
+  esac
 fi
 
 if [[ "$HOME_DISK" != off ]]; then

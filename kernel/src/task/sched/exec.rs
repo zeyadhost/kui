@@ -82,7 +82,7 @@ impl Scheduler {
         let bytes = executable.as_ref();
         let browser = path == "/bin/files"
             && files.local
-            && crate::boot_asset(b"files.elf").is_some_and(|b| core::ptr::eq(b, bytes));
+            && crate::boot_asset(b"files.elf").is_some_and(|b| b == bytes);
         let mut args = alloc::vec![[0; 256]; MAX_ARGS];
         let mut vars = alloc::vec![[0; 256]; MAX_ARGS];
         let mut argv = [""; MAX_ARGS];

@@ -438,6 +438,9 @@ fn check_local(volume: &'static crate::drivers::data::Volume) {
         b"nested"
     );
     assert!(volume.list("nested").unwrap().iter().any(|n| n == "src/"));
+    let large=volume.grant("/data/nested/large").unwrap().bytes;
+    assert_eq!(large.len(),262144);
+    assert!(large.iter().enumerate().all(|(i,&b)|b==i as u8));
     let musl = crate::boot_asset(b"musl-probe.elf").unwrap();
     run_local(musl, &["musl-probe"], 0);
     serial_println!("KUI_TEST tls=ok descriptors=ok");

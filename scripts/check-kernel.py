@@ -65,14 +65,19 @@ for ram, cpus in [(128, 1), (1024, 4)]:
         nested = Path(tmp) / "nested"
         (nested / "src").mkdir(parents=True)
         (nested / "src/test").write_bytes(b"nested")
+        (nested / "large").write_bytes(bytes(range(256)) * 1024)
         command += ["-drive", f"file={home.name},format=raw,if=none,id=home",
                     "-device", "virtio-blk-pci,drive=home"]
         blob = Path(tmp) / "sample.bin"
         blob.write_bytes(b"B\0" * 4096 + b"\n")
         subprocess.run([sys.executable, "scripts/make-data.py", str(data),
                         "--include", str(blob), "--include", str(nested)], check=True)
-        command += ["-drive", f"file={data},format=raw,if=none,id=data,readonly=on,media=cdrom",
-                    "-device", "ide-cd,drive=data,bus=ide.0,unit=0,serial=kui-data"]
+        if cpus == 1:
+            command += ["-drive", f"file={data},format=raw,if=none,id=data,readonly=on,media=cdrom",
+                        "-device", "ide-cd,drive=data,bus=ide.0,unit=0"]
+        else:
+            command += ["-drive", f"file={data},format=raw,if=none,id=data,readonly=on",
+                        "-device", "virtio-blk-pci,drive=data,disable-legacy=on"]
         journal(disk, torn)
         command += ["-drive", f"file={disk.name},format=raw,if=none,id=state",
                     "-device", "ide-hd,drive=state,bus=ide.0,unit=1,serial=kui-widget-state"]

@@ -28,6 +28,8 @@ Try `cat /data/server.log | words` or `lines < /data/metrics.csv > /tmp/count`. 
 
 ## Files and local programs
 
+The bootloader supplies a read-only USTAR volume mounted at `/bin`. Its directory and executable files come from [pack-bin.py](scripts/pack-bin.py). BusyBox applets share one binary. To add your own compatible ELF programs without editing kernel code, put them in a directory and run `KUI_BIN_DIR=path/to/programs make run`. Names must be unique. The archive accepts up to 256 entries, 1 MiB per executable and 8 MiB total. For installation inside a running system, use `pkg` instead.
+
 `make run` and `make demo` create a separate 4 MiB volume at `${XDG_DATA_HOME:-$HOME/.local/share}/kui/home.img`. Set `KUI_HOME_DISK` to another path or `off`. Only a drive marked by [make-home.py](scripts/make-home.py) can back `/home`. Without a marked drive, home lives in RAM. `mount` shows the active mode. `/tmp` lasts until reboot. Unmount and remount with `umount /home` and `mount /home`. Close open files first.
 
 Open `files` for the directory browser. Enter opens a directory or previews a file, Backspace goes up, and `m`, `c`, `r`, `d` and `q` create a directory, copy, rename, delete and quit. Use `edit /home/notes` to write a text file. Ctrl+S saves it and Ctrl+Q exits. The desktop session runs programs as kui (UID 1000). Prefix a pipeline with `guest` to run it as UID 1001. This is a local permissions boundary with two fixed identities. There is no login service.
@@ -56,7 +58,7 @@ Run `paint` for a userspace graphics example. Choose a color on the top strip, d
 | --- | --- |
 | Home | IDE, AHCI, NVMe, VirtIO block and xHCI USB mass storage with 512-byte sectors. Two alternating, checksummed snapshots with flush barriers. Up to 4 MiB per snapshot depending on volume size. |
 | Writable files | Up to 256 entries across home and scratch, 1 MiB per file and 2 MiB of scratch storage. Paths are limited to 255 bytes with 64-byte components. |
-| ISO9660 | `--include` accepts files or nested directories. The image supports 64 entries, 64 KiB per file and 512 KiB total. |
+| ISO9660 | `--include` accepts files or nested directories. The image supports 64 entries, 1 MiB per file and 4 MiB total. New images carry the KUI-DATA application ID. Set `KUI_DATA_BUS=virtio` to use a read-only block device, or use the default ATAPI transport, which also accepts legacy images with the kui-data serial. |
 | FAT32 | Set `KUI_IMPORT_DISK` to an image with a FAT32 volume labeled `KUIIMPORT`. It can occupy the entire disk, a primary MBR FAT32 partition or a GPT partition (up to 256 standard 128-byte entries). The launcher attaches it as read-only VirtIO at `/media`. Import preserves valid VFAT long names within the component limit, falling back to lowercase short names. Limits are 64 entries and 512 KiB total. |
 
 With the data image attached, type `/linux /data/server.log` in Run. The bundled Linux ELF previews the beginning and end of that file offline. The path is a read-only grant for that launch. A program supplied via `KUI_LINUX_ELF` receives the same path in `argv[1]`. To include a local file, create a separate image with `python3 scripts/make-data.py build/extra.iso --include notes.txt` and set `KUI_DATA_DISK=build/extra.iso`.

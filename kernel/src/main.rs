@@ -7,6 +7,7 @@ mod arch;
 mod drivers;
 mod gfx;
 mod home;
+mod bin_volume;
 mod mm;
 mod net;
 mod os;
@@ -86,7 +87,7 @@ fn boot_asset(name: &[u8]) -> Option<&'static [u8]> {
         .iter()
         .find(|file| file.path().to_bytes().rsplit(|byte| *byte == b'/').next() == Some(name))?;
     let len = usize::try_from(file.size()).ok()?;
-    let max_mib = if name == b"sdk.bin" { 8 } else { 2 };
+    let max_mib = if name == b"sdk.bin" || name == b"bin.tar" { 8 } else { 2 };
     if !(1..=max_mib * 1024 * 1024).contains(&len) || file.addr().is_null() {
         return None;
     }

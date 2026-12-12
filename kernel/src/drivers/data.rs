@@ -1,4 +1,4 @@
-//! Bounded read-only ISO9660 volume reader over polled ATAPI PIO on QEMU's primary master IDE CD.
+//! Read-only ISO9660 volumes on ATAPI or read-only block media.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -39,8 +39,8 @@ const MAX_VD_SCAN: u32 = 16;
 const MAX_ROOT_DIR_BYTES: usize = 32 * 1024;
 const MAX_FILES: usize = 64;
 const MAX_NAME_LEN: usize = 64;
-const MAX_FILE_BYTES: usize = 64 * 1024;
-const MAX_TOTAL_BYTES: usize = 512 * 1024;
+const MAX_FILE_BYTES: usize = 1024 * 1024;
+const MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Volume {
@@ -122,14 +122,62 @@ pub fn mount(pci: &[PciDevice]) -> Result<&'static Volume, &'static str> {
     DISK.call_once(|| load(pci)).as_ref().map_err(|&e| e)
 }
 
+static BLOCK_VOLUME: spin::Mutex<Option<Volume>> = spin::Mutex::new(None);
+fn is_data(pvd: &[u8]) -> bool {
+    pvd.get(574..702)
+        .is_some_and(|id| core::str::from_utf8(id).ok().map(str::trim) == Some("KUI-DATA"))
+}
+// Probe only explicitly read-only disks. The ISO application identifier
+// distinguishes user imports from unrelated devices or the system CD.
+pub(super) fn stage_iso(sectors: u64, mut read: impl FnMut(u64, &mut [u8]) -> bool) -> bool {
+    let count = (sectors / 4).min(u32::MAX as u64) as u32;
+    let mut pvd = [0; SECTOR_SIZE];
+    if count <= PVD_START_LBA
+        || !read(PVD_START_LBA as u64 * 4, &mut pvd)
+        || &pvd[..7] != b"\x01CD001\x01"
+        || !is_data(&pvd)
+    {
+        return false;
+    }
+    if BLOCK_VOLUME.lock().is_none() {
+        if let Ok(volume) = parse_volume(Some(count), |lba, sector| {
+            if lba < count && read(lba as u64 * 4, sector) {
+                Ok(())
+            } else {
+                Err("ISO block read failed")
+            }
+        }) {
+            *BLOCK_VOLUME.lock() = Some(volume);
+            crate::serial_println!("[data] read-only block ISO mounted");
+        }
+    }
+    true
+}
+
 fn load(pci: &[PciDevice]) -> Result<Volume, &'static str> {
+    if let Some(volume) = BLOCK_VOLUME.lock().take() {
+        return Ok(volume);
+    }
     let mut drive = AtapiDrive::probe(pci)?;
     drive.prepare_ready()?;
     let media_sectors = drive.read_capacity().ok();
-    parse_volume(media_sectors, |lba, sector| drive.read_sector(lba, sector))
+    parse_volume(media_sectors, |lba, sector| {
+        drive.read_sector(lba, sector)?;
+        if sector[0] == 1
+            && (16..32).contains(&lba)
+            && &sector[1..6] == b"CD001"
+            && !drive.legacy_tag
+            && !is_data(sector)
+        {
+            return Err("Missing kui data marker");
+        }
+        Ok(())
+    })
 }
 
-struct AtapiDrive;
+struct AtapiDrive {
+    legacy_tag: bool,
+}
 
 enum PacketError {
     CheckCondition(u8),
@@ -197,11 +245,9 @@ impl AtapiDrive {
         for (bytes, word) in serial.chunks_exact_mut(2).zip(&words[10..20]) {
             bytes.copy_from_slice(&word.to_be_bytes());
         }
-        if core::str::from_utf8(&serial).ok().map(str::trim) != Some(EXPECTED_SERIAL) {
-            return Err("Data disk serial mismatch");
-        }
-
-        Ok(Self)
+        Ok(Self {
+            legacy_tag: core::str::from_utf8(&serial).ok().map(str::trim) == Some(EXPECTED_SERIAL),
+        })
     }
 
     fn prepare_ready(&mut self) -> Result<(), &'static str> {
@@ -642,7 +688,7 @@ where
 
     for file in pending {
         let bytes = if file.len > MAX_FILE_BYTES {
-            Err("Data file exceeds 64 KiB limit")
+            Err("Data file exceeds 1 MiB limit")
         } else {
             let mut buf = Vec::with_capacity(file.len);
             let sectors = file.len.div_ceil(SECTOR_SIZE);

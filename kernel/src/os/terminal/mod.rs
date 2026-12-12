@@ -22,7 +22,6 @@ const BUILTINS: &[&str] = &[
     "login", "guest", "mount", "umount", "sync", "help", "clear", "pwd", "cd", "ls", "ps", "jobs",
     "fg", "bg", "kill", "status", "history", "exit",
 ];
-use crate::task::PROGRAMS;
 const NORMAL: u32 = 0xe1e7ea;
 const PROMPT: u32 = 0x83c7ab;
 const ERROR: u32 = 0xffab98;
@@ -283,11 +282,6 @@ impl Terminal {
     }
     fn list(&self, dir: &str, disk: Disk) -> Result<Vec<String>, &'static str> {
         Ok(match dir {
-            "/bin" => PROGRAMS
-                .iter()
-                .filter(|(_, asset)| crate::boot_asset(asset).is_some())
-                .map(|(n, _)| n.to_string())
-                .collect(),
             "/data" => disk?.list("")?,
             _ if dir.starts_with("/data/") => disk?.list(&dir[6..])?,
             _ => crate::home::with(|fs| fs.list(dir, 1000))

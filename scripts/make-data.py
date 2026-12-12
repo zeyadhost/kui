@@ -102,10 +102,10 @@ def build_data_iso(output_path: Path, include=()) -> str:
             if source.resolve() == output_path.resolve() or not source.is_file():
                 raise SystemExit(f"Expected a regular file separate from the output: {source}")
             with source.open("rb") as stream:
-                data = stream.read(65537)
+                data = stream.read(1024 * 1024 + 1)
             total += len(data)
-            if len(data) > 65536 or total > 512 * 1024:
-                raise SystemExit("Data image limit: 64 files, 64 KiB each, 512 KiB total")
+            if len(data) > 1024 * 1024 or total > 4 * 1024 * 1024:
+                raise SystemExit("Data image limit: 64 files, 1 MiB each, 4 MiB total")
             target.write_bytes(data)
 
         for source in include:
@@ -128,6 +128,7 @@ def build_data_iso(output_path: Path, include=()) -> str:
                     "mkisofs",
                     "-R",
                     "-r",
+                    "-A", "KUI-DATA",
                     "-V",
                     volume_id,
                     "-o",

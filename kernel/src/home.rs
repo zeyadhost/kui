@@ -735,10 +735,14 @@ pub fn init() {
             crate::serial_println!("[sdk] invalid archive")
         }
     }
-    for &(program, asset) in crate::task::PROGRAMS {
-        if let Some(b) = crate::boot_asset(asset) {
-            let _ = tree.publish(&format!("/bin/{program}"), Some(b), FILE | 0o555);
+    if let Some(bin) = crate::boot_asset(b"bin.tar").and_then(crate::bin_volume::mount) {
+        crate::serial_println!("[vfs] /bin mounted read-only ({} entries)", bin.len());
+        for (name, bytes) in bin {
+            tree.publish(&format!("/bin/{name}"), Some(bytes), FILE | 0o555)
+                .expect("validated /bin entry");
         }
+    } else {
+        crate::serial_println!("[vfs] missing or invalid /bin archive");
     }
     for &(path, bytes) in &[
         (

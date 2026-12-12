@@ -89,6 +89,7 @@ if [[ ${KUI_SELFTEST:-0} == 1 ]]; then
   ld -m elf_x86_64 -static -o "$ISO_ROOT/boot/memory-probe.elf" build/memory-probe.o
   sed -i '/module_path: .*linux-text.elf/a\    module_path: boot():/boot/memory-probe.elf' "$ISO_ROOT/boot/limine/limine.conf"
 fi
+python3 scripts/pack-bin.py "$ISO_ROOT/boot"
 cp limine/limine-bios.sys "$ISO_ROOT/boot/limine/"
 cp limine/limine-bios-cd.bin "$ISO_ROOT/boot/limine/"
 cp limine/limine-uefi-cd.bin "$ISO_ROOT/boot/limine/"

@@ -154,7 +154,7 @@ impl Interface {
                 (depth, cap, notify + u64::from(noff))
             }
         };
-        if !(4..=256).contains(&q) || !q.is_power_of_two() || capacity < MIN_SECTORS {
+        if !(4..=256).contains(&q) || !q.is_power_of_two() || capacity == 0 || (!ro && capacity < MIN_SECTORS) {
             return None;
         }
         Some((q, capacity, notify, ro))
@@ -218,7 +218,9 @@ pub(super) fn probe(dev: &PciDevice, select_home: bool) -> Option<Disk> {
     };
     let mut disk = Disk::new(sectors, Transport::Virtio(transport));
     if ro {
-        fat::stage(&mut disk)
+        if !crate::drivers::data::stage_iso(disk.sectors, |lba, b| disk.io(lba, Request::Read(b))) {
+            fat::stage(&mut disk)
+        }
     } else if select_home && disk.accepts() {
         return Some(disk);
     }
