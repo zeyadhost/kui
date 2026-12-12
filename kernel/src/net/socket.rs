@@ -1,4 +1,4 @@
-//! Cooperative, bounded IPv4 client sockets. The desktop network pump drives
+//! Cooperative, bounded IPv4 sockets. The desktop network pump drives
 //! retransmission and receive queues. No syscall busy-waits for a NIC or peer.
 use super::{
     tcp::{build_tcp, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN},
@@ -21,6 +21,8 @@ pub struct Address {
 enum Phase {
     Idle,
     Connecting,
+    Listening,
+    SynReceived,
     Open,
     Done,
 }
@@ -45,6 +47,8 @@ pub struct Socket {
     error: Option<i64>,
     next_arp: u64,
     shutdown: bool,
+    backlog: usize,
+    pending: VecDeque<Socket>,
 }
 fn available(list: &[Weak<Mutex<Socket>>], port: u16, stream: bool, skip: Option<&Handle>) -> bool {
     !list.iter().filter_map(Weak::upgrade).any(|s| {
@@ -65,23 +69,7 @@ pub fn open(stream: bool, nonblock: bool) -> Result<Handle, i64> {
     let port = (62000..=65535)
         .find(|&p| available(&list, p, stream, None))
         .ok_or(-98i64)?;
-    let h = Arc::new(Mutex::new(Socket {
-        stream,
-        nonblock,
-        port,
-        peer: None,
-        phase: Phase::Idle,
-        seq: SEQ
-            .fetch_add(69721, Ordering::Relaxed)
-            .wrapping_add(uptime_ms() as u32),
-        ack: 0,
-        send: None,
-        recv: VecDeque::new(),
-        datagrams: VecDeque::new(),
-        error: None,
-        next_arp: 0,
-        shutdown: false,
-    }));
+    let h = Arc::new(Mutex::new(Socket::new(stream, nonblock, port)));
     list.push(Arc::downgrade(&h));
     Ok(h)
 }
@@ -89,8 +77,9 @@ pub fn bind(handle: &Handle, addr: Address) -> Result<i64, i64> {
     if addr.ip != [0; 4] && addr.ip != local_ip() {
         return Err(-99);
     }
+    let list = SOCKETS.lock();
     let mut sock = handle.lock();
-    if sock.peer.is_some() {
+    if sock.peer.is_some() || sock.phase == Phase::Listening {
         return Err(-22);
     }
     if addr.port == 0 {
@@ -99,7 +88,7 @@ pub fn bind(handle: &Handle, addr: Address) -> Result<i64, i64> {
     if addr.port < 1024 || (49152..61000).contains(&addr.port) {
         return Err(-13);
     }
-    if !available(&SOCKETS.lock(), addr.port, sock.stream, Some(handle)) {
+    if !available(&list, addr.port, sock.stream, Some(handle)) {
         return Err(-98);
     }
     sock.port = addr.port;
@@ -126,7 +115,100 @@ fn route(dst: [u8; 4], next_arp: &mut u64) -> Result<[u8; 6], i64> {
     }
     Err(-11)
 }
+pub fn accept(
+    handle: &Handle,
+    nonblock: bool,
+    copy: impl FnOnce(Address) -> Result<(), i64>,
+) -> Result<Handle, i64> {
+    let mut list = SOCKETS.lock();
+    list.retain(|w| w.strong_count() > 0);
+    if list.len() >= MAX_SOCKETS {
+        return Err(-23);
+    }
+    let mut listener = handle.lock();
+    if listener.phase != Phase::Listening {
+        return Err(-22);
+    }
+    let pos = listener
+        .pending
+        .iter()
+        .position(|s| matches!(s.phase, Phase::Open | Phase::Done) && s.error.is_none())
+        .ok_or(-11i64)?;
+    copy(listener.pending[pos].peer.ok_or(-107i64)?)?;
+    let mut child = listener.pending.remove(pos).unwrap();
+    child.nonblock = nonblock;
+    let h = Arc::new(Mutex::new(child));
+    list.push(Arc::downgrade(&h));
+    Ok(h)
+}
 impl Socket {
+    fn new(stream: bool, nonblock: bool, port: u16) -> Self {
+        Self {
+            stream,
+            nonblock,
+            port,
+            peer: None,
+            phase: Phase::Idle,
+            seq: SEQ
+                .fetch_add(69721, Ordering::Relaxed)
+                .wrapping_add(uptime_ms() as u32),
+            ack: 0,
+            send: None,
+            recv: VecDeque::new(),
+            datagrams: VecDeque::new(),
+            error: None,
+            next_arp: 0,
+            shutdown: false,
+            backlog: 0,
+            pending: VecDeque::new(),
+        }
+    }
+    pub fn listen(&mut self, n: i32) -> Result<i64, i64> {
+        if !self.stream {
+            return Err(-95);
+        }
+        if !matches!(self.phase, Phase::Idle | Phase::Listening) {
+            return Err(-22);
+        }
+        self.phase = Phase::Listening;
+        self.backlog = n.clamp(1, 8) as usize;
+        Ok(0)
+    }
+    fn incoming(&mut self) {
+        // Pending handshakes are private to the listener until accept. Keep
+        // allocation bounded and avoid holding NET while transmitting.
+        for s in &mut self.pending {
+            s.service()
+        }
+        self.pending.retain(|s| s.error.is_none());
+        while self.pending.len() < self.backlog {
+            let syn = {
+                let mut net = NET.lock();
+                let Some(pos) = net.tcp_inbox.iter().position(|e| {
+                    e.hdr.dst_port == self.port
+                        && e.hdr.flags & (TCP_SYN | TCP_ACK | TCP_RST | TCP_FIN) == TCP_SYN
+                }) else {
+                    break;
+                };
+                net.tcp_inbox.remove(pos).unwrap()
+            };
+            let peer = Address {
+                ip: syn.src_ip,
+                port: syn.hdr.src_port,
+            };
+            if self.pending.iter().any(|s| s.peer == Some(peer)) {
+                continue;
+            }
+            let mut child = Self::new(true, false, self.port);
+            child.phase = Phase::SynReceived;
+            child.peer = Some(peer);
+            child.ack = syn.hdr.seq.wrapping_add(1);
+            child.queue(TCP_SYN | TCP_ACK, &[]);
+            child.service();
+            self.pending.push_back(child);
+        }
+    }
+
     pub fn connect(&mut self, addr: Address, retry: bool) -> Result<i64, i64> {
         if addr.port == 0 || addr.ip == [0; 4] {
             return Err(-22);
@@ -293,6 +375,10 @@ impl Socket {
             });
             return;
         }
+        if self.phase == Phase::Listening {
+            self.incoming();
+            return;
+        }
         let Some(peer) = self.peer else { return };
         if self.phase == Phase::Done {
             return;
@@ -317,6 +403,12 @@ impl Socket {
                 self.send = None;
                 let _ = self.emit(self.seq, TCP_ACK, &[]);
                 continue;
+            }
+            if self.phase == Phase::SynReceived {
+                if hdr.flags & TCP_ACK == 0 || hdr.ack != self.seq || hdr.seq != self.ack {
+                    continue;
+                }
+                self.phase = Phase::Open;
             }
             if hdr.flags & TCP_ACK != 0 && hdr.ack == self.seq {
                 self.send = None;

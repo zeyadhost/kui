@@ -58,12 +58,34 @@ fn put_addr(img: &UserImage, ptr: u64, len: u64, addr: Address) -> Result<(), i6
     put(img, ptr, len, &bytes)?;
     img.copy_to_user(len, &16u32.to_le_bytes()).ok_or(EFAULT)
 }
-fn transfer(img: &UserImage, h: &Handle, f: &TrapFrame, retry: bool) -> Result<i64, i64> {
+fn transfer(
+    img: &UserImage,
+    files: &mut Files,
+    h: &Handle,
+    f: &TrapFrame,
+    retry: bool,
+) -> Result<i64, i64> {
     if f.rax == 49 {
         return socket::bind(h, address(img, f.rsi, f.rdx)?);
     }
+    if matches!(f.rax, 43 | 288) {
+        let flags = if f.rax == 288 { f.r10 } else { 0 };
+        if flags & !(NONBLOCK | 0x80000) != 0 {
+            return Err(EINVAL);
+        }
+        files.available(0)?;
+        let child = socket::accept(h, flags & NONBLOCK != 0, |peer| {
+            if f.rsi == 0 {
+                Ok(())
+            } else {
+                put_addr(img, f.rsi, f.rdx, peer)
+            }
+        })?;
+        return files.attach_inet(child, flags);
+    }
     let mut sock = h.lock();
     match f.rax {
+        50 => sock.listen(f.rsi as i32),
         42 => sock.connect(address(img, f.rsi, f.rdx)?, retry),
         1 | 44 => {
             if f.rax == 44 && f.r10 & !(DONTWAIT | 0x4000) != 0 {
@@ -138,7 +160,7 @@ impl Scheduler {
             return None;
         }
         let h = task.files.as_ref()?.inet(f.rdi)?;
-        let result = transfer(task.image.as_ref()?, &h, f, false);
+        let result = transfer(task.image.as_ref()?, task.files.as_mut()?, &h, f, false);
         if result == Err(AGAIN)
             && !h.lock().nonblock
             && !(matches!(f.rax, 44 | 45) && f.r10 & DONTWAIT != 0)
@@ -163,7 +185,7 @@ pub fn poll_inet() {
                 task.image.as_ref(),
                 task.files.as_ref().and_then(|files| files.inet(f.rdi)),
             ) {
-                transfer(img, &h, f, true)
+                transfer(img, task.files.as_mut().unwrap(), &h, f, true)
             } else {
                 Err(-9)
             };

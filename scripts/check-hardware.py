@@ -57,9 +57,12 @@ with tempfile.TemporaryDirectory() as folder, socket.socket() as tcp, \
     temp = Path(folder)
     (temp / "state").write_bytes(b"kui-widget-state-v1\n".ljust(262144, b"\0"))
     wav = temp / "hda.wav"
+    with socket.socket() as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        inbound = reserve.getsockname()[1]
     devices = ("-audiodev", f"wav,id=audio,path={wav},out.frequency=48000",
                "-device", "intel-hda", "-device", "hda-output,audiodev=audio",
-               "-netdev", "user,id=nic", "-device", "virtio-net-pci,netdev=nic,disable-legacy=on")
+               "-netdev", f"user,id=nic,hostfwd=tcp:127.0.0.1:{inbound}-:8081", "-device", "virtio-net-pci,netdev=nic,disable-legacy=on")
     with boot(temp, "drivers", delay=.09, captures=out, controls=True,
               devices=devices) as (keys, snap, rpc):
         log = (out / "drivers.log").read_text()
@@ -69,10 +72,17 @@ with tempfile.TemporaryDirectory() as folder, socket.socket() as tcp, \
         click_chord(rpc)
         snap("desktop")
         exercise_echo(keys, snap, tcp, udp)
+        keys(*"netcheck", "spc", *"serve", "ret")
+        time.sleep(.3)
+        with socket.create_connection(("127.0.0.1", inbound), 4) as client:
+            client.sendall(b"live")
+            assert client.recv(4, socket.MSG_WAITALL) == b"live"
+        text = rows(snap("accepted"))
+        assert "TCP server ok" in text, text
     # Some QEMU backends leave the streaming RIFF lengths zero on SIGTERM.
     audio = wav.read_bytes()
     assert audio[:4] == b"RIFF" and audio[8:16] == b"WAVEfmt " and audio[36:40] == b"data"
     assert struct.unpack_from("<HHIIHH", audio, 20) == (1, 2, 48000, 192000, 4, 16)
     samples = struct.iter_unpack("<hh", audio[44:])
     assert sum(abs(l) > 100 and abs(r) > 100 for l, r in samples) > 1024
-    print("Bochs page flips, HDA playback, modern virtio-net, DHCP, TCP and UDP passed")
+    print("Bochs page flips, HDA playback, modern virtio-net, DHCP, TCP client/server and UDP passed")

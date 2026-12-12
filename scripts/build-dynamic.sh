@@ -2,7 +2,7 @@
 # Build a self-contained userspace interpreter and a genuine PIE + DSO pair.
 set -euo pipefail
 boot="$1/boot"
-common=(-Os -mgeneral-regs-only -fno-builtin -fno-stack-protector
+common=(-Os -march=x86-64 -mno-avx -mgeneral-regs-only -fno-builtin -fno-stack-protector
         -fno-asynchronous-unwind-tables -nostdlib -Wl,-z,separate-code)
 cc "${common[@]}" -static -no-pie -fno-pie -Wl,-Ttext-segment=0x60000000 \
    -o "$boot/ld-kui.so" userspace/ld-kui.c

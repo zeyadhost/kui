@@ -50,6 +50,8 @@ for ram, cpus in [(128, 1), (1024, 4)]:
         continue
     kvm = not os.getenv("KUI_TCG") and os.access("/dev/kvm", os.R_OK | os.W_OK)
     accel = ["-enable-kvm", "-cpu", "host"] if kvm else ["-accel", "tcg", "-cpu", "max"]
+    if os.getenv("KUI_NO_AVX"):
+        accel = ["-accel", "tcg", "-cpu", "qemu64"]
     command = ["qemu-system-x86_64", *accel, "-display", "none", "-serial", "stdio",
                "-monitor", "none", "-nic", "none", "-no-reboot", "-m", str(ram),
                "-smp", str(cpus), "-cdrom", "build/kui-check.iso", "-boot", "order=d",
@@ -89,6 +91,8 @@ for ram, cpus in [(128, 1), (1024, 4)]:
     if (run.returncode != 33 or "KUI_TEST PASS" not in log or
             f"KUI_TEST home=ok reboot={str(cpus > 1).lower()}" not in log or
             "KUI_TEST compiler=ok musl=ok pkg=ok" not in log or
+            (os.getenv("KUI_NO_AVX") and "[fpu] FXSAVE + SSE" not in log) or
+            "KUI_TEST tls=ok descriptors=ok" not in log or
             "KUI_TEST vfs=ok" not in log or
             (cpus > 1 and "KUI_TEST ap_fault=14" not in log) or
             f"KUI_TEST workers=256 native_ap_cores={cpus-1}" not in log or
@@ -104,4 +108,4 @@ for ram, cpus in [(128, 1), (1024, 4)]:
             ("[APP] Ignoring incomplete or corrupt save in slot 1" in log) != torn or
             not frames or int(frames[1]) < ram * 128 or f"smp: {cpus}/{cpus}" not in log):
         raise SystemExit(log + f"\nKernel test failed (QEMU status {run.returncode})")
-    print("\n".join(line for line in log.splitlines() if line.startswith("KUI_TEST")))
+    print("\n".join(line for line in log.splitlines() if line.startswith(("KUI_TEST", "[fpu]"))))

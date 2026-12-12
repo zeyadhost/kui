@@ -29,7 +29,7 @@ mkdir -p "$ISO_ROOT/boot/limine" "$ISO_ROOT/EFI/BOOT"
 
 cp "$KERNEL_ELF" "$ISO_ROOT/boot/kui-kernel"
 build_program() {
-  cc -Os -mgeneral-regs-only -fno-builtin -fno-stack-protector -fno-pie \
+  cc -Os -march=x86-64 -mno-avx -mgeneral-regs-only -fno-builtin -fno-stack-protector -fno-pie \
     -fno-asynchronous-unwind-tables -nostdlib -static -no-pie -Wl,-z,separate-code \
     "${@:2}" -o "$ISO_ROOT/boot/$1.elf" "scripts/$1.c"
 }
@@ -40,7 +40,7 @@ else
 fi
 bash scripts/build-tools.sh
 for app in pkg files paint; do
-  build/tools/sdk/bin/musl-gcc -Os -static -fno-pie -no-pie -Wl,-z,separate-code \
+  build/tools/sdk/bin/musl-gcc -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie -Wl,-z,separate-code \
     -o "$ISO_ROOT/boot/$app.elf" "userspace/$app.c"
 done
 cp build/tools/busybox "$ISO_ROOT/boot/busybox.elf"
@@ -74,6 +74,9 @@ cp kernel/limine.conf "$ISO_ROOT/boot/limine/limine.conf"
 bash scripts/build-dynamic.sh "$ISO_ROOT"
 if [[ ${KUI_SELFTEST:-0} == 1 ]]; then
   build_program linux-supervise -DKUI_SELFTEST
+  build_tools=build/tools/sdk/bin/musl-gcc
+  "$build_tools" -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie -Wl,-z,separate-code -o "$ISO_ROOT/boot/musl-probe.elf" scripts/musl-probe.c
+  sed -i '/module_path: .*linux-text.elf/a\    module_path: boot():/boot/musl-probe.elf' "$ISO_ROOT/boot/limine/limine.conf"
   build_program file-probe
   build_program lifecycle-probe
   sed -i '/module_path: .*linux-text.elf/a\    module_path: boot():/boot/lifecycle-probe.elf' "$ISO_ROOT/boot/limine/limine.conf"

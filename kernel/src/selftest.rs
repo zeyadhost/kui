@@ -438,6 +438,9 @@ fn check_local(volume: &'static crate::drivers::data::Volume) {
         b"nested"
     );
     assert!(volume.list("nested").unwrap().iter().any(|n| n == "src/"));
+    let musl = crate::boot_asset(b"musl-probe.elf").unwrap();
+    run_local(musl, &["musl-probe"], 0);
+    serial_println!("KUI_TEST tls=ok descriptors=ok");
     let bb = crate::boot_asset(b"busybox.elf").unwrap();
     let app = |args: &[&str]| run_local(bb, args, 0);
     let reboot = home::with(|fs| fs.stat("/home/docs", 1000)).is_ok();

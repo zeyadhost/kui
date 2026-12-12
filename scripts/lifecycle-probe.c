@@ -18,12 +18,24 @@ static volatile int caught, running = 1;
 static volatile long thread_value, main_pid;
 static long tls = 1234, main_tls = 789;
 static char stack[8192] __attribute__((aligned(16)));
+static int have_avx;
+static int avx_enabled(void) {
+    unsigned a, b, c, d;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1));
+    return (c & 0x18000000) == 0x18000000;
+}
+static long high_half(void) {
+    long value;
+    __asm__ volatile("vextractf128 $1,%%ymm14,%%xmm13; vmovq %%xmm13,%0" : "=r"(value));
+    return value;
+}
 static long vector_value(void) {
     long value;
     __asm__ volatile("movq %%xmm15,%0" : "=r"(value));
     return value;
 }
 static void handler(int sig) {
+    if (have_avx) __asm__ volatile("vxorps %ymm14,%ymm14,%ymm14");
     __asm__ volatile("pxor %xmm15,%xmm15; fninit");
     caught = sig;
 }
@@ -39,6 +51,12 @@ void thread_body(void) {
         thread_value = val;
 }
 int program(long argc, char **argv) {
+    have_avx = avx_enabled();
+    if (have_avx) {
+        CHECK(high_half() == 0);
+        long lane[4] = {1, 2, 123456, 4};
+        __asm__ volatile("vmovdqu %0,%%ymm14" :: "m"(lane));
+    }
     CHECK(vector_value() == 0);
     long number = 123456;
     __asm__ volatile("movq %0,%%xmm15; fildq %0" ::"m"(number));
@@ -50,6 +68,7 @@ int program(long argc, char **argv) {
     CHECK(sys(13, 10, (long)act, 0, 8, 0) == 0);
     CHECK(call(62, main_pid, 10, 0) == 0 && caught == 10);
     CHECK(vector_value() == number);
+    CHECK(!have_avx || high_half() == number);
     CHECK(call(62, 1, 9, 0) == -3);
     CHECK(call(22, (long)pipe, 0, 0) == 0);
     volatile long *shared = (void *)sys(9, 0, 4096, 3, 0x21, -1);
@@ -66,6 +85,8 @@ int program(long argc, char **argv) {
     CHECK(child >= 0);
     if (!child) {
         CHECK(vector_value() == 123456);
+        CHECK(!have_avx || high_half() == number);
+        if (have_avx) __asm__ volatile("vxorps %ymm14,%ymm14,%ymm14");
         __asm__ volatile("pxor %xmm15,%xmm15; fninit");
         CHECK(call(110, 0, 0, 0) == main_pid && *private == 91 && *shared == 11);
         CHECK(sys(69, queue, (long)&msg, 8, 0, 0) == 0);
@@ -89,6 +110,7 @@ int program(long argc, char **argv) {
     long restored;
     __asm__ volatile("fistpq %0" : "=m"(restored));
     CHECK(restored == number && vector_value() == number);
+    CHECK(!have_avx || high_half() == number);
     CHECK(*shared == 42 && *private == 91 && private[512] == 0);
     *private = 67;
     CHECK(*private == 67);

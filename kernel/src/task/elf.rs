@@ -41,6 +41,7 @@ pub(super) fn load_elf(
     let mut count = 1;
     let mut pages = 0;
     let mut entry = 0;
+    let mut phdr = None;
     let mut i = 0;
     while i < count {
         let file = if i == 0 {
@@ -57,8 +58,26 @@ pub(super) fn load_elf(
         let obj = map_image(space, file, bias, i != 0, &mut pages)?;
         if i == 0 {
             entry = obj.entry;
+            // AT_PHDR must refer to the mapped executable, never the kernel
+            // buffer used to parse it. Static musl locates PT_TLS through it.
+            let off = u64_at(file, 32)?;
+            for h in obj.headers.chunks_exact(56) {
+                if u32_at(h, 0)? != 1 {
+                    continue;
+                }
+                let Some(delta) = off.checked_sub(u64_at(h, 8)?) else {
+                    continue;
+                };
+                if delta.checked_add(obj.headers.len() as u64)? <= u64_at(h, 32)? {
+                    phdr = Some((
+                        u64_at(h, 16)?.checked_add(bias)?.checked_add(delta)?,
+                        obj.headers.len() as u64 / 56,
+                    ));
+                    break;
+                }
+            }
             if !obj.interp && obj.dynamic.is_none() {
-                return Some((entry, linux_stack(space, argv, env, entry, &[])?));
+                return Some((entry, linux_stack(space, argv, env, entry, phdr, &[])?));
             }
         }
         if obj.interp != (i == 0) {
@@ -115,7 +134,7 @@ pub(super) fn load_elf(
     }
     Some((
         ld.entry,
-        linux_stack(space, argv, env, entry, &objects[..=count])?,
+        linux_stack(space, argv, env, entry, phdr, &objects[..=count])?,
     ))
 }
 
@@ -248,6 +267,7 @@ fn linux_stack(
     argv: &[&str],
     env: &[&str],
     entry: u64,
+    phdr: Option<(u64, u64)>,
     objects: &[[u64; 2]],
 ) -> Option<u64> {
     if !(1..=MAX_ARGS).contains(&argv.len()) || env.len() > MAX_ARGS {
@@ -258,7 +278,7 @@ fn linux_stack(
         space.map_fresh(STACK - page * PAGE_SIZE, true, false)?;
     }
     let stack = space.map_fresh(STACK, true, false)?;
-    let mut frame = [0; 1 + MAX_ARGS * 2 + 10];
+    let mut frame = [0; 1 + MAX_ARGS * 2 + 18];
     let mut offset = PAGE_SIZE;
     frame[0] = argv.len() as u64;
     for (start, strings) in [(argv.len() + 2, env), (1, argv)] {
@@ -277,7 +297,13 @@ fn linux_stack(
     let end = argv.len() + env.len() + 3;
     // Both string vectors have a zero terminator. Append auxv and AT_NULL.
     frame[end..end + 4].copy_from_slice(&[6, PAGE_SIZE, 9, entry]);
-    let mut len = end + 6;
+    let name = frame[1];
+    frame[end + 4..end + 6].copy_from_slice(&[31, name]);
+    let mut len = end + 8;
+    if let Some((headers, count)) = phdr {
+        frame[len - 2..len + 4].copy_from_slice(&[3, headers, 4, 56, 5, count]);
+        len += 6;
+    }
     if !objects.is_empty() {
         offset = offset.checked_sub(core::mem::size_of_val(objects) as u64)? & !7;
         unsafe {
@@ -285,7 +311,7 @@ fn linux_stack(
                 .cast::<[u64; 2]>()
                 .copy_from_nonoverlapping(objects.as_ptr(), objects.len())
         };
-        frame[end + 4..end + 6].copy_from_slice(&[AT_KUI_OBJECTS, STACK + offset]);
+        frame[len - 2..len].copy_from_slice(&[AT_KUI_OBJECTS, STACK + offset]);
         len += 2;
     }
     let frame = &frame[..len];

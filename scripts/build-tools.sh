@@ -23,43 +23,49 @@ fetch(){
 fetch musl.tar.gz a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4 https://distfiles.macports.org/musl/musl-1.2.5.tar.gz https://musl.libc.org/releases/musl-1.2.5.tar.gz
 fetch busybox.tar.bz2 b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314 https://sources.buildroot.net/busybox/busybox-1.36.1.tar.bz2 https://busybox.net/downloads/busybox-1.36.1.tar.bz2
 fetch tcc.tar.bz2 de23af78fca90ce32dff2dd45b3432b2334740bb9bb7b05bf60fdbfc396ceb9c https://download-mirror.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2 https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2
+# Keep the guest independent of the host distro's default x86-64 ISA level.
+isa="-march=x86-64 -mtune=generic -mno-avx"
 sdk=$PWD/sdk
-if ! test -f sdk/.nonpic || ! test -x sdk/bin/musl-gcc || ! grep -qF "$PWD/" sdk/bin/musl-gcc; then
+if ! test -f sdk/.x86-64-v1 || ! test -x sdk/bin/musl-gcc || ! grep -qF "$PWD/" sdk/bin/musl-gcc; then
     tar xf musl.tar.gz
     # Static TinyCC cannot relocate the default PIC archive on x86-64.
+    if [[ -f static/Makefile ]]; then make -C static clean >/dev/null; fi
     mkdir -p static
     (cd static
-     ../musl-1.2.5/configure --prefix="$sdk" --disable-shared CFLAGS="-O2 -fno-pie -fno-pic -fno-strict-aliasing -std=gnu11"
+     ../musl-1.2.5/configure --prefix="$sdk" --disable-shared CFLAGS="$isa -O2 -fno-pie -fno-pic -fno-strict-aliasing -std=gnu11"
      sed -i '/^AOBJS/d' config.mak
      make -j6 install) >musl.log 2>&1
-    touch sdk/.nonpic
+    touch sdk/.x86-64-v1
 fi
 cc=$sdk/bin/musl-gcc
-if ! test -x busybox; then
+if ! test -x busybox || ! test -f busybox-1.36.1/.x86-64-v1; then
     tar xf busybox.tar.bz2
     (
         cd busybox-1.36.1
+        make clean
         make allnoconfig
         for opt in BUSYBOX SHOW_USAGE FEATURE_INSTALLER STATIC LFS DESKTOP LONG_OPTS FEATURE_LS_FILETYPES FEATURE_LS_SORTFILES FEATURE_LS_RECURSIVE FEATURE_LS_TIMESTAMPS FEATURE_LS_USERNAME FEATURE_LS_WIDTH FEATURE_FANCY_HEAD FEATURE_FANCY_TAIL CAT CP CUT ECHO FALSE HEAD LS MKDIR MV PRINTF PWD RM RMDIR SORT TAIL TOUCH TR TRUE UNAME UNIQ WC WHOAMI ID CHMOD GREP DIFF FIND SED AWK CMP BASENAME DIRNAME DATE ENV EXPR STAT TEE TEST XARGS YES SLEEP ASH SH_IS_ASH ASH_ECHO ASH_PRINTF ASH_TEST ASH_JOB_CONTROL ASH_CMDCMD ASH_ALIAS; do
             sed -i "s/^# CONFIG_$opt is not set$/CONFIG_$opt=y/" .config
         done
         sed -i 's/^CONFIG_SH_IS_NONE=y/# CONFIG_SH_IS_NONE is not set/;s/^CONFIG_FEATURE_SH_EXTRA_QUIET=y/# CONFIG_FEATURE_SH_EXTRA_QUIET is not set/' .config
         make oldconfig </dev/null
-        make -j6 CC="$cc" EXTRA_CFLAGS="-fno-pie -std=gnu11" EXTRA_LDFLAGS="-static -no-pie -Wl,-z,separate-code"
+        make -j6 CC="$cc" EXTRA_CFLAGS="$isa -fno-pie -std=gnu11" EXTRA_LDFLAGS="-static -no-pie -Wl,-z,separate-code"
         cp busybox ../busybox
+        touch .x86-64-v1
     ) >bb.log 2>&1
 fi
-if ! test -x tcc || ! test -f tcc-0.9.27/.static-plt; then
+if ! test -x tcc || ! test -f tcc-0.9.27/.static-plt-v1; then
     tar xf tcc.tar.bz2
     (cd tcc-0.9.27
      # Resolve PLT32 calls directly when statically linking GCC-built objects.
      sed -i '/if ((type == R_X86_64_PLT32 || type == R_X86_64_PC32) \&\&/,+1s/(ELFW(ST_VISIBILITY)/(s1->static_link || ELFW(ST_VISIBILITY)/' tccelf.c
      # The configure probe must use the same static link as the final binary.
      sed -i 's/if ! \$cc -o \$CONFTEST/if ! $cc -static -no-pie -o $CONFTEST/' configure
-     ./configure --cc="$cc" --prefix=/usr --crtprefix=/usr/lib64 --libpaths=/usr/lib64 --config-musl --extra-cflags='-fno-pie -std=gnu11' --extra-ldflags='-static -no-pie -Wl,-z,separate-code'
+     ./configure --cc="$cc" --prefix=/usr --crtprefix=/usr/lib64 --libpaths=/usr/lib64 --config-musl --extra-cflags="$isa -fno-pie -std=gnu11" --extra-ldflags='-static -no-pie -Wl,-z,separate-code'
+     make clean
      make -j4 tcc
      make -j4 libtcc1.a BCHECK_O=
      strip -o ../tcc tcc
-     touch .static-plt
+     touch .static-plt-v1
     ) >tcc.log 2>&1
 fi

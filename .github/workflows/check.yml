@@ -14,3 +14,4 @@ jobs:
       - run: make check
       - run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 xorriso
       - run: KUI_TCG=1 make check-kernel
+      - run: KUI_NO_ACPI=1 KUI_NO_AVX=1 python3 scripts/check-kernel.py

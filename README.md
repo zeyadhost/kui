@@ -84,7 +84,7 @@ supervise /bin/dyncheck | uppercase
 | Processes | Copy-on-write fork, parent and thread IDs, wait for one or any child, nonblocking wait, exit status, group exit and orphan cleanup. Exec accepts a bundled program, a permitted local executable or the explicitly granted file, up to eight arguments and eight environment strings. |
 | Scheduling | Timer preemption and bounded time slices weighted by nice value or batch/idle policy. Secondary CPUs share framebuffer comparisons and run bounded native Ring-3 counter and heartbeat tasks. Linux programs, threads and the desktop stay on the boot CPU. |
 | Memory | Up to 16 MiB of anonymous memory per address space. Private pages allocate on first write. Shared pages survive fork. Anonymous mappings support protection changes and private pages support MADV_DONTNEED. A frame reserve protects kernel allocations. There is no swap. |
-| Threads | The supported clone flags share memory and signal dispositions. Threads have separate stacks, FS-based TLS, x87 and SSE state, private futex wait/wake and clear-on-exit TIDs. Descriptor tables are copied. AVX and a full pthread runtime are unsupported. |
+| Threads | The supported clone flags share memory and signal dispositions. Threads have separate stacks, FS-based TLS (including static ELF TLS initialization), x87 and SSE state, private futex wait/wake and clear-on-exit TIDs. Descriptor tables are copied. On AVX-capable CPUs with standard XSAVE layout, context switches and signal returns also preserve the upper halves of YMM registers. AVX-512 and a full pthread runtime are unsupported. |
 | IPC | Reference-counted pipes, dup/dup2/dup3, close-on-exec, local stream, datagram and sequenced-packet socket pairs. Private System V queues support typed send/receive and removal. Each process can hold eight queues of up to 16 messages of 1 KiB each. |
 | Signals | Simple handlers with a userspace restorer, interruptible waits, default termination and ignore. Stop and continue work across process groups within a terminal job. Ordinary signals target the same thread group or direct children. Nested delivery, signal masks and full POSIX signal frames are unsupported. |
 
@@ -92,7 +92,7 @@ Run `make check-kernel` to boot the test ISO on one and four CPUs. Use `KUI_TCG=
 
 ## Device checks
 
-`make check-home` tests permissions, file browsing, compiling and reboot persistence. `make check-fat` uses dosfstools and mtools to test a read-only import. `make check-paint` sends pointer and keyboard events and checks the saved image. `make check-hardware` exercises Bochs display page flips, HDA playback, modern VirtIO networking, DHCP and outgoing IPv4 TCP and UDP. These desktop checks use QEMU and ImageMagick 7.
+`make check-home` tests permissions, file browsing, compiling and reboot persistence. `make check-fat` uses dosfstools and mtools to test a read-only import. `make check-paint` sends pointer and keyboard events and checks the saved image. `make check-hardware` exercises Bochs display page flips, HDA playback, modern VirtIO networking, DHCP and IPv4 TCP client and server connections and UDP datagrams. These desktop checks use QEMU and ImageMagick 7.
 
 ## Licenses
 
