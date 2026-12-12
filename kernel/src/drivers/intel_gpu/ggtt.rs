@@ -194,6 +194,62 @@ pub fn encode_pte(physical: u64, pat: u8) -> Option<u64> {
     Some(pte)
 }
 
+pub trait EntryTable {
+    fn read(&mut self, index: u32) -> Option<u64>;
+    fn write(&mut self, index: u32, value: u64) -> bool;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProbeError {
+    OutOfBounds,
+    Occupied,
+    WriteFailed,
+    ReadbackMismatch,
+    RestoreFailed,
+}
+
+/// Probe one invalid firmware-window entry and restore it before returning.
+/// This does not invalidate GPU TLBs and is not an operational mapping.
+pub fn probe_firmware_entry<T: EntryTable>(
+    table: &mut T,
+    layout: Layout,
+    mapping: &FirmwareMapping,
+    physical: u64,
+) -> Result<u64, ProbeError> {
+    let index = mapping.image.start / PAGE_BYTES;
+    if index >= u64::from(layout.entries()) {
+        return Err(ProbeError::OutOfBounds);
+    }
+    let index = index as u32;
+    let original = table.read(index).ok_or(ProbeError::OutOfBounds)?;
+    if original != 0 {
+        return Err(ProbeError::Occupied);
+    }
+    let expected = mapping
+        .encode_page(physical, 0)
+        .ok_or(ProbeError::OutOfBounds)?;
+    let restore =
+        |table: &mut T| table.write(index, original) && table.read(index) == Some(original);
+    if !table.write(index, expected) {
+        return if restore(table) {
+            Err(ProbeError::WriteFailed)
+        } else {
+            Err(ProbeError::RestoreFailed)
+        };
+    }
+    if table.read(index) != Some(expected) {
+        return if restore(table) {
+            Err(ProbeError::ReadbackMismatch)
+        } else {
+            Err(ProbeError::RestoreFailed)
+        };
+    }
+    if !restore(table) {
+        return Err(ProbeError::RestoreFailed);
+    }
+    Ok(expected)
+}
+
 fn page_align(bytes: usize) -> Option<usize> {
     if bytes == 0 {
         return None;

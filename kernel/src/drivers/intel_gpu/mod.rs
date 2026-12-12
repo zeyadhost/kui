@@ -1,21 +1,24 @@
-//! Read-only native Intel Meteor Lake discovery and GuC image validation.
+//! Native Intel Meteor Lake discovery with explicitly gated hardware probes.
 //!
-//! This stage deliberately does not reset the GT, enable bus mastering, write
-//! GGTT entries, load firmware or submit commands. Those operations stay
-//! disabled until their hardware prerequisites have physical verification.
+//! The default boot does not reset the GT, enable bus mastering, acquire
+//! forcewake, write GGTT entries, load firmware or submit commands. Even the
+//! opt-in GGTT probe restores its single entry and never enables DMA.
 mod firmware;
 mod ggtt;
 mod model;
+mod probe;
 mod staging;
+mod wopcm;
 
 pub use firmware::Info as GuCInfo;
-pub use ggtt::{BootstrapPlan, FirmwareMapping, Layout as GgttLayout};
+pub use ggtt::{BootstrapPlan, FirmwareMapping, Layout as GgttLayout, ProbeError};
 pub use model::IpVersion;
+pub use wopcm::{Error as WopcmError, Wopcm};
 
 use super::pci::PciDevice;
 use crate::mm::paging;
 use core::{
-    ptr::read_volatile,
+    ptr::{read_volatile, write_volatile},
     sync::atomic::{fence, Ordering},
 };
 use spin::Once;
@@ -33,6 +36,18 @@ pub enum FirmwareStatus {
     Ready(GuCInfo),
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProbeOptions {
+    pub wopcm: bool,
+    pub ggtt: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum WopcmFailure {
+    Forcewake,
+    Invalid(WopcmError),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Inventory {
     pub device_id: u16,
@@ -46,12 +61,22 @@ pub struct Inventory {
     pub firmware_mapping: Option<FirmwareMapping>,
     pub bootstrap_capacity: bool,
     pub staged: bool,
+    pub wopcm_requested: bool,
+    pub wopcm: Option<Wopcm>,
+    pub wopcm_failure: Option<WopcmFailure>,
+    pub bootstrap: Option<BootstrapPlan>,
+    pub ggtt_requested: bool,
+    pub ggtt_probe: Option<Result<u64, ProbeError>>,
 }
 
 static INVENTORY: Once<Inventory> = Once::new();
 static STAGED: Once<StagedBuffers> = Once::new();
 
-pub fn init(devices: &[PciDevice], guc_bytes: Option<&'static [u8]>) -> Option<Inventory> {
+pub fn init(
+    devices: &[PciDevice],
+    guc_bytes: Option<&'static [u8]>,
+    options: ProbeOptions,
+) -> Option<Inventory> {
     let dev = devices.iter().find(|dev| {
         model::is_meteor_lake(dev.vendor_id, dev.device_id, dev.class_code, dev.subclass)
     })?;
@@ -88,6 +113,12 @@ pub fn init(devices: &[PciDevice], guc_bytes: Option<&'static [u8]>) -> Option<I
         firmware_mapping,
         bootstrap_capacity,
         staged: false,
+        wopcm_requested: options.wopcm || options.ggtt,
+        wopcm: None,
+        wopcm_failure: None,
+        bootstrap: None,
+        ggtt_requested: options.ggtt,
+        ggtt_probe: None,
     };
     // Linux validates these Gen8+ BAR layouts before using the GGTT. Do not
     // touch even read-only registers through an unexpected PCI aperture.
@@ -113,6 +144,23 @@ pub fn init(devices: &[PciDevice], guc_bytes: Option<&'static [u8]>) -> Option<I
                 })
             });
             status.media = IpVersion::from_gmd(media);
+            if status.wopcm_requested {
+                if let Some(awake) = probe::Forcewake::acquire(mmio.base) {
+                    match probe::read_wopcm(mmio.base, &awake) {
+                        Ok(locked) => {
+                            if let (Some(layout), FirmwareStatus::Ready(info)) = (ggtt, firmware) {
+                                status.bootstrap = locked.bootstrap(layout, &info).ok();
+                            }
+                            status.wopcm = Some(locked);
+                        }
+                        Err(error) => {
+                            status.wopcm_failure = Some(WopcmFailure::Invalid(error));
+                        }
+                    }
+                } else {
+                    status.wopcm_failure = Some(WopcmFailure::Forcewake);
+                }
+            }
         }
         fence(Ordering::SeqCst);
         if command & 2 == 0 {
@@ -130,6 +178,31 @@ pub fn init(devices: &[PciDevice], guc_bytes: Option<&'static [u8]>) -> Option<I
         }
     }
     status.staged = STAGED.get().is_some();
+    if options.ggtt && status.staged && status.bootstrap.is_some() {
+        if let (Some(layout), Some(mapping), Some(buffers)) =
+            (status.ggtt, status.firmware_mapping, STAGED.get())
+        {
+            // The GGTT is an uncached MMIO table, not a GT register domain.
+            // Probe one invalid entry and restore it without enabling DMA.
+            let command = dev.read32(0x04) as u16;
+            if command & 2 == 0 {
+                dev.write32(0x04, u32::from(command) | 2);
+            }
+            fence(Ordering::SeqCst);
+            if dev.read32(0x04) & 2 != 0 {
+                status.ggtt_probe = Some(probe::probe_ggtt(
+                    mmio.base,
+                    layout,
+                    &mapping,
+                    buffers.firmware_physical,
+                ));
+            }
+            fence(Ordering::SeqCst);
+            if command & 2 == 0 {
+                dev.write32(0x04, u32::from(command));
+            }
+        }
+    }
     let status = *INVENTORY.call_once(|| status);
     crate::serial_println!(
         "[intel-gpu] Meteor Lake {:04x} rev {:02x}, MMIO {:#x}, aperture {:#x}",
@@ -182,7 +255,7 @@ pub fn init(devices: &[PciDevice], guc_bytes: Option<&'static [u8]>) -> Option<I
     }
     if let Some(mapping) = status.firmware_mapping {
         crate::serial_println!(
-            "[intel-gpu] GuC DMA plan source {:#x}, {} pages, {} bytes; no entries written",
+            "[intel-gpu] GuC DMA plan source {:#x}, {} pages, {} bytes; DMA disabled",
             mapping.dma.source_ggtt,
             mapping.image.pages(),
             mapping.dma.copy_bytes
@@ -199,14 +272,50 @@ pub fn init(devices: &[PciDevice], guc_bytes: Option<&'static [u8]>) -> Option<I
     } else if status.firmware_mapping.is_some() {
         crate::serial_println!("[intel-gpu] firmware RAM staging unavailable");
     }
-    crate::serial_println!(
-        "[intel-gpu] bootstrap capacity {}, locked WOPCM bias read pending",
-        if status.bootstrap_capacity {
-            "validated"
-        } else {
-            "unavailable"
+    if status.wopcm_requested {
+        match status.wopcm {
+            Some(locked) => crate::serial_println!(
+                "[intel-gpu] WOPCM base {:#x}, GuC {} KiB, pin bias {:#x}",
+                locked.guc_base,
+                locked.guc_bytes >> 10,
+                locked.pin_bias()
+            ),
+            None => {
+                crate::serial_println!("[intel-gpu] WOPCM probe failed: {:?}", status.wopcm_failure)
+            }
         }
-    );
+        match status.bootstrap {
+            Some(plan) => crate::serial_println!(
+                "[intel-gpu] bootstrap scratch {:#x}, RSA {:#x}, next free {:#x}",
+                plan.scratch.start,
+                plan.rsa.start,
+                plan.next_free
+            ),
+            None => crate::serial_println!("[intel-gpu] locked bootstrap plan unavailable"),
+        }
+    } else {
+        crate::serial_println!(
+            "[intel-gpu] bootstrap capacity {}, WOPCM read disabled",
+            if status.bootstrap_capacity {
+                "validated"
+            } else {
+                "unavailable"
+            }
+        );
+    }
+    match status.ggtt_probe {
+        Some(Ok(pte)) => crate::serial_println!(
+            "[intel-gpu] GGTT entry probe {:#x} passed; original entry restored",
+            pte
+        ),
+        Some(Err(error)) => {
+            crate::serial_println!("[intel-gpu] GGTT entry probe failed: {:?}", error)
+        }
+        None if status.ggtt_requested => {
+            crate::serial_println!("[intel-gpu] GGTT probe prerequisites unavailable")
+        }
+        None => crate::serial_println!("[intel-gpu] GGTT hardware writes disabled"),
+    }
     crate::serial_println!("[intel-gpu] native execution disabled; CPU rendering active");
     Some(status)
 }
@@ -221,4 +330,12 @@ fn read_register(base: u64, offset: u64) -> u32 {
     };
     let address = paging::map_mmio(physical, 4);
     unsafe { read_volatile(address as *const u32) }
+}
+
+fn write_register(base: u64, offset: u64, value: u32) {
+    let Some(physical) = base.checked_add(offset) else {
+        return;
+    };
+    let address = paging::map_mmio(physical, 4);
+    unsafe { write_volatile(address as *mut u32, value) }
 }

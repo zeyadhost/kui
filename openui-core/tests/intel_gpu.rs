@@ -4,6 +4,8 @@ mod firmware;
 mod ggtt;
 #[path = "../../kernel/src/drivers/intel_gpu/model.rs"]
 mod model;
+#[path = "../../kernel/src/drivers/intel_gpu/wopcm.rs"]
+mod wopcm;
 
 use firmware::{Error, GuC, RsaLocation, Version};
 
@@ -195,6 +197,145 @@ fn normal_allocator_respects_pin_bias_and_reserved_firmware_window() {
     assert!(full.allocate(4096).is_some());
     assert_eq!(full.next_free(), firmware_start);
     assert_eq!(full.allocate(4096), None);
+}
+
+#[test]
+fn parses_locked_wopcm_and_enforces_firmware_capacity() {
+    let info = GuC::parse_meteor_lake(MTL_GUC).unwrap().info();
+    let parsed = wopcm::Wopcm::parse((1 << 20) | 1, 0x4_0000 | 1, 1 << 29).unwrap();
+    assert_eq!(parsed.guc_base, 0x4_0000);
+    assert_eq!(parsed.guc_bytes, 1 << 20);
+    assert_eq!(parsed.pin_bias(), 1 << 20);
+    let layout = ggtt::Layout::from_gmch(1 << 6).unwrap();
+    assert!(parsed.bootstrap(layout, &info).is_ok());
+
+    assert_eq!(
+        wopcm::Wopcm::parse(1 << 20, 0x4_0000 | 1, 1 << 29).unwrap_err(),
+        wopcm::Error::NotLocked
+    );
+    assert_eq!(
+        wopcm::Wopcm::parse((1 << 20) | 1, 0x4_0000, 1 << 29).unwrap_err(),
+        wopcm::Error::NotLocked
+    );
+    assert_eq!(
+        wopcm::Wopcm::parse((1 << 20) | 1, 0x4_0000 | 1, 0).unwrap_err(),
+        wopcm::Error::NotPrivileged
+    );
+    assert_eq!(
+        wopcm::Wopcm::parse((1 << 20) | 1, 1, 1 << 29).unwrap_err(),
+        wopcm::Error::InvalidLayout
+    );
+    assert_eq!(
+        wopcm::Wopcm::parse((8 << 20) | 1, 0x4_0000 | 1, 1 << 29).unwrap_err(),
+        wopcm::Error::InvalidLayout
+    );
+    let small = wopcm::Wopcm::parse((256 << 10) | 1, 0x4000 | 1, 1 << 29).unwrap();
+    assert_eq!(
+        small.bootstrap(layout, &info).unwrap_err(),
+        wopcm::Error::FirmwareDoesNotFit
+    );
+}
+
+struct ShadowTable {
+    entries: Vec<u64>,
+    writes: usize,
+    fail_first_write: bool,
+    fail_restore: bool,
+    corrupt_present_reads: bool,
+}
+
+impl ShadowTable {
+    fn new(layout: ggtt::Layout) -> Self {
+        Self {
+            entries: vec![0; layout.entries() as usize],
+            writes: 0,
+            fail_first_write: false,
+            fail_restore: false,
+            corrupt_present_reads: false,
+        }
+    }
+}
+
+impl ggtt::EntryTable for ShadowTable {
+    fn read(&mut self, index: u32) -> Option<u64> {
+        let value = *self.entries.get(index as usize)?;
+        Some(if self.corrupt_present_reads && value != 0 {
+            value ^ 0x4000
+        } else {
+            value
+        })
+    }
+
+    fn write(&mut self, index: u32, value: u64) -> bool {
+        self.writes += 1;
+        if (self.fail_first_write && self.writes == 1) || (self.fail_restore && self.writes >= 2) {
+            return false;
+        }
+        let Some(entry) = self.entries.get_mut(index as usize) else {
+            return false;
+        };
+        *entry = value;
+        true
+    }
+}
+
+#[test]
+fn ggtt_probe_verifies_and_restores_or_reports_uncertain_state() {
+    let info = GuC::parse_meteor_lake(MTL_GUC).unwrap().info();
+    let layout = ggtt::Layout::from_gmch(1 << 6).unwrap();
+    let mapping = ggtt::FirmwareMapping::new(layout, &info).unwrap();
+    let index = (mapping.image.start / ggtt::PAGE_BYTES) as usize;
+    let physical = 0x1234_5000;
+    let expected = mapping.encode_page(physical, 0).unwrap();
+
+    let mut table = ShadowTable::new(layout);
+    assert_eq!(
+        ggtt::probe_firmware_entry(&mut table, layout, &mapping, physical),
+        Ok(expected)
+    );
+    assert_eq!(table.entries[index], 0);
+    assert_eq!(table.writes, 2);
+
+    let mut table = ShadowTable::new(layout);
+    table.entries[index] = 1;
+    assert_eq!(
+        ggtt::probe_firmware_entry(&mut table, layout, &mapping, physical),
+        Err(ggtt::ProbeError::Occupied)
+    );
+    assert_eq!(table.writes, 0);
+
+    let mut table = ShadowTable::new(layout);
+    table.fail_first_write = true;
+    assert_eq!(
+        ggtt::probe_firmware_entry(&mut table, layout, &mapping, physical),
+        Err(ggtt::ProbeError::WriteFailed)
+    );
+    assert_eq!(table.entries[index], 0);
+
+    let mut table = ShadowTable::new(layout);
+    table.corrupt_present_reads = true;
+    assert_eq!(
+        ggtt::probe_firmware_entry(&mut table, layout, &mapping, physical),
+        Err(ggtt::ProbeError::ReadbackMismatch)
+    );
+    assert_eq!(table.entries[index], 0);
+
+    let mut table = ShadowTable::new(layout);
+    table.fail_restore = true;
+    assert_eq!(
+        ggtt::probe_firmware_entry(&mut table, layout, &mapping, physical),
+        Err(ggtt::ProbeError::RestoreFailed)
+    );
+
+    let tiny = ggtt::Layout {
+        table_bytes: 8,
+        address_bytes: 4096,
+    };
+    let mut table = ShadowTable::new(tiny);
+    assert_eq!(
+        ggtt::probe_firmware_entry(&mut table, tiny, &mapping, physical),
+        Err(ggtt::ProbeError::OutOfBounds)
+    );
 }
 
 #[test]

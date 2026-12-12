@@ -6,7 +6,7 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 ### Added
 
-- Added native Meteor Lake discovery, hardware IP and GGTT reporting, checked GuC 70.53.0 parsing, bounded DMA/buffer planning and pinned RAM staging for GuC, RSA and scratch pages. Native execution remains disabled until GGTT writes, GuC loading and command submission are implemented and verified.
+- Added native Meteor Lake discovery, GuC parsing, GGTT/DMA planning, pinned RAM staging, and explicitly gated WOPCM and one-entry GGTT readback/restore probes. The default boot performs no forcewake or GGTT writes; DMA and native execution remain disabled.
 - Added optional host Vulkan desktop composition and OpenGL ES 2 triangle rendering over a private QEMU shared-memory device, with automatic CPU fallback. Ported glmark2's SceneBuild horse, cat, cube and low-detail asteroid models with client-array and VBO paths.
 - Run a dynamically linked PIE with `dyncheck` or restart a failed program with `supervise /bin/PROGRAM`.
 - Linux programs can fork, exec, wait for children, handle signals, start shared-memory threads, duplicate descriptors and exchange messages through local socket pairs or private queues.
