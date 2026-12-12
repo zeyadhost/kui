@@ -11,6 +11,14 @@ static struct item entries[512];
 static int count, selected, rows = 19, cols = 38;
 static char cwd[256], message[128];
 
+static int by_size;
+static int compare(const void *a, const void *b) {
+    const struct item *x = a, *y = b;
+    if (x->folder != y->folder) return y->folder - x->folder;
+    if (by_size && x->size != y->size) return x->size > y->size ? -1 : 1;
+    return strcmp(x->name, y->name);
+}
+
 static int scan(void) {
     DIR *dir = opendir(".");
     if (!dir) return -1;
@@ -25,6 +33,7 @@ static int scan(void) {
         i->size = stat(i->name, &st) ? -1 : st.st_size;
     }
     closedir(dir);
+    qsort(entries, count, sizeof *entries, compare);
     if (selected >= count) selected = count ? count - 1 : 0;
     return getcwd(cwd, sizeof cwd) ? 0 : -1;
 }
@@ -63,7 +72,7 @@ static void render(void) {
     at(rows - 2);
     printf("\033[36m %d/%d  %.*s\033[0m", count ? selected+1 : 0, count, cols-12, message);
     at(rows - 1);
-    printf(" Enter open   Back parent   q quit");
+    printf(" Enter open  / find  i info  s sort  q");
     at(rows);
     printf(" m mkdir  c copy  r rename  d delete");
     fflush(stdout);
@@ -137,7 +146,22 @@ int main(int argc, char **argv) {
         if (k == 'j' && selected+1 < count) { selected++; continue; }
         char arg[256];
         struct item *i = &entries[selected];
-        if (k == 127 || k == 8) {
+        if (k == 's') {
+            by_size = !by_size;
+            selected = 0;
+            strcpy(message, by_size ? "By size" : "By name");
+        } else if (k == '/' && count && prompt("Find",arg)) {
+            int found = 0;
+            for (int n=1; n<=count; n++) {
+                int j=(selected+n)%count;
+                if (strstr(entries[j].name,arg)) { selected=j; found=1; break; }
+            }
+            if (!found) strcpy(message,"No match");
+        } else if (k == 'i' && count) {
+            struct stat st;
+            if (!(error=lstat(i->name,&st)))
+                snprintf(message,sizeof message,"%04o uid %u gid %u", (unsigned)(st.st_mode&07777),st.st_uid,st.st_gid);
+        } else if (k == 127 || k == 8) {
             error = chdir("..");
             selected = 0;
         } else if (k == 'm' && prompt("New folder", arg)) error = mkdir(arg, 0755);

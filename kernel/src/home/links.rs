@@ -48,6 +48,7 @@ impl Tree {
         };
         'again: for _ in 0..=40 {
             let mut out = String::from("/");
+            let mut binding = None;
             let mut parts = work.split('/').filter(|s| !s.is_empty()).peekable();
             while let Some(part) = parts.next() {
                 let dir = &self.nodes[self.lookup(&out)?];
@@ -59,7 +60,14 @@ impl Tree {
                     continue;
                 }
                 if part == ".." {
-                    out = String::from(parent(&out));
+                    if let Some((dest, _)) =
+                        binding.filter(|(_, src): &(&String, &String)| **src == out)
+                    {
+                        out = String::from(parent(dest));
+                        binding = None;
+                    } else {
+                        out = String::from(parent(&out));
+                    }
                     continue;
                 }
                 if part.len() > 64 || part.bytes().any(|b| b < 32) {
@@ -72,6 +80,11 @@ impl Tree {
                 out.push_str(part);
                 if out.len() > 255 {
                     return Err(-36);
+                }
+                if let Some((dest, src)) = self.bindings.iter().find(|(m, _)| m == &out) {
+                    self.traverse(src, uid)?;
+                    binding = Some((dest, src));
+                    out = src.clone();
                 }
                 if parts.peek().is_none() && !follow {
                     break;

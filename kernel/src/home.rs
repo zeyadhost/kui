@@ -3,6 +3,8 @@
 extern crate alloc;
 #[path = "home/links.rs"]
 mod links;
+#[path = "home/mounts.rs"]
+mod mounts;
 #[path = "home/storage.rs"]
 mod storage;
 use storage::{Page, PAGE};
@@ -91,6 +93,7 @@ impl Node {
 }
 #[derive(Clone)]
 pub struct Tree {
+    bindings: Vec<(String, String)>,
     nodes: Vec<Node>,
     next: u64,
     generation: u64,
@@ -156,6 +159,7 @@ fn home(p: &str) -> bool {
 impl Tree {
     pub fn new(sectors: u64) -> Self {
         let mut fs = Self {
+            bindings: Vec::new(),
             nodes: Vec::new(),
             next: 1,
             generation: 0,
@@ -542,6 +546,9 @@ impl Tree {
         self.traverse(p, uid)?;
         self.nodes[self.lookup(parent(p))?].check(uid, 3)?;
         let i = self.lookup(p)?;
+        if self.pinned(p) {
+            return Err(-16);
+        }
         // The shared scratch directory has sticky-directory semantics.
         if parent(p) == "/tmp" && uid != 0 && self.nodes[i].uid != uid {
             return Err(-1);
@@ -578,6 +585,9 @@ impl Tree {
         Ok(())
     }
     pub fn rename(&mut self, p: &str, to: &str, uid: u32) -> Result<()> {
+        if self.pinned(p) || self.pinned(to) {
+            return Err(-16);
+        }
         if !writable(p) || !writable(to) || home(p) != home(to) {
             return Err(-18);
         }
@@ -637,6 +647,9 @@ impl Tree {
         }
     }
     pub fn mount(&mut self, enable: bool) -> Result<()> {
+        if self.pinned("/home") {
+            return Err(-16);
+        }
         if enable == self.mounted && !(enable && self.sectors == 0) {
             return Err(-16);
         }

@@ -64,6 +64,9 @@ pub struct Screen {
     len: usize,
     private: bool,
     wrap: bool,
+    top: usize,
+    bottom: usize,
+    origin: bool,
 }
 impl Screen {
     pub fn new(width: usize, height: usize) -> Self {
@@ -84,6 +87,9 @@ impl Screen {
             len: 0,
             private: false,
             wrap: true,
+            top: 0,
+            bottom: 0,
+            origin: false,
         };
         s.resize(width, height);
         s
@@ -102,11 +108,16 @@ impl Screen {
         self.cells = cells;
         self.width = width;
         self.height = height;
+        self.reset_region();
         self.move_to(self.x, self.y);
     }
     fn move_to(&mut self, x: usize, y: usize) {
         self.x = x.min(self.width - 1);
-        self.y = y.min(self.height - 1);
+        self.y = if self.origin {
+            y.clamp(self.top, self.bottom - 1)
+        } else {
+            y.min(self.height - 1)
+        };
     }
     fn blank(&self) -> Cell {
         let mut c = self.style;
@@ -115,14 +126,34 @@ impl Screen {
         }
         c
     }
-    fn linefeed(&mut self) {
-        if self.y + 1 < self.height {
-            self.y += 1;
-            return;
-        }
-        self.cells.copy_within(self.width.., 0);
+    fn reset_region(&mut self) {
+        self.top = 0;
+        self.bottom = self.height;
+        self.origin = false;
+    }
+    fn scroll(&mut self, start: usize, count: usize, down: bool) {
+        let n = count.min(self.bottom - start) * self.width;
+        let range = start * self.width..self.bottom * self.width;
+        self.shift(range, n, down);
+    }
+    fn shift(&mut self, range: core::ops::Range<usize>, n: usize, right: bool) {
         let blank = self.blank();
-        self.cells[self.y * self.width..].fill(blank);
+        let cells = &mut self.cells[range];
+        let rest = cells.len() - n;
+        if right {
+            cells.copy_within(..rest, n);
+            cells[..n].fill(blank);
+        } else {
+            cells.copy_within(n.., 0);
+            cells[rest..].fill(blank);
+        }
+    }
+    fn linefeed(&mut self) {
+        if self.y + 1 == self.bottom {
+            self.scroll(self.top, 1, false);
+        } else if self.y + 1 < self.height {
+            self.y += 1;
+        }
     }
     fn write(&mut self, b: u8) {
         if self.x >= self.width {
@@ -203,6 +234,10 @@ impl Screen {
             if matches!(b, b'h' | b'l') {
                 let set = b == b'h';
                 match n {
+                    6 => {
+                        self.origin = set;
+                        self.move_to(0, 0);
+                    }
                     25 => self.visible = set,
                     7 => self.wrap = set,
                     47 | 1047 | 1049 => {
@@ -212,6 +247,7 @@ impl Screen {
                         self.style = BLANK;
                         self.inverse = false;
                         self.wrap = true;
+                        self.reset_region();
                         self.cells.fill(BLANK);
                         self.move_to(0, 0);
                     }
@@ -221,11 +257,40 @@ impl Screen {
             return;
         }
         let num = usize::from(n.max(1));
+        let origin = if self.origin { self.top } else { 0 };
         match b {
+            b'r' => {
+                let end = if self.args[1] == 0 {
+                    self.height
+                } else {
+                    self.args[1] as usize
+                };
+                if num < end && end <= self.height {
+                    self.top = num - 1;
+                    self.bottom = end;
+                    self.move_to(0, 0);
+                }
+            }
+            b'L' | b'M' if (self.top..self.bottom).contains(&self.y) => {
+                self.scroll(self.y, num, b == b'L');
+                self.x = 0;
+            }
+            b'S' | b'T' => self.scroll(self.top, num, b == b'T'),
+            b'@' | b'P' | b'X' => {
+                self.x = self.x.min(self.width - 1);
+                let start = self.y * self.width + self.x;
+                let n = num.min(self.width - self.x);
+                if b == b'X' {
+                    let blank = self.blank();
+                    self.cells[start..start + n].fill(blank);
+                } else {
+                    self.shift(start..(self.y + 1) * self.width, n, b == b'@');
+                }
+            }
             b'm' => self.sgr(),
-            b'H' | b'f' => self.move_to(self.args[1].saturating_sub(1) as usize, num - 1),
+            b'H' | b'f' => self.move_to(self.args[1].saturating_sub(1) as usize, origin + num - 1),
             b'G' => self.move_to(num - 1, self.y),
-            b'd' => self.move_to(self.x, num - 1),
+            b'd' => self.move_to(self.x, origin + num - 1),
             b'A' => self.move_to(self.x, self.y.saturating_sub(num)),
             b'B' => self.move_to(self.x, self.y + num),
             b'C' => self.move_to(self.x + num, self.y),
@@ -257,6 +322,18 @@ impl Screen {
                         self.parser = Csi;
                     }
                     b']' | b'P' | b'^' | b'_' => self.parser = Ignore,
+                    b'M' => {
+                        if self.y == self.top {
+                            self.scroll(self.top, 1, true);
+                        } else {
+                            self.y = self.y.saturating_sub(1);
+                        }
+                    }
+                    b'D' => self.linefeed(),
+                    b'E' => {
+                        self.x = 0;
+                        self.linefeed();
+                    }
                     b'7' => self.saved = (self.x, self.y),
                     b'8' => self.move_to(self.saved.0, self.saved.1),
                     b'c' => *self = Self::new(self.width, self.height),
@@ -299,6 +376,20 @@ mod tests {
         for &b in bytes {
             s.feed(b)
         }
+    }
+    #[test]
+    fn bounded_scroll_and_edit() {
+        let mut s = Screen::new(4, 4);
+        let bytes = |s: &Screen| s.cells.iter().map(|c| c.byte).collect::<Vec<_>>();
+        feed(&mut s, b"HEAD11112222TAIL\x1b[2;3r\x1b[?6h\x1b[2;1H\n");
+        assert_eq!(bytes(&s), b"HEAD2222    TAIL");
+        feed(&mut s, b"\x1b[H\x1bMabc\x1b[2G\x1b[@");
+        assert_eq!(bytes(&s), b"HEADa bc2222TAIL");
+        feed(&mut s, b"\x1b[P\x1b[X\x1b[999B\x1b[999M");
+        assert_eq!(bytes(&s), b"HEADa c     TAIL");
+        s.resize(2, 1);
+        feed(&mut s, b"\x1b[99L\x1b[9999P\x1bM");
+        assert_eq!(bytes(&s), b"  ");
     }
     #[test]
     fn sgr_and_cursor_across_chunks() {

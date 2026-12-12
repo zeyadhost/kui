@@ -63,6 +63,10 @@ with tempfile.TemporaryDirectory() as tmp:
         lines = rows(snap("loss"))
         print([s for s in lines if s], flush=True)
         assert any("Check /home disk" in line for line in lines)
+        command("recover /home/safe /tmp/rescue")
+        command("clear")
+        command("cat /tmp/rescue")
+        assert "after" in rows(snap("rescue"))
     assert (temp / "other").read_bytes() == untouched
     versions = recover(temp / "lost")
     assert versions[max(versions)] == {"/home/safe": b"before\n"}

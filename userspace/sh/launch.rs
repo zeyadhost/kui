@@ -43,8 +43,8 @@ pub fn change_directory(path: &str, cwd: &mut [u8; MAX_ARGUMENT]) -> Result<usiz
     cwd[..len].copy_from_slice(&buf[..len]);
     Ok(len)
 }
-fn child(cmd: &Command, n: usize, guest: bool, prev: i64, pair: [i32; 2]) -> ! {
-    if guest && sys(105, 1001, 0, 0) != 0 {
+fn child(cmd: &Command, n: usize, identity: i64, prev: i64, pair: [i32; 2]) -> ! {
+    if identity != 1000 && sys(105, identity, 0, 0) != 0 {
         fail(b"Cannot enter guest account\n");
     }
     if prev >= 0 && sys(33, prev, 0, 0) < 0 {
@@ -71,7 +71,12 @@ fn child(cmd: &Command, n: usize, guest: bool, prev: i64, pair: [i32; 2]) -> ! {
     argv.push(core::ptr::null());
     let env = [
         c"PATH=/bin:/home/bin".as_ptr(),
-        if guest { c"HOME=/tmp" } else { c"HOME=/home" }.as_ptr(),
+        if identity != 1000 {
+            c"HOME=/tmp"
+        } else {
+            c"HOME=/home"
+        }
+        .as_ptr(),
         c"TERM=xterm".as_ptr(),
         c"SHELL=/bin/ash".as_ptr(),
         core::ptr::null(),
@@ -105,15 +110,31 @@ pub fn reap() {
     while sys(61, -1, 0, 1) > 0 {}
 }
 pub fn launch(mut cmd: Command, cwd: &str) -> Result<i64, &'static str> {
-    let guest = cmd.stages[0][0] == "guest";
+    let mut identity = 1000;
+    let guest = matches!(cmd.stages[0][0].as_str(), "guest" | "runas");
     if guest {
-        cmd.stages[0].remove(0);
+        identity = if cmd.stages[0].remove(0) == "guest" {
+            1001
+        } else {
+            let Some(uid) = cmd.stages[0]
+                .first()
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|id| (1001..=65534).contains(id))
+            else {
+                return Err("Use runas UID COMMAND");
+            };
+            cmd.stages[0].remove(0);
+            uid
+        };
         if cmd.stages[0].is_empty() {
             return Err("Use guest COMMAND [ARG...]");
         }
     }
     let args = &cmd.stages[0];
-    if matches!(args[0].as_str(), "mount" | "umount" | "sync") {
+    if matches!(
+        args[0].as_str(),
+        "mount" | "umount" | "sync" | "recover" | "give"
+    ) {
         if guest
             || cmd.stages.len() != 1
             || cmd.background
@@ -164,7 +185,7 @@ pub fn launch(mut cmd: Command, cwd: &str) -> Result<i64, &'static str> {
             sys(57, 0, 0, 0)
         };
         if pid == 0 {
-            child(&cmd, n, guest, prev, pair)
+            child(&cmd, n, identity, prev, pair)
         }
         close(prev);
         close(pair[1] as i64);

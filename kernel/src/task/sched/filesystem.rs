@@ -141,13 +141,13 @@ impl Scheduler {
             return Some(if uid as u64 == a {
                 Ok(0)
             } else if uid == 1000
-                && a == 1001
+                && (1001..=65534).contains(&a)
                 && files.local
                 && t.capture.is_some()
                 && t.tty.as_ref().is_some_and(|tty| !tty.binding.shell)
                 && t.process.parent != 0
             {
-                files.uid = 1001;
+                files.uid = a as u32;
                 Ok(0)
             } else {
                 Err(-1)
@@ -482,6 +482,20 @@ impl Scheduler {
                     }
                     home::with(|fs| {
                         fs.utime(&p, uid, times)?;
+                        fs.sync()
+                    })?;
+                    Ok(0)
+                }
+                92 | 93 | 94 | 260 => {
+                    let (name, owner, group) = match nr {
+                        93 => (home::with(|fs| fs.path(get()?))?, b, c),
+                        94 => (files.walk(at, &string(img, a)?, false)?, b, c),
+                        260 if e & !256 == 0 => (files.walk(a, &string(img, b)?, e == 0)?, c, d),
+                        260 => return Err(EINVAL),
+                        _ => (path(at, a)?, b, c),
+                    };
+                    home::with(|fs| {
+                        fs.chown(&name, owner as u32, group as u32, uid)?;
                         fs.sync()
                     })?;
                     Ok(0)

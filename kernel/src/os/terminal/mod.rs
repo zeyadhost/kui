@@ -19,7 +19,7 @@ use alloc::{
 
 type Disk = Result<&'static Volume, &'static str>;
 const BUILTINS: &[&str] = &[
-    "login", "guest", "mount", "umount", "sync", "help", "clear", "pwd", "cd", "ls", "ps", "jobs",
+    "login", "guest", "runas", "recover", "give", "mount", "umount", "sync", "help", "clear", "pwd", "cd", "ls", "ps", "jobs",
     "fg", "bg", "kill", "status", "history", "exit",
 ];
 const NORMAL: u32 = 0xe1e7ea;
@@ -331,12 +331,24 @@ impl Terminal {
                         "mount" => {}
                         "mount /home" => fs.mount(true)?,
                         "umount /home" => fs.mount(false)?,
-                        _ => return Err(-22),
+                        _ => match arg.split_whitespace().collect::<Vec<_>>().as_slice() {
+                            ["mount","--bind",src,dest] => fs.bind(src,dest)?,
+                            ["umount",dest] => fs.unbind(dest)?,
+                            ["recover",src,dest] => fs.recover(src,dest)?,
+                            ["give",id,name] => {
+                                let uid=id.parse::<u32>().ok().filter(|id|(1000..=65534).contains(id)).ok_or(-22i64)?;
+                                let path=fs.walk("/",name,1000,false)?;
+                                if fs.stat(&path,1000)?.2!=1000 {return Err(-1);}
+                                fs.chown(&path,uid,uid,0)?;
+                                fs.sync()?;
+                            }
+                            _ =>return Err(-22),
+                        },
                     }
-                    Ok(fs.status())
+                    Ok(fs.volumes())
                 })
                 .map_err(|_| "Check /home disk, open files and mount state")?;
-                self.print(NORMAL, &format!("/home  {label}    /tmp  RAM"));
+                self.print(NORMAL, &label);
             }
             CLEAR => self.lines.clear(),
             LIST | CD => {
