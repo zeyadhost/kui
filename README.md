@@ -240,6 +240,12 @@ Run `make check-power` to open the Power menu in disposable QEMU guests and veri
 
 `make check-hardware` exercises Bochs display page flips, HDA playback, modern VirtIO networking, DHCP and IPv4 TCP client and server connections and UDP datagrams. These desktop checks use QEMU and ImageMagick 7.
 
+## Website and artwork
+
+The [kui website](https://github.com/zeyadhost/kernelui-site) has its own repository. Edit the download page, boot guide and site assets there.
+
+This repository’s [assets directory](assets/) is the canonical source for the light and dark `kui-wordmark-*.svg` banners and their 2× PNGs. Update them here first, then copy all four files unchanged to the website.
+
 ## Licenses
 
 The kernel and the kui logo use [MIT](LICENSE). Compact uses [adapted IBM Carbon symbols](assets/icons/carbon/NOTICE) under [Apache-2.0](assets/icons/carbon/LICENSE). Classic Papirus artwork uses [GPL-3.0](assets/icons/papirus/LICENSE) and its [source catalog](assets/icons/catalog.tsv) lists the original icons. Inter glyph atlases use the [SIL Open Font License 1.1](assets/fonts/compact-ui/OFL.txt).
