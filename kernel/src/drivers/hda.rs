@@ -144,7 +144,7 @@ impl Hda {
                 wait(|| get::<u16>(self.base + 0x58) as u8 != self.read)?;
                 fence(Ordering::Acquire);
                 self.read = self.read.wrapping_add(1);
-                put(self.base+0x5d,5u8);
+                put(self.base + 0x5d, 5u8);
                 let record =
                     read_volatile(ring.add(1024).cast::<u64>().add(usize::from(self.read)));
                 if (record >> 32) & 0x1f == u64::from(self.codec) {
@@ -218,31 +218,37 @@ impl Hda {
         put(self.stream, 0u8);
         wait(|| get::<u8>(self.stream) & 2 == 0)
     }
-    unsafe fn play(&mut self, hz: u32, ms: u32, wave: u8) -> Option<()> {
+    unsafe fn play(&mut self, hz: u32, ms: u32, wave: u8, data: Option<&[u8]>) -> Option<()> {
         self.halt()?;
         let s = self.stream;
         put(s, 1u8);
         wait(|| get::<u8>(s) & 1 != 0)?;
         put(s, 0u8);
         wait(|| get::<u8>(s) & 1 == 0)?;
-        let count = RATE * ms as usize / 1000;
+        let count = data.map_or(RATE * ms as usize / 1000, |bytes| bytes.len() / 4);
         let pcm =
             core::slice::from_raw_parts_mut(phys_to_virt(self.pcm).cast::<i16>(), PCM_PAGES * 2048);
         pcm.fill(0);
-        let step = |hz| super::ac97::phase_step(hz, RATE as u32);
-        super::ac97::write_stereo_chunk(
-            pcm,
-            count,
-            wave,
-            0,
-            0,
-            0,
-            step(hz),
-            step(hz * 5 / 4),
-            step(hz * 3 / 2),
-            true,
-            true,
-        );
+        if let Some(bytes) = data {
+            for (sample, pair) in pcm.iter_mut().zip(bytes.chunks_exact(2)) {
+                *sample = i16::from_le_bytes([pair[0], pair[1]]);
+            }
+        } else {
+            let step = |hz| super::ac97::phase_step(hz, RATE as u32);
+            super::ac97::write_stereo_chunk(
+                pcm,
+                count,
+                wave,
+                0,
+                0,
+                0,
+                step(hz),
+                step(hz * 5 / 4),
+                step(hz * 3 / 2),
+                true,
+                true,
+            );
+        }
         let balance = i32::from(self.balance);
         let gains = [100 - balance.max(0), 100 + balance.min(0)];
         for (i, sample) in pcm[..count * 2].iter_mut().enumerate() {
@@ -289,7 +295,17 @@ pub fn play(hz: u32, ms: u32, wave: u8) -> bool {
     DEVICE
         .lock()
         .as_mut()
-        .is_some_and(|d| unsafe { d.play(hz, ms, wave).is_some() })
+        .is_some_and(|d| unsafe { d.play(hz, ms, wave, None).is_some() })
+}
+pub fn pcm(bytes: &[u8]) -> bool {
+    if bytes.len() % 4 != 0 || bytes.is_empty() || bytes.len() > RATE * 4 {
+        return false;
+    }
+    let ms = (bytes.len() * 1000).div_ceil(RATE * 4) as u32;
+    DEVICE
+        .lock()
+        .as_mut()
+        .is_some_and(|d| unsafe { d.play(0, ms, 0, Some(bytes)).is_some() })
 }
 pub fn stop() {
     if let Some(d) = DEVICE.lock().as_mut() {

@@ -803,6 +803,7 @@ fn linux_dispatch(sched: &mut Scheduler, frame_rsp: u64) -> u64 {
     let task = &mut sched.tasks[current];
     frame.rax = match frame.rax {
         0x4b04 => abi(radio(task, frame)),
+        0x4b05 => abi(play_pcm(task, frame)),
         318 => abi(random_bytes(task.image.as_ref().unwrap(), frame)),
         16 => (-25i64) as u64,
         0 => abi(task.read_fd(frame.rdi, frame.rsi, frame.rdx)),
@@ -871,6 +872,29 @@ fn linux_dispatch(sched: &mut Scheduler, frame_rsp: u64) -> u64 {
         _ => (-38i64) as u64,
     };
     frame_rsp
+}
+
+fn play_pcm(task: &TaskSlot, f: &TrapFrame) -> Result<i64, i64> {
+    let files = task.files.as_ref().ok_or(-1i64)?;
+    if !files.local || files.uid != 1000 || files.granted().is_some() {
+        return Err(-1);
+    }
+    if !(1..=48000).contains(&f.rsi) {
+        return Err(vfs::EINVAL);
+    }
+    let mut data = alloc::vec![0;f.rsi as usize*4];
+    if !task
+        .image
+        .as_ref()
+        .ok_or(vfs::EFAULT)?
+        .copy_from_user(f.rdi, &mut data)
+    {
+        return Err(vfs::EFAULT);
+    }
+    if !crate::drivers::hda::pcm(&data) {
+        return Err(-19);
+    }
+    Ok(0)
 }
 
 fn radio(task: &TaskSlot, f: &TrapFrame) -> Result<i64, i64> {

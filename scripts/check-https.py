@@ -63,6 +63,8 @@ def radio_peer():
                 radio.sendall(b"\r\nOK\r\n")
             elif cmd == "AT+CWSTATE?":
                 radio.sendall(b'\r\n+CWSTATE:2,"fixture"\r\n\r\nOK\r\n')
+            elif cmd == 'AT+CIPDOMAIN="ok.test"':
+                radio.sendall(b"\r\n+CIPDOMAIN:192.0.2.55\r\n\r\nOK\r\n")
             elif cmd == 'AT+CIPSTART="TCP","ok.test",443':
                 peer = socket.create_connection(tcp.getsockname(), timeout=5)
                 radio.sendall(b"\r\nCONNECT\r\n\r\nOK\r\n")
@@ -149,6 +151,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket
         keys("f3")
         time.sleep(.5)
         command("fetch -w reconnect", "Wi-Fi station online", "station")
+        command("resolve -w ok.test","192.0.2.55","wifi-dns")
         keys(*[codes.get(c, c) for c in "fetch -w -c /home/ca.der https://ok.test/hello"], "ret")
         tcp.settimeout(10)
         conn, _ = tcp.accept()

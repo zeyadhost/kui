@@ -1,6 +1,7 @@
 """Exercise unmodified musl getaddrinfo over an isolated QEMU Unix socket."""
 from pathlib import Path
 import runpy
+import os
 import socket
 import struct
 import tempfile
@@ -68,10 +69,12 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as link
     link.bind(str(temp / "link"))
     link.listen(1)
     threading.Thread(target=serve, daemon=True).start()
+    rtl=os.getenv("KUI_NIC")=="rtl8139"
     devices = ("-netdev", f"stream,id=lab,server=off,addr.type=unix,addr.path={temp/'link'}",
-               "-device", "virtio-net-pci,netdev=lab,disable-legacy=on")
+               "-device", "rtl8139,netdev=lab" if rtl else "virtio-net-pci,netdev=lab,disable-legacy=on")
     with boot(temp, "resolver", devices=devices, delay=.1, captures=out) as (keys, snap):
         log = (out / "resolver.log").read_text()
+        if rtl: assert "RTL8139 online" in log, log
         assert "dns=192.0.2.1 (DHCP bound)" in log, log
         keys("f3")
         time.sleep(.5)

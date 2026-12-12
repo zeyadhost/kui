@@ -1,6 +1,14 @@
 /* ESP-AT station adapter on COM2, 115200 8N1. The radio stores its own
  * station profile. Passive receive keeps TLS records binary-safe. */
+#ifndef KUI_ESP_AT_H
+#define KUI_ESP_AT_H
 #include <sys/syscall.h>
+#include <unistd.h>
+#include <time.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <arpa/inet.h>
 
 static unsigned char rx[512];
 static size_t pos, available;
@@ -70,6 +78,22 @@ static int station(int reconnect) {
     return at("AT+CWSTATE?", AT_OK, 2000) && strstr(answer, "+CWSTATE:2,");
 }
 
+static int wifi_lookup(const char *host, char ip[INET_ADDRSTRLEN]) {
+    char cmd[300];
+    if (!*host || strlen(host)>253 || strspn(host,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")!=strlen(host)) return 0;
+    snprintf(cmd,sizeof cmd,"AT+CIPDOMAIN=\"%s\"",host);
+    if (!station(0) || !at(cmd,AT_OK,8000)) return 0;
+    char *p=strstr(answer,"+CIPDOMAIN:");
+    if (!p) return 0;
+    p+=strlen("+CIPDOMAIN:");
+    size_t n=strcspn(p,"\r\n");
+    if (!n || n>=INET_ADDRSTRLEN) return 0;
+    memcpy(ip,p,n);
+    ip[n]=0;
+    struct in_addr addr;
+    return inet_pton(AF_INET,ip,&addr)==1;
+}
+
 static void wifi_close(void) { at("AT+CIPCLOSE", AT_OK, 1500); }
 
 static int wifi_open(const char *host, int port) {
@@ -121,3 +145,4 @@ static int wifi_read(void *ctx, unsigned char *p, size_t n) {
     }
     return len && until(AT_OK, 1500) ? len : -1;
 }
+#endif

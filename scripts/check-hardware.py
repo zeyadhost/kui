@@ -72,6 +72,9 @@ with tempfile.TemporaryDirectory() as folder, socket.socket() as tcp, \
         click_chord(rpc)
         snap("desktop")
         exercise_echo(keys, snap, tcp, udp)
+        keys(*"audio","spc",*"test","ret")
+        time.sleep(.75)
+        assert "PCM played" in rows(snap("audio"))
         keys(*"netcheck", "spc", *"serve", "ret")
         time.sleep(.3)
         with socket.create_connection(("127.0.0.1", inbound), 4) as client:
@@ -85,4 +88,5 @@ with tempfile.TemporaryDirectory() as folder, socket.socket() as tcp, \
     assert struct.unpack_from("<HHIIHH", audio, 20) == (1, 2, 48000, 192000, 4, 16)
     samples = struct.iter_unpack("<hh", audio[44:])
     assert sum(abs(l) > 100 and abs(r) > 100 for l, r in samples) > 1024
+    assert sum(l*r < -10000 for l,r in struct.iter_unpack("<hh",audio[44:])) > 4096
     print("Bochs page flips, HDA playback, modern virtio-net, DHCP, TCP client/server and UDP passed")

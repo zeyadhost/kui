@@ -33,8 +33,9 @@ with Path(sys.argv[1]).open("wb") as out:
     assert 100 < len(roots) < 256
     emit("/usr/share/roots.der", b"".join(struct.pack("<H", len(der)) + der for der in roots))
     emit("/usr/lib/tcc/libtcc1.a", (tcc / "libtcc1.a").read_bytes())
-    for name in ("files.c", "copy.h", "resolve.c", "esp_at.h"):
+    for name in ("audio.c", "files.c", "copy.h", "resolve.c", "esp_at.h"):
         emit("/usr/src/" + name, Path("userspace", name).read_bytes())
     emit("/usr/src/hello.c", Path("userspace/hello.c").read_bytes())
     emit("/usr/src/paint.c", Path("userspace/paint.c").read_bytes())
+    emit("/usr/include/esp_at.h", Path("userspace/esp_at.h").read_bytes())
     emit("/usr/include/kui.h", Path("userspace/kui.h").read_bytes())

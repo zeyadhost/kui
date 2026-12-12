@@ -2,10 +2,17 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <stdio.h>
+#include "esp_at.h"
 
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1],"-w")) {
+        char ip[INET_ADDRSTRLEN];
+        if (!wifi_lookup(argv[2],ip)) {fputs("Wi-Fi lookup failed\n",stderr);return 1;}
+        puts(ip);
+        return 0;
+    }
     if (argc != 2) {
-        fputs("usage: resolve name\n", stderr);
+        fputs("usage: resolve [-w] name\n", stderr);
         return 2;
     }
     struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *list;

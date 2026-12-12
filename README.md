@@ -68,9 +68,17 @@ For a local package catalog use `pkg bundle INDEX SHA256 NAME` from the director
 
 The SDK includes musl headers, startup objects and a static library. [scripts/kui-cc.sh](scripts/kui-cc.sh) builds the same ABI on the host. Local packages are single x86-64 ELF files stored in `/home/bin`. Only install programs you trust. They get the session's filesystem and network permissions. Built-in commands take precedence. A program launched directly from `/data` has restricted access. The interactive file browser can read the entire imported image. The viewer picker retains its separate file grants.
 
+### Audio and networking
+
+Use `audio test` to play a stereo test signal on Intel HD Audio. `audio FILE` accepts up to one second of 48 kHz interleaved signed 16-bit little-endian stereo samples. Playback replaces the previous clip. The C source is at `/usr/src/audio.c`.
+
+Ethernet supports VirtIO, RTL8139 and Intel e1000. `make check-dns` boots both VirtIO and RTL8139 guests on an isolated network. Each guest obtains a DHCP lease and resolves a hostname through musl.
+
 ### HTTPS and Wi-Fi
 
 Use `resolve example.org` to look up an IPv4 address or `fetch https://example.org/` to write a verified HTTP 200 response body to stdout. The client uses musl IPv4 lookup with the DHCP nameserver in `/etc/resolv.conf`. Supply `-r IPv4:port` for a direct DNS A query to a private resolver. The BearSSL TLS 1.2 client checks the server name, certificate chain and RTC time. It requires RDRAND. The bundled trust store comes from [curl’s Mozilla CA snapshot](https://curl.se/ca/cacert-2026-12-03.pem). To use a private CA instead, run `fetch -c /home/ca.der https://service.example/`. Jobs with a data grant cannot use the network. Responses need a content length or chunked framing without trailers. Redirects and TLS 1.3 are unsupported. Check the exit status before using a downloaded file.
+
+The SDK includes `esp_at.h` with station status, DNS and TCP functions. Use `resolve -w example.org` to query the station resolver. Local applications take turns owning the serial interface.
 
 An optional ESP32 with [ESP-AT](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/Wi-Fi_AT_Commands.html) on COM2 at 115200 8N1 can use a previously configured station profile. Use `fetch -w` for status, `fetch -w reconnect` to rejoin and `fetch -w https://example.org/` for HTTPS with module DNS and TCP. The radio must support [passive receive](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/TCP-IP_AT_Commands.html). This transport is specific to fetch. Native PCI/USB Wi-Fi drivers are still missing.
 

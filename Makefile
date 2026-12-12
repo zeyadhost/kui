@@ -44,6 +44,7 @@ check-hardware: iso
 .PHONY: check-dns
 check-dns: iso
 	python3 scripts/check-dns.py
+	KUI_NIC=rtl8139 python3 scripts/check-dns.py
 
 .PHONY: check-https check-hotplug
 check-https: iso

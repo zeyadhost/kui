@@ -1,5 +1,5 @@
 //! Resolve the primary adapter once at boot; route TX, polling and link status together.
-use crate::drivers::{e1000, pci::PciDevice, virtio_net};
+use crate::drivers::{e1000, pci::PciDevice, rtl8139, virtio_net};
 use alloc::vec::Vec;
 use spin::Once;
 struct Nic {
@@ -16,6 +16,15 @@ pub(super) fn init(devices: &[PciDevice]) -> Option<[u8; 6]> {
             send: virtio_net::send_frame,
             recv: virtio_net::recv_frame,
             link: virtio_net::link_up,
+        });
+        return Some(mac);
+    }
+    if let Some(mac) = rtl8139::init(devices) {
+        NIC.call_once(|| Nic {
+            name: "RTL8139",
+            send: rtl8139::send_frame,
+            recv: rtl8139::recv_frame,
+            link: rtl8139::link_up,
         });
         return Some(mac);
     }

@@ -39,7 +39,7 @@ else
   build_program linux-demo
 fi
 bash scripts/build-tools.sh
-for app in files paint resolve; do
+for app in audio files paint resolve; do
   build/tools/sdk/bin/musl-gcc -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie -Wl,-z,separate-code \
     -o "$ISO_ROOT/boot/$app.elf" "userspace/$app.c"
 done
