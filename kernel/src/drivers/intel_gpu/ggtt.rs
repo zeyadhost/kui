@@ -7,6 +7,8 @@ pub const PAGE_BYTES: u64 = 4096;
 pub const TABLE_OFFSET: u64 = 8 << 20;
 pub const GUC_TOP: u64 = 0xfee0_0000;
 pub const FIRMWARE_RESERVE_BYTES: u64 = (1u64 << 32) - GUC_TOP;
+// Only the root GuC slice of the reserved window, never HuC or the media GT.
+const GUC_SLOT_BYTES: usize = 2 << 20;
 pub const UNCACHED_PAT: u8 = 2;
 const ADDRESS_MASK: u64 = ((1u64 << 46) - 1) & !0xfff;
 const MAX_PAT: u8 = 3;
@@ -41,7 +43,7 @@ impl Layout {
 
     fn firmware_region(&self, upload_bytes: usize) -> Option<Region> {
         let bytes = page_align(upload_bytes)?;
-        if bytes > (2 << 20) || self.address_bytes <= FIRMWARE_RESERVE_BYTES {
+        if bytes > GUC_SLOT_BYTES || self.address_bytes <= FIRMWARE_RESERVE_BYTES {
             return None;
         }
         Region::new(self.address_bytes - FIRMWARE_RESERVE_BYTES, bytes)
@@ -202,28 +204,86 @@ pub trait EntryTable {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProbeError {
     OutOfBounds,
-    Occupied,
+    Unreadable,
+    Changed,
+    Occupied {
+        present: u32,
+        longest_free: u32,
+        uniform: bool,
+    },
     WriteFailed,
     ReadbackMismatch,
     RestoreFailed,
 }
 
-/// Probe one invalid firmware-window entry and restore it before returning.
-/// This does not invalidate GPU TLBs and is not an operational mapping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProbeResult {
+    pub page_offset: u32,
+    pub pte: u64,
+}
+
+/// Look only inside the root GuC slot. Require room for the entire upload,
+/// even though this diagnostic will only touch the first page. Firmware can
+/// prefill the GGTT with a repeated scratch PTE. Never assume we own it.
+fn find_run<T: EntryTable>(
+    table: &mut T,
+    layout: Layout,
+    mapping: &FirmwareMapping,
+) -> Result<(u32, u32), ProbeError> {
+    let image = mapping.image;
+    if layout.firmware_region(image.bytes) != Some(image)
+        || layout.address_bytes != u64::from(layout.table_bytes / 8) * PAGE_BYTES
+        || layout.address_bytes > 1 << 32
+    {
+        return Err(ProbeError::OutOfBounds);
+    }
+    let first = (image.start / PAGE_BYTES) as u32;
+    let pages = (GUC_SLOT_BYTES as u64 / PAGE_BYTES) as u32;
+    let needed = image.pages() as u32;
+    let mut run = 0;
+    let mut longest_free = 0;
+    let mut present = 0;
+    let mut first_value = 0;
+    let mut uniform = true;
+    for offset in 0..pages {
+        let value = table.read(first + offset).ok_or(ProbeError::OutOfBounds)?;
+        if value == u64::MAX {
+            return Err(ProbeError::Unreadable);
+        }
+        if offset == 0 {
+            first_value = value;
+        }
+        uniform &= value == first_value;
+        present += (value & 1) as u32;
+        if value == 0 {
+            run += 1;
+            if run == needed {
+                return Ok((first, offset + 1 - needed));
+            }
+            longest_free = longest_free.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    Err(ProbeError::Occupied {
+        present,
+        longest_free,
+        uniform,
+    })
+}
+
+/// No operational mapping or TLB invalidation. The DMA plan remains disabled.
 pub fn probe_firmware_entry<T: EntryTable>(
     table: &mut T,
     layout: Layout,
     mapping: &FirmwareMapping,
     physical: u64,
-) -> Result<u64, ProbeError> {
-    let index = mapping.image.start / PAGE_BYTES;
-    if index >= u64::from(layout.entries()) {
-        return Err(ProbeError::OutOfBounds);
-    }
-    let index = index as u32;
+) -> Result<ProbeResult, ProbeError> {
+    let (first, page_offset) = find_run(table, layout, mapping)?;
+    let index = first + page_offset;
     let original = table.read(index).ok_or(ProbeError::OutOfBounds)?;
     if original != 0 {
-        return Err(ProbeError::Occupied);
+        return Err(ProbeError::Changed);
     }
     let expected = mapping
         .encode_page(physical, 0)
@@ -247,7 +307,10 @@ pub fn probe_firmware_entry<T: EntryTable>(
     if !restore(table) {
         return Err(ProbeError::RestoreFailed);
     }
-    Ok(expected)
+    Ok(ProbeResult {
+        page_offset,
+        pte: expected,
+    })
 }
 
 fn page_align(bytes: usize) -> Option<usize> {

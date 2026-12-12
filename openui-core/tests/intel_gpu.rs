@@ -266,6 +266,7 @@ fn parses_locked_wopcm_and_enforces_firmware_capacity() {
 struct ShadowTable {
     entries: Vec<u64>,
     writes: usize,
+    change_on_recheck: Option<u32>,
     fail_first_write: bool,
     fail_restore: bool,
     corrupt_present_reads: bool,
@@ -276,6 +277,7 @@ impl ShadowTable {
         Self {
             entries: vec![0; layout.entries() as usize],
             writes: 0,
+            change_on_recheck: None,
             fail_first_write: false,
             fail_restore: false,
             corrupt_present_reads: false,
@@ -286,6 +288,9 @@ impl ShadowTable {
 impl ggtt::EntryTable for ShadowTable {
     fn read(&mut self, index: u32) -> Option<u64> {
         let value = *self.entries.get(index as usize)?;
+        if self.change_on_recheck == Some(index) {
+            self.entries[index as usize] = 1;
+        }
         Some(if self.corrupt_present_reads && value != 0 {
             value ^ 0x4000
         } else {
@@ -318,16 +323,23 @@ fn ggtt_probe_verifies_and_restores_or_reports_uncertain_state() {
     let mut table = ShadowTable::new(layout);
     assert_eq!(
         ggtt::probe_firmware_entry(&mut table, layout, &mapping, physical),
-        Ok(expected)
+        Ok(ggtt::ProbeResult {
+            page_offset: 0,
+            pte: expected
+        })
     );
     assert_eq!(table.entries[index], 0);
     assert_eq!(table.writes, 2);
 
     let mut table = ShadowTable::new(layout);
-    table.entries[index] = 1;
+    table.entries[index..index + 512].fill(1);
     assert_eq!(
         ggtt::probe_firmware_entry(&mut table, layout, &mapping, physical),
-        Err(ggtt::ProbeError::Occupied)
+        Err(ggtt::ProbeError::Occupied {
+            present: 512,
+            longest_free: 0,
+            uniform: true
+        })
     );
     assert_eq!(table.writes, 0);
 
@@ -378,4 +390,46 @@ fn identifies_only_meteor_lake_display_functions_and_valid_gmd_ids() {
     assert_eq!((ip.architecture, ip.release, ip.step), (12, 70, 5));
     assert_eq!(model::IpVersion::from_gmd(0), None);
     assert_eq!(model::IpVersion::from_gmd(u32::MAX), None);
+}
+
+#[test]
+fn probes_only_a_rechecked_empty_run_inside_the_root_guc_slot() {
+    let info = GuC::parse_meteor_lake(MTL_GUC).unwrap().info();
+    let layout = ggtt::Layout::from_gmch(3 << 6).unwrap();
+    let mapping = ggtt::FirmwareMapping::new(layout, &info).unwrap();
+    let first = (mapping.image.start / ggtt::PAGE_BYTES) as usize;
+    let end = first + 512;
+    let last = end - mapping.image.pages();
+    let mut table = ShadowTable::new(layout);
+    let probe =
+        |table: &mut ShadowTable| ggtt::probe_firmware_entry(table, layout, &mapping, 0x4000);
+    // Non-present but nonzero entries are also reserved. A one-page hole is insufficient.
+    table.entries[first..last].fill(0x2000);
+    table.entries[first + 1] = 0;
+    table.entries[first + 2] = 1;
+    let before = table.entries.clone();
+    assert_eq!(
+        probe(&mut table).unwrap().page_offset as usize,
+        last - first
+    );
+    assert_eq!(table.entries, before);
+    assert_eq!(table.writes, 2);
+
+    table.writes = 0;
+    table.entries[last] = 1;
+    assert_eq!(
+        probe(&mut table),
+        Err(ggtt::ProbeError::Occupied {
+            present: 2,
+            longest_free: 78,
+            uniform: false
+        })
+    );
+    table.entries[last] = u64::MAX;
+    assert_eq!(probe(&mut table), Err(ggtt::ProbeError::Unreadable));
+    table.entries[last] = 0;
+    table.change_on_recheck = Some(last as u32);
+    assert_eq!(probe(&mut table), Err(ggtt::ProbeError::Changed));
+    assert_eq!(table.entries[last], 1);
+    assert_eq!(table.writes, 0);
 }

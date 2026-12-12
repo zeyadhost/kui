@@ -68,7 +68,7 @@ pub struct Inventory {
     pub wopcm_failure: Option<WopcmFailure>,
     pub bootstrap: Option<BootstrapPlan>,
     pub ggtt_requested: bool,
-    pub ggtt_probe: Option<Result<u64, ProbeError>>,
+    pub ggtt_probe: Option<Result<ggtt::ProbeResult, ProbeError>>,
 }
 
 static INVENTORY: Once<Inventory> = Once::new();
@@ -89,9 +89,25 @@ impl Inventory {
             None => "off",
         };
         let ggtt = match self.ggtt_probe {
-            Some(Ok(_)) => "restored",
+            Some(Ok(result)) => &alloc::format!("restored +{}", result.page_offset),
             Some(Err(ProbeError::RestoreFailed)) => "RESTORE-FAIL",
-            Some(Err(ProbeError::Occupied)) => "occupied",
+            Some(Err(ProbeError::Occupied {
+                present,
+                longest_free,
+                uniform,
+            })) => {
+                if uniform {
+                    if present == 0 {
+                        "uniform-invalid"
+                    } else {
+                        "uniform-present"
+                    }
+                } else {
+                    &alloc::format!("busy {present}P/{longest_free}Z")
+                }
+            }
+            Some(Err(ProbeError::Unreadable)) => "unreadable",
+            Some(Err(ProbeError::Changed)) => "changed",
             Some(Err(ProbeError::OutOfBounds)) => "bad-range",
             Some(Err(ProbeError::WriteFailed)) => "write-fail",
             Some(Err(ProbeError::ReadbackMismatch)) => "mismatch",
@@ -342,9 +358,10 @@ pub fn init(
         );
     }
     match status.ggtt_probe {
-        Some(Ok(pte)) => crate::serial_println!(
-            "[intel-gpu] GGTT entry probe {:#x} passed; original entry restored",
-            pte
+        Some(Ok(result)) => crate::serial_println!(
+            "[intel-gpu] GGTT probe at GuC page +{} passed ({:#x}); original entry restored",
+            result.page_offset,
+            result.pte
         ),
         Some(Err(error)) => {
             crate::serial_println!("[intel-gpu] GGTT entry probe failed: {:?}", error)

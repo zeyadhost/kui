@@ -121,7 +121,7 @@ pub fn probe_ggtt(
     layout: Layout,
     mapping: &FirmwareMapping,
     physical: u64,
-) -> Result<u64, ProbeError> {
+) -> Result<ggtt::ProbeResult, ProbeError> {
     let mut entries = MmioEntries::new(mmio_base, layout).ok_or(ProbeError::OutOfBounds)?;
     ggtt::probe_firmware_entry(&mut entries, layout, mapping, physical)
 }
