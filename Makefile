@@ -2,6 +2,7 @@
 
 check: test build
 	python3 bridge/test_viewer.py
+	python3 scripts/test_recover_home.py
 	python3 scripts/check-repo.py --self-test
 	python3 scripts/check-repo.py
 

@@ -743,8 +743,19 @@ pub fn init() {
 }
 #[cfg(test)]
 mod block {
-    use std::cell::RefCell;
-    std::thread_local! {static IMAGE:RefCell<Vec<u8>>=RefCell::new(vec![0;4096*512]);}
+    use std::cell::{Cell, RefCell};
+    std::thread_local! {
+        static IMAGE: RefCell<Vec<u8>> = RefCell::new(vec![0; 4096 * 512]);
+        static FAIL_AT: Cell<usize> = const { Cell::new(0) };
+    }
+    pub fn fail_at(step: usize) {
+        FAIL_AT.set(step);
+    }
+    fn failed() -> bool {
+        let left = FAIL_AT.get();
+        FAIL_AT.set(left.saturating_sub(1));
+        left == 1
+    }
     pub fn read(l: u64, b: &mut [u8; 512]) -> bool {
         read_many(l, b)
     }
@@ -757,13 +768,16 @@ mod block {
         write_many(l, b)
     }
     pub fn write_many(l: u64, b: &[u8]) -> bool {
+        if failed() {
+            return false;
+        }
         let s = l as usize * 512;
         assert!(l > 0);
         IMAGE.with(|d| d.borrow_mut()[s..s + b.len()].copy_from_slice(b));
         true
     }
     pub fn flush() -> bool {
-        true
+        !failed()
     }
 }
 #[cfg(test)]
@@ -793,6 +807,39 @@ mod tests {
         assert!(fs.list("/home", 1000).is_err());
         fs.mount(true).unwrap();
         assert_eq!(fs.generation, 1);
+    }
+    #[test]
+    fn failed_commits_keep_an_intact_snapshot_and_can_retry() {
+        let mut fs = Tree::new(4096);
+        let f = fs.open("/home/log", 65, 0o600, 1000).unwrap();
+        fs.write(&f, b"A").unwrap();
+        fs.sync().unwrap();
+        // Payload, data barrier, commit header, header barrier. The last
+        // failure may leave the new header visible despite reporting EIO.
+        for step in 1..=4 {
+            let old = fs.bytes("/home/log", 1000, false).unwrap();
+            let generation = fs.generation;
+            fs.write(&f, b"B").unwrap();
+            let new = fs.bytes("/home/log", 1000, false).unwrap();
+            block::fail_at(step);
+            assert_eq!(fs.sync(), Err(-5));
+            assert_eq!(fs.generation, generation);
+            assert!(fs.dirty);
+            let restored = Tree::load(4096)
+                .unwrap()
+                .bytes("/home/log", 1000, false)
+                .unwrap();
+            assert!(restored == old || (step == 4 && restored == new));
+            fs.sync().unwrap();
+            assert_eq!(fs.generation, generation + 1);
+            assert_eq!(
+                Tree::load(4096)
+                    .unwrap()
+                    .bytes("/home/log", 1000, false)
+                    .unwrap(),
+                new
+            );
+        }
     }
     #[test]
     fn guest_cannot_remove_owner_files_or_alter_boot_assets() {

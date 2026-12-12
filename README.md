@@ -30,6 +30,8 @@ Try `cat /data/server.log | words` or `lines < /data/metrics.csv > /tmp/count`. 
 
 Open `files` for the directory browser. Enter opens a directory or previews a file, Backspace goes up, and `m`, `c`, `r`, `d` and `q` create a directory, copy, rename, delete and quit. Use `edit /home/notes` to write a text file. Ctrl+S saves it and Ctrl+Q exits. The desktop session runs programs as kui (UID 1000). Prefix a pipeline with `guest` to run it as UID 1001. This is a local permissions boundary with two fixed identities. There is no login service.
 
+To inspect a home image offline, stop the VM and run `python3 scripts/recover-home.py path/to/home.img`. Add `--extract recovered` to copy the newest intact snapshot into a new private directory or `--generation N` to select an older valid snapshot. The tool opens the image read-only and omits guest privileges on extracted files.
+
 Compile and install a program **inside kui** with the following Terminal commands.
 
 ```sh
@@ -85,7 +87,7 @@ supervise /bin/dyncheck | uppercase
 | Scheduling | Timer preemption and bounded time slices weighted by nice value or batch/idle policy. Secondary CPUs share framebuffer comparisons and run bounded native Ring-3 counter and heartbeat tasks. Linux programs, threads and the desktop stay on the boot CPU. |
 | Memory | Up to 16 MiB of anonymous memory per address space. Private pages allocate on first write. Shared pages survive fork. Anonymous mappings support protection changes and private pages support MADV_DONTNEED. A frame reserve protects kernel allocations. There is no swap. |
 | Threads | The supported clone flags share memory and signal dispositions. Threads have separate stacks, FS-based TLS (including static ELF TLS initialization), x87 and SSE state, private futex wait/wake and clear-on-exit TIDs. Descriptor tables are copied. On AVX-capable CPUs with standard XSAVE layout, context switches and signal returns also preserve the upper halves of YMM registers. AVX-512 and a full pthread runtime are unsupported. |
-| IPC | Reference-counted pipes, dup/dup2/dup3, close-on-exec, local stream, datagram and sequenced-packet socket pairs. Private System V queues support typed send/receive and removal. Each process can hold eight queues of up to 16 messages of 1 KiB each. |
+| IPC | Reference-counted pipes, dup/dup2/dup3, per-descriptor close-on-exec, shared append and nonblocking status with fcntl, local stream, datagram and sequenced-packet socket pairs. Private System V queues support typed send/receive and removal. Each process can hold eight queues of up to 16 messages of 1 KiB each. |
 | Signals | Simple handlers with a userspace restorer, interruptible waits, default termination and ignore. Stop and continue work across process groups within a terminal job. Ordinary signals target the same thread group or direct children. Nested delivery, signal masks and full POSIX signal frames are unsupported. |
 
 Run `make check-kernel` to boot the test ISO on one and four CPUs. Use `KUI_TCG=1 make check-kernel` for software emulation. After building the test ISO, `KUI_NO_ACPI=1 python3 scripts/check-kernel.py` exercises the single-CPU PIC fallback. The standard boots check that the timer uses the I/O APIC. The [Linux compatibility issue](https://github.com/zeyadhost/kui/issues/2) tracks remaining executable support.

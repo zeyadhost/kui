@@ -68,4 +68,25 @@ with tempfile.TemporaryDirectory() as tmp:
         command("cat /home/docs/log")
         command("greet")
         check("reboot", "alpha", "beta", "Hello from kui")
-    print("Home volume and userspace checks passed")
+    # Read a real image produced by the guest with an independent decoder.
+    before = disk.read_bytes()
+    recovery = [sys.executable, "scripts/recover-home.py", str(disk)]
+    subprocess.run([*recovery, "--extract", temp / "saved"], check=True)
+    assert (temp / "saved/docs/log").read_bytes() == b"alpha\nbeta\n"
+    assert (temp / "saved/bin/greet").read_bytes().startswith(b"\x7fELF")
+    assert disk.read_bytes() == before
+    # Lose the most recent payload. A prior generation must still be usable.
+    span = (len(before) // 512 - 1) // 2
+    offsets = [512, (1 + span) * 512]
+    generations = [int.from_bytes(before[i+8:i+16], "little") for i in offsets]
+    assert min(generations) > 0
+    victim = offsets[generations.index(max(generations))] + 512
+    with disk.open("r+b") as image:
+        image.seek(victim)
+        image.write(bytes([before[victim] ^ 1]))
+    result = subprocess.run([*recovery, "--extract", temp / "old"], check=True,
+                            capture_output=True, text=True)
+    assert f"Selected generation {min(generations)}" in result.stdout
+    assert "checksum mismatch" in result.stderr
+    assert (temp / "old/docs/log").read_bytes() == b"alpha\nbeta\n"
+    print("Home volume, userspace and offline recovery checks passed")
