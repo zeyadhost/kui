@@ -318,6 +318,10 @@ fn keyboard_byte(scancode: u8) {
     }
 
     let ev = match scancode {
+        0x2c if st.ctrl != 0 => Some(KeyEvent::Char('\x1a')),
+        0x1f if st.ctrl != 0 => Some(KeyEvent::Char('\x13')),
+        0x10 if st.ctrl != 0 => Some(KeyEvent::Char('\x11')),
+        0x12 if st.ctrl != 0 => Some(KeyEvent::Char('\x05')),
         0x20 if st.ctrl != 0 => Some(KeyEvent::Eof),
         0x2E if st.ctrl != 0 => Some(KeyEvent::Interrupt),
         0x1E if st.ctrl != 0 => Some(KeyEvent::SelectAll),
@@ -419,6 +423,10 @@ pub(super) fn usb_key(usage: u8, modifiers: u8) {
     let key = match usage {
         0x4B => PageUp,
         0x4E => PageDown,
+        0x1d if modifiers & 0x11 != 0 => Char('\x1a'),
+        0x16 if modifiers & 0x11 != 0 => Char('\x13'),
+        0x14 if modifiers & 0x11 != 0 => Char('\x11'),
+        0x08 if modifiers & 0x11 != 0 => Char('\x05'),
         0x07 if modifiers & 0x11 != 0 => Eof,
         0x06 if modifiers & 0x11 != 0 => Interrupt,
         0x04 if modifiers & 0x11 != 0 => SelectAll,

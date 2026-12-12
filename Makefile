@@ -30,7 +30,12 @@ clean:
 check-kernel:
 	KUI_SELFTEST=1 ./scripts/build-iso.sh
 	python3 scripts/check-kernel.py
+	python3 scripts/check-block.py
 
 .PHONY: check-shell
 check-shell: iso
 	python3 scripts/check-shell.py
+
+.PHONY: check-hardware
+check-hardware: iso
+	python3 scripts/check-hardware.py

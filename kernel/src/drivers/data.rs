@@ -47,6 +47,7 @@ pub struct Volume {
     pub id: String,
     pub names: Vec<String>,
     files: Vec<FileEntry>,
+    directories: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,16 +57,45 @@ struct FileEntry {
 }
 
 impl Volume {
+    pub fn list(&self, dir: &str) -> Result<Vec<String>, &'static str> {
+        if !dir.is_empty() && !self.directories.iter().any(|d| d == dir) {
+            return Err("No such directory");
+        }
+        let mut children = Vec::new();
+        for (path, folder) in self
+            .directories
+            .iter()
+            .map(|s| (s.as_str(), true))
+            .chain(self.entries().map(|s| (s, false)))
+        {
+            let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+            if parent == dir {
+                children.push(if folder {
+                    alloc::format!("{name}/")
+                } else {
+                    String::from(name)
+                })
+            }
+        }
+        children.sort();
+        Ok(children)
+    }
+
     pub fn entries(&self) -> impl Iterator<Item = &str> {
         self.files.iter().map(|entry| entry.name.as_str())
     }
 
     fn lookup(&self, name: &str) -> Result<&FileEntry, &'static str> {
-        self.files.iter().find(|entry| entry.name == name).ok_or("Data file not found")
+        self.files
+            .iter()
+            .find(|entry| entry.name == name)
+            .ok_or("Data file not found")
     }
 
     pub fn grant(&'static self, path: &str) -> Result<crate::vfs::File, &'static str> {
-        let name = path.strip_prefix(crate::vfs::DATA_ROOT).ok_or("Use /linux /data/filename")?;
+        let name = path
+            .strip_prefix(crate::vfs::DATA_ROOT)
+            .ok_or("Use /linux /data/filename")?;
         let entry = self.lookup(name)?;
         Ok(crate::vfs::File {
             name: &entry.name,
@@ -216,7 +246,11 @@ impl AtapiDrive {
         Err("ATAPI capacity check failed")
     }
 
-    fn read_sector(&mut self, lba: u32, sector: &mut [u8; SECTOR_SIZE]) -> Result<(), &'static str> {
+    fn read_sector(
+        &mut self,
+        lba: u32,
+        sector: &mut [u8; SECTOR_SIZE],
+    ) -> Result<(), &'static str> {
         let packet = [
             0x28, // READ (10)
             0,
@@ -287,8 +321,8 @@ impl AtapiDrive {
             if ireason & 0x03 != 0x02 {
                 return Err(PacketError::Transport("Unexpected ATAPI data phase"));
             }
-            let chunk = usize::from(unsafe { inb(LBA_MID) })
-                | (usize::from(unsafe { inb(LBA_HIGH) }) << 8);
+            let chunk =
+                usize::from(unsafe { inb(LBA_MID) }) | (usize::from(unsafe { inb(LBA_HIGH) }) << 8);
             if chunk == 0 {
                 return Err(PacketError::Transport("Zero-length ATAPI transfer"));
             }
@@ -307,7 +341,9 @@ impl AtapiDrive {
             }
             settle();
         }
-        Err(PacketError::Transport("ATAPI transfer exceeded chunk limit"))
+        Err(PacketError::Transport(
+            "ATAPI transfer exceeded chunk limit",
+        ))
     }
 }
 
@@ -482,90 +518,119 @@ where
 
     let mut pending = Vec::new();
     let mut total_bytes = 0usize;
-    let mut remaining = root_len;
-    let mut dir_sector = [0u8; SECTOR_SIZE];
-    let mut ce_sector = [0u8; SECTOR_SIZE];
+    let mut directories = Vec::new();
+    let mut visited = alloc::vec![root_lba];
+    let mut todo = alloc::vec![(String::new(), root_lba, root_len)];
+    while let Some((prefix, root_lba, root_len)) = todo.pop() {
+        let root_sectors = root_len.div_ceil(SECTOR_SIZE) as u32;
+        let mut remaining = root_len;
+        let mut dir_sector = [0u8; SECTOR_SIZE];
+        let mut ce_sector = [0u8; SECTOR_SIZE];
 
-    for sector_index in 0..root_sectors {
-        read_sector(root_lba + sector_index, &mut dir_sector)?;
-        let limit = remaining.min(SECTOR_SIZE);
-        let mut pos = 0usize;
-        while pos < limit {
-            let rec_len = usize::from(dir_sector[pos]);
-            if rec_len == 0 {
-                break;
-            }
-            if rec_len < 34 || pos + rec_len > limit {
-                return Err("Corrupt ISO9660 directory record");
-            }
-            let rec = &dir_sector[pos..pos + rec_len];
-            pos += rec_len;
+        for sector_index in 0..root_sectors {
+            read_sector(root_lba + sector_index, &mut dir_sector)?;
+            let limit = remaining.min(SECTOR_SIZE);
+            let mut pos = 0usize;
+            while pos < limit {
+                let rec_len = usize::from(dir_sector[pos]);
+                if rec_len == 0 {
+                    break;
+                }
+                if rec_len < 34 || pos + rec_len > limit {
+                    return Err("Corrupt ISO9660 directory record");
+                }
+                let rec = &dir_sector[pos..pos + rec_len];
+                pos += rec_len;
 
-            let id_len = usize::from(rec[32]);
-            if id_len == 0 || 33 + id_len + usize::from(id_len % 2 == 0) > rec_len {
-                return Err("Corrupt ISO9660 file identifier");
-            }
-            let raw_id = &rec[33..33 + id_len];
-            if raw_id == [0x00] || raw_id == [0x01] {
-                continue;
-            }
+                let id_len = usize::from(rec[32]);
+                if id_len == 0 || 33 + id_len + usize::from(id_len % 2 == 0) > rec_len {
+                    return Err("Corrupt ISO9660 file identifier");
+                }
+                let raw_id = &rec[33..33 + id_len];
+                if raw_id == [0x00] || raw_id == [0x01] {
+                    continue;
+                }
 
-            let flags = rec[25];
-            if flags & 0x02 != 0 || flags & 0x04 != 0 {
-                continue;
-            }
-            if flags & 0x80 != 0 {
-                return Err("Multi-extent ISO9660 files are unsupported");
-            }
-            if rec[26] != 0 || rec[27] != 0 {
-                return Err("Interleaved ISO9660 files are unsupported");
-            }
+                let flags = rec[25];
+                if flags & 0x04 != 0 {
+                    continue;
+                }
+                if flags & 0x80 != 0 {
+                    return Err("Multi-extent ISO9660 files are unsupported");
+                }
+                if rec[26] != 0 || rec[27] != 0 {
+                    return Err("Interleaved ISO9660 files are unsupported");
+                }
 
-            let lba = both_u32(&rec[2..10])?
-                .checked_add(u32::from(rec[1]))
-                .ok_or("ISO9660 file LBA overflow")?;
-            let len = usize::try_from(both_u32(&rec[10..18])?)
-                .map_err(|_| "ISO9660 file length overflow")?;
+                let lba = both_u32(&rec[2..10])?
+                    .checked_add(u32::from(rec[1]))
+                    .ok_or("ISO9660 file LBA overflow")?;
+                let len = usize::try_from(both_u32(&rec[10..18])?)
+                    .map_err(|_| "ISO9660 file length overflow")?;
 
-            let su_start = 33 + id_len + usize::from(id_len % 2 == 0);
-            let name = resolve_name(
-                raw_id,
-                &rec[su_start..rec_len],
-                volume_blocks,
-                &mut ce_sector,
-                &mut read_sector,
-            )?;
-            if !is_supported_file_name(&name) {
-                continue;
-            }
+                let su_start = 33 + id_len + usize::from(id_len % 2 == 0);
+                let name = resolve_name(
+                    raw_id,
+                    &rec[su_start..rec_len],
+                    volume_blocks,
+                    &mut ce_sector,
+                    &mut read_sector,
+                )?;
+                if !is_supported_file_name(&name) {
+                    continue;
+                }
 
-            if pending.len() >= MAX_FILES {
-                return Err("Data disk has too many root files");
-            }
-            if len <= MAX_FILE_BYTES {
-                total_bytes = total_bytes
-                    .checked_add(len)
-                    .filter(|&sum| sum <= MAX_TOTAL_BYTES)
-                    .ok_or("Data disk exceeds total size limit")?;
-                if len > 0 {
-                    let file_sectors = u32::try_from(len.div_ceil(SECTOR_SIZE))
-                        .map_err(|_| "ISO9660 file sector count overflow")?;
-                    if lba
-                        .checked_add(file_sectors)
-                        .is_none_or(|end| end > volume_blocks)
+                let name = if prefix.is_empty() {
+                    name
+                } else {
+                    alloc::format!("{prefix}/{name}")
+                };
+                if pending.len() + directories.len() >= MAX_FILES
+                    || name.len() > 249
+                    || directories.contains(&name)
+                {
+                    return Err("Invalid ISO9660 directory tree");
+                }
+                if flags & 2 != 0 {
+                    if len == 0
+                        || len > MAX_ROOT_DIR_BYTES
+                        || visited.contains(&lba)
+                        || lba
+                            .checked_add(len.div_ceil(SECTOR_SIZE) as u32)
+                            .is_none_or(|end| end > volume_blocks)
+                        || pending.iter().any(|f: &PendingFile| f.name == name)
                     {
-                        return Err("ISO9660 file extent out of bounds");
+                        return Err("Invalid ISO9660 subdirectory");
+                    }
+                    visited.push(lba);
+                    directories.push(name.clone());
+                    todo.push((name, lba, len));
+                    continue;
+                }
+                if len <= MAX_FILE_BYTES {
+                    total_bytes = total_bytes
+                        .checked_add(len)
+                        .filter(|&sum| sum <= MAX_TOTAL_BYTES)
+                        .ok_or("Data disk exceeds total size limit")?;
+                    if len > 0 {
+                        let file_sectors = u32::try_from(len.div_ceil(SECTOR_SIZE))
+                            .map_err(|_| "ISO9660 file sector count overflow")?;
+                        if lba
+                            .checked_add(file_sectors)
+                            .is_none_or(|end| end > volume_blocks)
+                        {
+                            return Err("ISO9660 file extent out of bounds");
+                        }
                     }
                 }
+                if pending.iter().any(|file: &PendingFile| file.name == name) {
+                    return Err("Duplicate ISO9660 file name");
+                }
+                pending.push(PendingFile { name, lba, len });
             }
-            if pending.iter().any(|file: &PendingFile| file.name == name) {
-                return Err("Duplicate ISO9660 file name");
-            }
-            pending.push(PendingFile { name, lba, len });
+            remaining = remaining.saturating_sub(SECTOR_SIZE);
         }
-        remaining = remaining.saturating_sub(SECTOR_SIZE);
     }
-
     pending.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut names = Vec::with_capacity(pending.len());
@@ -586,7 +651,8 @@ where
             Ok(buf)
         };
         // Only the viewer picker is restricted to these two formats.
-        if file.name.ends_with(".log") || file.name.ends_with(".csv") {
+        if !file.name.contains('/') && (file.name.ends_with(".log") || file.name.ends_with(".csv"))
+        {
             names.push(file.name.clone());
         }
         files.push(FileEntry {
@@ -595,7 +661,12 @@ where
         });
     }
 
-    Ok(Volume { id, names, files })
+    Ok(Volume {
+        id,
+        names,
+        files,
+        directories,
+    })
 }
 
 fn parse_volume_id(raw: &[u8]) -> Result<String, &'static str> {
@@ -698,8 +769,8 @@ where
     }
 
     if !rr_bytes.is_empty() && !continued {
-        let name =
-            core::str::from_utf8(&rr_bytes).map_err(|_| "Rock Ridge filename is not valid UTF-8")?;
+        let name = core::str::from_utf8(&rr_bytes)
+            .map_err(|_| "Rock Ridge filename is not valid UTF-8")?;
         validate_name(name)?;
         return Ok(String::from(name));
     }

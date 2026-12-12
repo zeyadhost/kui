@@ -4,6 +4,8 @@ use super::*;
 
 const ECHILD: i64 = -10;
 const WNOHANG: u64 = 1;
+const WUNTRACED: u64 = 2;
+const WCONTINUED: u64 = 8;
 
 fn status(child: &TaskSlot) -> i32 {
     if child.process.signal != 0 {
@@ -24,7 +26,7 @@ fn status(child: &TaskSlot) -> i32 {
 impl Scheduler {
     pub(super) fn wait_child(&mut self, index: usize, f: &TrapFrame) -> Option<Result<i64, i64>> {
         let requested = f.rdi as i32;
-        if f.rdx & !WNOHANG != 0 || (requested != -1 && requested <= 0) {
+        if f.rdx & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
             return Some(Err(vfs::EINVAL));
         }
         let parent = &self.tasks[index];
@@ -32,14 +34,26 @@ impl Scheduler {
         for (slot, child) in self.tasks.iter().enumerate() {
             if child.process.parent != parent.process.group
                 || child.process.group != child.pid
-                || (requested != -1 && child.pid != requested as u32)
+                || !match requested {
+                    -1 => true,
+                    0 => child.process.pgid == parent.process.pgid,
+                    id if id < 0 => child.process.pgid == id.unsigned_abs(),
+                    id => child.pid == id as u32,
+                }
             {
                 continue;
             }
             found = true;
-            if child.state != TaskState::Exited || self.group_alive(child.pid) {
-                continue;
-            }
+            let exited = child.state == TaskState::Exited && !self.group_alive(child.pid);
+            let event = if exited {
+                status(child)
+            } else {
+                match child.process.job_event {
+                    18 if f.rdx & WCONTINUED != 0 => 0xffff,
+                    sig @ 19..=22 if f.rdx & WUNTRACED != 0 => i32::from(sig) << 8 | 0x7f,
+                    _ => continue,
+                }
+            };
             let image = parent.image.as_ref().unwrap();
             if f.r10 != 0 {
                 // x86-64 struct rusage. User time is estimated from charged
@@ -52,16 +66,15 @@ impl Scheduler {
                     return Some(Err(vfs::EFAULT));
                 }
             }
-            if f.rsi != 0
-                && image
-                    .copy_to_user(f.rsi, &status(child).to_le_bytes())
-                    .is_none()
-            {
+            if f.rsi != 0 && image.copy_to_user(f.rsi, &event.to_le_bytes()).is_none() {
                 return Some(Err(vfs::EFAULT));
             }
             // The slot becomes reusable only after all user copies succeed.
             let pid = child.pid;
-            self.tasks[slot].process.parent = 0;
+            self.tasks[slot].process.job_event = 0;
+            if exited {
+                self.tasks[slot].process.parent = 0;
+            }
             return Some(Ok(i64::from(pid)));
         }
         if !found {
@@ -82,6 +95,7 @@ impl Scheduler {
     pub(super) fn finish(&mut self, index: usize) {
         let task = &mut self.tasks[index];
         task.state = TaskState::Exited;
+        task.stopped = false;
         task.process.queues.clear();
         task.stdin = Vec::new();
         task.stdin_offset = 0;
@@ -106,6 +120,30 @@ impl Scheduler {
                 t.process.parent = 0;
             }
         }
+        self.notify_parent(group);
+    }
+
+    pub(super) fn job_control(&mut self, group: u32, signal: u8) {
+        let stopped = signal != 18;
+        let mut changed = false;
+        for task in &mut self.tasks {
+            if task.process.group == group
+                && task.state != TaskState::Exited
+                && task.stopped != stopped
+            {
+                task.stopped = stopped;
+                changed = true;
+            }
+        }
+        if changed {
+            if let Some(leader) = self.tasks.iter_mut().find(|t| t.pid == group) {
+                leader.process.job_event = signal;
+            }
+            self.notify_parent(group);
+        }
+    }
+
+    fn notify_parent(&mut self, group: u32) {
         let Some(parent) = self
             .tasks
             .iter()

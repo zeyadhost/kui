@@ -1,4 +1,4 @@
-//! Native bare-metal TCP/IP networking stack over Intel e1000.
+//! Native bare-metal TCP/IP networking stack over a PCI network adapter.
 //!
 //! Provides Ethernet II, ARP, IPv4, ICMP Echo (ping), UDP, DHCPv4 auto-configuration,
 //! DNS A-record lookup, and RFC-793 TCP / HTTP client APIs for the kernel and OpenUI.
@@ -6,6 +6,7 @@
 pub mod eth;
 pub mod ipv4;
 pub mod tcp;
+pub mod socket;
 
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -17,7 +18,8 @@ use spin::Mutex;
 
 use crate::arch::gdt_idt::{interrupts_enabled, without_interrupts};
 use crate::arch::pic_pit::uptime_ms;
-use crate::drivers::e1000;
+mod nic;
+pub use nic::adapter_name;
 use crate::drivers::pci::PciDevice;
 
 use self::eth::{
@@ -199,7 +201,7 @@ pub(crate) fn local_ip() -> [u8; 4] {
 }
 
 fn transmit_raw_frame(frame: &[u8]) -> bool {
-    let ok = e1000::send_frame(frame);
+    let ok = nic::send_frame(frame);
     if ok {
         without_interrupts(|| {
             let mut st = NET.lock();
@@ -326,10 +328,10 @@ fn run_dhcp_discovery(mac: [u8; 6], timeout_ms: u32) -> Option<DhcpMessage> {
     None
 }
 
-/// Initializes the e1000 NIC and runs DHCPv4 auto-configuration (with QEMU SLIRP fallback).
+/// Initializes the primary NIC and runs DHCPv4 auto-configuration (with QEMU SLIRP fallback).
 pub fn init(pci_devices: &[PciDevice]) -> bool {
-    let Some(mac) = e1000::init(pci_devices) else {
-        crate::serial_println!("[net] no Intel e1000 NIC detected on PCI bus 0");
+    let Some(mac) = nic::init(pci_devices) else {
+        crate::serial_println!("[net] no supported network adapter detected");
         return false;
     };
 
@@ -371,9 +373,9 @@ pub fn init(pci_devices: &[PciDevice]) -> bool {
         });
 
         crate::serial_println!(
-            "[net] e1000 online mac={} link={} ip={} gw={} dns={} (DHCP bound)",
-            format_mac(mac),
-            if e1000::link_up() { "UP" } else { "DOWN" },
+            "[net] {} online mac={} link={} ip={} gw={} dns={} (DHCP bound)",
+            adapter_name(), format_mac(mac),
+            if nic::link_up() { "UP" } else { "DOWN" },
             format_ipv4(lease.yiaddr),
             format_ipv4(gw),
             format_ipv4(dns),
@@ -389,9 +391,9 @@ pub fn init(pci_devices: &[PciDevice]) -> bool {
         });
 
         crate::serial_println!(
-            "[net] e1000 online mac={} link={} ip={} gw={} dns={} (SLIRP static fallback)",
-            format_mac(mac),
-            if e1000::link_up() { "UP" } else { "DOWN" },
+            "[net] {} online mac={} link={} ip={} gw={} dns={} (SLIRP static fallback)",
+            adapter_name(), format_mac(mac),
+            if nic::link_up() { "UP" } else { "DOWN" },
             format_ipv4(FALLBACK_IP),
             format_ipv4(FALLBACK_GW),
             format_ipv4(FALLBACK_DNS),
@@ -401,13 +403,13 @@ pub fn init(pci_devices: &[PciDevice]) -> bool {
     true
 }
 
-/// Drains received Ethernet frames from e1000, updates ARP table, answers ARP & ICMP
+/// Drains received Ethernet frames from the adapter, updates ARP table, answers ARP & ICMP
 /// echo requests, and queues DHCP, UDP, ICMP reply, and TCP packets.
 pub fn poll() {
     let mut outbound_replies: Vec<Vec<u8>> = Vec::new();
 
     for _ in 0..MAX_POLL_FRAMES {
-        let Some(frame) = e1000::recv_frame() else {
+        let Some(frame) = nic::recv_frame() else {
             break;
         };
         let now_ms = uptime_ms();
@@ -729,7 +731,7 @@ pub fn tcp_http_get(ip: [u8; 4], port: u16, host: &str, path: &str) -> Option<St
 
 /// Returns a snapshot of current NIC and network stack statistics.
 pub fn stats() -> NetStats {
-    let link = e1000::link_up();
+    let link = nic::link_up();
     without_interrupts(|| {
         let st = NET.lock();
         NetStats {

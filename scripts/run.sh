@@ -51,6 +51,11 @@ if disk.stat().st_size < setup_size:
             os.fsync(image.fileno())
 PY
 
+HOME_DISK="${KUI_HOME_DISK:-${XDG_DATA_HOME:-$HOME/.local/share}/kui/home.img}"
+if [[ "$HOME_DISK" != off ]]; then
+  python3 scripts/make-home.py "$HOME_DISK"
+fi
+
 SOCK="${KUI_SOCK:-/tmp/kui-ai.sock}"
 rm -f "$SOCK"
 
@@ -81,6 +86,10 @@ if [ -n "$DATA_DISK" ]; then
     -drive "file=${DATA_DISK//,/,,},format=raw,readonly=on,if=none,id=kui-data"
     -device ide-cd,drive=kui-data,bus=ide.0,unit=0,serial=kui-data
   )
+fi
+
+if [[ "$HOME_DISK" != off ]]; then
+  QEMU_ARGS+=(-drive "file=${HOME_DISK//,/,,},format=raw,if=none,id=home" -device virtio-blk-pci,drive=home,serial=kui-home)
 fi
 
 if [ -n "${KUI_QMP_SOCK:-}" ]; then

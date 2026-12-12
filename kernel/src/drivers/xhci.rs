@@ -5,6 +5,7 @@
 //! starts the host controller, scans all Root Hub `PORTSC` registers, and polls the Event Ring.
 
 mod hid;
+pub(super) use hid::storage::{volumes, Volume};
 
 use alloc::vec::Vec;
 use core::hint::spin_loop;
@@ -16,7 +17,7 @@ use crate::arch::gdt_idt::without_interrupts;
 use crate::drivers::pci::PciDevice;
 use crate::drivers::ps2;
 use crate::mm::{paging, phys_to_virt};
-use hid::{DmaPage, HidDevice, Ring};
+use hid::{DmaPage, Ring, UsbDevice};
 
 const XHCI_MMIO_MAP_SIZE: usize = 64 * 1024;
 const EVENT_RING_SIZE: usize = 64;
@@ -103,9 +104,9 @@ struct XhciState {
     doorbells: u64,
     context_size: usize,
     enabled_slots: u8,
-    hid_devices: Vec<HidDevice>,
+    devices: Vec<UsbDevice>,
     probed: [bool; MAX_TRACKED_PORTS],
-    hid_stopped: bool,
+    stopped: bool,
     evt_dequeue: usize,
     evt_ccs: bool,
     events_seen: u64,
@@ -256,7 +257,14 @@ pub fn init(pci_devices: &[PciDevice]) -> XhciInfo {
         .iter()
         .filter(|d| d.class_code == 0x0C && d.subclass == 0x03 && d.prog_if == 0x30)
     {
-        if let Some(controller) = init_controller(device) {
+        if let Some(mut controller) = init_controller(device) {
+            // Enumerate all currently connected devices before disk discovery.
+            // Later polls handle hotplug one root port at a time.
+            if controller.running {
+                for _ in 0..controller.scan_ports() {
+                    controller.poll_devices();
+                }
+            }
             controllers.push(controller);
         }
     }
@@ -348,6 +356,10 @@ fn init_controller(dev: &PciDevice) -> Option<XhciState> {
     let erst = DmaPage::new()?;
     let mut scratchpads = Vec::new();
     let count = ((hcs2 >> 16) & 0x3e0) | (hcs2 >> 27);
+    // The scratchpad pointer array currently occupies one DMA frame.
+    if count > 4096 / core::mem::size_of::<u64>() as u32 {
+        return None;
+    }
     if count > 0 {
         let array = DmaPage::new()?;
         for index in 0..count as usize {
@@ -429,9 +441,9 @@ fn init_controller(dev: &PciDevice) -> Option<XhciState> {
         doorbells,
         context_size,
         enabled_slots,
-        hid_devices: Vec::new(),
+        devices: Vec::new(),
         probed: [false; MAX_TRACKED_PORTS],
-        hid_stopped: false,
+        stopped: false,
         evt_dequeue: 0,
         evt_ccs: true,
         events_seen: 0,
@@ -495,10 +507,14 @@ fn firmware_handoff(base: u64, hcc: u32) -> bool {
 
 /// Service input endpoints and look for root-port hotplug.
 pub fn poll() {
-    let mut buttons = 0;
-    for controller in STATE.lock().iter_mut() {
-        buttons |= controller.poll_hid();
-    }
+    // A filesystem syscall can also need STATE. Do not preempt a lock holder.
+    let buttons = without_interrupts(|| {
+        let mut buttons = 0;
+        for controller in STATE.lock().iter_mut() {
+            buttons |= controller.poll_devices();
+        }
+        buttons
+    });
     ps2::usb_mouse_buttons(buttons);
 }
 

@@ -1,0 +1,381 @@
+//! Linux x86-64 file operations for directly launched local programs.
+//! Other launchers retain their single read-only data grant.
+use super::*;
+use crate::home::{self, Result};
+use core::sync::atomic::Ordering::Relaxed;
+use vfs::{EBADF, EFAULT, EINVAL};
+
+pub(super) fn iovec(img: &UserImage, f: &mut TrapFrame) -> Result<bool> {
+    if f.rdx > 1024 {
+        return Err(EINVAL);
+    }
+    for i in 0..f.rdx {
+        let mut raw = [0; 16];
+        if !img.copy_from_user(f.rsi.checked_add(i * 16).ok_or(EFAULT)?, &mut raw) {
+            return Err(EFAULT);
+        }
+        let n = u64::from_le_bytes(raw[8..].try_into().unwrap());
+        if n > 0 {
+            f.rsi = u64::from_le_bytes(raw[..8].try_into().unwrap());
+            f.rdx = n;
+            f.rax -= 19;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn string(img: &UserImage, ptr: u64) -> Result<String> {
+    let mut buf = [0; vfs::PATH_MAX];
+    for i in 0..vfs::PATH_MAX {
+        if !img.copy_from_user(ptr.checked_add(i as u64).ok_or(EFAULT)?, &mut buf[i..=i]) {
+            return Err(EFAULT);
+        }
+        if buf[i] == 0 {
+            return core::str::from_utf8(&buf[..i])
+                .map(String::from)
+                .map_err(|_| EINVAL);
+        }
+    }
+    Err(-36)
+}
+fn put(img: &UserImage, addr: u64, bytes: &[u8]) -> Result<i64> {
+    img.copy_to_user(addr, bytes).ok_or(EFAULT)?;
+    Ok(0)
+}
+fn stat(
+    img: &UserImage,
+    addr: u64,
+    (ino, mode, uid, gid, size): (u64, u32, u32, u32, usize),
+) -> Result<i64> {
+    let mut b = [0; 144];
+    for (i, x) in [
+        (0, 1u64),
+        (8, ino),
+        (16, 1),
+        (48, size as u64),
+        (56, 4096),
+        (64, size.div_ceil(512) as u64),
+    ] {
+        b[i..i + 8].copy_from_slice(&x.to_le_bytes())
+    }
+    for (i, x) in [(24, mode), (28, uid), (32, gid)] {
+        b[i..i + 4].copy_from_slice(&x.to_le_bytes())
+    }
+    put(img, addr, &b)
+}
+fn path_stat(files: &Files, p: &str) -> Result<(u64, u32, u32, u32, usize)> {
+    if let Some(name) = p.strip_prefix("/bin/") {
+        let (_, asset) = crate::task::PROGRAMS
+            .iter()
+            .find(|x| x.0 == name)
+            .ok_or(-2i64)?;
+        return Ok((
+            42,
+            0o100555,
+            0,
+            0,
+            crate::boot_asset(asset).ok_or(-2i64)?.len(),
+        ));
+    }
+    if let Some(file) = files
+        .granted()
+        .filter(|f| p.strip_prefix("/data/") == Some(f.name))
+    {
+        return Ok((43, 0o100444, 0, 0, file.bytes.len()));
+    }
+    home::with(|fs| fs.stat(p, files.uid))
+}
+impl Scheduler {
+    pub(super) fn filesystem(&mut self, f: &TrapFrame) -> Option<Result<i64>> {
+        let t = &mut self.tasks[self.current];
+        let files = t.files.as_mut()?;
+        let img = t.image.as_ref()?;
+        let (nr, a, b, c, d, e) = (f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8);
+        let uid = files.uid;
+        if nr == 72 {
+            if !files.valid(a) {
+                return Some(Err(EBADF));
+            }
+            return Some(match b {
+                0 | 1030 => match files.available(c) {
+                    Ok(fd) => self.duplicate(a, Some(fd), b == 1030),
+                    Err(err) => Err(err),
+                },
+                1 => Ok(((files.exec_mask() >> a) & 1) as i64),
+                2 => {
+                    files.set_cloexec(a as usize, c & 1 != 0);
+                    Ok(0)
+                }
+                3 => files.flags(a).map(|v| v as i64),
+                _ => Err(EINVAL),
+            });
+        }
+        if matches!(nr, 2 | 257 | 85) {
+            let (dir, ptr, flags, mode) = match nr {
+                2 => (-100i64 as u64, a, b, c),
+                85 => (-100i64 as u64, a, 577, b),
+                _ => (a, b, c, d),
+            };
+            return Some((|| {
+                let name = string(img, ptr)?;
+                if !files.local {
+                    return files.open(name.as_bytes(), flags);
+                }
+                let path = files.path(dir, &name)?;
+                if let Some(n) = path
+                    .strip_prefix("/dev/pts/")
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    let master = (0..16)
+                        .filter_map(|fd| files.pty(fd))
+                        .find(|h| h.is_master() && h.number() == n)
+                        .ok_or(-2i64)?;
+                    return files.attach_pty(master.peer(flags)?, flags);
+                }
+                files.open_path(&path, flags, mode as u32)
+            })());
+        }
+        if !files.local {
+            return None;
+        }
+        let h = files.local_handle(a);
+
+        let at = -100i64 as u64;
+        let get = || h.as_ref().ok_or(EBADF);
+        let result: Result<i64> = (|| {
+            let path = |dir, addr| files.path(dir, &string(img, addr)?);
+            match nr {
+                1 | 18 if h.is_some() => {
+                    let mut data = alloc::vec![0;(c as usize).min(16384)];
+                    if !img.copy_from_user(b, &mut data) {
+                        return Err(EFAULT);
+                    }
+                    let handle = get()?;
+                    let pos = handle.offset.load(Relaxed);
+                    if nr == 18 {
+                        handle.offset.store(d, Relaxed)
+                    }
+                    let res = home::with(|fs| fs.write(handle, &data));
+                    if nr == 18 {
+                        handle.offset.store(pos, Relaxed)
+                    }
+                    res
+                }
+                17 => {
+                    let h = get()?;
+                    let old = h.offset.swap(d, Relaxed);
+                    let res = home::with(|fs| {
+                        fs.read(h, c as usize, |s| img.copy_to_user(b, s).is_some())
+                    });
+                    h.offset.store(old, Relaxed);
+                    res
+                }
+                4 | 6 | 262 => {
+                    let (dir, ptr, out) = if nr == 262 { (a, b, c) } else { (at, a, b) };
+                    let name = string(img, ptr)?;
+                    if name.is_empty() && nr == 262 && d & 4096 != 0 {
+                        return stat(img, out, home::with(|fs| fs.metadata(get()?))?);
+                    }
+                    stat(img, out, path_stat(files, &files.path(dir, &name)?)?)
+                }
+                5 => {
+                    if !files.valid(a) {
+                        return Err(EBADF);
+                    }
+                    if let Some(h) = &h {
+                        stat(img, b, home::with(|fs| fs.metadata(h))?)
+                    } else if let Some(file) = files.regular(a) {
+                        stat(img, b, (43, 0o100444, 0, 0, file.bytes.len()))
+                    } else {
+                        stat(
+                            img,
+                            b,
+                            (
+                                a + 100,
+                                if files.stdio(a).is_some() {
+                                    0o20666
+                                } else {
+                                    0o10600
+                                },
+                                uid,
+                                uid,
+                                0,
+                            ),
+                        )
+                    }
+                }
+                21 | 269 | 439 => {
+                    let (p, mask) = if nr == 21 {
+                        (path(at, a)?, b)
+                    } else {
+                        (path(a, b)?, c)
+                    };
+                    let (_, mode, owner, group, _) = path_stat(files, &p)?;
+                    let bits = mode
+                        >> if uid == owner {
+                            6
+                        } else if uid == group {
+                            3
+                        } else {
+                            0
+                        };
+                    if mask > 7 {
+                        return Err(EINVAL);
+                    }
+                    if bits & mask as u32 == mask as u32 {
+                        Ok(0)
+                    } else {
+                        Err(-13)
+                    }
+                }
+                63 => {
+                    let mut raw = [0u8; 390];
+                    for (i, s) in ["kui", "localhost", "1.0", "kui", "x86_64", "local"]
+                        .iter()
+                        .enumerate()
+                    {
+                        raw[65 * i..65 * i + s.len()].copy_from_slice(s.as_bytes())
+                    }
+                    put(img, a, &raw)
+                }
+                74 | 75 => {
+                    get()?;
+                    home::with(|fs| fs.sync())?;
+                    Ok(0)
+                }
+                76 | 77 => {
+                    let name = if nr == 76 {
+                        path(at, a)?
+                    } else {
+                        String::new()
+                    };
+                    home::with(|fs| {
+                        if nr == 76 {
+                            let file = fs.open(&name, 1, 0, uid)?;
+                            fs.truncate(&file, b as usize)
+                        } else {
+                            fs.truncate(get()?, b as usize)
+                        }
+                    })?;
+                    Ok(0)
+                }
+                79 => {
+                    let mut cwd = files.cwd.as_bytes().to_vec();
+                    cwd.push(0);
+                    if cwd.len() > b as usize {
+                        return Err(-34);
+                    }
+                    put(img, a, &cwd)?;
+                    Ok(cwd.len() as i64)
+                }
+                80 | 81 => {
+                    let p = if nr == 80 {
+                        path(at, a)?
+                    } else {
+                        home::with(|fs| fs.path(get()?))?
+                    };
+                    home::with(|fs| fs.list(&p, uid))?;
+                    files.cwd = p;
+                    Ok(0)
+                }
+                82 | 264 | 316 => {
+                    if nr == 316 && e != 0 {
+                        return Err(EINVAL);
+                    }
+                    let (s, t) = if nr == 82 {
+                        (path(at, a)?, path(at, b)?)
+                    } else {
+                        (path(a, b)?, path(c, d)?)
+                    };
+                    home::with(|fs| {
+                        fs.rename(&s, &t, uid)?;
+                        fs.sync()
+                    })?;
+                    Ok(0)
+                }
+                83 | 258 => {
+                    let (p, mode) = if nr == 83 {
+                        (path(at, a)?, b)
+                    } else {
+                        (path(a, b)?, c)
+                    };
+                    home::with(|fs| {
+                        fs.mkdir(&p, mode as u32 & !files.mask, uid)?;
+                        fs.sync()
+                    })?;
+                    Ok(0)
+                }
+                84 | 87 | 263 => {
+                    let (p, dir) = if nr == 263 {
+                        (path(a, b)?, c & 512 != 0)
+                    } else {
+                        (path(at, a)?, nr == 84)
+                    };
+                    home::with(|fs| {
+                        fs.remove(&p, dir, uid)?;
+                        fs.sync()
+                    })?;
+                    Ok(0)
+                }
+                89 | 267 => Err(EINVAL),
+                90 | 91 | 268 => {
+                    let (p, mode) = match nr {
+                        91 => (home::with(|fs| fs.path(get()?))?, b),
+                        90 => (path(at, a)?, b),
+                        _ => (path(a, b)?, c),
+                    };
+                    home::with(|fs| {
+                        fs.chmod(&p, mode as u32, uid)?;
+                        fs.sync()
+                    })?;
+                    Ok(0)
+                }
+                95 => {
+                    let old = files.mask;
+                    files.mask = (a as u32) & 0o777;
+                    Ok(old as i64)
+                }
+                102 | 104 | 107 | 108 => Ok(uid as i64),
+                162 => {
+                    home::with(|fs| fs.sync())?;
+                    Ok(0)
+                }
+                217 => {
+                    let h = get()?;
+                    let mut list = home::with(|fs| fs.list(&fs.path(h)?, uid))?;
+                    list.insert(0, (".".into(), 1, true));
+                    list.insert(1, ("..".into(), 2, true));
+                    let mut idx = h.offset.load(Relaxed) as usize;
+                    let mut data = Vec::new();
+                    for (name, id, dir) in list.iter().skip(idx) {
+                        let size = (20 + name.len()).next_multiple_of(8);
+                        if data.len() + size > c as usize {
+                            if data.is_empty() {
+                                return Err(EINVAL);
+                            }
+                            break;
+                        }
+                        idx += 1;
+                        let off = data.len();
+                        data.extend_from_slice(&id.to_le_bytes());
+                        data.extend_from_slice(&(idx as u64).to_le_bytes());
+                        data.extend_from_slice(&(size as u16).to_le_bytes());
+                        data.push(if *dir { 4 } else { 8 });
+                        data.extend_from_slice(name.as_bytes());
+                        data.resize(off + size, 0);
+                    }
+                    put(img, b, &data)?;
+                    h.offset.store(idx as u64, Relaxed);
+                    Ok(data.len() as i64)
+                }
+                _ => Err(-38),
+            }
+        })();
+        if result == Err(-38) {
+            None
+        } else {
+            Some(result)
+        }
+    }
+}

@@ -1,9 +1,13 @@
-//! Root-port USB 2 boot HID on the xHCI controller.
+//! Enumerate devices on xHCI root ports, including composite HID and storage.
+#[path = "storage.rs"]
+pub(in crate::drivers) mod storage;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 
-use super::{mmio_read32, mmio_write32, ps2, Trb, XhciState, OP_PORTSC_BASE, OP_USBSTS, PORT_RW, STS_HCH};
+use super::{
+    mmio_read32, mmio_write32, ps2, Trb, XhciState, OP_PORTSC_BASE, OP_USBSTS, PORT_RW, STS_HCH,
+};
 use crate::arch::pic_pit;
 use crate::mm::{phys_to_virt, pmm};
 
@@ -218,7 +222,11 @@ impl InputEndpoint {
                 self.super_held = super_held;
                 if !keys.iter().any(|&key| (1..=3).contains(&key)) {
                     for (index, &key) in keys.iter().enumerate() {
-                        if !super_held && key != 0 && !self.keys.contains(&key) && !keys[..index].contains(&key) {
+                        if !super_held
+                            && key != 0
+                            && !self.keys.contains(&key)
+                            && !keys[..index].contains(&key)
+                        {
                             ps2::usb_key(key, modifiers);
                         }
                     }
@@ -231,16 +239,17 @@ impl InputEndpoint {
     }
 }
 
-pub(super) struct HidDevice {
+pub(super) struct UsbDevice {
     port: u8,
     slot: u8,
     _output: DmaPage,
     input: DmaPage,
     control: Ring,
     endpoints: Vec<InputEndpoint>,
+    storage: Option<storage::MassStorage>,
 }
 
-impl HidDevice {
+impl UsbDevice {
     fn new(port: u8, slot: u8) -> Option<Self> {
         Some(Self {
             port,
@@ -249,6 +258,7 @@ impl HidDevice {
             input: DmaPage::new()?,
             control: Ring::new()?,
             endpoints: Vec::new(),
+            storage: None,
         })
     }
 }
@@ -266,7 +276,7 @@ impl XhciState {
         let slot = (event.control >> 24) as u8;
         let endpoint = ((event.control >> 16) & 31) as u8;
         if let Some(input) = self
-            .hid_devices
+            .devices
             .iter_mut()
             .find(|dev| dev.slot == slot)
             .and_then(|dev| {
@@ -298,7 +308,7 @@ impl XhciState {
     }
 
     fn command(&mut self, command: u32, slot: u8, param: u64) -> Option<Trb> {
-        if self.hid_stopped {
+        if self.stopped {
             return None;
         }
         let address = self
@@ -307,7 +317,7 @@ impl XhciState {
         self.ring_doorbell(0, 0);
         let Some(event) = self.wait_for_event(|event| kind(event) == 33 && event.param == address)
         else {
-            self.hid_stopped = true;
+            self.stopped = true;
             crate::serial_println!("[USB] xHCI command {command} timed out");
             return None;
         };
@@ -322,7 +332,7 @@ impl XhciState {
         }
     }
 
-    fn control(&mut self, device: &mut HidDevice, request: [u8; 8]) -> Option<Vec<u8>> {
+    fn control(&mut self, device: &mut UsbDevice, request: [u8; 8]) -> Option<Vec<u8>> {
         let length = usize::from(u16::from_le_bytes([request[6], request[7]]));
         if length > MAX_CONFIG || (length != 0 && request[0] & 0x80 == 0) {
             return None;
@@ -373,7 +383,7 @@ impl XhciState {
 
     fn make_endpoint_context(
         &self,
-        device: &HidDevice,
+        device: &UsbDevice,
         index: u8,
         ring: &Ring,
         packet: u16,
@@ -400,9 +410,13 @@ impl XhciState {
         );
     }
 
-    fn initialize_device(&mut self, device: &mut HidDevice, speed: u8) -> Option<()> {
+    fn initialize_device(&mut self, device: &mut UsbDevice, speed: u8) -> Option<()> {
         let slot = device.slot;
-        let initial_packet = if speed == 3 { 64 } else { 8 };
+        let initial_packet = match speed {
+            3 => 64,
+            4..=5 => 512,
+            _ => 8,
+        };
         unsafe {
             write_volatile(
                 (phys_to_virt(self.dcbaa) as *mut u64).add(usize::from(slot)),
@@ -420,10 +434,11 @@ impl XhciState {
         self.command(11, slot, device.input.phys())?;
 
         let identity = self.control(device, [0x80, 6, 0, 1, 0, 0, 8, 0])?;
-        let packet = u16::from(*identity.get(7)?);
-        if !matches!(packet, 8 | 16 | 32 | 64) {
-            return None;
-        }
+        let packet = match (speed, *identity.get(7)?) {
+            (4..=5, 9) => 512,
+            (1..=3, n @ (8 | 16 | 32 | 64)) => u16::from(n),
+            _ => return None,
+        };
         if packet != initial_packet {
             device.input.set_u32(4, 2);
             self.make_endpoint_context(device, 1, &device.control, packet, 0);
@@ -437,7 +452,8 @@ impl XhciState {
         let [lo, hi] = length.to_le_bytes();
         let config = self.control(device, [0x80, 6, 0, 2, 0, 0, lo, hi])?;
         let mut endpoints = boot_interfaces(&config, speed)?;
-        if endpoints.is_empty() {
+        let storage = storage::MassStorage::parse(&config, speed);
+        if endpoints.is_empty() && storage.is_none() {
             return None;
         }
         self.control(device, [0, 9, *config.get(5)?, 0, 0, 0, 0, 0])?;
@@ -466,7 +482,17 @@ impl XhciState {
                 super_tap: false,
             });
         }
-        if device.endpoints.is_empty() {
+        if let Some(mass) = storage {
+            let (flags, last) = mass.configure(device, self.context_size);
+            if flags & add_flags != 0 {
+                return None;
+            }
+            add_flags |= flags;
+            last_index = last_index.max(last);
+            // Rings must stay attached until the Disable Slot completes.
+            device.storage = Some(mass);
+        }
+        if device.endpoints.is_empty() && device.storage.is_none() {
             return None;
         }
         device.input.set_u32(4, add_flags);
@@ -475,6 +501,11 @@ impl XhciState {
             (u32::from(speed) << 20) | (u32::from(last_index) << 27),
         );
         self.command(12, slot, device.input.phys())?;
+        if let Some(mass) = device.storage.as_mut() {
+            if !mass.identify(self, slot) && device.endpoints.is_empty() {
+                return None;
+            }
+        }
         for endpoint in &mut device.endpoints {
             endpoint.schedule(self.doorbells + u64::from(slot) * 4);
             let label = match endpoint.spec.kind {
@@ -501,7 +532,7 @@ impl XhciState {
             }
         }
         let speed = ((status >> 10) & 15) as u8;
-        if status & 3 != 3 || !matches!(speed, 1..=3) {
+        if status & 3 != 3 || !matches!(speed, 1..=5) {
             return;
         }
         let Some(event) = self.command(9, 0, 0) else {
@@ -511,18 +542,18 @@ impl XhciState {
         if slot == 0 || slot > self.enabled_slots {
             return;
         }
-        let Some(mut device) = HidDevice::new(port, slot) else {
+        let Some(mut device) = UsbDevice::new(port, slot) else {
             self.command(10, slot, 0);
             return;
         };
         if self.initialize_device(&mut device, speed).is_some() {
-            self.hid_devices.push(device);
+            self.devices.push(device);
         } else {
             self.release(device);
         }
     }
 
-    fn release(&mut self, device: HidDevice) {
+    fn release(&mut self, device: UsbDevice) {
         let slot = device.slot;
         if self.command(10, slot, 0).is_some() {
             unsafe {
@@ -532,12 +563,12 @@ impl XhciState {
                 )
             };
         } else {
-            self.hid_stopped = true;
+            self.stopped = true;
             core::mem::forget(device); // The host may still own the slot's DMA buffers.
         }
     }
 
-    pub(super) fn poll_hid(&mut self) -> u8 {
+    pub(super) fn poll_devices(&mut self) -> u8 {
         self.running = unsafe { mmio_read32(self.op_base + OP_USBSTS) } & STS_HCH == 0;
         if !self.running {
             return 0;
@@ -547,9 +578,9 @@ impl XhciState {
             self.dispatch_input(event);
         }
         self.scan_ports();
-        for index in (0..self.hid_devices.len()).rev() {
-            if !self.ports[usize::from(self.hid_devices[index].port - 1)].connected {
-                let device = self.hid_devices.swap_remove(index);
+        for index in (0..self.devices.len()).rev() {
+            if !self.ports[usize::from(self.devices[index].port - 1)].connected {
+                let device = self.devices.swap_remove(index);
                 self.release(device);
             }
         }
@@ -558,7 +589,7 @@ impl XhciState {
                 self.probed[index] = false;
             }
         }
-        if !self.hid_stopped {
+        if !self.stopped {
             if let Some(index) = (0..self.port_count)
                 .find(|&index| self.ports[index].connected && !self.probed[index])
             {
@@ -566,7 +597,7 @@ impl XhciState {
                 self.attach(self.ports[index].port);
             }
         }
-        self.hid_devices
+        self.devices
             .iter()
             .flat_map(|device| &device.endpoints)
             .fold(0, |buttons, endpoint| buttons | endpoint.buttons)

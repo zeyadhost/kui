@@ -1,0 +1,181 @@
+//! Linux AF_INET descriptors for terminal jobs. Waiting uses saved trap frames
+//! and the same desktop network pump as the kernel clients.
+use super::*;
+use crate::net::socket::{self, Address, Handle};
+use vfs::{EFAULT, EINVAL};
+const NONBLOCK: u64 = 0x800;
+const DONTWAIT: u64 = 0x40;
+const AGAIN: i64 = -11;
+
+fn open(files: &mut Files, f: &TrapFrame) -> Result<i64, i64> {
+    if f.rdi != 2 {
+        return Err(-97);
+    }
+    if !files.local || files.granted().is_some() {
+        return Err(-1);
+    }
+    let stream = match f.rsi & !(NONBLOCK | 0x80000) {
+        1 => true,
+        2 => false,
+        _ => return Err(EINVAL),
+    };
+    if f.rdx != 0 && f.rdx != if stream { 6 } else { 17 } {
+        return Err(-93);
+    }
+    files.attach_inet(socket::open(stream, f.rsi & NONBLOCK != 0)?, f.rsi)
+}
+fn address(img: &UserImage, ptr: u64, len: u64) -> Result<Address, i64> {
+    if len < 16 {
+        return Err(EINVAL);
+    }
+    let mut bytes = [0; 16];
+    if !img.copy_from_user(ptr, &mut bytes) {
+        return Err(EFAULT);
+    }
+    if bytes[..2] != [2, 0] {
+        return Err(-97);
+    }
+    Ok(Address {
+        ip: bytes[4..8].try_into().unwrap(),
+        port: u16::from_be_bytes([bytes[2], bytes[3]]),
+    })
+}
+fn put(img: &UserImage, ptr: u64, len: u64, data: &[u8]) -> Result<(), i64> {
+    let mut size = [0; 4];
+    if !img.copy_from_user(len, &mut size) {
+        return Err(EFAULT);
+    }
+    let n = u32::from_le_bytes(size).min(data.len() as u32) as usize;
+    img.copy_to_user(ptr, &data[..n]).ok_or(EFAULT)?;
+    img.copy_to_user(len, &(n as u32).to_le_bytes())
+        .ok_or(EFAULT)
+}
+fn put_addr(img: &UserImage, ptr: u64, len: u64, addr: Address) -> Result<(), i64> {
+    let mut bytes = [0u8; 16];
+    bytes[0] = 2;
+    bytes[2..4].copy_from_slice(&addr.port.to_be_bytes());
+    bytes[4..8].copy_from_slice(&addr.ip);
+    put(img, ptr, len, &bytes)?;
+    img.copy_to_user(len, &16u32.to_le_bytes()).ok_or(EFAULT)
+}
+fn transfer(img: &UserImage, h: &Handle, f: &TrapFrame, retry: bool) -> Result<i64, i64> {
+    if f.rax == 49 {
+        return socket::bind(h, address(img, f.rsi, f.rdx)?);
+    }
+    let mut sock = h.lock();
+    match f.rax {
+        42 => sock.connect(address(img, f.rsi, f.rdx)?, retry),
+        1 | 44 => {
+            if f.rax == 44 && f.r10 & !(DONTWAIT | 0x4000) != 0 {
+                return Err(-95);
+            }
+            let to = if f.rax == 44 && f.r8 != 0 {
+                Some(address(img, f.r8, f.r9)?)
+            } else {
+                None
+            };
+            let mut data = [0; 1472];
+            if !sock.is_stream() && f.rdx > data.len() as u64 {
+                return Err(-90);
+            }
+            let n = (f.rdx as usize).min(data.len());
+            if n != 0 && !img.copy_from_user(f.rsi, &mut data[..n]) {
+                return Err(EFAULT);
+            }
+            sock.write(to, &data[..n])
+        }
+        0 | 45 => {
+            if f.rax == 45 && f.r10 & !DONTWAIT != 0 {
+                return Err(-95);
+            }
+            sock.read(f.rdx as usize, |from, data| {
+                if f.rax == 45 && f.r8 != 0 {
+                    put_addr(img, f.r8, f.r9, from)?
+                }
+                img.copy_to_user(f.rsi, data).ok_or(EFAULT)
+            })
+        }
+        48 if f.rsi == 1 => sock.shutdown(),
+        51 | 52 => {
+            let value = if f.rax == 52 {
+                sock.peer.ok_or(-107i64)?
+            } else {
+                Address {
+                    ip: crate::net::local_ip(),
+                    port: sock.port,
+                }
+            };
+            put_addr(img, f.rsi, f.rdx, value)?;
+            Ok(0)
+        }
+        55 if f.rsi == 1 => {
+            let v: i32 = match f.rdx {
+                3 => {
+                    if sock.is_stream() {
+                        1
+                    } else {
+                        2
+                    }
+                }
+                4 => sock.socket_error(),
+                _ => return Err(-92),
+            };
+            put(img, f.r10, f.r8, &v.to_le_bytes())?;
+            Ok(0)
+        }
+        _ => Err(-95),
+    }
+}
+impl Scheduler {
+    pub(super) fn inet_call(&mut self, f: &mut TrapFrame) -> Option<u64> {
+        let rsp = f as *mut _ as u64;
+        let task = &mut self.tasks[self.current];
+        if f.rax == 41 {
+            f.rax = abi(open(task.files.as_mut()?, f));
+            return Some(rsp);
+        }
+        if !matches!(f.rax, 0 | 1 | 42..=52 | 54 | 55 | 288) {
+            return None;
+        }
+        let h = task.files.as_ref()?.inet(f.rdi)?;
+        let result = transfer(task.image.as_ref()?, &h, f, false);
+        if result == Err(AGAIN)
+            && !h.lock().nonblock
+            && !(matches!(f.rax, 44 | 45) && f.r10 & DONTWAIT != 0)
+        {
+            return Some(self.switch(rsp, TaskState::Inet(pic_pit::uptime_ms() + 4000)));
+        }
+        f.rax = abi(result);
+        Some(rsp)
+    }
+}
+pub fn poll_inet() {
+    gdt_idt::without_interrupts(|| {
+        socket::service();
+        let now = pic_pit::uptime_ms();
+        let mut sched = SCHED.lock();
+        for task in &mut sched.tasks {
+            let TaskState::Inet(deadline) = task.state else {
+                continue;
+            };
+            let f = unsafe { &mut *(task.saved_rsp as *mut TrapFrame) };
+            let result = if let (Some(img), Some(h)) = (
+                task.image.as_ref(),
+                task.files.as_ref().and_then(|files| files.inet(f.rdi)),
+            ) {
+                transfer(img, &h, f, true)
+            } else {
+                Err(-9)
+            };
+            if result == Err(AGAIN) && now < deadline {
+                continue;
+            }
+            f.rax = abi(if result == Err(AGAIN) && f.rax == 42 {
+                Err(-110)
+            } else {
+                result
+            });
+            task.state = TaskState::Ready;
+        }
+    })
+}

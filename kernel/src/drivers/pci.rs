@@ -43,6 +43,12 @@ impl PciDevice {
             (0x00, _, _) => "Unclassified",
             (0x01, 0x01, _) => "IDE Storage",
             (0x01, 0x06, _) => "SATA AHCI",
+            (0x01, 0x08, 0x02) => "NVMe",
+            (0x01, _, _)
+                if self.vendor_id == 0x1af4 && matches!(self.device_id, 0x1001 | 0x1042) =>
+            {
+                "VirtIO block"
+            }
             (0x01, _, _) => "Mass Storage",
             (0x02, 0x00, _) => "Ethernet NIC",
             (0x02, _, _) => "Network",
@@ -72,14 +78,14 @@ impl PciDevice {
     }
 
     pub fn enable_bus_master_mmio(&self) {
-        let cmd = self.read32(0x04);
-        // Bit 1 = Memory Space Enable, Bit 2 = Bus Master Enable
+        let cmd = self.read32(0x04) & 0xffff; // avoid clearing W1C status bits
+                                              // Bit 1 = Memory Space Enable, Bit 2 = Bus Master Enable
         self.write32(0x04, cmd | 0x0006);
     }
 
     pub fn enable_bus_master_io(&self) {
-        let cmd = self.read32(0x04);
-        // Bit 0 = I/O Space Enable, Bit 2 = Bus Master Enable
+        let cmd = self.read32(0x04) & 0xffff; // avoid clearing W1C status bits
+                                              // Bit 0 = I/O Space Enable, Bit 2 = Bus Master Enable
         self.write32(0x04, cmd | 0x0005);
     }
 
@@ -129,11 +135,36 @@ pub fn pci_write32(bus: u8, slot: u8, func: u8, offset: u8, val: u32) {
     }
 }
 
-pub fn scan_bus0() -> Vec<PciDevice> {
+/// Follow configured PCI-to-PCI bridges, once per secondary bus. Devices on
+/// bus zero retain their existing enumeration order. Firmware is responsible
+/// for assigning bus numbers and BARs before the kernel takes over.
+pub fn scan_all() -> Vec<PciDevice> {
+    let mut seen = [false; 256];
+    seen[0] = true;
     let mut devices = Vec::new();
+    scan_bus(0, &mut devices);
+    let mut index = 0;
+    while index < devices.len() {
+        let bridge = &devices[index];
+        index += 1;
+        if (bridge.class_code, bridge.subclass) != (6, 4) {
+            continue;
+        }
+        let numbers = bridge.read32(0x18);
+        let bus = (numbers >> 8) as u8;
+        let limit = (numbers >> 16) as u8;
+        if bus > limit || seen[usize::from(bus)] {
+            continue;
+        }
+        seen[usize::from(bus)] = true;
+        scan_bus(bus, &mut devices);
+    }
+    devices
+}
+fn scan_bus(bus: u8, devices: &mut Vec<PciDevice>) {
     for slot in 0..32u8 {
         for func in 0..8u8 {
-            let id = pci_read32(0, slot, func, 0x00);
+            let id = pci_read32(bus, slot, func, 0x00);
             let vendor_id = (id & 0xFFFF) as u16;
             if vendor_id == 0xFFFF {
                 if func == 0 {
@@ -142,14 +173,14 @@ pub fn scan_bus0() -> Vec<PciDevice> {
                 continue;
             }
             let device_id = ((id >> 16) & 0xFFFF) as u16;
-            let class_reg = pci_read32(0, slot, func, 0x08);
+            let class_reg = pci_read32(bus, slot, func, 0x08);
             let class_code = ((class_reg >> 24) & 0xFF) as u8;
             let subclass = ((class_reg >> 16) & 0xFF) as u8;
             let prog_if = ((class_reg >> 8) & 0xFF) as u8;
-            let irq_reg = pci_read32(0, slot, func, 0x3C);
+            let irq_reg = pci_read32(bus, slot, func, 0x3C);
             let irq_line = (irq_reg & 0xFF) as u8;
             devices.push(PciDevice {
-                bus: 0,
+                bus,
                 slot,
                 func,
                 vendor_id,
@@ -160,12 +191,11 @@ pub fn scan_bus0() -> Vec<PciDevice> {
                 irq_line,
             });
             if func == 0 {
-                let header = pci_read32(0, slot, 0, 0x0C);
+                let header = pci_read32(bus, slot, 0, 0x0C);
                 if ((header >> 16) & 0x80) == 0 {
                     break;
                 }
             }
         }
     }
-    devices
 }

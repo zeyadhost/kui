@@ -19,7 +19,7 @@ fn string<'a>(image: &UserImage, address: u64, buf: &'a mut [u8]) -> Result<&'a 
 fn vector<'a>(
     image: &UserImage,
     address: u64,
-    storage: &'a mut [[u8; 129]; MAX_ARGS],
+    storage: &'a mut [[u8; 256]; MAX_ARGS],
     out: &mut [&'a str; MAX_ARGS],
 ) -> Result<usize, i64> {
     if address == 0 {
@@ -61,7 +61,13 @@ impl Scheduler {
         let files = t.files.as_ref().ok_or(vfs::EBADF)?;
         let mut path = [0; vfs::PATH_MAX];
         let path = string(image, f.rdi, &mut path).map_err(|e| if e == -7 { -36 } else { e })?;
-        let bytes = if let Some(name) = path.strip_prefix("/bin/") {
+        let resolved=if files.local {files.path((-100i64) as u64,path)?}else{String::from(path)};
+        let path=resolved.as_str();
+        let executable;
+        let bytes = if files.local && crate::home::writable(path){
+            executable=crate::home::with(|fs|fs.bytes(path,files.uid,true))?;
+            executable.as_slice()
+        } else if let Some(name) = path.strip_prefix("/bin/") {
             let (_, module) = PROGRAMS
                 .iter()
                 .find(|(program, _)| *program == name)
@@ -74,8 +80,8 @@ impl Scheduler {
             }
             file.bytes
         };
-        let mut args = [[0; 129]; MAX_ARGS];
-        let mut vars = [[0; 129]; MAX_ARGS];
+        let mut args = [[0; 256]; MAX_ARGS];
+        let mut vars = [[0; 256]; MAX_ARGS];
         let mut argv = [""; MAX_ARGS];
         let mut env = [""; MAX_ARGS];
         let argc = vector(image, f.rsi, &mut args, &mut argv)?;

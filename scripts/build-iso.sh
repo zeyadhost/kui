@@ -38,10 +38,20 @@ if [ -n "${KUI_LINUX_ELF:-}" ]; then
 else
   build_program linux-demo
 fi
+bash scripts/build-tools.sh
+cp build/tools/busybox "$ISO_ROOT/boot/busybox.elf"
+cp build/tools/tcc "$ISO_ROOT/boot/tcc.elf"
+mkdir -p "$ISO_ROOT/userspace-source"
+cp build/tools/{busybox.tar.bz2,musl.tar.gz,tcc.tar.bz2} scripts/build-tools.sh "$ISO_ROOT/userspace-source/"
+cp build/tools/musl-1.2.5/COPYRIGHT "$ISO_ROOT/userspace-source/musl-COPYRIGHT"
+cp build/tools/busybox-1.36.1/{LICENSE,.config} "$ISO_ROOT/userspace-source/"
+cp build/tools/tcc-0.9.27/COPYING "$ISO_ROOT/userspace-source/tcc-COPYING"
 build_program linux-text
 build_program linux-cat
 build_program linux-echo
 build_program linux-sleep
+build_program linux-netcheck
+build_program linux-edit
 build_program linux-supervise
 rustc --edition=2021 --target x86_64-unknown-none -C panic=abort -C opt-level=s -C relocation-model=static -C link-arg=-zseparate-code -C strip=symbols userspace/sh/main.rs -o "$ISO_ROOT/boot/sh.elf"
 cp assets/icons/kui-icons.rgba "$ISO_ROOT/boot/"

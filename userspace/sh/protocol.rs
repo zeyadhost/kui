@@ -10,7 +10,11 @@ pub const FG: u64 = 6;
 pub const KILL: u64 = 7;
 pub const CLEAR: u64 = 8;
 pub const HISTORY: u64 = 9;
+pub const BG: u64 = 10;
 pub const MAX: usize = 1024;
+pub const MAX_STAGES: usize = 16;
+pub const MAX_LINE: usize = 768;
+pub const MAX_ARGUMENT: usize = u8::MAX as usize;
 
 #[derive(Default, Debug)]
 pub struct Command {
@@ -44,9 +48,6 @@ impl Command {
     pub fn decode(mut b: &[u8]) -> Option<Self> {
         fn string(b: &mut &[u8]) -> Option<String> {
             let n = *b.first()? as usize;
-            if n > 128 {
-                return None;
-            }
             let bytes = b.get(1..=n)?;
             if !bytes.iter().all(|c| (32..127).contains(c)) {
                 return None;
@@ -69,7 +70,7 @@ impl Command {
         while !b.is_empty() {
             let n = b[0];
             b = &b[1..];
-            if !(1..=8).contains(&n) || c.stages.len() == 4 {
+            if !(1..=8).contains(&n) || c.stages.len() == MAX_STAGES {
                 return None;
             }
             let args = (0..n).map(|_| string(&mut b)).collect::<Option<Vec<_>>>()?;

@@ -184,7 +184,7 @@ fn synth_sample(waveform: u8, phase: u32, phase_third: u32, phase_fifth: u32) ->
 
 /// Computes the 32-bit phase increment per sample for `hz` at `sample_rate`.
 #[inline(always)]
-fn phase_step(hz: u32, sample_rate: u32) -> u32 {
+pub(super) fn phase_step(hz: u32, sample_rate: u32) -> u32 {
     let sr = sample_rate.max(8_000) as u64;
     (((hz as u64) << 32) / sr) as u32
 }
@@ -192,7 +192,7 @@ fn phase_step(hz: u32, sample_rate: u32) -> u32 {
 /// Writes `count` stereo frames into `dst` starting at `(p1, p2, p3)` with optional fade-in/out.
 /// Returns the updated phase accumulators `(p1, p2, p3)`.
 #[allow(clippy::too_many_arguments)]
-fn write_stereo_chunk(
+pub(super) fn write_stereo_chunk(
     dst: &mut [i16],
     count: usize,
     waveform: u8,
@@ -363,6 +363,7 @@ pub fn init(pci_devices: &[PciDevice]) -> Ac97Info {
 
 /// Set the native stereo master gain. AC'97 uses attenuation in 1.5 dB steps.
 pub fn set_output(level: u8, balance: i8) -> Option<u16> {
+    if let Some(output)=super::hda::set_output(level,balance) {return Some(output)}
     let level = u32::from(level.min(100));
     let balance = i32::from(balance.clamp(-100, 100));
     let left = level * (100 - balance.max(0)) as u32;
@@ -401,6 +402,7 @@ fn master_attenuation(gain: u32) -> u16 {
 pub fn play_tone(hz: u32, ms: u32, waveform: u8) -> bool {
     let clamped_hz = hz.clamp(55, 8_000);
     let clamped_ms = ms.clamp(20, 1_200);
+    if super::hda::play(clamped_hz,clamped_ms,waveform){return true}
 
     without_interrupts(|| {
         let mut st = STATE.lock();
@@ -583,6 +585,7 @@ pub fn play_tone(hz: u32, ms: u32, waveform: u8) -> bool {
 
 /// Immediately halts PCM Out DMA and resets the channel.
 pub fn stop() {
+    super::hda::stop();
     without_interrupts(|| {
         let mut st = STATE.lock();
         if !st.present {
@@ -599,6 +602,7 @@ pub fn stop() {
 
 /// Polls PCM Out status (`PO_SR.DCH`) to mark playback complete once DMA finishes.
 pub fn poll() {
+    super::hda::poll();
     without_interrupts(|| {
         let mut st = STATE.lock();
         if !st.present || !st.playing {
@@ -618,4 +622,9 @@ pub fn poll() {
 /// Returns a snapshot of the AC'97 controller and playback state.
 pub fn info() -> Ac97Info {
     without_interrupts(|| STATE.lock().to_info())
+}
+
+
+pub fn audio_name()->&'static str {
+    if super::hda::present(){"HD Audio"}else if info().present{"AC97 PCM"}else{"PC speaker"}
 }

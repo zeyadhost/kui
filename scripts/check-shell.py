@@ -13,25 +13,7 @@ out.mkdir(exist_ok=True)
 codes = {" ": "spc", "/": "slash", ".": "dot", "|": "shift+backslash",
          ">": "shift+dot", "<": "shift+comma", "&": "shift+7", "'": "apostrophe"}
 
-# Match grayscale terminal cells by their ink masks. The threshold varies
-# slightly across prompt, stdout and stderr colors.
-atlas = Path("assets/fonts/terminal/regular.atlas").read_bytes()
-
-def mask(data, cutoff):
-    return int.from_bytes(bytes(1 if v > cutoff else 0 for v in data), "big")
-
-chars = {mask(atlas[i:i+128], cutoff): chr(32+i//128)
-         for i in range(0, len(atlas), 128) for cutoff in range(70, 126, 5)}
-
-def rows(image):
-    pixels = subprocess.check_output(["magick", str(image), "-crop", "304x342+317+171",
-                                      "+repage", "-depth", "8", "gray:-"])
-    def cell(x, y):
-        data = b"".join(pixels[i:i+8] for i in range(y*304+x, (y+16)*304+x, 304))
-        bits = mask(data, 90)
-        best = min(chars, key=lambda m: (m ^ bits).bit_count())
-        return chars[best] if (best ^ bits).bit_count() <= 3 else "?"
-    return ["".join(cell(x,y) for x in range(0,304,8)).rstrip() for y in range(0,342,18)]
+rows = runpy.run_path("scripts/terminal-cells.py")["rows"]
 
 with tempfile.TemporaryDirectory() as tmp:
     temp = Path(tmp)
@@ -55,6 +37,36 @@ with tempfile.TemporaryDirectory() as tmp:
         keys("f3")
         time.sleep(.4)
         snap("prompt")
+        command("clear")
+        command("edit /tmp/draft")
+        keys("a", "b", "c", "left", "x", "ctrl+e", "ret", "ctrl+s")
+        text = rows(snap("edit"))
+        print(text, flush=True)
+        assert "abxc" in text
+        keys("ctrl+q")
+        time.sleep(.35)
+        command("cat /tmp/draft")
+        check("saved", "abxc")
+        command("clear")
+        command("sleep 60")
+        keys("ctrl+z")
+        command("jobs")
+        text = rows(snap("stopped"))
+        print(text, flush=True)
+        pid = next(re.match(r"\[(\d+)\] stopped", s)[1] for s in text if "] stopped" in s)
+        assert sum("] stopped" in s for s in text) == 2
+        command("clear")
+        command("bg " + pid)
+        command("jobs")
+        check("continued", "[" + pid + "] sleep 60")
+        command("fg " + pid)
+        keys("ctrl+c")
+        command("status")
+        check("interrupted", "130")
+        command("clear")
+        command("echo sixteen" + "|cat" * 14 + "|uppercase")
+        check("pipeline-limit", "SIXTEEN")
+        command("clear")
         command("dyncheck")
         command("supervise /bin/echo supervised")
         check("processes","dynamic linking ok","supervised")
@@ -101,7 +113,7 @@ with tempfile.TemporaryDirectory() as tmp:
         check("interrupt","130","No active jobs")
         command("echo bad > server.log")
         command("cat server.log | lines")
-        check("readonly","Output must be in /tmp (RAM)","18")
+        check("readonly","Output must be in /home or /tmp","18")
         keys("ctrl+d")
         time.sleep(.5)
         keys("f3")

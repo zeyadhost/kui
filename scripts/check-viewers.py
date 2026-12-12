@@ -18,7 +18,8 @@ iso = Path("build/kui.iso").resolve()
 
 
 @contextlib.contextmanager
-def boot(temp, label, image=None, demo=False, *, delay=.16, captures=None):
+def boot(temp, label, image=None, demo=False, *, delay=.16, captures=None,
+         nic="none", devices=(), controls=False):
     qmp, uart = temp / "qmp", temp / "uart"
     for path in (qmp, uart):
         path.unlink(missing_ok=True)
@@ -29,7 +30,7 @@ def boot(temp, label, image=None, demo=False, *, delay=.16, captures=None):
             "-device", "ide-cd,drive=boot,bus=ide.1,unit=0,bootindex=1",
             "-drive", f"file={temp/'state'},format=raw,if=none,id=state",
             "-device", "ide-hd,drive=state,bus=ide.0,unit=1,serial=kui-widget-state",
-            "-qmp", f"unix:{qmp},server=on,wait=off", "-nic", "none"]
+            "-qmp", f"unix:{qmp},server=on,wait=off", "-nic", nic, *devices]
     if os.access("/dev/kvm", os.R_OK | os.W_OK):
         args += ["-enable-kvm", "-cpu", "host"]
     if image:
@@ -83,7 +84,7 @@ def boot(temp, label, image=None, demo=False, *, delay=.16, captures=None):
 
             rpc("qmp_capabilities")
             time.sleep(.8)
-            yield keys, snap
+            yield (keys, snap, rpc) if controls else (keys, snap)
         finally:
             vm.terminate()
             if bridge:

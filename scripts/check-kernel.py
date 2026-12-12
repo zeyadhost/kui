@@ -24,6 +24,13 @@ def journal(disk, torn):
     disk.flush()
 
 
+home = tempfile.NamedTemporaryFile()
+home.write(b"kui-home-volume-v1\n")
+home.seek(64)
+home.write(b"kui-home-test-only\n")
+home.truncate(4 * 1024 * 1024)
+home.flush()
+
 for ram, cpus in [(128, 1), (1024, 4)]:
     if cpus > 1 and os.getenv("KUI_NO_ACPI"):
         continue
@@ -39,10 +46,15 @@ for ram, cpus in [(128, 1), (1024, 4)]:
         command += ["-machine", "acpi=off"]
     with tempfile.NamedTemporaryFile() as disk, tempfile.TemporaryDirectory() as tmp:
         data = Path(tmp) / "data.iso"
+        nested = Path(tmp) / "nested"
+        (nested / "src").mkdir(parents=True)
+        (nested / "src/test").write_bytes(b"nested")
+        command += ["-drive", f"file={home.name},format=raw,if=none,id=home",
+                    "-device", "virtio-blk-pci,drive=home"]
         blob = Path(tmp) / "sample.bin"
         blob.write_bytes(b"B\0" * 4096 + b"\n")
         subprocess.run([sys.executable, "scripts/make-data.py", str(data),
-                        "--include", str(blob)], check=True)
+                        "--include", str(blob), "--include", str(nested)], check=True)
         command += ["-drive", f"file={data},format=raw,if=none,id=data,readonly=on,media=cdrom",
                     "-device", "ide-cd,drive=data,bus=ide.0,unit=0,serial=kui-data"]
         journal(disk, torn)
@@ -59,6 +71,8 @@ for ram, cpus in [(128, 1), (1024, 4)]:
     print(f"Timer via {route}")
     frames = re.search(r"KUI_TEST frames=(\d+)", log)
     if (run.returncode != 33 or "KUI_TEST PASS" not in log or
+            f"KUI_TEST home=ok reboot={str(cpus > 1).lower()}" not in log or
+            "KUI_TEST compiler=ok" not in log or
             "KUI_TEST vfs=ok" not in log or
             (cpus > 1 and "KUI_TEST ap_fault=14" not in log) or
             f"KUI_TEST workers=256 native_ap_cores={cpus-1}" not in log or

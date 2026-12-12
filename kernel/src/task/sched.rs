@@ -18,7 +18,12 @@ use crate::vfs::{
     Files,
 };
 mod descriptors;
+mod filesystem;
+pub use ipc::launch_local;
+#[cfg(feature="selftest")] pub use ipc::test_local;
 mod ipc;
+mod inet;
+pub use inet::poll_inet;
 mod parallel;
 mod process;
 #[cfg(feature = "selftest")]
@@ -67,6 +72,7 @@ enum TaskState {
     Waiting,
     Futex(u64),
     Message(u64),
+    Inet(u64),
     Sleeping(u64),
     Exited,
 }
@@ -77,7 +83,7 @@ impl TaskState {
             Self::Ready => "ready",
             Self::Running => "running",
             Self::TtyRead | Self::TtyWrite | Self::Request | Self::Reply => "tty",
-            Self::Message(_) | Self::Futex(_) | Self::Waiting | Self::Blocked(_) => "blocked",
+            Self::Inet(_) | Self::Message(_) | Self::Futex(_) | Self::Waiting | Self::Blocked(_) => "blocked",
             Self::Sleeping(_) => "sleeping",
             Self::Exited => "exited",
         }
@@ -90,6 +96,7 @@ struct TaskSlot {
     name: String,
     ring: u8,
     state: TaskState,
+    stopped: bool,
     saved_rsp: u64,
     kernel_stack_top: u64,
     cr3: u64,
@@ -123,25 +130,6 @@ impl TaskSlot {
             })?;
         self.stdin_offset = self.stdin.len() - input.len();
         Ok(n)
-    }
-
-    fn open_fd(&mut self, ptr: u64, flags: u64) -> Result<i64, i64> {
-        let image = self.image.as_ref().ok_or(vfs::EFAULT)?;
-        let mut path = [0u8; vfs::PATH_MAX];
-        for i in 0..path.len() {
-            let addr = ptr.checked_add(i as u64).ok_or(vfs::EFAULT)?;
-            if !image.copy_from_user(addr, &mut path[i..=i]) {
-                return Err(vfs::EFAULT);
-            }
-            if path[i] == 0 {
-                return self
-                    .files
-                    .as_mut()
-                    .ok_or(vfs::EBADF)?
-                    .open(&path[..i], flags);
-            }
-        }
-        Err(-36) // ENAMETOOLONG
     }
 
     fn write(&mut self, ptr: u64, len: u64, stderr: bool) -> u64 {
@@ -272,6 +260,7 @@ impl Scheduler {
             pid,
             name: task_name,
             ring: 3,
+            stopped:false,
             state: TaskState::Ready,
             saved_rsp: image.initial_frame(),
             kernel_stack_top: image.kernel_stack_top(),
@@ -319,7 +308,7 @@ impl Scheduler {
         // PID 0 is always runnable. If it is alone, the search wraps to itself.
         let next = (1..=n)
             .map(|step| (current + step) % n)
-            .find(|&index| self.tasks[index].state == TaskState::Ready)
+            .find(|&index| self.tasks[index].state == TaskState::Ready && !self.tasks[index].stopped)
             .expect("no runnable compositor");
         if next!=current {self.tasks[current].process.fp.save();}
         self.current = next;
@@ -356,6 +345,7 @@ pub fn init() {
             pid: 0,
             name: String::from("kui-compositor"),
             ring: 0,
+            stopped:false,
             state: TaskState::Running,
             saved_rsp: 0,
             kernel_stack_top,
@@ -543,7 +533,7 @@ pub fn kill_user(pid: u32) -> bool {
                 && matches!(
                     t.state,
                     TaskState::Ready
-                        | TaskState::Message(_)
+                        | TaskState::Inet(_) | TaskState::Message(_)
                         | TaskState::Futex(_)
                         | TaskState::Waiting
                         | TaskState::Blocked(_)
@@ -581,7 +571,7 @@ pub fn snapshot() -> Vec<ProcSnapshot> {
                 pid: t.pid,
                 name: t.name.clone(),
                 ring: t.ring,
-                state: t.state.as_str(),
+                state: if t.stopped {"stopped"} else {t.state.as_str()},
                 ticks: t.ticks,
                 syscalls: t.syscalls,
                 last_msg: if t.private_output {
@@ -616,6 +606,7 @@ pub(crate) fn on_timer_tick(frame_rsp: u64) -> u64 {
     sched.reap();
     let current = sched.current;
     let now = pic_pit::uptime_ms();
+    sched.wake_ptys();
     for task in &mut sched.tasks {
         if matches!(task.state, TaskState::Sleeping(until) if now >= until) {
             task.state = TaskState::Ready;
@@ -707,6 +698,12 @@ pub(crate) fn on_linux_syscall(frame_rsp: u64) -> u64 {
     }
     task.syscalls += 1;
     SYSCALLS.fetch_add(1, Ordering::Relaxed);
+    if matches!(frame.rax,19|20){match filesystem::iovec(task.image.as_ref().unwrap(),frame){Ok(true)=>{},Ok(false)=>{frame.rax=0;return frame_rsp},Err(e)=>return set_error(frame,frame_rsp,e)}}
+    if let Some(rsp)=sched.inet_call(frame){return rsp;}
+    if let Some(rsp) = sched.tty_call(frame) {
+        return rsp;
+    }
+    let task=&mut sched.tasks[current];
     if matches!(frame.rax, 0 | 1) {
         if let Some(end) = task
             .files
@@ -719,10 +716,8 @@ pub(crate) fn on_linux_syscall(frame_rsp: u64) -> u64 {
     if matches!(frame.rax, 68..=71) {
         return sched.message_call(frame);
     }
+    if let Some(value)=sched.filesystem(frame){frame.rax=abi(value);return frame_rsp;}
     if let Some(rsp) = sched.process_call(frame) {
-        return rsp;
-    }
-    if let Some(rsp) = sched.tty_call(frame) {
         return rsp;
     }
     let task = &mut sched.tasks[current];
@@ -735,7 +730,7 @@ pub(crate) fn on_linux_syscall(frame_rsp: u64) -> u64 {
             task.files.as_ref().unwrap().stdio(frame.rdi) == Some(2),
         ),
         1 => vfs::EBADF as u64,
-        2 => abi(task.open_fd(frame.rdi, frame.rsi)),
+
         3 => abi(sched.close_fd(frame.rdi)),
         22 => abi(sched.create_pipe(frame.rdi, 0)),
         293 => abi(sched.create_pipe(frame.rdi, frame.rsi)),
@@ -744,8 +739,7 @@ pub(crate) fn on_linux_syscall(frame_rsp: u64) -> u64 {
             .as_mut()
             .unwrap()
             .seek(frame.rdi, frame.rsi as i64, frame.rdx)),
-        // Only absolute paths exist, so openat ignores dirfd.
-        257 => abi(task.open_fd(frame.rsi, frame.rdx)),
+
         9 => task
             .image
             .as_ref()

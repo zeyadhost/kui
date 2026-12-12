@@ -62,16 +62,19 @@ impl Scheduler {
 
     pub(super) fn close_fd(&mut self, fd: u64) -> Result<i64, i64> {
         let files = self.tasks[self.current].files.as_mut().ok_or(vfs::EBADF)?;
+        let local = files.local_handle(fd).is_some_and(|h|h.flags&3!=0);
         let ends = files.endpoints(fd);
         files.close(fd)?;
         for end in ends.into_iter().flatten() {
             self.disconnect(end);
         }
+        if local{crate::home::with(|fs|fs.sync())?;}
         Ok(0)
     }
 
     pub(super) fn release_files(&mut self, index: usize) {
         if let Some(files) = self.tasks[index].files.take() {
+            if files.local{let _=crate::home::with(|fs|fs.sync());}
             for end in files.ends() {
                 self.disconnect(end);
             }
@@ -136,7 +139,7 @@ pub fn run_pipeline(
             argv: consumer.1.to_vec(),
         },
     ];
-    let pids = launch(&stages, Vec::new(), file, false, None)?;
+    let pids = launch(&stages, Vec::new(), file, false, None,None)?;
     Some((pids[0], pids[1]))
 }
 
@@ -146,7 +149,7 @@ pub fn spawn_job(
     input: Vec<u8>,
     file: Option<vfs::File>,
 ) -> Option<Vec<u32>> {
-    launch(stages, input, file, true, None)
+    launch(stages, input, file, true, None,None)
 }
 
 pub fn spawn_terminal(
@@ -155,17 +158,23 @@ pub fn spawn_terminal(
     file: Option<vfs::File>,
     binding: tty::Binding,
 ) -> Option<Vec<u32>> {
-    launch(stages, input, file, true, Some(binding))
+    launch(stages, input, file, true, Some(binding),None)
 }
 
+pub fn launch_local(stages:&[Stage<'_>], input:Vec<u8>,file:Option<vfs::File>,binding:tty::Binding,cwd:&str)->Option<Vec<u32>>{
+    launch(stages,input,file,true,Some(binding),Some(cwd))
+}
+#[cfg(feature="selftest")]
+pub fn test_local(stages:&[Stage<'_>])->Option<Vec<u32>>{launch(stages,Vec::new(),None,true,None,Some("/home"))}
 fn launch(
     stages: &[Stage<'_>],
     input: Vec<u8>,
     file: Option<vfs::File>,
     capture: bool,
     terminal: Option<tty::Binding>,
+    cwd: Option<&str>,
 ) -> Option<Vec<u32>> {
-    if !LINUX_ABI.load(Ordering::Acquire) || !(1..=4).contains(&stages.len()) || input.len() > 65536
+    if !LINUX_ABI.load(Ordering::Acquire) || !(1..=16).contains(&stages.len()) || input.len() > 65536
     {
         return None;
     }
@@ -190,12 +199,18 @@ fn launch(
                 let task = &mut sched.tasks[i];
                 task.files = Some(Files::new(if n == 0 { file } else { None }));
                 task.private_output = true;
+                if let Some(cwd)=cwd{
+                    let files=task.files.as_mut()?;
+                    files.local=!stage.argv.first()?.starts_with("/data/");
+                    files.cwd=String::from(cwd);
+                }
                 if capture {
                     let mut output = JobOutput::default();
                     if let Some(mut b) = terminal {
                         b.input &= n == 0;
                         b.output &= n + 1 == stages.len();
                         task.tty = Some(tty::Endpoint::new(b));
+                        task.process.pgid=pids[0];
                     }
                     if n + 1 == stages.len() && !terminal.is_some_and(|b| b.output) {
                         output.out.try_reserve_exact(65536).ok()?;

@@ -11,6 +11,11 @@ pub(super) struct Process {
     pub parent: u32,
     pub job: u32,
     pub group: u32,
+    pub pgid: u32,
+    pub sid: u32,
+    pub tty_deadline: u64,
+    pub tty_pending: usize,
+    pub job_event: u8,
     pub fs: u64,
     nice: i8,
     policy: u8,
@@ -28,6 +33,11 @@ impl Process {
             parent: 0,
             job: pid,
             group: pid,
+            pgid: pid,
+            sid: pid,
+            tty_deadline: 0,
+            tty_pending: 0,
+            job_event: 0,
             fs: 0,
             nice: 0,
             policy: 0,
@@ -121,6 +131,8 @@ impl Scheduler {
         proc.policy = p.process.policy;
         proc.nice = p.process.nice;
         proc.job = p.process.job;
+        proc.pgid = p.process.pgid;
+        proc.sid = p.process.sid;
         proc.handlers = if thread {
             p.process.handlers.clone()
         } else {
@@ -208,6 +220,44 @@ impl Scheduler {
         }
         let me = self.current;
         let sender = &self.tasks[me];
+        // Group-directed job control is scoped to the caller's terminal job.
+        // Preserve the underlying wait state (pipe, sleep, futex, etc).
+        let requested = f.rdi as i32;
+        if (requested == 0 || requested < -1) && matches!(sig, 0 | 18..=22) {
+            let pgid = if requested == 0 {
+                sender.process.pgid
+            } else {
+                requested.unsigned_abs()
+            };
+            let job = sender.process.job;
+            let mut found = false;
+            for slot in 1..self.tasks.len() {
+                let target = &self.tasks[slot];
+                if !target.linux
+                    || target.state == TaskState::Exited
+                    || target.process.pgid != pgid
+                    || target.process.job != job
+                    || target.process.group != target.pid
+                {
+                    continue;
+                }
+                found = true;
+                if sig != 0
+                    && (sig == 18 || !target.process.handlers.lock().iter().any(|x| x.0 == sig))
+                {
+                    self.job_control(target.pid, sig as u8);
+                }
+            }
+            if !found {
+                return Err(-3);
+            }
+            f.rax = 0;
+            return Ok(if self.tasks[me].stopped {
+                self.switch(rsp, TaskState::Ready)
+            } else {
+                rsp
+            });
+        }
         let i = self
             .tasks
             .iter()
@@ -228,6 +278,17 @@ impl Scheduler {
             .find(|x| x.0 == sig)
             .map_or([0; 4], |x| x.1);
         f.rax = 0;
+        if sig == 18 || ((19..=22).contains(&sig) && action[0] == 0) {
+            let group = t.process.group;
+            self.job_control(group, sig as u8);
+            if self.tasks[me].stopped {
+                return Ok(self.switch(rsp, TaskState::Ready));
+            }
+            if sig != 18 || action[0] <= 1 {
+                return Ok(rsp);
+            }
+        }
+        let t = &mut self.tasks[i];
         if sig == 0 || action[0] == 1 || (action[0] == 0 && matches!(sig, 17 | 18 | 23 | 28)) {
             return Ok(rsp);
         }

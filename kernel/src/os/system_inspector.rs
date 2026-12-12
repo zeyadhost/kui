@@ -545,11 +545,7 @@ impl Inspector {
         let style = controls.style;
         let cpu = smp::info();
         let (used, capacity) = allocator::heap_stats_kb();
-        let audio = if ac97::info().present {
-            "AC97 PCM"
-        } else {
-            "PC speaker"
-        };
+        let audio = ac97::audio_name();
         title(fb, style, r, r.y, "System overview");
         properties(
             fb,
@@ -795,7 +791,7 @@ impl Inspector {
                 (
                     "Adapter",
                     if st.present {
-                        "Intel e1000"
+                        net::adapter_name()
                     } else {
                         "Unavailable"
                     }

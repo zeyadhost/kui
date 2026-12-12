@@ -8,9 +8,9 @@
 #define CLOSE(fd) call(3, fd, 0, 0)
 
 int program(long argc, char **argv) {
-    char buf[128];
+    char buf[256];
     CHECK(call(2, -1, 0, 0) == -14);
-    for (int i = 0; i < 128; i++) buf[i] = 'x';
+    for (int i = 0; i < 256; i++) buf[i] = 'x';
     CHECK(OPEN(buf) == -36);
     CHECK(OPEN("/data/../server.log") == -2);
     CHECK(OPEN("/apps/linux-demo.oui") == -2);
@@ -32,7 +32,7 @@ int program(long argc, char **argv) {
     CHECK(CLOSE(3) == 0 && READ(3, 1) == -9 && CLOSE(3) == -9);
     CHECK(OPEN(argv[1]) == 3);
     long count = 0, n;
-    while ((n = READ(3, sizeof(buf))) > 0) {
+    while ((n = READ(3, 128)) > 0) {
         if (argv[3][0] == 'B') {
             for (long i = 0; i < n; i++) {
                 long pos = count + i;

@@ -253,13 +253,15 @@ fn linux_stack(
     if !(1..=MAX_ARGS).contains(&argv.len()) || env.len() > MAX_ARGS {
         return None;
     }
+    // Give libc and compilers room for startup and nested calls.
+    for page in 1..32 {space.map_fresh(STACK-page*PAGE_SIZE,true,false)?;}
     let stack = space.map_fresh(STACK, true, false)?;
     let mut frame = [0; 1 + MAX_ARGS * 2 + 10];
     let mut offset = PAGE_SIZE;
     frame[0] = argv.len() as u64;
     for (start, strings) in [(argv.len() + 2, env), (1, argv)] {
         for (index, arg) in strings.iter().enumerate().rev() {
-            if arg.len() > 128 || arg.as_bytes().contains(&0) {
+            if arg.len() > 255 || arg.as_bytes().contains(&0) {
                 return None;
             }
             offset = offset.checked_sub(arg.len() as u64 + 1)?;

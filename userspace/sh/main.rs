@@ -71,7 +71,7 @@ fn request(op: u64, b: &[u8]) -> i64 {
 #[inline(never)]
 fn dispatch(
     line: &str,
-    cwd: &mut [u8; 130],
+    cwd: &mut [u8; MAX_ARGUMENT],
     len: &mut usize,
     status: i64,
 ) -> Result<i64, &'static str> {
@@ -79,11 +79,22 @@ fn dispatch(
     let args = &cmd.stages[0];
     let name = args[0].as_str();
     let op = match name {
-        "ls" => LIST,
+        // Directory browsing uses the desktop's mounted-volume view.
+        // Let /bin/ls handle options, multiple operands and pipelines.
+        "ls" if args.len() <= 2
+            && !args.get(1).is_some_and(|s| s.starts_with('-'))
+            && cmd.stages.len() == 1
+            && !cmd.background
+            && cmd.input.is_none()
+            && cmd.output.is_none() =>
+        {
+            LIST
+        }
         "cd" => CD,
         "jobs" => JOBS,
         "ps" => PS,
         "fg" => FG,
+        "bg" => BG,
         "kill" => KILL,
         "clear" => CLEAR,
         "history" => HISTORY,
@@ -93,7 +104,7 @@ fn dispatch(
     if cmd.stages.len() != 1 || cmd.background || cmd.input.is_some() || cmd.output.is_some() {
         return Err("Pipes, redirection and & require external programs");
     }
-    if args.len() > 2 || (args.len() == 2 && !matches!(op, LIST | CD | FG | KILL)) {
+    if args.len() > 2 || (args.len() == 2 && !matches!(op, LIST | CD | FG | BG | KILL)) {
         return Err("Unexpected arguments");
     }
     let arg = args.get(1).map(|s| s.as_str());
@@ -108,8 +119,9 @@ fn dispatch(
             1,
             concat!(
                 "cd [dir]   pwd   ls [dir]   history   clear   status   exit\n",
-                "ps   jobs   fg PID   kill PID   sleep 5 &\n",
+                "ps   jobs   fg PID   bg PID   kill PID   sleep 5 &\n",
                 "cat /data/server.log | words    lines < /data/metrics.csv > /tmp/count\n",
+                "edit FILE   Ctrl+S save   Ctrl+Q quit   Ctrl+Z suspend a job\n",
                 "Tab complete   Ctrl+D EOF   Ctrl+C interrupt   PgUp/PgDn scroll\n"
             )
             .as_bytes(),
@@ -133,7 +145,7 @@ fn dispatch(
 }
 #[no_mangle]
 pub extern "C" fn shell() -> ! {
-    let mut cwd = [0; 130];
+    let mut cwd = [0; MAX_ARGUMENT];
     cwd[0] = b'/';
     let mut len = 1;
     let mut status = 0;
@@ -142,7 +154,7 @@ pub extern "C" fn shell() -> ! {
         write(1, b"kui:");
         write(1, &cwd[..len]);
         write(1, b"$ ");
-        let mut line = [0; 257];
+        let mut line = [0; MAX_LINE + 1];
         let n = call(0, 0, line.as_mut_ptr(), line.len());
         if n == 0 {
             exit(0)

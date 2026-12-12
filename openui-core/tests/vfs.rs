@@ -1,3 +1,5 @@
+#[path="../../kernel/src/home.rs"]
+mod home;
 #[path = "../../kernel/src/vfs.rs"]
 mod vfs;
 use vfs::*;

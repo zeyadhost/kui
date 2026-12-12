@@ -1,5 +1,7 @@
-//! Desktop end of the canonical TTY. The trusted boot shell is the only
-//! client allowed to submit launch requests. Never interpret child output.
+//! Desktop end of the raw and canonical TTY. The trusted boot shell is the only
+//! client allowed to submit launch requests. VT escapes only change the display.
+mod vt;
+mod raw;
 use crate::task::sched::tty::{self, protocol::*};
 use crate::{
     drivers::{data::Volume, ps2::KeyEvent},
@@ -8,7 +10,7 @@ use crate::{
     ui::text_edit::{paint_field, TextEdit},
 };
 use alloc::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     format,
     string::{String, ToString},
     vec,
@@ -17,7 +19,7 @@ use alloc::{
 
 type Disk = Result<&'static Volume, &'static str>;
 const BUILTINS: &[&str] = &[
-    "help", "clear", "pwd", "cd", "ls", "ps", "jobs", "fg", "kill", "status", "history", "exit",
+    "help", "clear", "pwd", "cd", "ls", "ps", "jobs", "fg", "bg", "kill", "status", "history", "exit",
 ];
 use crate::task::PROGRAMS;
 const NORMAL: u32 = 0xe1e7ea;
@@ -61,7 +63,8 @@ pub(super) struct Terminal {
     lines: VecDeque<(u32, String)>,
     scroll: usize,
     jobs: Vec<Job>,
-    tmp: BTreeMap<String, Vec<u8>>,
+    screens: Vec<(u32, vt::Screen)>,
+
     status: u8,
 }
 
@@ -84,7 +87,8 @@ impl Terminal {
             lines: VecDeque::new(),
             scroll: 0,
             jobs: Vec::new(),
-            tmp: BTreeMap::new(),
+            screens: Vec::new(),
+
             status: 0,
         }
     }
@@ -116,6 +120,19 @@ impl Terminal {
     }
     fn stream(&mut self, bytes: &[(bool, u8)], job: Option<usize>) {
         for &(err, b) in bytes {
+            if let Some(i)=job {
+                let id=self.jobs[i].id();
+                if b==27 && !self.screens.iter().any(|(pid,_)|*pid==id){
+                    let mut screen=vt::Screen::new(self.size[1] as usize,self.size[0] as usize);
+                    for b in core::mem::take(&mut self.jobs[i].partial).bytes(){screen.feed(b)}
+                    self.screens.push((id,screen));
+                }
+                if let Some((_,screen))=self.screens.iter_mut().find(|(pid,_)|*pid==id){
+                    screen.feed(b);
+                    if !screen.active{self.screens.retain(|(pid,_)|*pid!=id);}
+                    continue;
+                }
+            }
             let line = match job {
                 None => &mut self.prompt,
                 Some(i) => &mut self.jobs[i].partial,
@@ -200,8 +217,15 @@ impl Terminal {
                 let pid = self.jobs[i].pids[j];
                 bytes.clear();
                 let reading = tty::drain(pid, self.size, &mut bytes);
-                if reading && !self.jobs[i].background {
-                    self.reader = Some(pid)
+                if reading {
+                    if self.jobs[i].background {
+                        // A background reader waits for fg while the shell
+                        // keeps exclusive access to interactive keystrokes.
+                        tty::suspend(&self.jobs[i].pids, true);
+                        self.print(DIM, &format!("[{}] stopped  {}", self.jobs[i].id(), self.jobs[i].line));
+                    } else {
+                        self.reader = Some(pid)
+                    }
                 }
                 self.stream(&bytes, Some(i));
                 if self.jobs[i].results[j].is_none() {
@@ -217,6 +241,7 @@ impl Terminal {
                 continue;
             }
             let job = self.jobs.remove(i);
+            self.finish_screen(job.id());
             let mut status = 0;
             let mut bytes = Vec::new();
             for result in job.results.into_iter().flatten() {
@@ -231,7 +256,14 @@ impl Terminal {
             }
             if let Some(path) = job.output {
                 if status == 0 {
-                    self.tmp.insert(path, bytes);
+                    if crate::home::with(|fs|{
+                        let h=fs.open(&path,577,0o644,1000)?;
+                        fs.write(&h,&bytes)?;
+                        fs.sync()
+                    }).is_err(){
+                        self.print(ERROR,"Cannot save output. Check access and free space.");
+                        status=1;
+                    }
                 }
             }
             if !job.partial.is_empty() {
@@ -249,29 +281,29 @@ impl Terminal {
                 );
             }
         }
+        if self.foreground().is_some_and(|job| tty::stopped(&job.pids)) {
+            self.suspend_job();
+        }
         self.scratch = bytes;
         false
     }
     fn list(&self, dir: &str, disk: Disk) -> Result<Vec<String>, &'static str> {
         Ok(match dir {
-            "/" => vec!["bin/".into(), "data/".into(), "tmp/".into()],
+
             "/bin" => PROGRAMS
                 .iter()
                 .filter(|(_, asset)| crate::boot_asset(asset).is_some())
                 .map(|(n, _)| n.to_string())
                 .collect(),
-            "/data" => disk?.entries().map(String::from).collect(),
-            "/tmp" => self.tmp.keys().map(|s| s[5..].to_string()).collect(),
-            _ => return Err("No such directory"),
+            "/data" => disk?.list("")?,
+            _ if dir.starts_with("/data/")=>disk?.list(&dir[6..])?,
+            _=>crate::home::with(|fs|fs.list(dir,1000)).map_err(|_|"No such directory or permission denied")?
+                .into_iter().map(|(name,_,is_dir)|if is_dir{format!("{name}/")}else{name}).collect()
         })
     }
     fn read(&self, path: &str, disk: Disk) -> Result<Vec<u8>, &'static str> {
-        if path.starts_with("/tmp/") {
-            return self
-                .tmp
-                .get(path)
-                .cloned()
-                .ok_or("Temporary file not found");
+        if crate::home::writable(path) {
+            return crate::home::with(|fs|fs.bytes(path,1000,false)).map_err(|_|"Cannot read file");
         }
         Ok(disk?.grant(path)?.bytes.to_vec())
     }
@@ -313,11 +345,11 @@ impl Terminal {
                 for i in 0..self.jobs.len() {
                     self.print(
                         NORMAL,
-                        &format!("[{}] {}", self.jobs[i].id(), self.jobs[i].line),
+                        &format!("[{}] {}{}", self.jobs[i].id(), if tty::stopped(&self.jobs[i].pids) {"stopped  "}else{""}, self.jobs[i].line),
                     );
                 }
             }
-            KILL | FG => {
+            KILL | FG | BG => {
                 let id = arg.parse::<u32>().ok().ok_or("Expected a job PID")?;
                 let job = self
                     .jobs
@@ -327,7 +359,8 @@ impl Terminal {
                 if op == KILL {
                     job.stop();
                 } else {
-                    job.background = false;
+                    tty::suspend(&job.pids,false);
+                    job.background = op==BG;
                 }
             }
             _ => return Err("Unsupported request"),
@@ -340,23 +373,26 @@ impl Terminal {
             return Err("Eight jobs already active");
         }
         let output = cmd.output.map(|p| resolve(&self.cwd, &p));
-        if let Some(path) = &output {
-            let leaf = path
-                .strip_prefix("/tmp/")
-                .ok_or("Output must be in /tmp (RAM)")?;
-            if leaf.is_empty() || leaf.contains('/') || leaf.len() > 64 {
-                return Err("Invalid temporary filename");
-            }
-            if self.jobs.iter().any(|j| j.output.as_ref() == Some(path)) {
-                return Err("Output file busy");
-            }
-            if !self.tmp.contains_key(path)
-                && self.tmp.len() + self.jobs.iter().filter(|j| j.output.is_some()).count() >= 16
-            {
-                return Err("Temporary directory full");
-            }
+        if let Some(path)=&output{
+            if !crate::home::writable(path){return Err("Output must be in /home or /tmp")}
+            if self.jobs.iter().any(|j| j.output.as_ref()==Some(path)){return Err("Output file busy")}
         }
-        let mut input = cmd.input.map(|p| resolve(&self.cwd, &p));
+        let input=cmd.input.map(|p|resolve(&self.cwd,&p));
+        if cmd.stages.len()==1 && matches!(cmd.stages[0][0].as_str(),"mount"|"umount"|"sync"){
+            let argv=&cmd.stages[0];
+            if output.is_some()||input.is_some()||cmd.background{return Err("Use as a standalone command")}
+            let label=crate::home::with(|fs|{
+                match argv[0].as_str(){
+                    "sync" if argv.len()==1=>fs.sync()?,
+                    "mount" if argv.len()==1=>{},
+                    "mount"|"umount" if argv.len()==2&&argv[1]=="/home"=>fs.mount(argv[0]=="mount")?,
+                    _=>return Err(-22)
+                }
+                Ok(fs.status())
+            }).map_err(|_|"Check /home disk, open files and mount state")?;
+            self.print(NORMAL,&format!("/home  {label}    /tmp  RAM"));return Ok(())
+        }
+        let mut programs=Vec::new();
         let mut grant = None;
         let mut stages = Vec::new();
         for (n, argv) in cmd.stages.iter_mut().enumerate() {
@@ -365,51 +401,44 @@ impl Terminal {
             } else {
                 format!("/bin/{}", argv[0])
             };
-            let image = if let Some(name) = path.strip_prefix("/bin/") {
-                let asset = PROGRAMS
-                    .iter()
-                    .find(|(program, _)| *program == name)
-                    .ok_or("Command not found. Try ls /bin.")?
-                    .1;
-                if name == "cat" && argv.len() > 1 {
-                    if n != 0 || input.is_some() || argv.len() != 2 {
-                        return Err("Use cat FILE as the first stage");
+            let image=if let Some(name)=path.strip_prefix("/bin/"){
+                if let Some((_,asset))=PROGRAMS.iter().find(|(program,_)|*program==name){
+                    if n==0{
+                        for arg in argv.iter().skip(1){
+                            let file=resolve(&self.cwd,arg);
+                            if file.starts_with("/data/") && !arg.starts_with('-') {
+                                if let Ok(file)=disk.and_then(|d|d.grant(&file)){
+                                    if grant.is_some(){return Err("Use one data grant per launch")}
+                                    grant=Some(file);
+                                }
+                            }
+                        }
                     }
-                    let file = resolve(&self.cwd, &argv[1]);
-                    if file.starts_with("/tmp/") {
-                        input = Some(file);
-                        argv.pop();
-                    } else {
-                        grant = Some(disk?.grant(&file)?);
-                        argv[1] = file;
-                    }
+                    alloc::borrow::Cow::Borrowed(crate::boot_asset(asset).ok_or("Missing program")?)
+                }else{
+                    let installed=format!("/home/bin/{name}");
+                    alloc::borrow::Cow::Owned(crate::home::with(|fs|fs.bytes(&installed,1000,true)).map_err(|_|"Command not found. Try ls /bin.")?)
                 }
-                if asset == b"linux-text.elf" {
-                    if argv.len() != 1 {
-                        return Err("This filter reads stdin. Use < FILE or a pipe.");
-                    }
-                }
-                crate::boot_asset(asset).ok_or("Program missing from boot image")?
-            } else {
-                disk?.grant(&path)?.bytes
-            };
-            argv[0] = path;
-            stages.push(task::Stage {
-                image,
-                argv: argv.iter().map(String::as_str).collect(),
-            });
+            }else if crate::home::writable(&path){
+                alloc::borrow::Cow::Owned(crate::home::with(|fs|fs.bytes(&path,1000,true)).map_err(|_|"Program not found or not executable")?)
+            }else{alloc::borrow::Cow::Borrowed(disk?.grant(&path)?.bytes)};
+            argv[0]=path;
+            programs.push(image);
+        }
+        for (argv,image) in cmd.stages.iter().zip(programs.iter()){
+            stages.push(task::Stage {image: image.as_ref(),argv:argv.iter().map(String::as_str).collect()});
         }
         let binding = tty::Binding {
             shell: false,
             size: self.size,
-            input: input.is_none() && !cmd.background,
+            input: input.is_none(),
             output: output.is_none(),
         };
         let stdin = match input {
             Some(p) => self.read(&p, disk)?,
             None => Vec::new(),
         };
-        let pids = task::sched::spawn_terminal(&stages, stdin, grant, binding)
+        let pids = task::sched::launch_local(&stages, stdin, grant, binding,&self.cwd)
             .ok_or("Launch failed. Expected a supported x86-64 ELF and available task slots.")?;
         if cmd.background {
             self.print(DIM, &format!("[{}] started", pids[0]));
@@ -451,7 +480,7 @@ impl Terminal {
         if choices.len() == 1 {
             let suffix = if choices[0].ends_with('/') { "" } else { " " };
             let next = format!("{}{}{suffix}", &self.input[..start], choices[0]);
-            if next.len() <= 256 {
+            if next.len() <= MAX_LINE {
                 self.replace(next);
             }
         } else if !choices.is_empty() {
@@ -473,6 +502,17 @@ impl Terminal {
 
     pub fn key(&mut self, key: KeyEvent, disk: Disk) -> bool {
         use KeyEvent::*;
+        if let Some(pid)=self.foreground().map(Job::id){
+            if let Some(settings)=tty::settings(pid){
+                if !settings.canonical() && (!settings.isig() || !matches!(key,Interrupt|Char('\x1a'))){
+                    if self.raw(pid,key){return false;}
+                }
+                if key==Char('\x1a') && settings.isig(){
+                    self.suspend_job();
+                    return false;
+                }
+            }
+        }
         if key == Interrupt {
             self.pending.clear();
             if let Some(job) = self.foreground() {
@@ -498,7 +538,7 @@ impl Terminal {
             return false;
         }
         if self.reader.is_none() {
-            if self.pending.len() < 256 {
+            if self.pending.len() < MAX_LINE {
                 self.pending.push_back(key);
             }
             return false;
@@ -520,7 +560,7 @@ impl Terminal {
                         }
                         self.history.push_back(line.clone());
                     }
-                } else if key == Enter || !line.is_empty() {
+                } else if (key == Enter || !line.is_empty()) && tty::settings(pid).is_some_and(|t|t.echo()) {
                     let prefix = self
                         .jobs
                         .iter_mut()
@@ -558,7 +598,7 @@ impl Terminal {
             }
             Tab => self.complete(disk),
             _ => {
-                self.edit.key(&mut self.input, key, 256);
+                self.edit.key(&mut self.input, key, MAX_LINE);
             }
         }
         false
@@ -572,6 +612,7 @@ impl Terminal {
             }
         }
         self.jobs.clear();
+        self.screens.clear();
     }
     pub fn shutdown(&mut self) {
         self.stop_jobs();
@@ -616,6 +657,7 @@ impl Terminal {
             (cols * 8) as u16,
             (rows * 18) as u16,
         ];
+        if self.paint_screen(fb,r,cols,rows,active,bg){return;}
         let count = |s: &String| s.len().max(1).div_ceil(cols);
         let total: usize = self.lines.iter().map(|(_, s)| count(s)).sum();
         self.scroll = self.scroll.min(total.saturating_sub(rows - 1));
@@ -665,6 +707,7 @@ impl Terminal {
             if self.reader.is_none() {
                 return;
             }
+            if self.reader.and_then(tty::settings).is_some_and(|term|!term.echo()){return}
             let left = x + 8 * prefix.len() as i32;
 
             paint_field(

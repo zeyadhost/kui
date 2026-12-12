@@ -35,7 +35,16 @@ impl Rect {
     }
 }
 
+#[cfg(target_os = "none")]
+struct Scanout {
+    pixels:*mut u32,
+    saved:Option<Vec<u32>>,
+    y:u16,
+}
+
 pub struct Framebuffer {
+    #[cfg(target_os = "none")]
+    alternate:Option<Scanout>,
     pub width: i32,
     pub height: i32,
     pitch_pixels: usize,
@@ -51,6 +60,8 @@ impl Framebuffer {
     pub unsafe fn new(addr: *mut u8, width: usize, height: usize, pitch_bytes: usize) -> Self {
         let back = vec![0x008080u32; width * height];
         Self {
+            #[cfg(target_os = "none")]
+            alternate:None,
             width: width as i32,
             height: height as i32,
             pitch_pixels: pitch_bytes / 4,
@@ -561,9 +572,22 @@ impl Framebuffer {
         }
     }
 
+    #[cfg(target_os = "none")]
+    pub fn enable_page_flips(&mut self, devices:&[crate::drivers::pci::PciDevice]){
+        if let Some(pixels)=crate::drivers::bochs::init(devices,self.mmio,self.width as usize,self.height as usize,self.pitch_pixels) {
+            self.alternate=Some(Scanout{pixels,saved:None,y:self.height as u16});
+        }
+    }
+
     pub fn present(&mut self) {
         self.erase_cursor();
         let w = self.width as usize;
+        #[cfg(target_os = "none")]
+        if let Some(next)=self.alternate.as_mut(){
+            if self.presented.as_deref()==Some(self.back.as_slice()){return}
+            core::mem::swap(&mut self.mmio,&mut next.pixels);
+            core::mem::swap(&mut self.presented,&mut next.saved);
+        }
         let first = self.presented.is_none();
         let previous = self
             .presented
@@ -625,6 +649,11 @@ impl Framebuffer {
                 );
             }
             old[left..right].copy_from_slice(&row[left..right]);
+        }
+        #[cfg(target_os = "none")]
+        if let Some(next)=self.alternate.as_mut(){
+            crate::drivers::bochs::select(next.y);
+            next.y=self.height as u16-next.y;
         }
     }
 }

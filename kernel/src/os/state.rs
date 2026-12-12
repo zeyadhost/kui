@@ -244,6 +244,7 @@ impl KernelState {
             pic_pit::timer_driver().to_string(),
             "cmos-rtc".to_string(),
         ];
+        if crate::drivers::bochs::active() { drivers.push("bochs-dispi".into()); }
         if ps2_ports.keyboard {
             drivers.push("ps2-kbd".into());
         }
@@ -257,11 +258,12 @@ impl KernelState {
             drivers.push("i2c-clickpad".into());
         }
         if net::stats().present {
-            drivers.push("intel-e1000".to_string());
+            drivers.push(net::adapter_name().to_string());
         }
         if xhci::info().present {
             drivers.push("usb-xhci".to_string());
         }
+        if crate::drivers::hda::present() { drivers.push("intel-hda".into()); }
         if ac97::info().present {
             drivers.push("intel-ac97".to_string());
         }
@@ -717,7 +719,7 @@ impl KernelState {
     fn apply_mixer_output(&mut self) {
         let (level, balance) = mixer_output(&self.installed_apps);
         if let Some(register) = ac97::set_output(level, balance) {
-            self.log(format!("[MIXER] Output {}%, balance {} (AC97 {:#06x})", level, balance, register));
+            self.log(format!("[MIXER] Output {}%, balance {} ({} {:#06x})", level, balance, ac97::audio_name(), register));
         }
     }
 
@@ -1112,11 +1114,12 @@ impl KernelHost for KernelState {
                     ("usb_connected", Value::Num(u.connected_ports as f64)),
                     ("usb_ver", Value::Str(format!("{:#x}", u.hci_version))),
                     ("ac97", Value::Bool(a.present)),
+                    ("hda", Value::Bool(crate::drivers::hda::present())),
                     (
                         "audio_name",
-                        Value::Str(if a.present { "AC97 PCM" } else { "PC Speaker" }.to_string()),
+                        Value::Str(ac97::audio_name().to_string()),
                     ),
-                    ("audio_rate", Value::Num(a.sample_rate as f64)),
+                    ("audio_rate", Value::Num(if crate::drivers::hda::present(){48000.0}else{a.sample_rate as f64})),
                 ]))
             }
             "sys.widgets" => {

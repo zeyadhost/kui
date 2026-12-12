@@ -6,6 +6,7 @@ extern crate alloc;
 mod arch;
 mod drivers;
 mod gfx;
+mod home;
 mod mm;
 mod net;
 mod os;
@@ -187,7 +188,11 @@ pub extern "C" fn _start() -> ! {
         ),
     );
 
-    let pci_devs = pci::scan_bus0();
+    let pci_devs = pci::scan_all();
+    fb.enable_page_flips(&pci_devs);
+    let usb = xhci::init(&pci_devs);
+    crate::drivers::block::init();
+    crate::home::init();
     boot_log(
         &mut fb,
         &mut row,
@@ -203,7 +208,6 @@ pub extern "C" fn _start() -> ! {
     {
         boot_log(&mut fb, &mut row, status);
     }
-    let usb = xhci::init(&pci_devs);
     boot_log(
         &mut fb,
         &mut row,
@@ -212,11 +216,14 @@ pub extern "C" fn _start() -> ! {
             usb.max_ports, usb.connected_ports
         ),
     );
+    crate::drivers::hda::init(&pci_devs);
     let audio = ac97::init(&pci_devs);
     boot_log(
         &mut fb,
         &mut row,
-        if audio.present {
+        if crate::drivers::hda::present() {
+            "hda: 48 kHz stereo initialized"
+        } else if audio.present {
             "ac97: initialized"
         } else {
             "ac97: no controller"
@@ -262,6 +269,7 @@ pub extern "C" fn _start() -> ! {
         let mouse = ps2::mouse_state();
         fb.move_cursor(mouse.x, mouse.y);
         net::poll();
+        task::sched::poll_inet();
         battery::poll();
         ac97::poll();
         desktop.tick();
@@ -291,6 +299,7 @@ fn halt_forever() -> ! {
 pub(crate) fn fatal(message: fmt::Arguments<'_>) -> ! {
     gdt_idt::disable_interrupts();
     serial_println!("{}", message);
+    if crate::drivers::bochs::active() { crate::drivers::bochs::select(0); }
     if let Some(fb) = FRAMEBUFFER_REQUEST
         .get_response()
         .and_then(|r| r.framebuffers().next())

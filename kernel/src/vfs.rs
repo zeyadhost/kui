@@ -1,13 +1,17 @@
-//! A process sees only the immutable files granted at launch. The mounted
+//! Explicit data grants for all jobs, writable namespaces for local sessions. The mounted
 //! data disk is cached for the boot, so descriptor operations never do PIO.
 #[path = "pipe.rs"]
 pub mod pipe;
+#[path = "pty.rs"]
+pub mod pty;
+use crate::home;
+use alloc::string::String;
 use pipe::End;
 extern crate alloc;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub const DATA_ROOT: &str = "/data/";
-pub const PATH_MAX: usize = 128;
+pub const PATH_MAX: usize = 256;
 pub const EBADF: i64 = -9;
 pub const EFAULT: i64 = -14;
 pub const EINVAL: i64 = -22;
@@ -26,20 +30,91 @@ pub struct File {
 #[derive(Clone)]
 enum Descriptor {
     Stdin,
+    Local(home::Handle),
     Pipe(End),
+    Pty(pty::Handle),
     Socket(End, End),
+    #[cfg(target_os = "none")]
+    Inet(crate::net::socket::Handle),
     Output(u8),
-    Regular { file: File, offset: Arc<AtomicU64> },
+    Regular {
+        file: File,
+        offset: Arc<AtomicU64>,
+    },
 }
 
 #[derive(Clone)]
 pub struct Files {
+    pub local: bool,
+    pub uid: u32,
+    pub cwd: String,
+    pub mask: u32,
     cloexec: u16,
     grant: Option<File>,
     slots: [Option<Descriptor>; MAX_FDS],
 }
 
 impl Files {
+    pub fn regular(&self, fd: u64) -> Option<File> {
+        match self.slots.get(fd as usize)?.as_ref()? {
+            Descriptor::Regular { file, .. } => Some(*file),
+            _ => None,
+        }
+    }
+    pub fn local_handle(&self, fd: u64) -> Option<home::Handle> {
+        match self.slots.get(fd as usize)?.as_ref()? {
+            Descriptor::Local(h) => Some(h.clone()),
+            _ => None,
+        }
+    }
+    pub fn valid(&self, fd: u64) -> bool {
+        self.slots.get(fd as usize).is_some_and(Option::is_some)
+    }
+    pub fn flags(&self, fd: u64) -> Result<u64, i64> {
+        let descriptor = self
+            .slots
+            .get(fd as usize)
+            .and_then(Option::as_ref)
+            .ok_or(EBADF)?;
+        Ok(match descriptor {
+            Descriptor::Output(_) => 1,
+            Descriptor::Local(h) => h.flags & !0x802c0,
+            Descriptor::Pipe(end) => u64::from(end.writer) | if end.nonblock { 2048 } else { 0 },
+            _ => 0,
+        })
+    }
+    pub fn available(&self, min: u64) -> Result<u64, i64> {
+        if min >= MAX_FDS as u64 {
+            return Err(EINVAL);
+        }
+        (min..MAX_FDS as u64)
+            .find(|&fd| !self.valid(fd))
+            .ok_or(EMFILE)
+    }
+    pub fn path(&self, dir: u64, name: &str) -> Result<String, i64> {
+        if name.starts_with('/') || dir as i32 == -100 {
+            return home::resolve(&self.cwd, name);
+        }
+        let h = self.local_handle(dir).ok_or(EBADF)?;
+        home::with(|fs| {
+            let base = fs.path(&h)?;
+            if fs.metadata(&h)?.1 & 0o40000 == 0 {
+                return Err(-20);
+            }
+            home::resolve(&base, name)
+        })
+    }
+    pub fn open_path(&mut self, path: &str, flags: u64, mode: u32) -> Result<i64, i64> {
+        if path.starts_with("/dev/") || path.starts_with(DATA_ROOT) {
+            return self.open(path.as_bytes(), flags);
+        }
+        if !self.local {
+            return Err(ENOENT);
+        }
+        self.available(0)?;
+        let handle = home::with(|fs| fs.open(path, flags, mode & !self.mask, self.uid))?;
+        self.allocate(Descriptor::Local(handle), flags)
+    }
     pub fn granted(&self) -> Option<File> {
         self.grant
     }
@@ -50,11 +125,43 @@ impl Files {
         slots[2] = Some(Descriptor::Output(2));
         Self {
             grant,
+            local: false,
+            uid: 1000,
+            cwd: String::from("/"),
+            mask: 0o022,
             slots,
             cloexec: 0,
         }
     }
 
+    pub fn attach_pty(&mut self, handle: pty::Handle, flags: u64) -> Result<i64, i64> {
+        self.allocate(Descriptor::Pty(handle), flags)
+    }
+    fn allocate(&mut self, desc: Descriptor, flags: u64) -> Result<i64, i64> {
+        let fd = self.slots.iter().position(Option::is_none).ok_or(EMFILE)?;
+        self.slots[fd] = Some(desc);
+        self.set_cloexec(fd, flags & 0x80000 != 0);
+        Ok(fd as i64)
+    }
+    pub fn pty(&self, fd: u64) -> Option<pty::Handle> {
+        if let Descriptor::Pty(h) = self.slots.get(fd as usize)?.as_ref()? {
+            Some(h.clone())
+        } else {
+            None
+        }
+    }
+    #[cfg(target_os = "none")]
+    pub fn attach_inet(&mut self, h: crate::net::socket::Handle, flags: u64) -> Result<i64, i64> {
+        self.allocate(Descriptor::Inet(h), flags)
+    }
+    #[cfg(target_os = "none")]
+    pub fn inet(&self, fd: u64) -> Option<crate::net::socket::Handle> {
+        if let Descriptor::Inet(h) = self.slots.get(fd as usize)?.as_ref()? {
+            Some(h.clone())
+        } else {
+            None
+        }
+    }
     pub fn pipe_end(&self, fd: u64) -> Option<End> {
         match self.slots.get(fd as usize)? {
             Some(Descriptor::Pipe(end)) => Some(*end),
@@ -121,6 +228,9 @@ impl Files {
     }
 
     pub fn open(&mut self, path: &[u8], flags: u64) -> Result<i64, i64> {
+        if path == b"/dev/ptmx" {
+            return self.attach_pty(pty::Handle::new(flags), flags);
+        }
         // Accept O_RDONLY, O_LARGEFILE and O_CLOEXEC.
         if flags & (3 | 0x40 | 0x200 | 0x400) != 0 {
             return Err(EROFS);
@@ -175,6 +285,17 @@ impl Files {
     }
 
     pub fn seek(&mut self, fd: u64, delta: i64, whence: u64) -> Result<i64, i64> {
+        if let Some(h) = self.local_handle(fd) {
+            let base = match whence {
+                0 => 0,
+                1 => h.offset.load(Relaxed) as i64,
+                2 => home::with(|fs| Ok(fs.metadata(&h)?.4 as i64))?,
+                _ => return Err(EINVAL),
+            };
+            let pos = base.checked_add(delta).filter(|&n| n >= 0).ok_or(EINVAL)?;
+            h.offset.store(pos as u64, Relaxed);
+            return Ok(pos);
+        }
         let Descriptor::Regular { file, offset } = self.get(fd)? else {
             return Err(ESPIPE);
         };
@@ -196,16 +317,17 @@ impl Files {
         stdin: &mut &[u8],
         copy: impl FnOnce(&[u8]) -> bool,
     ) -> Result<i64, i64> {
+        if let Some(h) = self.local_handle(fd) {
+            return home::with(|fs| fs.read(&h, count as usize, copy));
+        }
         let desc = self.get(fd)?;
         let bytes = match desc {
             Descriptor::Stdin => *stdin,
-            Descriptor::Socket(..) | Descriptor::Pipe(_) | Descriptor::Output(_) => {
-                return Err(EBADF)
-            }
             Descriptor::Regular { file, offset } => file
                 .bytes
                 .get(offset.load(Relaxed) as usize..)
                 .unwrap_or_default(),
+            _ => return Err(EBADF),
         };
         let len = bytes.len().min(count as usize);
         if len > 0 && !copy(&bytes[..len]) {
@@ -216,7 +338,7 @@ impl Files {
             Descriptor::Regular { offset, .. } => {
                 offset.fetch_add(len as u64, Relaxed);
             }
-            Descriptor::Socket(..) | Descriptor::Pipe(_) | Descriptor::Output(_) => unreachable!(),
+            _ => unreachable!(),
         }
         Ok(len as i64)
     }
