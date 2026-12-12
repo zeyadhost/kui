@@ -130,7 +130,11 @@ else
 fi
 
 echo "==> Launching kui in QEMU..."
-qemu-system-x86_64 "${QEMU_ARGS[@]}" &
+if [[ ${KUI_GPU:-auto} == on ]] || { [[ ${KUI_GPU:-auto} == auto ]] && command -v glslangValidator >/dev/null && compgen -G '/dev/dri/renderD*' >/dev/null; }; then
+  python3 scripts/gpu_device.py "${QEMU_ARGS[@]}" &
+else
+  qemu-system-x86_64 "${QEMU_ARGS[@]}" &
+fi
 QEMU_PID=$!
 
 cleanup() {

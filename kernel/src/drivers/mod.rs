@@ -18,3 +18,4 @@ pub mod data;
 pub mod bochs;
 pub mod virtio_net;
 pub mod hda;
+pub mod gpu;

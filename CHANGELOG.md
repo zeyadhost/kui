@@ -6,6 +6,7 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 ### Added
 
+- Added optional host Vulkan desktop composition and OpenGL ES 2 triangle rendering over a private QEMU shared-memory device, with automatic CPU fallback. Ported glmark2's SceneBuild horse, cat, cube and low-detail asteroid models with client-array and VBO paths.
 - Run a dynamically linked PIE with `dyncheck` or restart a failed program with `supervise /bin/PROGRAM`.
 - Linux programs can fork, exec, wait for children, handle signals, start shared-memory threads, duplicate descriptors and exchange messages through local socket pairs or private queues.
 - Added demand allocation, copy-on-write memory, anonymous page protection, thread-local storage, futex waits and x87/SSE context switching.

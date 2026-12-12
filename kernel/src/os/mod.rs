@@ -1637,8 +1637,11 @@ impl KuiOs {
             Some(s) => s.active.map(|i| self.shell.windows[i].id),
             None => self.active_id(),
         };
+        let mut layers = scene.as_ref().and_then(|_| {
+            crate::drivers::gpu::Layers::start(fb.width,fb.height,&fb.back,&rects)
+        });
         let mut output = Vec::new();
-        if scene.is_some() && rects.len() > 1 && output.try_reserve_exact(fb.back.len()).is_ok() {
+        if layers.is_none() && scene.is_some() && rects.len() > 1 && output.try_reserve_exact(fb.back.len()).is_ok() {
             output.extend_from_slice(&fb.back);
         }
         let mut input = None;
@@ -1655,6 +1658,9 @@ impl KuiOs {
                 active == Some(id),
                 desktop_input && target == Some(id),
             );
+            if let Some(ref mut frame)=layers {
+                frame.capture(rects[i],&fb.back);
+            }
             // Rasterize built-ins with their original chrome, then blit only
             // the visible spans selected by the userspace display service.
             if !output.is_empty() {
@@ -1675,6 +1681,10 @@ impl KuiOs {
             } else if self.chrome_style == ChromeStyle::Compact && active == Some(id) {
                 self.shell.control_hits = Some((id, view.hits));
             }
+        }
+        if let Some(frame)=layers {
+            // The sequential raster remains available on a failed submission.
+            frame.finish(&mut fb.back);
         }
         if !output.is_empty() { fb.back = output; }
         if down {

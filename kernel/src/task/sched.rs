@@ -71,6 +71,7 @@ enum TaskState {
     Ready,
     Running,
     Display,
+    Gpu,
     Blocked(End),
     TtyRead,
     TtyWrite,
@@ -90,6 +91,7 @@ impl TaskState {
             Self::Ready => "ready",
             Self::Running => "running",
             Self::Display => "display",
+            Self::Gpu => "gpu",
             Self::TtyRead | Self::TtyWrite | Self::Request | Self::Reply => "tty",
             Self::Inet(_)
             | Self::Message(_)
@@ -570,6 +572,7 @@ pub fn kill_user(pid: u32) -> bool {
                         | TaskState::Sleeping(_)
                         | TaskState::TtyRead
                         | TaskState::TtyWrite
+                        | TaskState::Gpu
                         | TaskState::Request
                         | TaskState::Reply
                 )

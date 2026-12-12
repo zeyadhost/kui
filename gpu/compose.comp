@@ -1,0 +1,20 @@
+#version 450
+// The first layer is the desktop. Later opaque layers cover earlier ones.
+layout(local_size_x=16,local_size_y=16) in;
+layout(binding=0,std430) readonly buffer Scene { uint src[]; };
+layout(binding=1,std430) writeonly buffer Scanout { uint dst[]; };
+void main() {
+    uvec2 p=gl_GlobalInvocationID.xy;
+    if (p.x>=src[0] || p.y>=src[1]) return;
+    uint target=p.y*src[0]+p.x;
+    uint index=512+target;
+    for (uint n=src[2];n>0;n--) {
+        uint i=4+(n-1)*5;
+        uvec2 local=p-uvec2(src[i],src[i+1]);
+        if (local.x<src[i+2] && local.y<src[i+3]) {
+            index=src[i+4]+local.y*src[i+2]+local.x;
+            break;
+        }
+    }
+    dst[target]=src[index];
+}

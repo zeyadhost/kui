@@ -40,7 +40,7 @@ impl Endpoint {
     pub fn new(binding: Binding) -> Self {
         Self {
             binding,
-            surfaces: [const {None};4],
+            surfaces: [const { None }; 4],
             settings: Termios::default(),
             foreground: Arc::new(core::sync::atomic::AtomicU32::new(0)),
             bytes: Arc::new(Mutex::new(Vec::with_capacity(4096))),
@@ -94,6 +94,17 @@ impl Scheduler {
             return Some(rsp);
         }
         let task = &mut self.tasks[self.current];
+        if f.rax == 0x4b06 {
+            if !task.files.as_ref().is_some_and(|files| files.local)
+                || !task.tty.as_ref().is_some_and(|tty| !tty.binding.shell)
+            {
+                return Some(set_error(f, rsp, -1));
+            }
+            if !crate::drivers::gpu::active() {
+                return Some(set_error(f, rsp, -19));
+            }
+            return Some(self.switch(rsp, TaskState::Gpu));
+        }
         if f.rax == 0x4b02 {
             f.rax = abi(task.surface_call(f));
             return Some(rsp);

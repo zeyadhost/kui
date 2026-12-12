@@ -39,9 +39,10 @@ else
   build_program linux-demo
 fi
 bash scripts/build-tools.sh
-for app in audio files paint resolve; do
+bash scripts/gpu-assets.sh
+for app in audio files paint resolve glmark2; do
   build/tools/sdk/bin/musl-gcc -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie -Wl,-z,separate-code \
-    -o "$ISO_ROOT/boot/$app.elf" "userspace/$app.c"
+    -o "$ISO_ROOT/boot/$app.elf" "userspace/$app.c" -lm
 done
 build/tools/sdk/bin/musl-gcc -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie -Wl,-z,separate-code \
   -Ibuild/tools/bearssl-0.6/inc -o "$ISO_ROOT/boot/pkg.elf" userspace/pkg.c build/tools/bearssl-0.6/build/libbearssl.a
@@ -51,6 +52,8 @@ cp build/tools/busybox "$ISO_ROOT/boot/busybox.elf"
 cp build/tools/tcc "$ISO_ROOT/boot/tcc.elf"
 python3 scripts/pack-sdk.py "$ISO_ROOT/boot/sdk.bin"
 mkdir -p "$ISO_ROOT/userspace-source"
+cp build/gpu/glmark.tar.gz userspace/{glmark2.c,kui3d.h} scripts/{glmark_mesh.py,gpu-assets.sh,build-gpu.sh} "$ISO_ROOT/userspace-source/"
+cp -r gpu "$ISO_ROOT/userspace-source/"
 cp build/tools/{busybox.tar.bz2,musl.tar.gz,tcc.tar.bz2} scripts/build-tools.sh scripts/pack-sdk.py userspace/{hello.c,paint.c,kui.h} "$ISO_ROOT/userspace-source/"
 cp build/tools/{bearssl.tar.gz,cacert-2026-12-03.pem} userspace/{fetch.c,esp_at.h,resolve.c} "$ISO_ROOT/userspace-source/"
 cp build/tools/bearssl-0.6/LICENSE.txt "$ISO_ROOT/userspace-source/bearssl-LICENSE"

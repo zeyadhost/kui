@@ -77,3 +77,7 @@ check-paint: iso
 .PHONY: check-package
 check-package: iso
 	python3 scripts/check-package.py
+
+.PHONY: check-gpu
+check-gpu: iso
+	python3 scripts/check-gpu.py

@@ -6,13 +6,14 @@ import sys
 import tarfile
 
 boot = Path(sys.argv[1])
-programs = {name: boot / (name + ".elf") for name in ("busybox", "audio", "files", "pkg", "paint", "tcc", "fetch", "resolve")}
+programs = {name: boot / (name + ".elf") for name in ("busybox", "audio", "files", "pkg", "paint", "glmark2", "tcc", "fetch", "resolve")}
 for name in ("cat", "echo", "edit", "sleep", "supervise", "netcheck"):
     programs[name] = boot / f"linux-{name}.elf"
 programs["demo"] = boot / "linux-demo.elf"
 programs["dyncheck"] = boot / "dynamic-probe.elf"
 programs["words"] = boot / "linux-text.elf"
 aliases = {name: "words" for name in ("lines", "uppercase", "reverse")}
+aliases["horse"] = "glmark2"
 tables = Path("build/tools/busybox-1.36.1/include/applet_tables.h").read_text()
 for name in re.findall(r'^"([a-z0-9_-]+)" "\\0"$', tables, re.M):
     if name not in programs:

@@ -133,3 +133,79 @@ pub fn close((pid, id): Id) {
         crate::task::kill_user(pid);
     }
 }
+
+// The GPU syscall sleeps until the desktop has copied the batch. No
+// scheduler or user-image lock is held while the renderer is running.
+fn batch(t: &TaskSlot, f: &TrapFrame) -> Result<Vec<u32>, i64> {
+    let image = t.image.as_ref().ok_or(vfs::EFAULT)?;
+    let mut head = [0u8; 144];
+    if !image.copy_from_user(f.rdi, &mut head) {
+        return Err(vfs::EFAULT);
+    }
+    let word = |i: usize| u32::from_le_bytes(head[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
+    let (w, h, n, vbo) = (word(0), word(1), word(2), word(3));
+    if !(1..=640).contains(&w)
+        || !(1..=480).contains(&h)
+        || !(3..=196608).contains(&n)
+        || n % 3 != 0
+        || vbo > 2
+    {
+        return Err(vfs::EINVAL);
+    }
+    let reuse = vbo == 2 && crate::drivers::gpu::cached(t.pid);
+    let len = 36 + if reuse { 0 } else { n * 6 };
+    let mut words = Vec::<u32>::new();
+    words.try_reserve_exact(len).map_err(|_| -12i64)?;
+    words.resize(len, 0);
+    let dst = unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), len * 4) };
+    dst[..144].copy_from_slice(&head);
+    if !reuse && !image.copy_from_user(f.rsi, &mut dst[144..]) {
+        return Err(vfs::EFAULT);
+    }
+    Ok(words)
+}
+pub fn poll_gpu() {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    let pending = gdt_idt::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        let last = LAST.load(Ordering::Relaxed);
+        let t = sched
+            .tasks
+            .iter_mut()
+            .filter(|t| t.state == TaskState::Gpu && !t.stopped)
+            .min_by_key(|t| (t.pid <= last, t.pid))?;
+        LAST.store(t.pid, Ordering::Relaxed);
+        let f = unsafe { *(t.saved_rsp as *const TrapFrame) };
+        match batch(t, &f) {
+            Ok(words) => Some((t.pid, f.rdx, words)),
+            Err(e) => {
+                t.resume(e);
+                None
+            }
+        }
+    });
+    let Some((pid, addr, words)) = pending else {
+        return;
+    };
+    let mut pixels = alloc::vec![0u8;(words[0]*words[1]*4) as usize];
+    let ok = crate::drivers::gpu::draw(pid, &words, &mut pixels);
+    with_task(pid, |t| {
+        if t.state != TaskState::Gpu {
+            return;
+        }
+        let result = if !ok {
+            -5
+        } else if t
+            .image
+            .as_ref()
+            .and_then(|img| img.copy_to_user(addr, &pixels))
+            .is_none()
+        {
+            vfs::EFAULT
+        } else {
+            0
+        };
+        t.resume(result);
+    });
+}

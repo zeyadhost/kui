@@ -11,7 +11,7 @@ Download the bootable ISO from [GitHub Releases](https://github.com/zeyadhost/ku
 
 ## Run from source
 
-Install Rust, QEMU, xorriso, Python 3, GNU make, binutils, GCC, curl, tar, bzip2, flock and Git. OVMF is optional for UEFI. The first ISO build downloads checksum-pinned musl, BusyBox and TinyCC sources. Later builds reuse `build/tools` until `make clean`.
+Install Rust, QEMU, xorriso, Python 3, GNU make, binutils, GCC, curl, tar, bzip2, flock and Git. OVMF is optional for UEFI. The first ISO build downloads checksum-pinned musl, BusyBox, TinyCC and glmark2 sources. Later builds reuse `build/tools` until `make clean`.
 
 ```sh
 rustup target add x86_64-unknown-none
@@ -73,6 +73,14 @@ The SDK includes musl headers, startup objects and a static library. [scripts/ku
 ### Display and input
 
 The desktop uses the firmware framebuffer, Bochs page flips or the VMware SVGA II FIFO for solid spans. The SVGA driver checks the changed pixel in video memory before using accelerated drawing. Use `standby` in the native shell to sync home and blank the screen. A key or pointer motion restores the display. Tasks continue running. This command does not suspend the machine.
+
+Run `glmark2` for the upstream **SceneBuild horse** with client arrays and then a vertex buffer, or `horse` for an interactive rotating view. `glmark2 cat`, `cube` and `asteroid-low` use the other bundled upstream models. The port covers glmark2 2023.01's build scene with diffuse lighting and a depth buffer; it is not the complete benchmark suite. Its model converter, sources and GPLv3 license are included in the guest.
+
+The optional host renderer uses Vulkan compute for desktop layers and OpenGL ES 2 for triangle scenes. `make run` enables it automatically when a render node and `glslangValidator` are available. Building the helper also needs a C++17 compiler and the EGL, GLES2 and Vulkan development libraries. Set `KUI_GPU=on` to require it or `KUI_GPU=off` to disable it. Each VM gets a private 32 MiB shared-memory device. The host accepts only bounded pixel, matrix and mesh data and runs fixed local shaders, never guest-supplied code or host handles.
+
+If the helper is unavailable or stops responding, the desktop and 3D application continue with their CPU rasterizers. `make check-gpu` requires hardware acceleration and ImageMagick; it rejects software Vulkan/GLES and tests occluded composition, both horse paths, renderer loss and offline rendering. Reported frame rates include shared-memory transfers, GPU readback and window updates, so they are not comparable with native upstream glmark2 scores.
+
+This is **host GPU acceleration for QEMU**, not a bare-metal Intel GPU driver. A physical boot still uses the firmware framebuffer and CPU rendering.
 
 `make check-hardware` includes an xHCI absolute USB tablet and a test that wakes the display with pointer motion. Boot diagnostics report constant battery, AC adapter and I²C HID IDs found in ACPI tables. Method-based discovery and generic device initialization remain incomplete. Only the matching Latitude 5450 profile enables its embedded controller battery reader and clickpad driver.
 

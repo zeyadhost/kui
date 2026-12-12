@@ -192,6 +192,7 @@ pub extern "C" fn _start() -> ! {
 
     let pci_devs = pci::scan_all();
     fb.enable_page_flips(&pci_devs);
+    crate::drivers::gpu::init(&pci_devs);
     let usb = xhci::init(&pci_devs);
     crate::drivers::block::init();
     crate::home::init();
@@ -278,6 +279,7 @@ pub extern "C" fn _start() -> ! {
         let mouse = ps2::mouse_state();
         net::poll();
         task::sched::poll_inet();
+        task::sched::tty::surface::poll_gpu();
         battery::poll();
         ac97::poll();
         let position=(mouse.x,mouse.y,mouse.left,mouse.right);
