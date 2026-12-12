@@ -1,7 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/kui-lockup-dark.png">
-    <img src="assets/kui-lockup-light.png" width="320" alt="kui">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/kui-wordmark-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/kui-wordmark-light.png">
+    <img src="assets/kui-wordmark-light.png" width="320" alt="kui">
   </picture>
 </p>
 
