@@ -41,6 +41,10 @@ check-shell: iso
 check-hardware: iso
 	python3 scripts/check-hardware.py
 
+.PHONY: check-dns
+check-dns: iso
+	python3 scripts/check-dns.py
+
 .PHONY: check-https check-hotplug
 check-https: iso
 	python3 scripts/check-https.py
