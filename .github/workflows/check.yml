@@ -8,13 +8,17 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    env:
+      KUI_TCG: "1"
+      KUI_GPU: "off"
     steps:
       - uses: actions/checkout@v6
       - run: rustup target add x86_64-unknown-none
       - run: make check
       - run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 xorriso imagemagick ovmf
-      - run: KUI_TCG=1 make check-kernel
+      - run: make check-desktop
+      - run: make check-kernel
       - run: KUI_NO_ACPI=1 KUI_NO_AVX=1 python3 scripts/check-kernel.py
-      - run: KUI_TCG=1 make check-install
-      - run: KUI_TCG=1 python3 scripts/check-power.py
-      - run: KUI_TCG=1 python3 scripts/check-boot.py
+      - run: make check-install
+      - run: python3 scripts/check-power.py
+      - run: python3 scripts/check-boot.py
