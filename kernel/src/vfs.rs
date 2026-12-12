@@ -46,6 +46,7 @@ enum Descriptor {
 #[derive(Clone)]
 pub struct Files {
     pub local: bool,
+    pub browser: bool,
     pub uid: u32,
     pub cwd: String,
     pub mask: u32,
@@ -60,6 +61,10 @@ impl Files {
             Descriptor::Regular { file, .. } => Some(*file),
             _ => None,
         }
+    }
+    pub fn redirect(&mut self, fd: usize, handle: home::Handle) {
+        debug_assert!(fd <= 1 && self.stdio(fd as u64).is_some());
+        self.slots[fd] = Some(Descriptor::Local(handle));
     }
     pub fn local_handle(&self, fd: u64) -> Option<home::Handle> {
         match self.slots.get(fd as usize)?.as_ref()? {
@@ -105,7 +110,11 @@ impl Files {
         })
     }
     pub fn open_path(&mut self, path: &str, flags: u64, mode: u32) -> Result<i64, i64> {
-        if path.starts_with("/dev/") || path.starts_with(DATA_ROOT) {
+        if path.starts_with("/dev/")
+            || (path.starts_with(DATA_ROOT)
+                && !self.browser
+                && !home::with(|fs| fs.stat(path, self.uid)).is_ok_and(|s| s.1 & 0o40000 != 0))
+        {
             return self.open(path.as_bytes(), flags);
         }
         if !self.local {
@@ -126,6 +135,7 @@ impl Files {
         Self {
             grant,
             local: false,
+            browser: false,
             uid: 1000,
             cwd: String::from("/"),
             mask: 0o022,

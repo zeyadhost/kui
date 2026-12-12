@@ -22,13 +22,14 @@ pub struct Command {
     pub input: Option<String>,
     pub output: Option<String>,
     pub background: bool,
+    pub append: bool,
 }
 
 impl Command {
     // Each stage carries an argc, each string a one-byte length.
     #[allow(dead_code)]
     pub fn encode(&self) -> Vec<u8> {
-        let mut v = alloc::vec![self.background as u8];
+        let mut v = alloc::vec![self.background as u8 | ((self.append as u8) << 1)];
         for s in [&self.input, &self.output] {
             let path = s.as_deref().unwrap_or("");
             v.push(path.len() as u8);
@@ -55,18 +56,23 @@ impl Command {
             *b = &b[1 + n..];
             String::from_utf8(bytes.to_vec()).ok()
         }
-        if b.len() > MAX || *b.first()? > 1 {
+        if b.len() > MAX || *b.first()? > 3 {
             return None;
         }
-        let background = b[0] != 0;
+        let background = b[0] & 1 != 0;
+        let append = b[0] & 2 != 0;
         b = &b[1..];
         let mut path = || string(&mut b).map(|s| (!s.is_empty()).then_some(s));
         let mut c = Self {
             background,
+            append,
             input: path()?,
             output: path()?,
             stages: Vec::new(),
         };
+        if append && c.output.is_none() {
+            return None;
+        }
         while !b.is_empty() {
             let n = b[0];
             b = &b[1..];

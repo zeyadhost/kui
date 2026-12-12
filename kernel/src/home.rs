@@ -27,9 +27,13 @@ struct Node {
     uid: u32,
     gid: u32,
     data: Vec<u8>,
+    asset: Option<&'static [u8]>,
     lease: Arc<()>,
 }
 impl Node {
+    fn bytes(&self) -> &[u8] {
+        self.asset.unwrap_or(&self.data)
+    }
     fn dir(&self) -> bool {
         self.mode & DIR != 0
     }
@@ -140,10 +144,58 @@ impl Tree {
             uid,
             gid: uid,
             data: Vec::new(),
+            asset: None,
             lease: Arc::new(()),
         });
         self.next += 1;
         self.nodes.len() - 1
+    }
+    // Boot files borrow immutable module bytes. Multiple BusyBox applets can
+    // point to the same executable without copying it into the writable heap.
+    fn publish(&mut self, p: &str, data: Option<&'static [u8]>, mode: u32) -> Result<()> {
+        if resolve("/", p)? != p || writable(p) || p == "/" {
+            return Err(-22);
+        }
+        for (pos, _) in p.match_indices('/').skip(1) {
+            let dir = &p[..pos];
+            if self.lookup(dir).is_err() {
+                self.insert(dir, DIR | 0o555, 0);
+            }
+        }
+        if self.lookup(p).is_ok() {
+            return Err(-17);
+        }
+        let i = self.insert(p, mode, 0);
+        self.nodes[i].asset = data;
+        Ok(())
+    }
+    #[cfg(not(test))]
+    pub fn attach_data(&mut self, disk: &'static crate::drivers::data::Volume) -> Result<()> {
+        for d in disk.directories() {
+            self.publish(&format!("/data/{d}"), None, DIR | 0o555)?;
+        }
+        for name in disk.entries() {
+            let p = format!("/data/{name}");
+            if let Ok(file) = disk.grant(&p) {
+                self.publish(&p, Some(file.bytes), FILE | 0o444)?;
+            }
+        }
+        Ok(())
+    }
+    fn sdk(&mut self, mut b: &'static [u8]) -> Result<()> {
+        while !b.is_empty() {
+            let hdr = b.get(..6).ok_or(-5i64)?;
+            let plen = u16::from_le_bytes(hdr[..2].try_into().unwrap()) as usize;
+            let size = u32::from_le_bytes(hdr[2..].try_into().unwrap()) as usize;
+            let p = core::str::from_utf8(b.get(6..6 + plen).ok_or(-5i64)?).map_err(|_| -5i64)?;
+            if !p.starts_with("/usr/") || self.nodes.len() > 1024 {
+                return Err(-5);
+            }
+            let data = b.get(6 + plen..6 + plen + size).ok_or(-5i64)?;
+            self.publish(p, Some(data), FILE | 0o444)?;
+            b = &b[6 + plen + size..];
+        }
+        Ok(())
     }
     fn lookup(&self, p: &str) -> Result<usize> {
         if !self.mounted && home(p) {
@@ -169,6 +221,24 @@ impl Tree {
         }
         Ok(())
     }
+    fn space(&self, persistent: bool, extra: usize) -> Result<()> {
+        let used: usize = self
+            .nodes
+            .iter()
+            .filter(|n| (writable(&n.path) || n.path.is_empty()) && home(&n.path) == persistent)
+            .map(|n| n.data.len() + n.path.len() + 20)
+            .sum();
+        let limit = if persistent {
+            self.limit()
+        } else {
+            2 * MAX_BYTES
+        };
+        if used + extra > limit {
+            Err(-28)
+        } else {
+            Ok(())
+        }
+    }
     fn create(&mut self, p: &str, mode: u32, uid: u32) -> Result<usize> {
         if !writable(p) {
             return Err(-30);
@@ -180,9 +250,16 @@ impl Tree {
         }
         self.nodes
             .retain(|n| !n.path.is_empty() || Arc::strong_count(&n.lease) > 1);
-        if self.nodes.len() >= MAX_NODES {
+        if self
+            .nodes
+            .iter()
+            .filter(|n| writable(&n.path) || n.path.is_empty())
+            .count()
+            >= MAX_NODES
+        {
             return Err(-28);
         }
+        self.space(home(p), 20 + p.len())?;
         self.dirty |= home(p);
         Ok(self.insert(p, mode, uid))
     }
@@ -193,6 +270,9 @@ impl Tree {
     pub fn open(&mut self, p: &str, flags: u64, mode: u32, uid: u32) -> Result<Handle> {
         self.traverse(p, uid)?;
         let access = flags & 3;
+        if !writable(p) && (access != 0 || flags & 512 != 0) {
+            return Err(-30);
+        }
         if access == 3 {
             return Err(-22);
         }
@@ -234,12 +314,12 @@ impl Tree {
     }
     pub fn metadata(&self, h: &Handle) -> Result<(u64, u32, u32, u32, usize)> {
         let n = &self.nodes[self.index(h)?];
-        Ok((n.id, n.mode, n.uid, n.gid, n.data.len()))
+        Ok((n.id, n.mode, n.uid, n.gid, n.bytes().len()))
     }
     pub fn stat(&self, p: &str, uid: u32) -> Result<(u64, u32, u32, u32, usize)> {
         self.traverse(p, uid)?;
         let n = &self.nodes[self.lookup(p)?];
-        Ok((n.id, n.mode, n.uid, n.gid, n.data.len()))
+        Ok((n.id, n.mode, n.uid, n.gid, n.bytes().len()))
     }
     pub fn chmod(&mut self, p: &str, mode: u32, uid: u32) -> Result<()> {
         self.traverse(p, uid)?;
@@ -291,7 +371,7 @@ impl Tree {
             return Err(-21);
         }
         let bytes = n
-            .data
+            .bytes()
             .get(h.offset.load(Relaxed) as usize..)
             .unwrap_or_default();
         let len = count.min(bytes.len());
@@ -307,22 +387,8 @@ impl Tree {
         }
         let persistent = home(&self.nodes[i].path);
         if end > self.nodes[i].data.len() {
-            let used: usize = self
-                .nodes
-                .iter()
-                .filter(|n| home(&n.path) == persistent)
-                .map(|n| n.data.len() + n.path.len() + 20)
-                .sum();
-            if used + end - self.nodes[i].data.len()
-                > if persistent {
-                    self.limit()
-                } else {
-                    2 * MAX_BYTES
-                }
-            {
-                return Err(-28);
-            }
             let extra = end - self.nodes[i].data.len();
+            self.space(persistent, extra)?;
             self.nodes[i].data.try_reserve(extra).map_err(|_| -12i64)?;
         }
         self.nodes[i].data.resize(end, 0);
@@ -362,7 +428,7 @@ impl Tree {
             return Err(-21);
         }
         n.check(uid, if exec { 1 } else { 4 })?;
-        Ok(n.data.clone())
+        Ok(n.bytes().to_vec())
     }
     pub fn remove(&mut self, p: &str, dir: bool, uid: u32) -> Result<()> {
         if !writable(p) {
@@ -371,6 +437,10 @@ impl Tree {
         self.traverse(p, uid)?;
         self.nodes[self.lookup(parent(p))?].check(uid, 3)?;
         let i = self.lookup(p)?;
+        // The shared scratch directory has sticky-directory semantics.
+        if parent(p) == "/tmp" && uid != 0 && self.nodes[i].uid != uid {
+            return Err(-1);
+        }
         if self.nodes[i].dir() != dir {
             return Err(if dir { -20 } else { -21 });
         }
@@ -392,7 +462,11 @@ impl Tree {
         self.traverse(to, uid)?;
         self.nodes[self.lookup(parent(p))?].check(uid, 3)?;
         self.nodes[self.lookup(parent(to))?].check(uid, 3)?;
-        let dir = self.nodes[self.lookup(p)?].dir();
+        let node = &self.nodes[self.lookup(p)?];
+        if parent(p) == "/tmp" && uid != 0 && node.uid != uid {
+            return Err(-1);
+        }
+        let dir = node.dir();
         if p == to {
             return Ok(());
         }
@@ -406,6 +480,15 @@ impl Tree {
             .any(|n| n.path.starts_with(&prefix) && n.path.len() + to.len() - p.len() >= 256)
         {
             return Err(-36);
+        }
+        let delta = to.len().saturating_sub(p.len());
+        if delta != 0 {
+            let children = self
+                .nodes
+                .iter()
+                .filter(|n| n.path.starts_with(&prefix))
+                .count();
+            self.space(home(p), delta * (children + 1))?;
         }
         if self.lookup(to).is_ok() {
             self.remove(to, dir, uid)?
@@ -422,7 +505,7 @@ impl Tree {
         if self.sectors == 0 {
             2 * MAX_BYTES
         } else {
-            ((self.sectors - 1) / 2 - 1) as usize * 512
+            (((self.sectors - 1) / 2 - 1).min(8192) as usize) * 512
         }
     }
     fn encode(&self) -> Result<Vec<u8>> {
@@ -449,7 +532,7 @@ impl Tree {
         let mut fs = Tree::new(sectors);
         let mut tail = payload;
         while !tail.is_empty() {
-            if tail.len() < 20 || fs.nodes.len() >= MAX_NODES {
+            if tail.len() < 20 || fs.nodes.len() >= MAX_NODES + 5 {
                 return Err(-5);
             }
             let word =
@@ -600,7 +683,7 @@ fn crc(h: &[u8], payload: &[u8]) -> u32 {
 }
 #[cfg(not(test))]
 pub fn init() {
-    let tree = match block::capacity() {
+    let mut tree = match block::capacity() {
         None => Tree::new(0),
         Some(sectors) => Tree::load(sectors).unwrap_or_else(|_| {
             let mut fs = Tree::new(sectors);
@@ -608,6 +691,44 @@ pub fn init() {
             fs
         }),
     };
+    let imports = block::imports();
+    if !imports.is_empty() {
+        tree.insert("/media", DIR | 0o555, 0);
+        for (p, bytes) in imports {
+            let idx = tree.insert(
+                &p,
+                if bytes.is_some() {
+                    FILE | 0o444
+                } else {
+                    DIR | 0o555
+                },
+                0,
+            );
+            if let Some(bytes) = bytes {
+                tree.nodes[idx].data = bytes;
+            }
+        }
+    }
+    if let Some(b) = crate::boot_asset(b"sdk.bin") {
+        if tree.sdk(b).is_err() {
+            crate::serial_println!("[sdk] invalid archive")
+        }
+    }
+    for &(program, asset) in crate::task::PROGRAMS {
+        if let Some(b) = crate::boot_asset(asset) {
+            let _ = tree.publish(&format!("/bin/{program}"), Some(b), FILE | 0o555);
+        }
+    }
+    for &(path, bytes) in &[
+        (
+            "/etc/passwd",
+            b"kui:x:1000:1000:kui:/home:/bin/ash\nguest:x:1001:1001:Guest:/tmp:/bin/ash\n"
+                as &[u8],
+        ),
+        ("/etc/group", b"kui:x:1000:\nguest:x:1001:\n"),
+    ] {
+        let _ = tree.publish(path, Some(bytes), FILE | 0o444);
+    }
     crate::serial_println!("[home] {} generation={}", tree.status(), tree.generation);
     *FS.lock() = Some(tree);
 }
@@ -663,6 +784,37 @@ mod tests {
         assert!(fs.list("/home", 1000).is_err());
         fs.mount(true).unwrap();
         assert_eq!(fs.generation, 1);
+    }
+    #[test]
+    fn guest_cannot_remove_owner_files_or_alter_boot_assets() {
+        let mut fs = Tree::new(0);
+        fs.open("/tmp/private", 65, 0o600, 1000).unwrap();
+        assert_eq!(fs.rename("/tmp/private", "/tmp/new", 1001), Err(-1));
+        assert_eq!(fs.remove("/tmp/private", false, 1001), Err(-1));
+        assert_eq!(fs.mkdir("/home/guest", 0o700, 1001), Err(-13));
+        fs.publish("/usr/share/sample", Some(b"abc"), FILE | 0o444)
+            .unwrap();
+        assert!(fs.open("/usr/share/sample", 577, 0, 1000).is_err());
+        assert_eq!(fs.bytes("/usr/share/sample", 1001, false).unwrap(), b"abc");
+        assert!(fs.sdk(b"\x02\0\x01\0\0\0").is_err());
+    }
+    #[test]
+    fn metadata_also_consumes_volume_space() {
+        let mut fs = Tree::new(4096);
+        let h = fs.open("/home/item", 65, 0o600, 1000).unwrap();
+        fs.truncate(&h, fs.limit() - 20 - "/home/item".len())
+            .unwrap();
+        assert_eq!(fs.mkdir("/home/full", 0o755, 1000), Err(-28));
+        assert_eq!(fs.rename("/home/item", "/home/longer", 1000), Err(-28));
+        fs.sync().unwrap();
+        assert_eq!(
+            Tree::load(4096)
+                .unwrap()
+                .stat("/home/item", 1000)
+                .unwrap()
+                .4,
+            fs.limit() - 30
+        );
     }
     #[test]
     fn open_handle_survives_rename_and_unlink() {

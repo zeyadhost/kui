@@ -254,7 +254,9 @@ fn linux_stack(
         return None;
     }
     // Give libc and compilers room for startup and nested calls.
-    for page in 1..32 {space.map_fresh(STACK-page*PAGE_SIZE,true,false)?;}
+    for page in 1..32 {
+        space.map_fresh(STACK - page * PAGE_SIZE, true, false)?;
+    }
     let stack = space.map_fresh(STACK, true, false)?;
     let mut frame = [0; 1 + MAX_ARGS * 2 + 10];
     let mut offset = PAGE_SIZE;

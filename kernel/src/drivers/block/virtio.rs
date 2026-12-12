@@ -98,16 +98,18 @@ impl Interface {
         self.set_status(0);
         poll(|| self.status() == 0)
     }
-    fn negotiate(&self) -> Option<(u16, u64, u64)> {
+    fn negotiate(&self) -> Option<(u16, u64, u64, bool)> {
         self.set_status(1);
         self.set_status(3);
+        let ro;
         let (q, capacity, notify) = match *self {
             Self::Legacy(p) => unsafe {
                 let features = inl(p);
-                if features & (FLUSH | RO) != FLUSH {
+                ro = features & RO != 0;
+                if !ro && features & FLUSH == 0 {
                     return None;
                 }
-                outl(p + 4, FLUSH);
+                outl(p + 4, if ro { RO } else { FLUSH });
                 outw(p + 14, 0);
                 (
                     inw(p + 12),
@@ -125,11 +127,12 @@ impl Interface {
                 write32(c, 0);
                 let features = read32(c + 4);
                 write32(c, 1);
-                if features & (FLUSH | RO) != FLUSH || read32(c + 4) & 1 == 0 {
+                ro = features & RO != 0;
+                if !ro && features & FLUSH == 0 || read32(c + 4) & 1 == 0 {
                     return None;
                 }
                 write32(c + 8, 0);
-                write32(c + 12, FLUSH);
+                write32(c + 12, if ro { RO } else { FLUSH });
                 write32(c + 8, 1);
                 write32(c + 12, 1); // VIRTIO_F_VERSION_1
                 self.set_status(11);
@@ -154,7 +157,7 @@ impl Interface {
         if !(4..=256).contains(&q) || !q.is_power_of_two() || capacity < MIN_SECTORS {
             return None;
         }
-        Some((q, capacity, notify))
+        Some((q, capacity, notify, ro))
     }
 }
 
@@ -167,7 +170,7 @@ pub(super) struct Controller {
     index: u16,
     size: u16,
 }
-pub(super) fn probe(dev: &PciDevice) -> Option<Disk> {
+pub(super) fn probe(dev: &PciDevice, select_home: bool) -> Option<Disk> {
     if dev.vendor_id != 0x1af4 || !matches!(dev.device_id, 0x1001 | 0x1042) {
         return None;
     }
@@ -183,7 +186,7 @@ pub(super) fn probe(dev: &PciDevice) -> Option<Disk> {
     if !interface.reset() {
         return None;
     }
-    let Some((size, sectors, notify)) = interface.negotiate() else {
+    let Some((size, sectors, notify, ro)) = interface.negotiate() else {
         interface.reset();
         return None;
     };
@@ -214,7 +217,9 @@ pub(super) fn probe(dev: &PciDevice) -> Option<Disk> {
         size,
     };
     let mut disk = Disk::new(sectors, Transport::Virtio(transport));
-    if disk.accepts() {
+    if ro {
+        fat::stage(&mut disk)
+    } else if select_home && disk.accepts() {
         return Some(disk);
     }
     if let Transport::Virtio(c) = disk.transport {

@@ -1,0 +1,165 @@
+/* Directory browser running entirely on ordinary file descriptors and a TTY. */
+#include <dirent.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include "copy.h"
+
+struct item { char name[65]; int folder; long size; };
+static struct item entries[512];
+static int count, selected, rows = 19, cols = 38;
+static char cwd[256], message[128];
+
+static int scan(void) {
+    DIR *dir = opendir(".");
+    if (!dir) return -1;
+    count = 0;
+    struct dirent *d;
+    while ((d = readdir(dir)) && count < 512) {
+        if (!strcmp(d->d_name, ".") || !strcmp(d->d_name, "..")) continue;
+        struct item *i = &entries[count++];
+        snprintf(i->name, sizeof i->name, "%.64s", d->d_name);
+        i->folder = d->d_type == DT_DIR;
+        struct stat st;
+        i->size = stat(i->name, &st) ? -1 : st.st_size;
+    }
+    closedir(dir);
+    if (selected >= count) selected = count ? count - 1 : 0;
+    return getcwd(cwd, sizeof cwd) ? 0 : -1;
+}
+
+static int key(void) {
+    unsigned char c;
+    return read(0, &c, 1) == 1 ? c : -1;
+}
+
+static void at(int line) {
+    printf("\033[%d;1H\033[K", line);
+}
+
+static void render(void) {
+    struct winsize ws;
+    if (!ioctl(1, TIOCGWINSZ, &ws) && ws.ws_row >= 6 && ws.ws_col >= 22) {
+        rows = ws.ws_row;
+        cols = ws.ws_col;
+    }
+    at(1);
+    printf("\033[1;32m Files \033[0m%.*s", cols - 8, cwd);
+    int visible = rows - 4;
+    int first = selected / visible * visible;
+    for (int n = 0; n < visible; n++) {
+        at(2 + n);
+        if (first + n >= count) {
+            if (!n) fputs("  Empty directory", stdout);
+            continue;
+        }
+        struct item *i = &entries[first + n];
+        if (first + n == selected) fputs("\033[7m", stdout);
+        printf(" %c %-*.*s", i->folder ? '/' : ' ', cols-13, cols-13, i->name);
+        if (!i->folder && i->size >= 0) printf("%8ld", i->size);
+        fputs("\033[0m", stdout);
+    }
+    at(rows - 2);
+    printf("\033[36m %d/%d  %.*s\033[0m", count ? selected+1 : 0, count, cols-12, message);
+    at(rows - 1);
+    printf(" Enter open   Back parent   q quit");
+    at(rows);
+    printf(" m mkdir  c copy  r rename  d delete");
+    fflush(stdout);
+}
+
+static int prompt(const char *label, char *buf) {
+    int n = 0;
+    for (;;) {
+        at(rows);
+        buf[n] = 0;
+        printf("%s %s_", label, buf);
+        fflush(stdout);
+        int c = key();
+        if (c == 27 || c == 3 || c < 0) return 0;
+        if (c == '\r' || c == '\n') return n > 0;
+        if ((c == 127 || c == 8) && n) n--;
+        if (c >= 32 && c < 127 && n < 255) buf[n++] = c;
+    }
+}
+
+static int preview(const char *file) {
+    int fd = open(file, O_RDONLY);
+    if (fd < 0) return -1;
+    unsigned char text[2048];
+    long n = read(fd, text, sizeof text);
+    close(fd);
+    if (n < 0) return -1;
+    fputs("\033[2J\033[H", stdout);
+    int line = 1, col = 0;
+    for (int j = 0; j < n && line < rows; j++) {
+        if (text[j] == '\n' || col >= cols-1) {
+            at(++line);
+            col = 0;
+            if (text[j] == '\n' || line >= rows) continue;
+        }
+        putchar(text[j] >= 32 && text[j] < 127 ? text[j] : '.');
+        col++;
+    }
+    at(rows);
+    fputs(" Preview   Any key returns", stdout);
+    fflush(stdout);
+    key();
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (chdir(argc > 1 ? argv[1] : "/home") || scan()) {
+        perror("files");
+        return 1;
+    }
+    struct termios orig, raw;
+    if (tcgetattr(0, &orig)) {
+        for (int i = 0; i < count; i++)
+            printf("%s%s\n", entries[i].name, entries[i].folder ? "/" : "");
+        return 0;
+    }
+    raw = orig;
+    cfmakeraw(&raw);
+    if (tcsetattr(0, TCSANOW, &raw)) return 1;
+    fputs("\033[?1049h\033[?7l\033[?25l\033[2J", stdout);
+    for (;;) {
+        render();
+        int k = key(), error = 0;
+        message[0] = 0;
+        if (k == 27 && key() == '[') {
+            int c = key();
+            k = c == 'A' ? 'k' : c == 'B' ? 'j' : c == 'C' ? 13 : c == 'D' ? 127 : 0;
+        }
+        if (k < 0 || k == 'q' || k == 3 || k == 4) break;
+        if (k == 'k' && selected) { selected--; continue; }
+        if (k == 'j' && selected+1 < count) { selected++; continue; }
+        char arg[256];
+        struct item *i = &entries[selected];
+        if (k == 127 || k == 8) {
+            error = chdir("..");
+            selected = 0;
+        } else if (k == 'm' && prompt("New folder", arg)) error = mkdir(arg, 0755);
+        else if (count) {
+            if (k == 13 || k == 10) {
+                error = i->folder ? chdir(i->name) : preview(i->name);
+                if (i->folder && !error) selected = 0;
+            } else if (k == 'r' && prompt("Rename to", arg)) {
+                struct stat st;
+                if (!stat(arg, &st)) { errno = EEXIST; error = -1; }
+                else error = rename(i->name, arg);
+            } else if (k == 'c' && !i->folder && prompt("Copy to", arg)) {
+                struct stat st;
+                if (!stat(arg, &st)) { errno = EEXIST; error = -1; }
+                else error = copy_file(i->name, arg, 0);
+            } else if (k == 'd' && prompt("Type yes to delete", arg) && !strcmp(arg, "yes"))
+                error = i->folder ? rmdir(i->name) : unlink(i->name);
+        }
+        if (error) snprintf(message, sizeof message, "%s", strerror(errno));
+        if (scan()) break;
+    }
+    fputs("\033[0m\033[?7h\033[?25h\033[?1049l", stdout);
+    fflush(stdout);
+    return tcsetattr(0, TCSANOW, &orig) != 0;
+}

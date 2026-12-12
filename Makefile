@@ -39,3 +39,11 @@ check-shell: iso
 .PHONY: check-hardware
 check-hardware: iso
 	python3 scripts/check-hardware.py
+
+.PHONY: check-home
+check-home: iso
+	python3 scripts/check-home.py
+
+.PHONY: check-fat
+check-fat: iso
+	python3 scripts/check-fat.py

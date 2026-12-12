@@ -92,6 +92,10 @@ if [[ "$HOME_DISK" != off ]]; then
   QEMU_ARGS+=(-drive "file=${HOME_DISK//,/,,},format=raw,if=none,id=home" -device virtio-blk-pci,drive=home,serial=kui-home)
 fi
 
+if [[ -n "${KUI_IMPORT_DISK:-}" ]]; then
+  QEMU_ARGS+=(-drive "file=${KUI_IMPORT_DISK//,/,,},format=raw,readonly=on,if=none,id=import" -device virtio-blk-pci,drive=import)
+fi
+
 if [ -n "${KUI_QMP_SOCK:-}" ]; then
   QEMU_ARGS+=(-qmp "unix:${KUI_QMP_SOCK},server=on,wait=off")
 fi

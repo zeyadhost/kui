@@ -1,0 +1,29 @@
+"""Pack read-only musl and TCC development files as one boot module."""
+from pathlib import Path
+import struct
+import sys
+
+tools = Path("build/tools")
+sdk = tools / "sdk"
+tcc = tools / "tcc-0.9.27"
+with Path(sys.argv[1]).open("wb") as out:
+    def emit(name, data):
+        path = name.encode()
+        out.write(struct.pack("<HI", len(path), len(data)))
+        out.write(path)
+        out.write(data)
+
+    for root, dest in [(sdk / "include", "/usr/include"), (sdk / "lib", "/usr/lib64"),
+                       (tcc / "include", "/usr/lib/tcc/include")]:
+        for f in sorted(root.rglob("*")):
+            if not f.is_file() or f.suffix not in (".h", ".a", ".o"):
+                continue
+            data = f.read_bytes()
+            if f.name == "alltypes.h":
+                # TinyCC 0.9.27 provides va_list via stdarg.h instead of a builtin.
+                data = (b"#if defined(__TINYC__) && (defined(__NEED_va_list) || "
+                        b"defined(__NEED___isoc_va_list))\n#include <stdarg.h>\n"
+                        b"#define __DEFINED_va_list\n#define __builtin_va_list va_list\n#endif\n" + data)
+            emit(f"{dest}/{f.relative_to(root)}", data)
+    emit("/usr/lib/tcc/libtcc1.a", (tcc / "libtcc1.a").read_bytes())
+    emit("/usr/src/hello.c", Path("userspace/hello.c").read_bytes())

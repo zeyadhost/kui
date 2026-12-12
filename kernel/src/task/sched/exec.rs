@@ -61,11 +61,15 @@ impl Scheduler {
         let files = t.files.as_ref().ok_or(vfs::EBADF)?;
         let mut path = [0; vfs::PATH_MAX];
         let path = string(image, f.rdi, &mut path).map_err(|e| if e == -7 { -36 } else { e })?;
-        let resolved=if files.local {files.path((-100i64) as u64,path)?}else{String::from(path)};
-        let path=resolved.as_str();
+        let resolved = if files.local {
+            files.path((-100i64) as u64, path)?
+        } else {
+            String::from(path)
+        };
+        let path = resolved.as_str();
         let executable;
-        let bytes = if files.local && crate::home::writable(path){
-            executable=crate::home::with(|fs|fs.bytes(path,files.uid,true))?;
+        let bytes = if files.local && crate::home::writable(path) {
+            executable = crate::home::with(|fs| fs.bytes(path, files.uid, true))?;
             executable.as_slice()
         } else if let Some(name) = path.strip_prefix("/bin/") {
             let (_, module) = PROGRAMS
@@ -98,6 +102,7 @@ impl Scheduler {
             }
         }
         let t = &mut self.tasks[self.current];
+        t.files.as_mut().unwrap().browser = false;
         t.process.after_exec();
         t.saved_rsp = next.initial_frame();
         t.kernel_stack_top = next.kernel_stack_top();

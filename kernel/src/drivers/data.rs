@@ -81,6 +81,9 @@ impl Volume {
         Ok(children)
     }
 
+    pub fn directories(&self) -> impl Iterator<Item = &str> {
+        self.directories.iter().map(String::as_str)
+    }
     pub fn entries(&self) -> impl Iterator<Item = &str> {
         self.files.iter().map(|entry| entry.name.as_str())
     }

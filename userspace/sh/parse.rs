@@ -11,7 +11,8 @@ pub fn parse(line: &str) -> Result<Command, &'static str> {
     let mut escaped = false;
     let mut started = false;
     let mut redirect = None;
-    for ch in line.chars().chain([' ']) {
+    let mut chars = line.chars().chain([' ']).peekable();
+    while let Some(ch) = chars.next() {
         if cmd.background && !ch.is_whitespace() {
             return Err("& must come last");
         }
@@ -64,6 +65,11 @@ pub fn parse(line: &str) -> Result<Command, &'static str> {
                     return Err("Redirect only the first input")
                 }
                 '>' if cmd.output.is_some() => return Err("Duplicate output"),
+                '>' if chars.peek() == Some(&'>') => {
+                    chars.next();
+                    cmd.append = true;
+                    redirect = Some('>')
+                }
                 '&' => cmd.background = true,
                 _ => redirect = Some(ch),
             }
@@ -110,7 +116,7 @@ mod tests {
             "| cat",
             "cat |",
             "cat >",
-            "a>>b",
+            "a>>>b",
             "echo 'x",
             "abc\\",
             "a & b",
@@ -121,6 +127,12 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+    #[test]
+    fn append_round_trip() {
+        let cmd = parse("echo x >> /home/log").unwrap();
+        assert!(Command::decode(&cmd.encode()).unwrap().append);
+        assert!(parse("echo x > > foo").is_err());
     }
     #[test]
     fn pipeline_limit_matches_the_request_decoder() {

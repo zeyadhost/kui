@@ -65,19 +65,6 @@ fn stat(
     put(img, addr, &b)
 }
 fn path_stat(files: &Files, p: &str) -> Result<(u64, u32, u32, u32, usize)> {
-    if let Some(name) = p.strip_prefix("/bin/") {
-        let (_, asset) = crate::task::PROGRAMS
-            .iter()
-            .find(|x| x.0 == name)
-            .ok_or(-2i64)?;
-        return Ok((
-            42,
-            0o100555,
-            0,
-            0,
-            crate::boot_asset(asset).ok_or(-2i64)?.len(),
-        ));
-    }
     if let Some(file) = files
         .granted()
         .filter(|f| p.strip_prefix("/data/") == Some(f.name))
@@ -136,10 +123,10 @@ impl Scheduler {
                 files.open_path(&path, flags, mode as u32)
             })());
         }
-        if !files.local {
+        let h = files.local_handle(a);
+        if !files.local && !(matches!(nr, 1 | 18 | 17 | 74 | 75) && h.is_some()) {
             return None;
         }
-        let h = files.local_handle(a);
 
         let at = -100i64 as u64;
         let get = || h.as_ref().ok_or(EBADF);

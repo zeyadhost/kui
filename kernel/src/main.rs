@@ -86,7 +86,8 @@ fn boot_asset(name: &[u8]) -> Option<&'static [u8]> {
         .iter()
         .find(|file| file.path().to_bytes().rsplit(|byte| *byte == b'/').next() == Some(name))?;
     let len = usize::try_from(file.size()).ok()?;
-    if !(1..=2 * 1024 * 1024).contains(&len) || file.addr().is_null() {
+    let max_mib = if name == b"sdk.bin" { 8 } else { 2 };
+    if !(1..=max_mib * 1024 * 1024).contains(&len) || file.addr().is_null() {
         return None;
     }
     // The bootloader's module region is outside kui's frame pool.
@@ -255,6 +256,11 @@ pub extern "C" fn _start() -> ! {
         serial_present,
         chrome_style(),
     );
+    if let Ok(volume) = desktop.data {
+        if home::with(|fs|fs.attach_data(volume)).is_err(){
+            serial_println!("[data] cannot publish the entire directory tree");
+        }
+    }
     desktop.render_and_interact(&mut fb);
     fb.present();
     task::init();

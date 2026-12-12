@@ -19,15 +19,16 @@ use crate::vfs::{
 };
 mod descriptors;
 mod filesystem;
-pub use ipc::launch_local;
-#[cfg(feature="selftest")] pub use ipc::test_local;
-mod ipc;
+#[cfg(feature = "selftest")]
+pub use ipc::test_local;
+pub use ipc::{launch_local, Session};
 mod inet;
+mod ipc;
 pub use inet::poll_inet;
 mod parallel;
 mod process;
 #[cfg(feature = "selftest")]
-pub use parallel::{check_ap_fault,worker_count};
+pub use parallel::{check_ap_fault, worker_count};
 mod exec;
 mod fpu;
 mod messages;
@@ -83,7 +84,11 @@ impl TaskState {
             Self::Ready => "ready",
             Self::Running => "running",
             Self::TtyRead | Self::TtyWrite | Self::Request | Self::Reply => "tty",
-            Self::Inet(_) | Self::Message(_) | Self::Futex(_) | Self::Waiting | Self::Blocked(_) => "blocked",
+            Self::Inet(_)
+            | Self::Message(_)
+            | Self::Futex(_)
+            | Self::Waiting
+            | Self::Blocked(_) => "blocked",
             Self::Sleeping(_) => "sleeping",
             Self::Exited => "exited",
         }
@@ -260,7 +265,7 @@ impl Scheduler {
             pid,
             name: task_name,
             ring: 3,
-            stopped:false,
+            stopped: false,
             state: TaskState::Ready,
             saved_rsp: image.initial_frame(),
             kernel_stack_top: image.kernel_stack_top(),
@@ -308,9 +313,13 @@ impl Scheduler {
         // PID 0 is always runnable. If it is alone, the search wraps to itself.
         let next = (1..=n)
             .map(|step| (current + step) % n)
-            .find(|&index| self.tasks[index].state == TaskState::Ready && !self.tasks[index].stopped)
+            .find(|&index| {
+                self.tasks[index].state == TaskState::Ready && !self.tasks[index].stopped
+            })
             .expect("no runnable compositor");
-        if next!=current {self.tasks[current].process.fp.save();}
+        if next != current {
+            self.tasks[current].process.fp.save();
+        }
         self.current = next;
         let task = &mut self.tasks[next];
         task.state = TaskState::Running;
@@ -345,7 +354,7 @@ pub fn init() {
             pid: 0,
             name: String::from("kui-compositor"),
             ring: 0,
-            stopped:false,
+            stopped: false,
             state: TaskState::Running,
             saved_rsp: 0,
             kernel_stack_top,
@@ -533,7 +542,8 @@ pub fn kill_user(pid: u32) -> bool {
                 && matches!(
                     t.state,
                     TaskState::Ready
-                        | TaskState::Inet(_) | TaskState::Message(_)
+                        | TaskState::Inet(_)
+                        | TaskState::Message(_)
                         | TaskState::Futex(_)
                         | TaskState::Waiting
                         | TaskState::Blocked(_)
@@ -571,7 +581,11 @@ pub fn snapshot() -> Vec<ProcSnapshot> {
                 pid: t.pid,
                 name: t.name.clone(),
                 ring: t.ring,
-                state: if t.stopped {"stopped"} else {t.state.as_str()},
+                state: if t.stopped {
+                    "stopped"
+                } else {
+                    t.state.as_str()
+                },
                 ticks: t.ticks,
                 syscalls: t.syscalls,
                 last_msg: if t.private_output {
@@ -698,12 +712,23 @@ pub(crate) fn on_linux_syscall(frame_rsp: u64) -> u64 {
     }
     task.syscalls += 1;
     SYSCALLS.fetch_add(1, Ordering::Relaxed);
-    if matches!(frame.rax,19|20){match filesystem::iovec(task.image.as_ref().unwrap(),frame){Ok(true)=>{},Ok(false)=>{frame.rax=0;return frame_rsp},Err(e)=>return set_error(frame,frame_rsp,e)}}
-    if let Some(rsp)=sched.inet_call(frame){return rsp;}
+    if matches!(frame.rax, 19 | 20) {
+        match filesystem::iovec(task.image.as_ref().unwrap(), frame) {
+            Ok(true) => {}
+            Ok(false) => {
+                frame.rax = 0;
+                return frame_rsp;
+            }
+            Err(e) => return set_error(frame, frame_rsp, e),
+        }
+    }
+    if let Some(rsp) = sched.inet_call(frame) {
+        return rsp;
+    }
     if let Some(rsp) = sched.tty_call(frame) {
         return rsp;
     }
-    let task=&mut sched.tasks[current];
+    let task = &mut sched.tasks[current];
     if matches!(frame.rax, 0 | 1) {
         if let Some(end) = task
             .files
@@ -716,7 +741,10 @@ pub(crate) fn on_linux_syscall(frame_rsp: u64) -> u64 {
     if matches!(frame.rax, 68..=71) {
         return sched.message_call(frame);
     }
-    if let Some(value)=sched.filesystem(frame){frame.rax=abi(value);return frame_rsp;}
+    if let Some(value) = sched.filesystem(frame) {
+        frame.rax = abi(value);
+        return frame_rsp;
+    }
     if let Some(rsp) = sched.process_call(frame) {
         return rsp;
     }

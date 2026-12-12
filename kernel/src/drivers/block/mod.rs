@@ -3,6 +3,8 @@
 //! DMA is confined to driver-owned frames. A timeout takes a device offline
 //! rather than reusing a buffer while the controller may still own it.
 mod ahci;
+mod fat;
+pub use fat::imports;
 mod ata;
 mod nvme;
 mod virtio;
@@ -161,11 +163,15 @@ impl Dma {
 
 pub fn init() {
     let devices = pci::scan_all();
+    let mut paravirtual = None;
+    for dev in &devices {
+        if let Some(disk) = virtio::probe(dev, paravirtual.is_none()) {
+            paravirtual = Some(disk);
+        }
+    }
     // Only one home volume. Prefer a paravirtualized device over a physical
     // controller, and leave all lower-priority controllers untouched.
-    let disk = devices
-        .iter()
-        .find_map(virtio::probe)
+    let disk = paravirtual
         .or_else(|| {
             super::xhci::volumes().into_iter().find_map(|volume| {
                 let mut disk = Disk::new(volume.sectors, Transport::Usb(volume));

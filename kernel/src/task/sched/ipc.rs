@@ -62,19 +62,28 @@ impl Scheduler {
 
     pub(super) fn close_fd(&mut self, fd: u64) -> Result<i64, i64> {
         let files = self.tasks[self.current].files.as_mut().ok_or(vfs::EBADF)?;
-        let local = files.local_handle(fd).is_some_and(|h|h.flags&3!=0);
+        let local = files.local_handle(fd).is_some_and(|h| h.flags & 3 != 0);
         let ends = files.endpoints(fd);
         files.close(fd)?;
         for end in ends.into_iter().flatten() {
             self.disconnect(end);
         }
-        if local{crate::home::with(|fs|fs.sync())?;}
+        if local {
+            crate::home::with(|fs| fs.sync())?;
+        }
         Ok(0)
     }
 
     pub(super) fn release_files(&mut self, index: usize) {
         if let Some(files) = self.tasks[index].files.take() {
-            if files.local{let _=crate::home::with(|fs|fs.sync());}
+            if files.local || files.local_handle(1).is_some() {
+                if crate::home::with(|fs| fs.sync()).is_err() {
+                    crate::serial_println!("[home] failed to flush changes at exit");
+                    if self.tasks[index].exit_code == Some(0) {
+                        self.tasks[index].exit_code = Some(1)
+                    }
+                }
+            }
             for end in files.ends() {
                 self.disconnect(end);
             }
@@ -139,17 +148,17 @@ pub fn run_pipeline(
             argv: consumer.1.to_vec(),
         },
     ];
-    let pids = launch(&stages, Vec::new(), file, false, None,None)?;
+    let pids = launch(&stages, Vec::new(), file, false, None, None)?;
     Some((pids[0], pids[1]))
 }
 
-#[cfg(feature="selftest")]
+#[cfg(feature = "selftest")]
 pub fn spawn_job(
     stages: &[Stage<'_>],
     input: Vec<u8>,
     file: Option<vfs::File>,
 ) -> Option<Vec<u32>> {
-    launch(stages, input, file, true, None,None)
+    launch(stages, input, file, true, None, None)
 }
 
 pub fn spawn_terminal(
@@ -158,23 +167,51 @@ pub fn spawn_terminal(
     file: Option<vfs::File>,
     binding: tty::Binding,
 ) -> Option<Vec<u32>> {
-    launch(stages, input, file, true, Some(binding),None)
+    launch(stages, input, file, true, Some(binding), None)
 }
 
-pub fn launch_local(stages:&[Stage<'_>], input:Vec<u8>,file:Option<vfs::File>,binding:tty::Binding,cwd:&str)->Option<Vec<u32>>{
-    launch(stages,input,file,true,Some(binding),Some(cwd))
+pub struct Session<'a> {
+    pub cwd: &'a str,
+    pub uid: u32,
+    pub input: Option<crate::home::Handle>,
+    pub output: Option<crate::home::Handle>,
 }
-#[cfg(feature="selftest")]
-pub fn test_local(stages:&[Stage<'_>])->Option<Vec<u32>>{launch(stages,Vec::new(),None,true,None,Some("/home"))}
+pub fn launch_local(
+    stages: &[Stage<'_>],
+    input: Vec<u8>,
+    file: Option<vfs::File>,
+    binding: tty::Binding,
+    session: Session<'_>,
+) -> Option<Vec<u32>> {
+    launch(stages, input, file, true, Some(binding), Some(session))
+}
+#[cfg(feature = "selftest")]
+pub fn test_local(stages: &[Stage<'_>]) -> Option<Vec<u32>> {
+    launch(
+        stages,
+        Vec::new(),
+        None,
+        true,
+        None,
+        Some(Session {
+            cwd: "/home",
+            uid: 1000,
+            input: None,
+            output: None,
+        }),
+    )
+}
 fn launch(
     stages: &[Stage<'_>],
     input: Vec<u8>,
     file: Option<vfs::File>,
     capture: bool,
     terminal: Option<tty::Binding>,
-    cwd: Option<&str>,
+    session: Option<Session<'_>>,
 ) -> Option<Vec<u32>> {
-    if !LINUX_ABI.load(Ordering::Acquire) || !(1..=16).contains(&stages.len()) || input.len() > 65536
+    if !LINUX_ABI.load(Ordering::Acquire)
+        || !(1..=16).contains(&stages.len())
+        || input.len() > 65536
     {
         return None;
     }
@@ -199,10 +236,26 @@ fn launch(
                 let task = &mut sched.tasks[i];
                 task.files = Some(Files::new(if n == 0 { file } else { None }));
                 task.private_output = true;
-                if let Some(cwd)=cwd{
-                    let files=task.files.as_mut()?;
-                    files.local=!stage.argv.first()?.starts_with("/data/");
-                    files.cwd=String::from(cwd);
+                if let Some(session) = &session {
+                    let files = task.files.as_mut()?;
+                    files.local = !stage.argv.first()?.starts_with("/data/");
+                    files.cwd = String::from(session.cwd);
+                    files.uid = session.uid;
+                    // Only the bundled interactive browser can read an entire
+                    // imported ISO. Never infer this privilege from argv alone.
+                    files.browser = stage.argv.first() == Some(&"/bin/files")
+                        && crate::boot_asset(b"files.elf")
+                            .is_some_and(|b| core::ptr::eq(b, stage.image));
+                    if n == 0 {
+                        if let Some(h) = &session.input {
+                            files.redirect(0, h.clone())
+                        }
+                    }
+                    if n + 1 == stages.len() {
+                        if let Some(h) = &session.output {
+                            files.redirect(1, h.clone())
+                        }
+                    }
                 }
                 if capture {
                     let mut output = JobOutput::default();
@@ -210,9 +263,9 @@ fn launch(
                         b.input &= n == 0;
                         b.output &= n + 1 == stages.len();
                         task.tty = Some(tty::Endpoint::new(b));
-                        task.process.pgid=pids[0];
+                        task.process.pgid = pids[0];
                     }
-                    if n + 1 == stages.len() && !terminal.is_some_and(|b| b.output) {
+                    if n + 1 == stages.len() && terminal.is_none() {
                         output.out.try_reserve_exact(65536).ok()?;
                     }
                     output.err.try_reserve_exact(2048).ok()?;

@@ -33,6 +33,7 @@ impl Action {
     }
 
     pub fn execute(self) -> Result<(), &'static str> {
+        crate::home::with(|fs|fs.sync()).map_err(|_|"Cannot flush home volume")?;
         match self {
             Self::Shutdown => {
                 let sleep = SLEEP.get().ok_or("No supported ACPI shutdown registers")?;

@@ -4,6 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build/tools
 cd build/tools
+exec 9>.build-lock
+flock 9
 fetch(){
     local name=$1 sum=$2; shift 2
     if ! echo "$sum  $name" | sha256sum -c --status; then
@@ -21,9 +23,15 @@ fetch musl.tar.gz a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75
 fetch busybox.tar.bz2 b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314 https://busybox.net/downloads/busybox-1.36.1.tar.bz2
 fetch tcc.tar.bz2 de23af78fca90ce32dff2dd45b3432b2334740bb9bb7b05bf60fdbfc396ceb9c https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2
 sdk=$PWD/sdk
-if ! test -x sdk/bin/musl-gcc || ! grep -qF "$PWD/" sdk/bin/musl-gcc; then
+if ! test -f sdk/.nonpic || ! test -x sdk/bin/musl-gcc || ! grep -qF "$PWD/" sdk/bin/musl-gcc; then
     tar xf musl.tar.gz
-    (cd musl-1.2.5 && ./configure --prefix="$sdk" --disable-shared CFLAGS="-O2 -fno-strict-aliasing -std=gnu11" && make -j6 && make install) >musl.log 2>&1
+    # Static TinyCC cannot relocate the default PIC archive on x86-64.
+    mkdir -p static
+    (cd static
+     ../musl-1.2.5/configure --prefix="$sdk" --disable-shared CFLAGS="-O2 -fno-pie -fno-pic -fno-strict-aliasing -std=gnu11"
+     sed -i '/^AOBJS/d' config.mak
+     make -j6 install) >musl.log 2>&1
+    touch sdk/.nonpic
 fi
 cc=$sdk/bin/musl-gcc
 if ! test -x busybox; then
@@ -40,11 +48,15 @@ if ! test -x busybox; then
         cp busybox ../busybox
     ) >bb.log 2>&1
 fi
-if ! test -x tcc; then
+if ! test -x tcc || ! test -f tcc-0.9.27/.static-plt; then
     tar xf tcc.tar.bz2
     (cd tcc-0.9.27
+     # Resolve PLT32 calls directly when statically linking GCC-built objects.
+     sed -i '/if ((type == R_X86_64_PLT32 || type == R_X86_64_PC32) \&\&/,+1s/(ELFW(ST_VISIBILITY)/(s1->static_link || ELFW(ST_VISIBILITY)/' tccelf.c
      ./configure --cc="$cc" --prefix=/usr --extra-cflags='-fno-pie -std=gnu11' --extra-ldflags='-static -no-pie -Wl,-z,separate-code'
      make -j4 tcc
+     make -j4 libtcc1.a BCHECK_O=
      strip -o ../tcc tcc
+     touch .static-plt
     ) >tcc.log 2>&1
 fi

@@ -17,6 +17,8 @@ def rows(image):
     def cell(x, y):
         data = b"".join(pixels[i:i+8] for i in range(y*304+x, (y+16)*304+x, 304))
         bits = mask(data, 90)
+        if bits.bit_count() > 64:  # inverse video on the selected row
+            bits = mask(data, 159) ^ int.from_bytes(bytes([1]) * 128, "big")
         best = min(chars, key=lambda m: (m ^ bits).bit_count())
         return chars[best] if (best ^ bits).bit_count() <= 3 else "?"
     return ["".join(cell(x,y) for x in range(0,304,8)).rstrip() for y in range(0,342,18)]

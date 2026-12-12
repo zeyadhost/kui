@@ -400,49 +400,97 @@ fn check_tty() {
     serial_println!("KUI_TEST tty=ok bytes=81920");
 }
 
-fn run_local(image: &[u8], argv:&[&str], expected:u8) -> Vec<u8> {
-    serial_println!("KUI_TEST launch {:?}",argv);
-    let pid=task::sched::test_local(&[task::Stage{image,argv:argv.to_vec()}]).expect("local exec")[0];
-    let mut job=None;
-    wait(||{job=task::take_job(pid);job.is_some()});
-    let job=job.unwrap();
-    assert_eq!(job.status,expected,"{:?} {:?} {:?}",argv,alloc::string::String::from_utf8_lossy(&job.out),alloc::string::String::from_utf8_lossy(&job.err));
+fn run_local(image: &[u8], argv: &[&str], expected: u8) -> Vec<u8> {
+    serial_println!("KUI_TEST launch {:?}", argv);
+    let pid = task::sched::test_local(&[task::Stage {
+        image,
+        argv: argv.to_vec(),
+    }])
+    .expect("local exec")[0];
+    let mut job = None;
+    wait(|| {
+        job = task::take_job(pid);
+        job.is_some()
+    });
+    let job = job.unwrap();
+    assert_eq!(
+        job.status,
+        expected,
+        "{:?} {:?} {:?}",
+        argv,
+        alloc::string::String::from_utf8_lossy(&job.out),
+        alloc::string::String::from_utf8_lossy(&job.err)
+    );
     assert!(!job.overflow);
     job.out
 }
 
-fn check_local(volume:&'static crate::drivers::data::Volume){
+fn check_local(volume: &'static crate::drivers::data::Volume) {
     use crate::home;
-    let mut marker=[0;512];
-    if !crate::drivers::block::read(0,&mut marker)||!marker[64..].starts_with(b"kui-home-test-only\n"){return}
-    assert_eq!(volume.grant("/data/nested/src/test").unwrap().bytes,b"nested");
-    assert!(volume.list("nested").unwrap().iter().any(|n|n=="src/"));
-    let bb=crate::boot_asset(b"busybox.elf").unwrap();
-    let app=|args:&[&str]|run_local(bb,args,0);
-    let reboot=home::with(|fs|fs.stat("/home/docs",1000)).is_ok();
-    if !reboot {
-        app(&["mkdir","docs"]);
-        home::with(|fs|{
-            let h=fs.open("/home/docs/source",65,0o644,1000)?;
-            fs.write(&h,b"alpha\nbeta\n")?;
-            fs.sync()
-        }).unwrap();
-        app(&["cp","docs/source","docs/target"]);
-        app(&["mv","docs/target","docs/copy"]);
-        app(&["chmod","600","docs/copy"]);
+    let mut marker = [0; 512];
+    if !crate::drivers::block::read(0, &mut marker)
+        || !marker[64..].starts_with(b"kui-home-test-only\n")
+    {
+        return;
     }
-    assert_eq!(app(&["grep","beta","docs/copy"]),b"beta\n");
-    assert_eq!(app(&["ls","docs"]),b"copy\nsource\n");
-    assert_eq!(app(&["ash","-c","echo ash"]),b"ash\n");
-    assert_eq!(home::with(|fs|fs.bytes("/home/docs/copy",1001,false)),Err(-13));
-    serial_println!("KUI_TEST home=ok reboot={}",reboot);
-    let tcc=crate::boot_asset(b"tcc.elf").unwrap();
-    home::with(|fs|{
-        let h=fs.open("/tmp/test.c",577,0o644,1000)?;
-        fs.write(&h,br#"void _start(void){ __asm__("mov $60,%eax;mov $42,%edi;syscall"); }"#)
-    }).unwrap();
-    run_local(tcc,&["tcc","-nostdlib","-static","-o","answer","/tmp/test.c"],0);
-    let elf=home::with(|fs|fs.bytes("/home/answer",1000,true)).unwrap();
-    run_local(&elf,&["answer"],42);
-    serial_println!("KUI_TEST compiler=ok");
+    assert_eq!(
+        volume.grant("/data/nested/src/test").unwrap().bytes,
+        b"nested"
+    );
+    assert!(volume.list("nested").unwrap().iter().any(|n| n == "src/"));
+    let bb = crate::boot_asset(b"busybox.elf").unwrap();
+    let app = |args: &[&str]| run_local(bb, args, 0);
+    let reboot = home::with(|fs| fs.stat("/home/docs", 1000)).is_ok();
+    if !reboot {
+        app(&["mkdir", "docs"]);
+        home::with(|fs| {
+            let h = fs.open("/home/docs/source", 65, 0o644, 1000)?;
+            fs.write(&h, b"alpha\nbeta\n")?;
+            fs.sync()
+        })
+        .unwrap();
+        app(&["cp", "docs/source", "docs/target"]);
+        app(&["mv", "docs/target", "docs/copy"]);
+        app(&["chmod", "600", "docs/copy"]);
+    }
+    assert_eq!(app(&["grep", "beta", "docs/copy"]), b"beta\n");
+    assert_eq!(app(&["ls", "docs"]), b"copy\nsource\n");
+    assert_eq!(app(&["ash", "-c", "echo ash"]), b"ash\n");
+    assert_eq!(
+        home::with(|fs| fs.bytes("/home/docs/copy", 1001, false)),
+        Err(-13)
+    );
+    serial_println!("KUI_TEST home=ok reboot={}", reboot);
+    let tcc = crate::boot_asset(b"tcc.elf").unwrap();
+    home::with(|fs| {
+        let h = fs.open("/tmp/test.c", 577, 0o644, 1000)?;
+        fs.write(
+            &h,
+            br#"void _start(void){ __asm__("mov $60,%eax;mov $42,%edi;syscall"); }"#,
+        )
+    })
+    .unwrap();
+    run_local(
+        tcc,
+        &["tcc", "-nostdlib", "-static", "-o", "answer", "/tmp/test.c"],
+        0,
+    );
+    let elf = home::with(|fs| fs.bytes("/home/answer", 1000, true)).unwrap();
+    run_local(&elf, &["answer"], 42);
+    run_local(
+        tcc,
+        &["tcc", "-static", "-o", "hello", "/usr/src/hello.c"],
+        0,
+    );
+    let hello = home::with(|fs| fs.bytes("/home/hello", 1000, true)).unwrap();
+    assert_eq!(run_local(&hello, &["hello"], 0), b"Hello from kui\n");
+    assert_eq!(app(&["whoami"]), b"kui\n");
+    let pkg = crate::boot_asset(b"pkg.elf").unwrap();
+    run_local(pkg, &["pkg", "install", "hello", "greet"], 0);
+    assert_eq!(run_local(pkg, &["pkg", "list"], 0), b"greet\n");
+    let installed = home::with(|fs| fs.bytes("/home/bin/greet", 1000, true)).unwrap();
+    assert_eq!(run_local(&installed, &["greet"], 0), b"Hello from kui\n");
+    run_local(pkg, &["pkg", "remove", "greet"], 0);
+    assert!(home::with(|fs| fs.stat("/home/bin/greet", 1000)).is_err());
+    serial_println!("KUI_TEST compiler=ok musl=ok pkg=ok");
 }
