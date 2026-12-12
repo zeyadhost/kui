@@ -6,9 +6,18 @@ use alloc::sync::Arc;
 pub const WIDTH: usize = 256;
 pub const HEIGHT: usize = 144;
 const BYTES: usize = WIDTH * HEIGHT * 4;
+// The extended poll appends desktop state to the original four input words.
+pub const TEAL: i32 = 1;
+pub const FOCUSED: i32 = 2;
+pub struct Input {
+    pub pointer: [i32; 3],
+    pub flags: i32,
+    pub press: [i32; 2],
+}
 pub(super) struct Surface {
     pixels: Arc<Vec<u8>>,
-    pointer: [i32; 3],
+    input: Input,
+    themed: bool,
     keys: alloc::collections::VecDeque<i32>,
     size: [usize; 2],
     viewport: [i32; 2],
@@ -52,7 +61,12 @@ impl TaskSlot {
                         size,
                         viewport: [0, 0],
                         pixels,
-                        pointer: [-1, -1, 0],
+                        input: Input {
+                            pointer: [-1, -1, 0],
+                            flags: 0,
+                            press: [-1, -1],
+                        },
+                        themed: false,
                         keys: alloc::collections::VecDeque::new(),
                     });
                 }
@@ -66,14 +80,18 @@ impl TaskSlot {
                     .copy_to_user(f.rsi, dims.as_flattened())
                     .ok_or(vfs::EFAULT)?;
             }
-            1 | 3 => {
+            1 | 3 | 6 => {
                 let surface = slot.as_mut().ok_or(-19i64)?;
-                let [x, y, buttons] = surface.pointer;
-                let bytes = [x, y, buttons, surface.keys.front().copied().unwrap_or(0)]
-                    .map(i32::to_le_bytes);
+                let [x, y, buttons] = surface.input.pointer;
+                let [px, py] = surface.input.press;
+                let key = surface.keys.front().copied().unwrap_or(0);
+                let bytes = [x, y, buttons, key, surface.input.flags, px, py].map(i32::to_le_bytes);
+                let extended = f.rdi == 6;
+                let words = if extended { 7 } else { 4 };
                 image
-                    .copy_to_user(f.rsi, bytes.as_flattened())
+                    .copy_to_user(f.rsi, bytes[..words].as_flattened())
                     .ok_or(vfs::EFAULT)?;
+                surface.themed |= extended;
                 surface.keys.pop_front();
             }
             _ => return Err(vfs::EINVAL),
@@ -101,12 +119,12 @@ pub fn windows() -> Vec<(Id, String)> {
 pub fn frame(
     (pid, id): Id,
     viewport: [i32; 2],
-    input: impl FnOnce([usize; 2]) -> [i32; 3],
+    input: impl FnOnce([usize; 2], bool) -> Input,
 ) -> Option<Arc<Vec<u8>>> {
     with_task(pid, |t| {
         let s = t.tty.as_mut()?.surfaces.get_mut(id as usize)?.as_mut()?;
         s.viewport = viewport;
-        s.pointer = input(s.size);
+        s.input = input(s.size, s.themed);
         Some(s.pixels.clone())
     })?
 }

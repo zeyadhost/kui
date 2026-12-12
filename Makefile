@@ -13,6 +13,7 @@ build:
 	cd kernel && cargo build --release --locked
 
 icons:
+	python3 scripts/build-carbon.py
 	python3 scripts/pack-icons.py
 
 iso:
@@ -85,3 +86,9 @@ check-gpu: iso
 .PHONY: check-power
 check-power: iso
 	python3 scripts/check-power.py
+
+.PHONY: check-desktop
+check-desktop: iso
+	python3 scripts/check-start.py
+	python3 scripts/check-files.py
+	python3 scripts/check-viewers.py

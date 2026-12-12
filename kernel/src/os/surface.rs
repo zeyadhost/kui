@@ -29,12 +29,23 @@ impl KuiOs {
     }
 }
 
-pub(super) fn paint(fb: &mut Framebuffer, id: surface::Id, r: Rect, pointer: Option<MouseState>) {
+pub(super) struct ClientState {
+    pub teal: Option<u32>,
+    pub focused: bool,
+    pub pointer: Option<MouseState>,
+    pub press: Option<(i32, i32)>,
+}
+
+pub(super) fn paint(fb: &mut Framebuffer, id: surface::Id, r: Rect, state: ClientState) {
     if r.w <= 0 || r.h <= 0 {
         return;
     }
     let (mut width, mut height, mut area) = (1, 1, r);
-    let Some(data) = surface::frame(id, [r.w, r.h], |[w, h]| {
+    let mut margin = 0x18212a;
+    let Some(data) = surface::frame(id, [r.w, r.h], |[w, h], themed| {
+        if let Some(face) = state.teal.filter(|_| themed) {
+            margin = face;
+        }
         width = w;
         height = h;
         let (w, h) = (w as i32, h as i32);
@@ -47,19 +58,28 @@ pub(super) fn paint(fb: &mut Framebuffer, id: surface::Id, r: Rect, pointer: Opt
             ((r.h * w / h).max(1), r.h)
         };
         area = Rect::new(r.x + (r.w - dw) / 2, r.y + (r.h - dh) / 2, dw, dh);
-        pointer
-            .filter(|m| area.contains(m.x, m.y))
+        let map = |x, y| [(x - area.x) * w / dw, (y - area.y) * h / dh];
+        let pointer = state
+            .pointer
+            .filter(|m| state.focused && area.contains(m.x, m.y))
             .map_or([-1, -1, 0], |m| {
-                [
-                    (m.x - area.x) * w / dw,
-                    (m.y - area.y) * h / dh,
-                    m.left as i32 | (m.right as i32) << 1,
-                ]
-            })
+                let [x, y] = map(m.x, m.y);
+                [x, y, m.left as i32 | (m.right as i32) << 1]
+            });
+        let press = state
+            .press
+            .filter(|&(x, y)| state.focused && area.contains(x, y))
+            .map_or([-1, -1], |(x, y)| map(x, y));
+        surface::Input {
+            pointer,
+            press,
+            flags: state.teal.is_some() as i32 * surface::TEAL
+                | state.focused as i32 * surface::FOCUSED,
+        }
     }) else {
         return;
     };
-    fb.fill_rect(r.x, r.y, r.w, r.h, 0x18212a);
+    fb.fill_rect(r.x, r.y, r.w, r.h, margin);
     // Ceiling-rounded boundaries implement the same nearest-neighbor
     // mapping used by pointer hit testing, including downscaled frames.
     let edge = |i: usize, span: i32, total: usize| (i * span as usize).div_ceil(total) as i32;

@@ -273,18 +273,16 @@ impl KuiOs {
         );
         for (i, name) in disk.names.iter().enumerate().skip(picker.first).take(2) {
             let row = Rect::new(x, y + 50 + (i - picker.first) as i32 * 31, w - 70, 28);
-            c.button(
-                fb,
-                row,
-                name,
-                name,
-                if name == &picker.name {
-                    Primary
-                } else {
-                    Normal
-                },
-                Some(HitKind::File(Target::Pick(i))),
-            );
+            let selected = name == &picker.name;
+            let hit = HitKind::File(Target::Pick(i));
+            if c.style.is_compact() {
+                let state = c.input.state(fb, row, name, false);
+                c.style.row(fb, row, p.field_bg, selected, state);
+                fb.draw_text_clipped(row.x + 8, row.y + 6, row.w - 16, name, p.text, false);
+                c.add(fb, row, name, hit);
+            } else {
+                c.button(fb, row, name, name, if selected { Primary } else { Normal }, Some(hit));
+            }
         }
         if disk.names.is_empty() {
             fb.draw_text(

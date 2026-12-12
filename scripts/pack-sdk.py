@@ -38,7 +38,7 @@ with Path(sys.argv[1]).open("wb") as out:
     glyphs = bytes(int(n, 16) for n in re.findall(r"0x([0-9a-fA-F]{2})", font))
     assert len(glyphs) == 95*16
     emit("/usr/share/font.bin", glyphs)
-    for name in ("files-window.h", "audio.c", "files.c", "copy.h", "resolve.c", "esp_at.h"):
+    for name in ("files-window.h", "files-icons.h", "audio.c", "files.c", "copy.h", "resolve.c", "esp_at.h"):
         emit("/usr/src/" + name, Path("userspace", name).read_bytes())
     emit("/usr/src/hello.c", Path("userspace/hello.c").read_bytes())
     emit("/usr/src/paint.c", Path("userspace/paint.c").read_bytes())

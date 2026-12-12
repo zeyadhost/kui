@@ -88,10 +88,7 @@ static int prompt(const char *title, char *buf) {
         buf[n] = 0;
         int c;
         if (graphical) {
-            box(0,244,W,24,0x172c42);
-            char line[320];
-            snprintf(line,sizeof line,"%s  %s_",title,buf);
-            label(10,248,W-20,line+(strlen(line)>57?strlen(line)-57:0),0xffffff);
+            prompt_line(title,buf);
             if (!publish()) return 0;
             c=event(0);
         } else {
@@ -160,6 +157,7 @@ int main(int argc, char **argv) {
         render();
         int k = key(), error = 0;
         message[0] = 0;
+        failed = 0;
         if (k==0x101) k='k';
         if (k==0x102) k='j';
         if (graphical && k==27) break;
@@ -206,7 +204,10 @@ int main(int argc, char **argv) {
             } else if (k == 'd' && prompt("Type yes to delete", arg) && !strcmp(arg, "yes"))
                 error = i->folder ? rmdir(i->name) : unlink(i->name);
         }
-        if (error) snprintf(message, sizeof message, "%s", strerror(errno));
+        if (error) {
+            failed = 1;
+            snprintf(message, sizeof message, "%s", strerror(errno));
+        }
         if (scan()) break;
     }
     if (graphical) {kui_close(0);return closed;}

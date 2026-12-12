@@ -6,8 +6,8 @@ use crate::{
     arch::{pic_pit, smp},
     drivers::{battery, power, touchpad},
     gfx::{
-        controls::{ButtonRole, ControlStyle},
-        icons::{draw_icon_32, IconKind},
+        controls::{compact, dialog_actions, ButtonRole, ControlStyle},
+        icons::{draw_icon_32, symbol_16, symbol_32, IconKind},
         win95::Win95Palette,
         Framebuffer, Rect,
     },
@@ -55,14 +55,18 @@ impl KuiOs {
             sheet_h,
         );
         let paper = Rect::new(sheet.x + 2, sheet.y + 2, sheet.w - 4, sheet.h - 4);
-        let (paper_bg, ink, secondary, qualifier, heavy_rule, hairline) = if is_dark(p.face) {
+        let (paper_bg, ink, secondary, qualifier, heavy_rule, hairline) = if style.is_compact() {
+            (p.face, p.text, p.muted, p.muted, p.accent, p.light)
+        } else if is_dark(p.face) {
             (p.field_bg, p.text, p.muted, p.muted, p.highlight, p.shadow)
         } else {
             (0xF7F6F1, 0x1A1E24, 0x595F68, 0x6E747D, 0x1E242B, 0xDFDCD2)
         };
-        style.well(fb, sheet, paper_bg);
+        if !style.is_compact() {
+            style.well(fb, sheet, paper_bg);
+        }
 
-        let pad = 22;
+        let pad = if style.is_compact() { compact::DIALOG_PAD } else { 22 };
         let left_x = paper.x + pad;
         let right_x = paper.x + paper.w - pad;
         let rule_w = (right_x - left_x).max(0);
@@ -71,8 +75,13 @@ impl KuiOs {
         let value_w = (right_x - value_x).max(0);
         let py = paper.y;
 
-        draw_icon_32(fb, left_x - 2, py + 21, IconKind::KuiLogo);
-        fb.draw_text_scaled(value_x - 1, py + 14, "kui", ink, 2);
+        if style.is_compact() {
+            symbol_32(fb, left_x, py + 20, IconKind::KuiLogo, p.accent);
+            fb.draw_text(value_x, py + 24, "kui", ink, true);
+        } else {
+            draw_icon_32(fb, left_x - 2, py + 21, IconKind::KuiLogo);
+            fb.draw_text_scaled(value_x - 1, py + 14, "kui", ink, 2);
+        }
         let version = concat!("v", env!("CARGO_PKG_VERSION"));
         let ver_x = right_x - fb.text_width(version, false);
         if ver_x >= value_x + 56 {
@@ -209,18 +218,32 @@ impl KuiOs {
                 power::Action::Restart => "Restart this computer?",
             }
         };
-        fb.draw_text_clipped(body.x + 14, body.y + 12, body.w - 28, text, p.text, false);
+        let compact = controls.style.is_compact();
+        let failed = self.shell.power_error.is_some() || !enabled;
+        let x = if compact { compact::DIALOG_PAD } else { 14 };
+        let mut offset = x;
+        if compact && failed {
+            symbol_16(fb, body.x + x, body.y + 12, IconKind::Error, p.err);
+            offset += 20;
+        }
+        fb.draw_text_clipped(body.x + offset, body.y + 12, body.w - offset - x, text,
+            if compact && failed { p.err } else { p.text }, compact);
         if enabled && self.shell.power_error.is_none() {
             fb.draw_text(
-                body.x + 14,
+                body.x + x,
                 body.y + 34,
                 "Press Y to confirm or Esc to cancel.",
                 p.text,
                 false,
             );
         }
-        let confirm = Rect::new(body.x + body.w - 249, body.y + body.h - 32, 114, 25);
-        let cancel = Rect::new(body.x + body.w - 126, confirm.y, 112, 25);
+        let [confirm, cancel] = if compact {
+            let y = body.y + body.h - compact::ACTION_HEIGHT - 4;
+            dialog_actions(Rect::new(body.x + x, y, body.w - 2 * x, compact::ACTION_HEIGHT))
+        } else {
+            let confirm = Rect::new(body.x + body.w - 249, body.y + body.h - 32, 114, 25);
+            [confirm, Rect::new(body.x + body.w - 126, confirm.y, 112, 25)]
+        };
         controls.button(fb, confirm, action.label(), "confirm", ButtonRole::Destructive,
             enabled.then_some(HitKind::ConfirmPower));
         controls.button(fb, cancel, "Cancel", "cancel", ButtonRole::Primary, Some(HitKind::Close));

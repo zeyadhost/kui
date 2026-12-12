@@ -1,0 +1,21 @@
+IBM Carbon icons
+Copyright 2015 IBM Corp.
+Apache License, Version 2.0. See LICENSE in this directory.
+
+The SVGs under 16/ and 32/ are unmodified files from packages/icons/src/svg/
+at Carbon v11.122.1 (@carbon/icons 11.93.0).
+https://github.com/carbon-design-system/carbon/tree/a2cee90e7ac2c531ba390be017ba1dcbb110ae21/packages/icons/src/svg
+
+kui modifications
+The Compact masks in kernel/src/gfx/icons/carbon.rs and userspace/files-icons.h
+are one-bit adaptations.
+The ICONS table in scripts/build-carbon.py maps each symbol to its source.
+fitted.txt supplies pixel-grid drawings at the indicated row count, including
+the small terminal prompt, folder divider, app tiles and restart in a window.
+Chevrons mirror each other. Error adds a second diagonal and Console adds a
+cursor. KuiLogo is drawn separately from assets/logo.svg under the repository
+license. It is not a Carbon icon.
+
+Run python3 scripts/build-carbon.py to regenerate offline, or pass --check
+to verify. The reviewed tables used rsvg-convert 2.63.4 with Cairo 1.18.6
+and ImageMagick 7.1.2-36. A normal build uses the checked-in masks.

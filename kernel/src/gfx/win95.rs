@@ -85,19 +85,19 @@ impl ChromeStyle {
             draw_button(fb, rect, "", pal, selected || pressed, false, false);
             return pal.face;
         }
+        let style = ControlStyle::new(self, *pal);
         let fill = if pressed {
-            mix_color(pal.face, pal.title_active_l, 96)
+            style.press()
         } else if selected {
-            mix_color(pal.face, pal.title_active_l, 65)
+            style.selection()
         } else if hovered {
-            mix_color(pal.face, pal.light, 150)
+            style.hover()
         } else {
             pal.face
         };
         fb.fill_rect(rect.x, rect.y, rect.w, rect.h, fill);
-        fb.stroke_rect(rect.x, rect.y, rect.w, rect.h, pal.shadow);
         if selected && rect.w > 2 {
-            fb.fill_rect(rect.x + 1, rect.y + rect.h - 3, rect.w - 2, 2, pal.title_active_l);
+            fb.fill_rect(rect.x, rect.y + rect.h - 2, rect.w, 2, pal.accent);
         }
         fill
     }
@@ -146,7 +146,7 @@ impl From<&ThemeDefinition> for Win95Palette {
 }
 
 #[inline]
-fn luma(color: u32) -> i32 {
+pub(crate) fn luma(color: u32) -> i32 {
     let r = ((color >> 16) & 0xFF) as i32;
     let g = ((color >> 8) & 0xFF) as i32;
     let b = (color & 0xFF) as i32;
@@ -514,13 +514,16 @@ fn draw_title_btn_close(fb: &mut Framebuffer, r: Rect, pal: &Win95Palette) {
 pub fn draw_resize_grip(fb: &mut Framebuffer, rect: Rect, style: ChromeStyle, pal: &Win95Palette) {
     let rx = rect.x + rect.w - 3;
     let ry = rect.y + rect.h - 3;
+    if style == ChromeStyle::Compact {
+        fb.draw_line(rx - 7, ry, rx, ry - 7, pal.muted);
+        fb.draw_line(rx - 3, ry, rx, ry - 3, pal.muted);
+        return;
+    }
     for step in [2i32, 5, 8] {
         for i in 0..=step {
             let px = rx - i;
             let py = ry - (step - i);
-            if style == ChromeStyle::Classic {
-                fb.put_pixel(px - 1, py - 1, pal.highlight);
-            }
+            fb.put_pixel(px - 1, py - 1, pal.highlight);
             fb.put_pixel(px, py, pal.shadow);
         }
     }
@@ -626,7 +629,12 @@ pub fn draw_window_frame(
 
     if titlebar.w >= title_offset {
         let icon_x = titlebar.x + if compact { 6 } else { 3 };
-        draw_icon_16(fb, icon_x, titlebar.y + (titlebar.h - 16) / 2, icon);
+        let icon_y = titlebar.y + (titlebar.h - 16) / 2;
+        if compact {
+            super::icons::symbol_16(fb, icon_x, icon_y, icon, text_col);
+        } else {
+            draw_icon_16(fb, icon_x, icon_y, icon);
+        }
     }
     if buttons {
         if compact {
@@ -650,9 +658,13 @@ pub fn draw_window_frame(
     let title_right = if streaming && controls_x - title_x > 24 {
         let led_x = controls_x - 14;
         let led_y = titlebar.y + (titlebar.h - 8) / 2;
-        fb.stroke_rect(led_x, led_y, 8, 8, pal.dark_shadow);
-        fb.fill_rect(led_x + 1, led_y + 1, 6, 6, 0x22E060);
-        fb.put_pixel(led_x + 2, led_y + 2, 0xFFFFFF);
+        if compact {
+            fb.fill_circle(led_x + 4, led_y + 4, 3, text_col);
+        } else {
+            fb.stroke_rect(led_x, led_y, 8, 8, pal.dark_shadow);
+            fb.fill_rect(led_x + 1, led_y + 1, 6, 6, 0x22E060);
+            fb.put_pixel(led_x + 2, led_y + 2, 0xFFFFFF);
+        }
         led_x - 6
     } else {
         controls_x - 6
@@ -679,7 +691,11 @@ pub fn draw_window_frame(
     if statusbar.w >= 8 && statusbar.h >= 4 {
         if compact {
             fb.fill_rect(statusbar.x, statusbar.y, statusbar.w, statusbar.h, content.light);
-            fb.fill_rect(statusbar.x, statusbar.y, statusbar.w, 1, content.shadow);
+            fb.fill_rect(statusbar.x, statusbar.y, statusbar.w, 1, if *pal == Win95Palette::default() {
+                compact::DIVIDER
+            } else {
+                content.shadow
+            });
         } else {
             style.draw_inset(fb, statusbar, &chrome);
         }

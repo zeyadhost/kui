@@ -13,7 +13,7 @@ use crate::drivers::pcspeaker;
 use crate::gfx::font::CHAR_H;
 use crate::gfx::typography::TextFace;
 use crate::ui::text_edit::{paint_field, FieldView, TextEdit};
-use crate::gfx::icons::{draw_icon_16, IconKind};
+use crate::gfx::icons::{draw_icon_16, symbol_16, IconKind};
 use crate::gfx::controls::{compact, compact_tab_rects, ButtonRole, ControlInput, ControlState, ControlStyle};
 
 const WINDOW_GAP: i32 = 8;
@@ -297,7 +297,7 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                 "success" | "ok" => p.ok,
                 "warn" | "warning" => p.warn,
                 "error" | "danger" => p.err,
-                "info" => 0x38BDF8,
+                "info" if !style.is_compact() => 0x38BDF8,
                 _ => p.accent,
             };
             let bw = (face.measure(&label, false) + 16).min(bounds.w);
@@ -312,11 +312,11 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
             let variant = node.str_arg(0).unwrap_or("info");
             let title = node.display_arg(1);
             let body = node.display_arg(2);
-            let bar_col = match variant {
-                "success" | "ok" => p.ok,
-                "warn" | "warning" => p.warn,
-                "error" | "danger" => p.err,
-                _ => p.accent,
+            let (icon, bar_col) = match variant {
+                "success" | "ok" => (IconKind::Info, p.ok),
+                "warn" | "warning" => (IconKind::Warning, p.warn),
+                "error" | "danger" => (IconKind::Error, p.err),
+                _ => (IconKind::Info, p.accent),
             };
             let text_x = bounds.x + 32;
             let text_width = bounds.w - 38;
@@ -328,7 +328,11 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                 style.well(ctx.fb, r(h), p.face);
             }
             ctx.fb.fill_rect(bounds.x + 2, bounds.y + 3, 3, h - 6, bar_col);
-            draw_icon_16(ctx.fb, bounds.x + 10, bounds.y + 6, IconKind::Info);
+            if style.is_compact() {
+                symbol_16(ctx.fb, bounds.x + 10, bounds.y + 6, icon, bar_col);
+            } else {
+                draw_icon_16(ctx.fb, bounds.x + 10, bounds.y + 6, IconKind::Info);
+            }
             ctx.fb
                 .draw_text_clipped(text_x, bounds.y + 5, text_width, &title, p.text, true);
             for (i, line) in lines.iter().enumerate() {
@@ -554,9 +558,13 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                 max_rows = max_rows.max(rows.len());
                 col_data.push((header, rows));
             }
-            let shown_rows = max_rows.min(5);
             let row_h = table_row_height(face);
-            let total_h = table_height(shown_rows, face).min(bounds.h);
+            let total_h = table_height(max_rows, face).min(bounds.h);
+            let (shown_rows, overflow) = if style.is_compact() {
+                compact::table_rows(max_rows, total_h, row_h)
+            } else {
+                (max_rows.min(5), false)
+            };
             style.well(ctx.fb, r(total_h), p.field_bg);
             for (ci, (hdr, _)) in col_data.iter().enumerate() {
                 let x = bounds.x + inset + ci as i32 * col_w;
@@ -609,6 +617,13 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                         );
                     }
                 }
+            }
+            if overflow {
+                let y = rows_y + shown_rows as i32 * row_h;
+                let count = max_rows - shown_rows;
+                let more = format!("{count} more row{}", if count == 1 { "" } else { "s" });
+                ctx.fb.draw_text_clipped(bounds.x + 8, face.center_line(y, row_h),
+                    bounds.w - 16, &more, p.muted, false);
             }
             total_h + 4
         }
@@ -957,7 +972,8 @@ fn table_height(rows: usize, face: TextFace) -> i32 {
     } else {
         28
     };
-    frame + rows.min(5) as i32 * table_row_height(face)
+    let limit = if face == TextFace::Compact { 6 } else { 5 };
+    frame + rows.min(limit) as i32 * table_row_height(face)
 }
 
 /// Natural client height at the actual layout width, without running a canvas or dispatching actions.

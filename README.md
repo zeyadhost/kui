@@ -123,7 +123,7 @@ Start → Examples has demos that run without an API key. For live prompts, set 
 
 Use `./scripts/run.sh --no-bridge` to run saved tools offline. On physical hardware, live prompts require a host bridge connected to COM1. Input, battery, and network support depend on the hardware.
 
-`make check` runs the repository checks. `make check-shell` tests the Terminal in QEMU with ImageMagick 7. [Contributor instructions](AGENTS.md) For icon regeneration use `make icons` with librsvg and ImageMagick. For the Compact font source and tool versions see [source.json](assets/fonts/compact-ui/source.json) and [pack-ui-font.py](scripts/pack-ui-font.py).
+`make check` runs the repository checks. `make check-shell` tests the Terminal in QEMU with ImageMagick 7. [Contributor instructions](AGENTS.md) See [Teal workbench](DESIGN.md) for Compact controls and colour roles. `make check-desktop` exercises Start, Files and file viewers in QEMU. For icon regeneration use `make icons` with librsvg and ImageMagick. For the Compact font source and tool versions see [source.json](assets/fonts/compact-ui/source.json) and [pack-ui-font.py](scripts/pack-ui-font.py).
 
 ## Processes and memory
 
@@ -162,6 +162,6 @@ Run `make check-kernel` to boot the test ISO on one and four CPUs. Use `KUI_TCG=
 
 ## Licenses
 
-The kernel and the kui logo use [MIT](LICENSE). Papirus artwork uses [GPL-3.0](assets/icons/papirus/LICENSE) and its [source catalog](assets/icons/catalog.tsv) lists the original icons. Inter glyph atlases use the [SIL Open Font License 1.1](assets/fonts/compact-ui/OFL.txt).
+The kernel and the kui logo use [MIT](LICENSE). Compact uses [adapted IBM Carbon symbols](assets/icons/carbon/NOTICE) under [Apache-2.0](assets/icons/carbon/LICENSE). Classic Papirus artwork uses [GPL-3.0](assets/icons/papirus/LICENSE) and its [source catalog](assets/icons/catalog.tsv) lists the original icons. Inter glyph atlases use the [SIL Open Font License 1.1](assets/fonts/compact-ui/OFL.txt).
 
 The ISO includes sources and license notices for BusyBox, musl and TinyCC in `/userspace-source` alongside the build and SDK packaging scripts.

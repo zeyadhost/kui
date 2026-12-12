@@ -93,6 +93,12 @@ impl SliderDrag {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RunFeedback {
+    Waiting(&'static str),
+    Error(&'static str),
+}
+
 struct DesktopShell {
     picker: files::Picker,
     inspector: Inspector,
@@ -102,7 +108,7 @@ struct DesktopShell {
     active_tabs: BTreeMap<String, String>,
     prompt_focused: bool,
     prompt_input: String,
-    run_feedback: Option<&'static str>,
+    run_feedback: Option<RunFeedback>,
     prompt_edit: TextEdit,
     text_edit: TextEdit,
     text_drag: Option<TextDrag>,
@@ -123,6 +129,7 @@ struct DesktopShell {
     offline_window: Option<usize>,
     prev_left: bool,
     pressed: Option<(usize, i32, i32)>,
+    pressed_start: bool,
     pressed_task: Option<usize>,
     dragging_win: Option<(usize, i32, i32)>,
     resizing_win: Option<(usize, i32, i32)>,
@@ -184,6 +191,7 @@ impl DesktopShell {
             offline_window: None,
             prev_left: mouse_down,
             pressed: None,
+            pressed_start: false,
             pressed_task: None,
             dragging_win: None,
             resizing_win: None,
@@ -310,6 +318,10 @@ impl KuiOs {
             self.focus(id);
             return;
         }
+        let initial = || compact::initial_windows(
+            self.area.h, system_inspector::WINDOW_WIDTH,
+            system_inspector::WINDOW_HEIGHT, system_inspector::MIN_HEIGHT,
+        );
         let (title, rect) = match kind {
             WindowKind::Files => {
                 self.shell.picker = files::Picker::default();
@@ -319,10 +331,11 @@ impl KuiOs {
                 self.open_viewer(id);
                 return;
             }
+            WindowKind::Run if self.chrome_style == ChromeStyle::Compact => ("Run", initial().1),
             WindowKind::Run => ("Run", Rect::new(116, 434, 540, 174)),
             WindowKind::System => {
                 self.shell.inspector = Inspector::default();
-                ("System", Rect::new(116, 24, system_inspector::WINDOW_WIDTH, system_inspector::WINDOW_HEIGHT))
+                ("System", initial().0)
             }
             WindowKind::Terminal => { self.terminal.start(); ("Terminal", self.center_window(684, 420)) },
             WindowKind::Monitor => (
@@ -512,7 +525,7 @@ impl KuiOs {
             .then_some(id)
     }
 
-    fn show_run_feedback(&mut self, id: usize, prompt: &str, message: &'static str) {
+    fn show_run_feedback(&mut self, id: usize, prompt: &str, message: RunFeedback) {
         self.shell.prompt_input = prompt.into();
         self.shell.prompt_edit.reset(prompt.len());
         self.shell.run_feedback = Some(message);
@@ -529,7 +542,7 @@ impl KuiOs {
             return;
         };
         if self.shell.stream_target.is_some() {
-            self.shell.run_feedback = Some("Wait for the current request to finish.");
+            self.shell.run_feedback = Some(RunFeedback::Waiting("Wait for the current request to finish."));
             return;
         }
         let (path, filter) = path.split_once('|')
@@ -550,7 +563,7 @@ impl KuiOs {
             Err(error) => {
                 self.shell.hud_lines.push(error.into());
                 self.shell.hud_status = "Could not open file".into();
-                self.shell.run_feedback = Some(error);
+                self.shell.run_feedback = Some(RunFeedback::Error(error));
             }
         }
     }
@@ -605,7 +618,7 @@ impl KuiOs {
         }
         if self.shell.stream_target.is_some() {
             if run.is_some() {
-                self.shell.run_feedback = Some("Wait for the current request to finish.");
+                self.shell.run_feedback = Some(RunFeedback::Waiting("Wait for the current request to finish."));
             }
             return;
         }
@@ -670,7 +683,7 @@ impl KuiOs {
             self.shell.hud_status = "No serial bridge on this machine".into();
             self.shell.hud_lines.push("Open Start > Gateway setup for connection details.".into());
             if let Some(run) = run {
-                self.show_run_feedback(run, prompt, "No bridge. Open Gateway setup from Start.");
+                self.show_run_feedback(run, prompt, RunFeedback::Error("No bridge. Open Gateway setup from Start."));
             } else {
                 self.open_shell(WindowKind::Gateway);
             }
@@ -680,7 +693,7 @@ impl KuiOs {
             self.shell.hud_status = "Waiting for bridge after restart".into();
             self.send_bridge_sync();
             if let Some(run) = run {
-                self.show_run_feedback(run, prompt, "Waiting for the bridge to reconnect.");
+                self.show_run_feedback(run, prompt, RunFeedback::Waiting("Waiting for the bridge to reconnect."));
             }
             return;
         }
@@ -1383,6 +1396,10 @@ impl KuiOs {
                 };
                 let min_h = match win.kind {
                     WindowKind::Run if self.chrome_style == ChromeStyle::Compact => compact::RUN_MIN_HEIGHT,
+                    WindowKind::Power(_) | WindowKind::ThemePreview | WindowKind::ControlPreview
+                        if self.chrome_style == ChromeStyle::Compact => 148,
+                    WindowKind::SetupPreview if self.chrome_style == ChromeStyle::Compact => 204,
+                    WindowKind::Gateway if self.chrome_style == ChromeStyle::Compact => 232,
                     WindowKind::Files => 320,
                     WindowKind::Viewer(_) => 240,
                     WindowKind::System => system_inspector::MIN_HEIGHT,
@@ -1615,7 +1632,7 @@ impl KuiOs {
                 };
             }
         }
-        draw_desktop(fb, &self.palette());
+        draw_desktop(fb, &self.chrome_style.palette(self.palette()));
         let rects: Vec<_> = self.shell.windows.iter().map(|w| {
             if w.minimized { Rect::new(0, 0, 0, 0) } else { w.rect }
         }).collect();

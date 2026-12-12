@@ -12,7 +12,7 @@ use super::{Framebuffer, Rect};
 
 /// Compact defaults shared by native windows, OpenUI widgets, and shell chrome.
 pub mod compact {
-    use super::Win95Palette;
+    use super::{Rect, Win95Palette};
 
     pub const TITLE_HEIGHT: i32 = 28;
     pub const TASKBAR_HEIGHT: i32 = 36;
@@ -26,43 +26,72 @@ pub mod compact {
     pub const TABLE_HEADER_END: i32 = 22;
     pub const TABLE_ROWS_Y: i32 = TABLE_HEADER_END + CELL_PAD_Y;
     pub const TABLE_BOTTOM_PAD: i32 = 4;
-    pub const ACTION_HEIGHT: i32 = 26;
-    pub const ACTION_WIDTH: i32 = 80;
+    pub const ACTION_HEIGHT: i32 = 28;
+    pub const ACTION_WIDTH: i32 = 88;
     pub const ACTION_GAP: i32 = 8;
-    pub const DIALOG_PAD: i32 = 10;
-    pub const RUN_MIN_HEIGHT: i32 = 174;
+    pub const DIALOG_PAD: i32 = 12;
+    // 31 px of chrome, 23 px resize clearance, then header, field,
+    // one full feedback line, action row and the gap between them.
+    pub const RUN_MIN_HEIGHT: i32 = 184;
+
+    /// Reclaim outer margins before shrinking System. Run must keep its
+    /// feedback line even on a 600 px tall screen with a visible taskbar.
+    pub fn initial_windows(height: i32, width: i32, preferred: i32, minimum: i32) -> (Rect, Rect) {
+        let room = height - RUN_MIN_HEIGHT;
+        let gap = if room < minimum + DIALOG_PAD { ACTION_GAP } else { DIALOG_PAD };
+        let system_h = (room - gap).clamp(minimum, preferred);
+        let top = (room - gap - system_h).clamp(0, 24);
+        let system = Rect::new(116, top, width, system_h);
+        let run = Rect::new(system.x, (top + system_h + gap).min(room).max(0), width, RUN_MIN_HEIGHT);
+        (system, run)
+    }
+
+    pub const SELECTION: u32 = 0xB9E4DB;
+    pub const HOVER: u32 = 0xD5EEE8;
+    pub const PRESS: u32 = 0x9BD6CA;
+    pub const DIVIDER: u32 = 0xBACDCC;
+    pub const ACCENT: u32 = 0x006C65;
+    pub const FOCUS: i32 = 2;
+
+    /// Allocate the last complete line to a count when data is clipped.
+    pub fn table_rows(total: usize, height: i32, row_height: i32) -> (usize, bool) {
+        let capacity = ((height - TABLE_ROWS_Y - TABLE_BOTTOM_PAD).max(0) / row_height) as usize;
+        let overflow = total > capacity.min(5);
+        let rows = total.min(5).min(capacity.saturating_sub(usize::from(overflow)));
+        (rows, overflow && capacity > 0)
+    }
 
     pub(in crate::gfx) fn chrome_palette(base: Win95Palette) -> Win95Palette {
         Win95Palette {
-            face: 0xD3D5D7,
-            light: 0xE4E5E6,
-            shadow: 0x9B9FA2,
-            dark_shadow: 0x666D72,
-            title_active_l: 0x526677,
-            title_inactive_l: 0xDBDDE0,
-            title_inactive_text: 0x363D43,
-            title_text: 0xF6F7F8,
-            text: 0x252D33,
-            muted: 0x565E65,
+            desktop: 0x126864,
+            face: 0xDFE9E8,
+            light: 0xEDF3F2,
+            field_bg: 0xFFFFFF,
+            shadow: 0x748A8C,
+            dark_shadow: 0x475F62,
+            title_active_l: 0x254B50,
+            title_inactive_l: 0xD5E2E1,
+            title_inactive_text: 0x475F62,
+            title_text: 0xF6FCFA,
+            accent: ACCENT,
+            text: 0x172F33,
+            muted: 0x475F62,
+            ok: 0x236542,
+            warn: 0x875100,
+            err: 0xA03535,
             ..base
         }
     }
 
     pub(super) fn content_palette(base: Win95Palette) -> Win95Palette {
+        let chrome = chrome_palette(base);
         Win95Palette {
-            face: 0xE4E6E8,
-            light: 0xEEF0F2,
-            field_bg: 0xF9FAFB,
-            shadow: 0xA6AFB6,
-            dark_shadow: 0x697681,
-            accent: 0x395E79,
-            text: 0x252D33,
-            muted: 0x58636D,
-            ok: 0x366047,
-            err: 0x973E3D,
-            ..base
+            face: chrome.light,
+            light: chrome.face,
+            ..chrome
         }
     }
+
 }
 
 /// Right-aligned, equal-height dialog actions. The row can shrink without overlap.
@@ -169,7 +198,41 @@ impl ControlStyle {
     }
 
     pub fn selection(self) -> u32 {
-        mix_color(self.palette.face, self.palette.accent, 49)
+        self.tint(compact::SELECTION, 49)
+    }
+
+    fn tint(self, token: u32, strength: i32) -> u32 {
+        let p = self.palette;
+        if self.compact && (p == compact::content_palette(Win95Palette::default())
+            || p == compact::chrome_palette(Win95Palette::default())) {
+            token
+        } else {
+            mix_color(p.face, p.accent, strength)
+        }
+    }
+
+    pub fn hover(self) -> u32 {
+        self.tint(compact::HOVER, 28)
+    }
+
+    pub fn press(self) -> u32 {
+        self.tint(compact::PRESS, 80)
+    }
+
+    pub fn row(self, fb: &mut Framebuffer, r: Rect, base: u32, selected: bool, state: ControlState) {
+        let fill = if state.disabled {
+            base
+        } else if state.pressed {
+            self.press()
+        } else if selected {
+            self.selection()
+        } else if state.hovered {
+            self.hover()
+        } else {
+            base
+        };
+        fb.fill_rect(r.x, r.y, r.w, r.h, fill);
+        self.focus(fb, r, state);
     }
 
     pub fn ink(self, disabled: bool) -> u32 {
@@ -188,14 +251,10 @@ impl ControlStyle {
 
     pub fn focus(self, fb: &mut Framebuffer, r: Rect, state: ControlState) {
         if self.compact && state.focused && !state.disabled && r.w > 5 && r.h > 5 {
-            let inset = if r.h <= CHAR_H { 0 } else { 2 };
-            fb.stroke_rect(
-                r.x + inset,
-                r.y + inset,
-                r.w - 2 * inset,
-                r.h - 2 * inset,
-                self.palette.accent,
-            );
+            let width = if r.h < CHAR_H + 4 { 1 } else { compact::FOCUS };
+            for i in 0..width {
+                fb.stroke_rect(r.x + i, r.y + i, r.w - 2 * i, r.h - 2 * i, self.palette.accent);
+            }
         }
     }
 
@@ -222,36 +281,42 @@ impl ControlStyle {
             return;
         }
 
-        let (tint, strength) = match role {
-            ButtonRole::Primary => (p.accent, 54),
-            ButtonRole::Destructive => (p.err, 22),
-            ButtonRole::Normal => (p.text, 0),
-        };
         let (fill, border) = if state.disabled {
             (p.face, mix_color(p.face, p.shadow, 110))
-        } else if state.pressed {
-            (mix_color(p.face, tint, strength + 53), p.dark_shadow)
-        } else if state.hovered {
-            (mix_color(p.field_bg, tint, strength + 24), p.dark_shadow)
         } else {
-            (
-                mix_color(p.light, tint, strength),
-                match role {
-                    ButtonRole::Normal => p.shadow,
-                    ButtonRole::Primary => p.accent,
-                    ButtonRole::Destructive => mix_color(p.shadow, tint, 114),
-                },
-            )
+            match role {
+                ButtonRole::Normal if state.pressed => (self.press(), p.accent),
+                ButtonRole::Normal if state.hovered => (self.hover(), p.accent),
+                ButtonRole::Normal => (p.field_bg, p.shadow),
+                ButtonRole::Primary => {
+                    let fill = if state.pressed {
+                        mix_color(p.accent, 0, 54)
+                    } else if state.hovered {
+                        mix_color(p.accent, p.text, 48)
+                    } else {
+                        p.accent
+                    };
+                    (fill, p.accent)
+                }
+                ButtonRole::Destructive => {
+                    let amount = if state.pressed { 60 } else if state.hovered { 32 } else { 10 };
+                    (mix_color(p.field_bg, p.err, amount), p.err)
+                }
+            }
         };
         self.plate(fb, r, fill, border);
         self.focus(fb, r, state);
+        if state.focused && !state.disabled && role == ButtonRole::Primary && r.w > 8 && r.h >= 20 {
+            fb.stroke_rect(r.x + 2, r.y + 2, r.w - 4, r.h - 4, p.field_bg);
+        }
         let bold = !state.disabled && role != ButtonRole::Normal;
         let avail = (r.w - 12).max(0);
         let shown = fb.text_width(label, bold);
-        let ink = if !state.disabled && role == ButtonRole::Destructive {
-            p.err
-        } else {
-            self.ink(state.disabled)
+        let ink = match role {
+            _ if state.disabled => self.ink(true),
+            ButtonRole::Primary => p.field_bg,
+            ButtonRole::Destructive => p.err,
+            ButtonRole::Normal => p.text,
         };
         fb.draw_text_clipped(
             r.x + (r.w - shown.min(avail)) / 2,
@@ -286,7 +351,6 @@ impl ControlStyle {
         );
         if self.compact && !state.disabled {
             if state.focused {
-                fb.stroke_rect(r.x, r.y, r.w, r.h, p.accent);
                 self.focus(fb, r, state);
             } else if state.hovered {
                 fb.stroke_rect(r.x, r.y, r.w, r.h, p.dark_shadow);
@@ -305,7 +369,12 @@ impl ControlStyle {
 
     pub fn rule(self, fb: &mut Framebuffer, x: i32, y: i32, width: i32) {
         let p = self.palette;
-        fb.fill_rect(x, y, width, 1, p.shadow);
+        let ink = if self.compact && p == compact::content_palette(Win95Palette::default()) {
+            compact::DIVIDER
+        } else {
+            p.shadow
+        };
+        fb.fill_rect(x, y, width, 1, ink);
         if !self.compact {
             fb.fill_rect(x, y + 1, width, 1, p.highlight);
         }
@@ -344,12 +413,12 @@ impl ControlStyle {
             return;
         }
         let p = self.palette;
-        let fill = if selected {
+        let fill = if state.pressed {
+            self.press()
+        } else if selected {
             p.face
-        } else if state.pressed {
-            self.selection()
         } else if state.hovered {
-            p.field_bg
+            self.hover()
         } else {
             p.light
         };
@@ -361,6 +430,7 @@ impl ControlStyle {
             fb.fill_rect(rect.x + rect.w - 1, rect.y + 1, 1, rect.h - 1, p.shadow);
         }
         if selected {
+            fb.fill_rect(rect.x, rect.y, rect.w, 2, p.accent);
             let seam_width = rect.w - 1 - right_border;
             fb.fill_rect(rect.x + 1, rect.y + rect.h, seam_width, 1, p.face);
         }
@@ -456,12 +526,14 @@ impl ControlStyle {
                 let amount = (thumb.x + thumb.w / 2 - track.x - 1).clamp(0, track.w - 2);
                 fb.fill_rect(track.x + 1, track.y + 1, amount, track.h - 2, p.accent);
             }
-            let fill = if state.pressed {
-                self.selection()
-            } else if state.hovered {
-                p.field_bg
-            } else {
+            let fill = if state.disabled {
                 p.light
+            } else if state.pressed {
+                self.press()
+            } else if state.hovered {
+                self.hover()
+            } else {
+                p.field_bg
             };
             let border = if state.disabled {
                 p.shadow
@@ -488,12 +560,18 @@ impl ControlStyle {
     pub fn checkbox(self, fb: &mut Framebuffer, r: Rect, checked: bool, state: ControlState) {
         let p = self.palette;
         if self.compact {
-            let fill = if checked || state.pressed {
+            let fill = if state.pressed {
+                self.press()
+            } else if checked {
                 self.selection()
+            } else if state.hovered {
+                self.hover()
             } else {
                 p.field_bg
             };
-            let border = if state.focused {
+            let border = if state.disabled {
+                p.shadow
+            } else if state.focused {
                 p.accent
             } else if state.hovered {
                 p.dark_shadow

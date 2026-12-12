@@ -344,26 +344,8 @@ fn draw_table(
         let r = Rect::new(header.x, y, header.w, row_h);
         let selected = list.selected.as_ref() == Some(&row.key);
         let state = controls.input.state(fb, r, TABLE_KEY, false);
-        let fill = if selected {
-            style.selection()
-        } else if state.hovered {
-            p.light
-        } else if i % 2 == 1 {
-            lighten(p.field_bg, -8)
-        } else {
-            p.field_bg
-        };
-        fb.fill_rect(r.x, r.y, r.w, r.h, fill);
-        if selected {
-            style.focus(
-                fb,
-                r,
-                ControlState {
-                    focused,
-                    ..Default::default()
-                },
-            );
-        }
+        let base = if i % 2 == 1 { lighten(p.field_bg, -8) } else { p.field_bg };
+        style.row(fb, r, base, selected, ControlState { focused: selected && focused, ..state });
         for ((cell, column), value) in cells.iter().zip(columns).zip(&row.cells) {
             table_label(
                 fb,
@@ -584,7 +566,7 @@ impl Inspector {
         );
         let history = state.heap_samples();
         let graph_y = y + 51;
-        let axis = 58;
+        let axis = fb.text_width("00.00 MiB", false) + compact::ACTION_GAP;
         let h = (r.y + r.h - graph_y - 62).clamp(36, 82);
         let graph = Rect::new(r.x + axis, graph_y, r.w - axis, h);
         if graph.w > 4 && history.len() >= 2 {

@@ -133,3 +133,246 @@ fn compact_atlas_fits_the_line_and_preserves_digit_alignment() {
         assert_eq!(face.advance('\u{10ffff}', bold), face.advance('?', bold));
     }
 }
+
+#[test]
+fn workbench_palette_and_metrics_follow_design_without_recolouring_classic_or_custom() {
+    let base = Win95Palette::default();
+    let p = ControlStyle::new(ChromeStyle::Compact, base).palette;
+    let shell = ChromeStyle::Compact.palette(base);
+    let spec = include_str!("../DESIGN.md").split("---").nth(1).unwrap();
+    let client = include_str!("../userspace/files-window.h");
+    for (token, value, c_name) in [
+        ("desktop", shell.desktop, ""),
+        ("chrome", shell.face, "CHROME"),
+        ("surface", p.face, "SURFACE"),
+        ("field", p.field_bg, "FIELD"),
+        ("title", shell.title_active_l, ""),
+        ("inactive_title", shell.title_inactive_l, ""),
+        ("title_ink", shell.title_text, ""),
+        ("ink", p.text, "TEXT"),
+        ("muted", p.muted, "SECONDARY"),
+        ("border", p.shadow, ""),
+        ("divider", compact::DIVIDER, "RULE"),
+        ("accent", p.accent, "ACCENT"),
+        ("selection", compact::SELECTION, "SELECT"),
+        ("hover", compact::HOVER, "HOVER"),
+        ("press", compact::PRESS, "PRESS"),
+        ("error", p.err, "ERROR_INK"),
+        ("success", p.ok, ""),
+        ("warning", p.warn, ""),
+    ] {
+        let line = format!("  {token}: \"#{value:06X}\"");
+        assert!(spec.lines().any(|s| s == line), "{token}");
+        if !c_name.is_empty() {
+            assert!(
+                client.contains(&format!("{c_name} = 0x{value:06x}")),
+                "{token}"
+            );
+        }
+    }
+    for (token, value) in [
+        ("title", compact::TITLE_HEIGHT),
+        ("taskbar", compact::TASKBAR_HEIGHT),
+        ("action", compact::ACTION_HEIGHT),
+        ("gap", compact::ACTION_GAP),
+        ("focus", compact::FOCUS),
+        ("dialog", compact::DIALOG_PAD),
+        ("line", TextFace::Compact.line_height()),
+    ] {
+        let line = format!("  {token}: {value}");
+        assert!(spec.lines().any(|s| s == line), "{token}");
+    }
+    assert_eq!(shell.accent, p.accent);
+    assert_eq!(shell.text, p.text);
+    assert_eq!(shell.face, p.light);
+    assert_eq!(ChromeStyle::Classic.palette(base), base);
+    assert_eq!(ControlStyle::new(ChromeStyle::Classic, base).palette, base);
+    let custom = Win95Palette::from_theme(0x102030, 0x283646, 0x6FEF71, 0xFFFFFF);
+    assert_eq!(ChromeStyle::Compact.palette(custom), custom);
+    let custom_controls = ControlStyle::new(ChromeStyle::Compact, custom);
+    assert_eq!(custom_controls.palette, custom);
+    assert_ne!(custom_controls.selection(), compact::SELECTION);
+}
+
+#[test]
+fn focus_and_selection_are_independent_and_buttons_show_input_precedence() {
+    use gfx::controls::ButtonRole::*;
+    let style = ControlStyle::new(ChromeStyle::Compact, Win95Palette::default());
+    let mut fb = fb();
+    let p = style.palette;
+    let r = Rect::new(4, 4, 100, 28);
+    let normal = ControlState::default();
+    let hover = ControlState {
+        hovered: true,
+        ..normal
+    };
+    let press = ControlState {
+        pressed: true,
+        ..hover
+    };
+    let focus = ControlState {
+        focused: true,
+        ..normal
+    };
+    let disabled = ControlState {
+        disabled: true,
+        focused: true,
+        ..press
+    };
+    for (state, selected, fill) in [
+        (normal, false, p.field_bg),
+        (focus, false, p.field_bg),
+        (hover, false, compact::HOVER),
+        (press, false, compact::PRESS),
+        (normal, true, compact::SELECTION),
+        (focus, true, compact::SELECTION),
+        (hover, true, compact::SELECTION),
+        (press, true, compact::PRESS),
+        (disabled, false, p.field_bg),
+    ] {
+        style.row(&mut fb, r, p.field_bg, selected, state);
+        let edge = if state.focused && !state.disabled {
+            p.accent
+        } else {
+            fill
+        };
+        for x in [4, 5, 102, 103] {
+            assert_eq!(pixel(&fb, x, 15), edge);
+        }
+        for x in [6, 40, 101] {
+            assert_eq!(pixel(&fb, x, 15), fill);
+        }
+    }
+    for role in [Normal, Primary, Destructive] {
+        let mut paint = |state| {
+            style.button(&mut fb, r, "", role, state);
+            fb.back.clone()
+        };
+        let rest = paint(normal);
+        let over = paint(hover);
+        let down = paint(press);
+        assert_ne!(rest, over);
+        assert_ne!(rest, down);
+        assert_ne!(over, down);
+        assert_ne!(rest, paint(focus));
+        assert_eq!(
+            paint(disabled),
+            paint(ControlState {
+                disabled: true,
+                ..normal
+            })
+        );
+    }
+}
+
+#[test]
+fn title_hits_resize_corner_and_run_actions_fit_the_frame() {
+    use gfx::win95::{
+        draw_resize_grip, draw_window_frame, CaptionButton, CaptionInput, IconKind, WindowFooter,
+    };
+    let mut fb = unsafe { Framebuffer::new(std::ptr::null_mut(), 648, 260, 648 * 4) };
+    let base = Win95Palette::default();
+    let style = ChromeStyle::Compact;
+    let p = style.palette(base);
+    for face in [TextFace::Bitmap, TextFace::Compact] {
+        fb.set_text_face(face);
+        for (active, maximized) in [(true, false), (false, false), (true, true)] {
+            let frame = draw_window_frame(
+                &mut fb,
+                Rect::new(4, 4, 320, compact::RUN_MIN_HEIGHT),
+                "Run",
+                IconKind::RunPrompt,
+                active,
+                maximized,
+                false,
+                WindowFooter::ResizeOnly,
+                style,
+                &base,
+                CaptionInput {
+                    pointer: None,
+                    press: None,
+                    button_down: false,
+                },
+            );
+            assert_eq!(pixel(&fb, 4, 4), p.dark_shadow);
+            assert_eq!(
+                pixel(&fb, 120, 6),
+                if active {
+                    p.title_active_l
+                } else {
+                    p.title_inactive_l
+                }
+            );
+            assert_eq!(frame.titlebar.h, compact::TITLE_HEIGHT);
+            for (rect, button) in [
+                (frame.btn_min, CaptionButton::Minimize),
+                (frame.btn_max, CaptionButton::Maximize),
+                (frame.btn_close, CaptionButton::Close),
+            ] {
+                assert_eq!(rect.w, compact::TITLE_HEIGHT);
+                assert!(frame.caption_at(rect.x, rect.y) == Some(button));
+                assert!(frame.caption_at(rect.x + rect.w, rect.y) != Some(button));
+            }
+            assert_eq!(frame.resize_grip.is_some(), !maximized);
+            if let Some(r) = frame.resize_grip {
+                draw_resize_grip(&mut fb, r, style, &p);
+                assert_eq!(pixel(&fb, r.x + r.w - 3, r.y + r.h - 6), p.muted);
+            }
+            // Header, input, full feedback line and bottom actions must all fit.
+            assert!(frame.body.h >= 48 + 2 * compact::ACTION_HEIGHT + 4 + face.line_height());
+        }
+    }
+}
+
+#[test]
+fn task_indicator_survives_press_and_hover_has_no_box() {
+    let mut fb = fb();
+    let style = ChromeStyle::Compact;
+    let p = style.palette(Win95Palette::default());
+    let r = Rect::new(4, 8, 100, 28);
+    for (selected, over, held, fill) in [
+        (false, false, false, p.face),
+        (false, true, false, compact::HOVER),
+        (true, true, false, compact::SELECTION),
+        (true, false, true, compact::PRESS),
+    ] {
+        style.draw_task_button(&mut fb, r, &p, selected, over, held);
+        assert_eq!(pixel(&fb, 4, 8), fill);
+        assert_eq!(pixel(&fb, 60, 33), fill);
+        for y in [34, 35] {
+            assert_eq!(pixel(&fb, 60, y), if selected { p.accent } else { fill });
+        }
+    }
+}
+
+#[test]
+fn generated_tables_reserve_a_full_continuation_line_without_overflow() {
+    for total in 0..50 {
+        for height in 0..240 {
+            let (shown, more) = compact::table_rows(total, height, 20);
+            assert!(shown <= total.min(5));
+            let lines = shown + usize::from(more);
+            if lines > 0 {
+                assert!(
+                    compact::TABLE_ROWS_Y + lines as i32 * 20 + compact::TABLE_BOTTOM_PAD <= height
+                );
+                assert_eq!(more, shown < total);
+            }
+        }
+    }
+    assert_eq!(compact::table_rows(5, 128, 20), (5, false));
+    assert_eq!(compact::table_rows(6, 148, 20), (5, true));
+    assert_eq!(compact::table_rows(7, 128, 20), (4, true));
+}
+
+#[test]
+fn default_windows_clear_each_other_and_the_taskbar_at_600p_and_above() {
+    for height in 600..=1200 {
+        let work = height - compact::TASKBAR_HEIGHT;
+        let (system, run) = compact::initial_windows(work, 600, 426, 370);
+        assert!(system.y >= 0 && system.h >= 370);
+        assert!(system.y + system.h + compact::ACTION_GAP <= run.y);
+        assert!(run.y + run.h <= work);
+        assert_eq!((system.x, system.w), (run.x, run.w));
+    }
+}
