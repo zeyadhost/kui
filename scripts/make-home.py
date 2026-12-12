@@ -30,6 +30,6 @@ def prepare(path, size):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, nargs="?", default=Path("build/home.img"))
-    parser.add_argument("--mib", type=int, default=4, choices=range(2, 65), metavar="2..64")
+    parser.add_argument("--mib", type=int, default=4, choices=range(2, 257), metavar="2..256")
     args = parser.parse_args()
     prepare(args.output, args.mib * 1024 * 1024)

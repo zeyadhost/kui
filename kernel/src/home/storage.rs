@@ -52,6 +52,58 @@ impl Arena {
     }
 }
 
+const OLD_LIMIT: usize = 8 * 1024 * 1024;
+
+impl Node {
+    pub(super) fn len(&self) -> usize {
+        self.bytes().len()
+            + self
+                .backing
+                .map_or(0, |(slot, _)| self.pages[slot].len() * PAGE)
+    }
+
+    pub(super) fn range(&self, start: usize, len: usize) -> Result<alloc::borrow::Cow<'_, [u8]>> {
+        use alloc::borrow::Cow;
+        let end = start
+            .checked_add(len)
+            .filter(|&end| end <= self.len())
+            .ok_or(-5i64)?;
+        let Some((slot, base)) = self.backing else {
+            return Ok(Cow::Borrowed(&self.bytes()[start..end]));
+        };
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).map_err(|_| -12i64)?;
+        let mut pos = start;
+        let mut buf = [0; PAGE];
+        while pos < end {
+            let index = pos / PAGE;
+            let offset = pos % PAGE;
+            let count = (end - pos).min(PAGE - offset);
+            let page = if index == self.pages[slot].len() {
+                &self.data[..]
+            } else {
+                let p = self.pages[slot][index].ok_or(-5i64)?;
+                let lba = base - (p.index as u64 + 1) * (PAGE / 512) as u64;
+                if !block::read_many(lba, &mut buf) || crc(&[], &buf) != p.crc {
+                    return Err(-5);
+                }
+                &buf[..]
+            };
+            bytes.extend_from_slice(&page[offset..offset + count]);
+            pos += count;
+        }
+        Ok(Cow::Owned(bytes))
+    }
+
+    pub(super) fn materialize(&mut self) -> Result<()> {
+        if self.backing.is_some() {
+            self.data = self.range(0, self.len())?.into_owned();
+            self.backing = None;
+        }
+        Ok(())
+    }
+}
+
 impl Tree {
     fn encode(&mut self, start: u64, slot: usize) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
@@ -60,7 +112,7 @@ impl Tree {
         if size > self.limit() {
             return Err(-28);
         }
-        let catalog = size - nodes.map(|n| n.data.len() / PAGE * PAGE).sum::<usize>();
+        let catalog = size - nodes.map(|n| n.len() / PAGE * PAGE).sum::<usize>();
         let mut arena = Arena::new(start, self.limit(), catalog)?;
         bytes
             .try_reserve_exact(catalog.next_multiple_of(512))
@@ -83,13 +135,7 @@ impl Tree {
             .iter_mut()
             .filter(|n| n.path.starts_with("/home/"))
         {
-            for word in [
-                n.mode,
-                n.uid,
-                n.gid,
-                n.path.len() as u32,
-                n.data.len() as u32,
-            ] {
+            for word in [n.mode, n.uid, n.gid, n.path.len() as u32, n.len() as u32] {
                 bytes.extend_from_slice(&word.to_le_bytes());
             }
             for stamp in n.times {
@@ -97,19 +143,18 @@ impl Tree {
             }
             bytes.extend_from_slice(&(n.aliases.len() as u32).to_le_bytes());
             bytes.extend_from_slice(n.path.as_bytes());
-            let chunks = n.data.chunks_exact(PAGE);
-            n.pages[slot].resize(chunks.len(), None);
-            let remainder = chunks.remainder();
-            for (mapping, chunk) in n.pages[slot].iter_mut().zip(chunks) {
-                let page = match mapping {
-                    Some(page) => *page,
-                    None => arena.allocate(chunk)?,
+            let full = n.len() / PAGE;
+            n.pages[slot].resize(full, None);
+            for index in 0..full {
+                let page = match n.pages[slot][index] {
+                    Some(page) => page,
+                    None => arena.allocate(&n.range(index * PAGE, PAGE)?)?,
                 };
-                *mapping = Some(page);
+                n.pages[slot][index] = Some(page);
                 bytes.extend_from_slice(&page.index.to_le_bytes());
                 bytes.extend_from_slice(&page.crc.to_le_bytes());
             }
-            bytes.extend_from_slice(remainder);
+            bytes.extend_from_slice(&n.data[if n.backing.is_some() { 0 } else { full * PAGE }..]);
             for alias in &n.aliases {
                 bytes.push(alias.len() as u8);
                 bytes.extend_from_slice(alias.as_bytes());
@@ -117,7 +162,13 @@ impl Tree {
         }
         Ok(bytes)
     }
-    fn decode(payload: &[u8], sectors: u64, generation: u64, v2: bool) -> Result<Self> {
+    fn decode(
+        payload: &[u8],
+        sectors: u64,
+        generation: u64,
+        v2: bool,
+        limit: usize,
+    ) -> Result<Self> {
         fn take<'a>(tail: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
             let (v, next) = tail.split_at_checked(n).ok_or(-5i64)?;
             *tail = next;
@@ -134,7 +185,7 @@ impl Tree {
         let mut fs = Tree::new(sectors);
         let slot = (generation % 2) as usize;
         let start = 1 + slot as u64 * ((sectors - 1) / 2);
-        let mut arena = Arena::new(start, fs.limit(), payload.len())?;
+        let mut arena = Arena::new(start, limit, payload.len())?;
         let mut tail = payload;
         let mut count = 0;
         while !tail.is_empty() {
@@ -177,7 +228,10 @@ impl Tree {
             } else {
                 [0; 3]
             };
-            fs.nodes[i].data.try_reserve_exact(n).map_err(|_| -12i64)?;
+            fs.nodes[i]
+                .data
+                .try_reserve_exact(data.len())
+                .map_err(|_| -12i64)?;
             let node = &mut fs.nodes[i];
             for raw in refs.chunks_exact(8) {
                 let index = u32::from_le_bytes(raw[..4].try_into().unwrap());
@@ -185,9 +239,8 @@ impl Tree {
                 if !arena.claim(index as usize) {
                     return Err(-5);
                 }
-                let offset = node.data.len();
-                node.data.resize(offset + PAGE, 0);
-                let chunk = &mut node.data[offset..];
+                // Scrub both generations for rollback without retaining file bodies.
+                let chunk = &mut [0u8; PAGE];
                 if !block::read_many(arena.lba(index as usize), chunk)
                     || crc(&[], chunk) != checksum
                 {
@@ -199,6 +252,7 @@ impl Tree {
                 }));
             }
             node.data.extend_from_slice(data);
+            node.backing = (page_count > 0).then_some((slot, arena.end));
             for _ in 0..aliases {
                 let len = take(&mut tail, 1)?[0] as usize;
                 let alias = checked_path(&fs, take(&mut tail, len)?)?;
@@ -208,6 +262,7 @@ impl Tree {
         for p in fs.nodes.iter().flat_map(Node::paths) {
             fs.traverse(p, 0)?;
         }
+        fs.legacy_slot = (limit != fs.limit()).then_some(slot);
         fs.generation = generation;
         Ok(fs)
     }
@@ -225,6 +280,26 @@ impl Tree {
             }
             return Err(e);
         }
+        // Only switch the source after the new header is durable.
+        let end = start + 1 + (self.limit() / 512) as u64;
+        for n in self
+            .nodes
+            .iter_mut()
+            .filter(|n| n.path.starts_with("/home/"))
+        {
+            // A V2 arena on an expanded volume ends earlier. Never reuse
+            // its indices, even if the file was edited before migration.
+            if let Some(old) = self.legacy_slot {
+                n.pages[old].clear();
+            }
+            if !n.pages[slot].is_empty() {
+                if n.backing.is_none() {
+                    n.data = n.data[n.pages[slot].len() * PAGE..].to_vec();
+                }
+                n.backing = Some((slot, end));
+            }
+        }
+        self.legacy_slot = None;
         self.generation = generation;
         self.dirty = false;
         Ok(())
@@ -232,7 +307,11 @@ impl Tree {
     fn commit(&mut self, start: u64, slot: usize, generation: u64) -> Result<()> {
         let mut bytes = self.encode(start, slot)?;
         let mut header = [0; 512];
-        header[..8].copy_from_slice(b"KUIHOME2");
+        header[..8].copy_from_slice(if self.limit() > OLD_LIMIT {
+            b"KUIHOME3"
+        } else {
+            b"KUIHOME2"
+        });
         header[8..16].copy_from_slice(&generation.to_le_bytes());
         header[16..20].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
         let checksum = crc(&header[..20], &bytes);
@@ -257,13 +336,17 @@ impl Tree {
                 return Err(-5);
             }
             blank &= h.iter().all(|&b| b == 0);
-            let v2 = &h[..8] == b"KUIHOME2";
+            let v3 = &h[..8] == b"KUIHOME3";
+            let v2 = v3 || &h[..8] == b"KUIHOME2";
+            let limit = Tree::new(sectors)
+                .limit()
+                .min(if v3 { usize::MAX } else { OLD_LIMIT });
             if !v2 && &h[..8] != b"KUIHOME1" {
                 continue;
             }
             let g = u64::from_le_bytes(h[8..16].try_into().unwrap());
             let n = u32::from_le_bytes(h[16..20].try_into().unwrap()) as usize;
-            if g == 0 || g % 2 != slot || n > Tree::new(sectors).limit() {
+            if g == 0 || g % 2 != slot || n > limit {
                 continue;
             }
             let mut bytes = Vec::new();
@@ -277,7 +360,7 @@ impl Tree {
             if crc(&h[..20], &bytes[..n]).to_le_bytes() != h[20..24] {
                 continue;
             }
-            if let Ok(fs) = Self::decode(&bytes[..n], sectors, g, v2) {
+            if let Ok(fs) = Self::decode(&bytes[..n], sectors, g, v2, limit) {
                 if best.as_ref().is_none_or(|old: &Tree| old.generation < g) {
                     best = Some(fs)
                 }
@@ -294,6 +377,37 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn range_reads_and_unlinked_descriptions_survive_reuse() {
+        let mut fs = Tree::new(4096);
+        let h = fs.open("/home/blob", 66, 0o600, 1000).unwrap();
+        let bytes: Vec<_> = (0..PAGE * 10 + 19).map(|i| (i % 251) as u8).collect();
+        fs.write(&h, &bytes).unwrap();
+        fs.sync().unwrap();
+        let mut fs = Tree::load(4096).unwrap();
+        let h = fs.open("/home/blob", 0, 0, 1000).unwrap();
+        assert_eq!(fs.nodes[fs.index(&h).unwrap()].data.len(), 19);
+        block::READ.set(0);
+        h.offset.store((PAGE * 3 - 1) as u64, Relaxed);
+        assert_eq!(
+            fs.read(&h, 3, |b| b == &bytes[PAGE * 3 - 1..PAGE * 3 + 2]),
+            Ok(3)
+        );
+        assert_eq!(block::READ.get(), 2 * PAGE);
+        fs.remove("/home/blob", false, 1000).unwrap();
+        let new = fs.open("/home/next", 66, 0o600, 1000).unwrap();
+        for value in [1, 2] {
+            new.offset.store(0, Relaxed);
+            fs.write(&new, &vec![value; PAGE * 11]).unwrap();
+            fs.sync().unwrap();
+        }
+        h.offset.store(0, Relaxed);
+        assert_eq!(
+            fs.read(&h, bytes.len(), |b| b == bytes),
+            Ok(bytes.len() as i64)
+        );
+    }
 
     #[test]
     fn single_page_update_preserves_both_generations() {

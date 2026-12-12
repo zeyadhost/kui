@@ -192,6 +192,33 @@ pub fn init() {
     }
 }
 
+// Only bind a new USB identity on an explicit mount. A stale or
+// disconnected handle is never silently redirected to replacement media.
+pub fn mount_capacity() -> Option<u64> {
+    without_interrupts(|| {
+        let mut home = HOME.lock();
+        if home.is_none() {
+            for volume in super::xhci::volumes() {
+                let mut disk = Disk::new(volume.sectors, Transport::Usb(volume));
+                if disk.accepts() {
+                    *home = Some(disk);
+                    break;
+                }
+            }
+        }
+        home.as_ref().filter(|disk| !disk.failed).map(|disk| disk.sectors)
+    })
+}
+
+pub fn release_usb() {
+    without_interrupts(|| {
+        let mut home = HOME.lock();
+        if matches!(home.as_ref().map(|disk| &disk.transport), Some(Transport::Usb(_))) {
+            *home = None;
+        }
+    })
+}
+
 pub fn capacity() -> Option<u64> {
     without_interrupts(|| {
         HOME.lock()

@@ -42,7 +42,7 @@ def entries(payload, v2=False, source=None, end=0, room=0):
         mode, _, _, plen, size = struct.unpack("<5I", take(20))
         aliases = struct.unpack("<3qI", take(28))[3] if v2 else 0
         kind = mode & ~0o777
-        if (size > 1024 ** 2 or len(files) + 1 + aliases > 1024 or aliases > 63
+        if (size > 16 * 1024 ** 2 or len(files) + 1 + aliases > 1024 or aliases > 63
                 or (aliases and kind != 0o100000) or kind not in (0o40000, 0o100000, 0o120000)
                 or (kind == 0o40000 and size) or (kind == 0o120000 and (not v2 or not 0 < size < 256))):
             raise ValueError("invalid file type, count or size")
@@ -90,15 +90,15 @@ def snapshots(image):
                 continue
             try:
                 magic, gen, length, crc = struct.unpack_from("<8sQII", header)
-                if (magic not in (b"KUIHOME1", b"KUIHOME2") or not gen or gen % 2 != slot
-                        or length > min(span - 1, 16384) * 512):
+                capacity = min(span - 1, 262144 if magic == b"KUIHOME3" else 16384) * 512
+                if (magic not in (b"KUIHOME1", b"KUIHOME2", b"KUIHOME3") or not gen or gen % 2 != slot
+                        or length > capacity):
                     raise ValueError("invalid header")
                 payload = source.read(length)
                 if len(payload) != length or zlib.crc32(payload, zlib.crc32(header[:20])) != crc:
                     raise ValueError("checksum mismatch")
-                capacity = min(span - 1, 16384) * 512
                 end = (2 + slot * span) * 512 + capacity
-                valid[gen] = entries(payload, magic == b"KUIHOME2", source, end, capacity - length)
+                valid[gen] = entries(payload, magic != b"KUIHOME1", source, end, capacity - length)
                 print(f"Slot {slot} holds generation {gen} with {len(valid[gen])} entries")
             except (ValueError, struct.error) as error:
                 print(f"Skipping slot {slot} ({error})", file=sys.stderr)

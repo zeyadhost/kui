@@ -7,8 +7,8 @@ impl Node {
     pub(super) fn record_len(&self) -> usize {
         RECORD
             + self.path.len()
-            + self.data.len()
-            + 8 * (self.data.len() / PAGE)
+            + self.len()
+            + 8 * (self.len() / PAGE)
             + self.aliases.iter().map(|p| p.len() + 1).sum::<usize>()
     }
     pub(super) fn metadata(&self) -> Metadata {
@@ -17,7 +17,7 @@ impl Node {
             self.mode,
             self.uid,
             self.gid,
-            self.bytes().len(),
+            self.len(),
             self.times,
             if self.path.is_empty() {
                 0

@@ -22,7 +22,7 @@ fetch(){
 }
 fetch musl.tar.gz a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4 https://distfiles.macports.org/musl/musl-1.2.5.tar.gz https://musl.libc.org/releases/musl-1.2.5.tar.gz
 fetch busybox.tar.bz2 b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314 https://sources.buildroot.net/busybox/busybox-1.36.1.tar.bz2 https://busybox.net/downloads/busybox-1.36.1.tar.bz2
-fetch tcc.tar.bz2 de23af78fca90ce32dff2dd45b3432b2334740bb9bb7b05bf60fdbfc396ceb9c https://download-mirror.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2 https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2
+fetch tcc.tar.bz2 de23af78fca90ce32dff2dd45b3432b2334740bb9bb7b05bf60fdbfc396ceb9c https://mirrors.ocf.berkeley.edu/nongnu/tinycc/tcc-0.9.27.tar.bz2 https://mirror.csclub.uwaterloo.ca/nongnu/tinycc/tcc-0.9.27.tar.bz2 https://download-mirror.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2 https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2
 # Keep the guest independent of the host distro's default x86-64 ISA level.
 isa="-march=x86-64 -mtune=generic -mno-avx"
 sdk=$PWD/sdk

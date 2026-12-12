@@ -28,7 +28,8 @@ use spin::Mutex;
 const DIR: u32 = 0o40000;
 const FILE: u32 = 0o100000;
 const MAX_NODES: usize = 1024;
-const MAX_BYTES: usize = 1024 * 1024;
+const MAX_BYTES: usize = 16 * 1024 * 1024;
+const RAM_LIMIT: usize = 2 * 1024 * 1024;
 pub type Result<T> = core::result::Result<T, i64>;
 #[derive(Clone)]
 pub struct Handle {
@@ -57,6 +58,8 @@ struct Node {
     gid: u32,
     data: Vec<u8>,
     pages: [Vec<Option<Page>>; 2],
+    // While backed by a committed slot, data holds just the inline tail.
+    backing: Option<(usize, u64)>,
     asset: Option<&'static [u8]>,
     lease: Arc<()>,
 }
@@ -87,6 +90,7 @@ pub struct Tree {
     nodes: Vec<Node>,
     next: u64,
     generation: u64,
+    legacy_slot: Option<usize>,
     sectors: u64,
     mounted: bool,
     dirty: bool,
@@ -151,6 +155,7 @@ impl Tree {
             nodes: Vec::new(),
             next: 1,
             generation: 0,
+            legacy_slot: None,
             sectors,
             mounted: true,
             dirty: false,
@@ -182,6 +187,7 @@ impl Tree {
             gid: uid,
             data: Vec::new(),
             pages: Default::default(),
+            backing: None,
             asset: None,
             lease: Arc::new(()),
         });
@@ -266,11 +272,7 @@ impl Tree {
             .filter(|n| (writable(&n.path) || n.path.is_empty()) && home(&n.path) == persistent)
             .map(|n| n.record_len())
             .sum();
-        let limit = if persistent {
-            self.limit()
-        } else {
-            2 * MAX_BYTES
-        };
+        let limit = if persistent { self.limit() } else { RAM_LIMIT };
         if used + extra > limit {
             Err(-28)
         } else {
@@ -337,6 +339,7 @@ impl Tree {
         };
         let n = &mut self.nodes[idx];
         if !device && flags & 512 != 0 && access != 0 {
+            n.backing = None;
             n.data.clear();
             n.pages = Default::default();
             n.changed(true);
@@ -424,12 +427,9 @@ impl Tree {
                 Err(-14)
             };
         }
-        let bytes = n
-            .bytes()
-            .get(h.offset.load(Relaxed) as usize..)
-            .unwrap_or_default();
-        let len = count.min(bytes.len());
-        if len > 0 && !copy(&bytes[..len]) {
+        let pos = h.offset.load(Relaxed) as usize;
+        let len = count.min(n.len().saturating_sub(pos));
+        if len > 0 && !copy(&n.range(pos, len)?) {
             return Err(-14);
         }
         if len > 0 && writable(&n.path) {
@@ -449,6 +449,7 @@ impl Tree {
             return Err(-27);
         }
         let persistent = home(&self.nodes[i].path);
+        self.nodes[i].materialize()?;
         if end > self.nodes[i].data.len() {
             let extra = end - self.nodes[i].data.len();
             let pages = end / PAGE - self.nodes[i].data.len() / PAGE;
@@ -486,12 +487,12 @@ impl Tree {
             return Ok(bytes.len() as i64);
         }
         let pos = if h.flags() & 1024 != 0 {
-            n.data.len()
+            n.len()
         } else {
             h.offset.load(Relaxed) as usize
         };
         let end = pos.checked_add(bytes.len()).ok_or(-27i64)?;
-        self.resize(i, end.max(n.data.len()))?;
+        self.resize(i, end.max(n.len()))?;
         for pages in &mut self.nodes[i].pages {
             let last = pages.len().min(end.div_ceil(PAGE));
             if pos / PAGE < last {
@@ -511,7 +512,7 @@ impl Tree {
         node.check(uid, 1)?;
         Ok(match node.asset {
             Some(bytes) => alloc::borrow::Cow::Borrowed(bytes),
-            None => alloc::borrow::Cow::Owned(node.data.clone()),
+            None => alloc::borrow::Cow::Owned(node.range(0, node.len())?.into_owned()),
         })
     }
     pub fn bytes(&self, p: &str, uid: u32, exec: bool) -> Result<Vec<u8>> {
@@ -521,7 +522,7 @@ impl Tree {
             return Err(-21);
         }
         n.check(uid, if exec { 1 } else { 4 })?;
-        Ok(n.bytes().to_vec())
+        Ok(n.range(0, n.len())?.into_owned())
     }
     pub fn remove(&mut self, p: &str, dir: bool, uid: u32) -> Result<()> {
         if !writable(p) {
@@ -544,6 +545,11 @@ impl Tree {
                 .any(|n| n.paths().any(|name| parent(name) == p))
         {
             return Err(-39);
+        }
+        // Last unlink releases the backing pages on the next commit. An
+        // open description must still see the old bytes after slot reuse.
+        if self.nodes[i].aliases.is_empty() && Arc::strong_count(&self.nodes[i].lease) > 1 {
+            self.nodes[i].materialize()?;
         }
         let d = self.lookup(parent(p))?;
         self.nodes[d].changed(true);
@@ -614,20 +620,37 @@ impl Tree {
     }
     fn limit(&self) -> usize {
         if self.sectors == 0 {
-            2 * MAX_BYTES
+            RAM_LIMIT
         } else {
-            (((self.sectors - 1) / 2 - 1).min(16384) as usize) * 512
+            (((self.sectors - 1) / 2 - 1).min(262144) as usize) * 512
         }
     }
     pub fn mount(&mut self, enable: bool) -> Result<()> {
-        if self.sectors == 0 {
-            return Err(-19);
-        }
-        if enable == self.mounted {
+        if enable == self.mounted && !(enable && self.sectors == 0) {
             return Err(-16);
         }
         if enable {
-            let fresh = Self::load(self.sectors)?;
+            if self.sectors == 0
+                && self.nodes.iter().any(|n| {
+                    n.path.starts_with("/home/")
+                        || (n.path == "/home" && Arc::strong_count(&n.lease) > 1)
+                })
+            {
+                return Err(-16);
+            }
+            #[cfg(not(test))]
+            let sectors = block::mount_capacity().ok_or(-19i64)?;
+            #[cfg(test)]
+            let sectors = self.sectors;
+            if sectors == 0 {
+                return Err(-19);
+            }
+            let fresh = Self::load(sectors).inspect_err(|_| {
+                #[cfg(not(test))]
+                block::release_usb();
+            })?;
+            self.sectors = sectors;
+            self.dirty = false;
             self.nodes.retain(|n| !home(&n.path));
             for mut node in fresh.nodes.into_iter().filter(|n| home(&n.path)) {
                 node.id = self.next;
@@ -635,6 +658,7 @@ impl Tree {
                 self.nodes.push(node);
             }
             self.generation = fresh.generation;
+            self.legacy_slot = fresh.legacy_slot;
         } else {
             if self
                 .nodes
@@ -643,7 +667,12 @@ impl Tree {
             {
                 return Err(-16);
             }
+            if self.sectors == 0 {
+                return Err(-19);
+            }
             self.sync()?;
+            #[cfg(not(test))]
+            block::release_usb();
         }
         self.mounted = enable;
         Ok(())
@@ -728,6 +757,7 @@ mod block {
     use std::cell::{Cell, RefCell};
     std::thread_local! {
         static IMAGE: RefCell<Vec<u8>> = RefCell::new(vec![0; 4096 * 512]);
+        pub static READ: Cell<usize> = const { Cell::new(0) };
         pub static WRITTEN: Cell<usize> = const { Cell::new(0) };
         static FAIL_AT: Cell<usize> = const { Cell::new(0) };
     }
@@ -744,6 +774,7 @@ mod block {
     }
     pub fn read_many(l: u64, b: &mut [u8]) -> bool {
         let s = l as usize * 512;
+        READ.set(READ.get() + b.len());
         IMAGE.with(|d| b.copy_from_slice(&d.borrow()[s..s + b.len()]));
         true
     }
