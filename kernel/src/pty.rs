@@ -2,7 +2,7 @@
 //! holds the open endpoint alive, including across fork and dup2.
 extern crate alloc;
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use spin::Mutex;
 
 const CAP: usize = 4096;
@@ -68,7 +68,7 @@ struct Pair {
 struct End {
     pair: Arc<Mutex<Pair>>,
     master: bool,
-    nonblock: bool,
+    nonblock: AtomicBool,
 }
 impl Drop for End {
     fn drop(&mut self) {
@@ -101,14 +101,17 @@ impl Handle {
         Self(Arc::new(End {
             pair: Arc::new(Mutex::new(pair)),
             master: true,
-            nonblock: flags & 0x800 != 0,
+            nonblock: AtomicBool::new(flags & 0x800 != 0),
         }))
     }
     pub fn is_master(&self) -> bool {
         self.0.master
     }
     pub fn nonblock(&self) -> bool {
-        self.0.nonblock
+        self.0.nonblock.load(Ordering::Relaxed)
+    }
+    pub fn set_nonblock(&self, value: bool) {
+        self.0.nonblock.store(value, Ordering::Relaxed)
     }
     pub fn number(&self) -> u32 {
         self.0.pair.lock().number
@@ -132,7 +135,7 @@ impl Handle {
         Ok(Self(Arc::new(End {
             pair: self.0.pair.clone(),
             master: false,
-            nonblock: flags & 0x800 != 0,
+            nonblock: AtomicBool::new(flags & 0x800 != 0),
         })))
     }
     pub fn size(&self) -> [u16; 4] {

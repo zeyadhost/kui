@@ -39,6 +39,7 @@ enum Descriptor {
     Output(u8),
     Regular {
         file: File,
+        status: Arc<AtomicU64>,
         offset: Arc<AtomicU64>,
     },
 }
@@ -75,18 +76,49 @@ impl Files {
     pub fn valid(&self, fd: u64) -> bool {
         self.slots.get(fd as usize).is_some_and(Option::is_some)
     }
-    pub fn flags(&self, fd: u64) -> Result<u64, i64> {
-        let descriptor = self
+    pub fn flags(&self, fd: u64, pipes: &pipe::Pipes) -> Result<u64, i64> {
+        let desc = self
             .slots
             .get(fd as usize)
             .and_then(Option::as_ref)
             .ok_or(EBADF)?;
-        Ok(match descriptor {
+        let nonblock = |enabled| if enabled { 0x800 } else { 0 };
+        Ok(match desc {
+            Descriptor::Stdin => 0,
             Descriptor::Output(_) => 1,
-            Descriptor::Local(h) => h.flags & !0x802c0,
-            Descriptor::Pipe(end) => u64::from(end.writer) | if end.nonblock { 2048 } else { 0 },
-            _ => 0,
+            Descriptor::Regular { status, .. } => status.load(Relaxed),
+            Descriptor::Local(h) => h.flags(),
+            Descriptor::Pipe(end) => u64::from(end.writer) | nonblock(pipes.nonblock(*end)),
+            Descriptor::Socket(r, _) => 2 | nonblock(pipes.nonblock(*r)),
+            Descriptor::Pty(h) => 2 | nonblock(h.nonblock()),
+            #[cfg(target_os = "none")]
+            Descriptor::Inet(h) => 2 | nonblock(h.lock().nonblock),
         })
+    }
+    pub fn set_flags(&self, fd: u64, flags: u64, pipes: &mut pipe::Pipes) -> Result<i64, i64> {
+        let desc = self
+            .slots
+            .get(fd as usize)
+            .and_then(Option::as_ref)
+            .ok_or(EBADF)?;
+        let enabled = flags & 0x800 != 0;
+        match desc {
+            Descriptor::Local(h) => h.set_status(flags),
+            Descriptor::Regular { status, .. } => {
+                status.store((status.load(Relaxed) & !0xc00) | (flags & 0xc00), Relaxed)
+            }
+            Descriptor::Pipe(end) => pipes.set_nonblock(*end, enabled),
+            Descriptor::Socket(r, w) => {
+                pipes.set_nonblock(*r, enabled);
+                pipes.set_nonblock(*w, enabled);
+            }
+            Descriptor::Pty(h) => h.set_nonblock(enabled),
+            #[cfg(target_os = "none")]
+            Descriptor::Inet(h) => h.lock().nonblock = enabled,
+            Descriptor::Stdin | Descriptor::Output(_) if enabled => return Err(EINVAL),
+            _ => (),
+        }
+        Ok(0)
     }
     pub fn available(&self, min: u64) -> Result<u64, i64> {
         if min >= MAX_FDS as u64 {
@@ -241,11 +273,11 @@ impl Files {
         if path == b"/dev/ptmx" {
             return self.attach_pty(pty::Handle::new(flags), flags);
         }
-        // Accept O_RDONLY, O_LARGEFILE and O_CLOEXEC.
+        // Accept O_RDONLY, O_NONBLOCK, O_LARGEFILE and O_CLOEXEC.
         if flags & (3 | 0x40 | 0x200 | 0x400) != 0 {
             return Err(EROFS);
         }
-        if flags & !(0x8000 | 0x80000) != 0 {
+        if flags & !(0x800 | 0x8000 | 0x80000) != 0 {
             return Err(EINVAL);
         }
         let file = self.grant.ok_or(ENOENT)?;
@@ -255,6 +287,7 @@ impl Files {
         let fd = self.slots.iter().position(Option::is_none).ok_or(EMFILE)?;
         self.slots[fd] = Some(Descriptor::Regular {
             file,
+            status: Arc::new(AtomicU64::new(flags & 0x8800)),
             offset: Arc::new(AtomicU64::new(0)),
         });
         self.set_cloexec(fd, flags & 0x80000 != 0);
@@ -306,7 +339,7 @@ impl Files {
             h.offset.store(pos as u64, Relaxed);
             return Ok(pos);
         }
-        let Descriptor::Regular { file, offset } = self.get(fd)? else {
+        let Descriptor::Regular { file, offset, .. } = self.get(fd)? else {
             return Err(ESPIPE);
         };
         let base = match whence {
@@ -333,7 +366,7 @@ impl Files {
         let desc = self.get(fd)?;
         let bytes = match desc {
             Descriptor::Stdin => *stdin,
-            Descriptor::Regular { file, offset } => file
+            Descriptor::Regular { file, offset, .. } => file
                 .bytes
                 .get(offset.load(Relaxed) as usize..)
                 .unwrap_or_default(),

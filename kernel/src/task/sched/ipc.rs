@@ -25,7 +25,7 @@ impl Scheduler {
         let rsp = frame as *mut TrapFrame as u64;
         let image = self.tasks[self.current].image.as_ref().unwrap();
         let result = Self::transfer(&mut self.pipes, end, frame, image);
-        if result == Err(EAGAIN) && !end.nonblock {
+        if result == Err(EAGAIN) && !self.pipes.nonblock(end) {
             return self.switch(rsp, TaskState::Blocked(end));
         }
         frame.rax = abi(result);
@@ -62,7 +62,7 @@ impl Scheduler {
 
     pub(super) fn close_fd(&mut self, fd: u64) -> Result<i64, i64> {
         let files = self.tasks[self.current].files.as_mut().ok_or(vfs::EBADF)?;
-        let local = files.local_handle(fd).is_some_and(|h| h.flags & 3 != 0);
+        let local = files.local_handle(fd).is_some_and(|h| h.flags() & 3 != 0);
         let ends = files.endpoints(fd);
         files.close(fd)?;
         for end in ends.into_iter().flatten() {

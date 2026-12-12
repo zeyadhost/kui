@@ -94,7 +94,8 @@ impl Scheduler {
                     files.set_cloexec(a as usize, c & 1 != 0);
                     Ok(0)
                 }
-                3 => files.flags(a).map(|v| v as i64),
+                3 => files.flags(a, &self.pipes).map(|v| v as i64),
+                4 => files.set_flags(a, c, &mut self.pipes),
                 _ => Err(EINVAL),
             });
         }

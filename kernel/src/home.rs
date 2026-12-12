@@ -16,8 +16,17 @@ pub type Result<T> = core::result::Result<T, i64>;
 pub struct Handle {
     id: u64,
     _lease: Arc<()>,
-    pub flags: u64,
+    flags: Arc<AtomicU64>,
     pub offset: Arc<AtomicU64>,
+}
+impl Handle {
+    pub fn flags(&self) -> u64 {
+        self.flags.load(Relaxed)
+    }
+    pub fn set_status(&self, bits: u64) {
+        self.flags
+            .store((self.flags() & !0xc00) | (bits & 0xc00), Relaxed);
+    }
 }
 #[derive(Clone)]
 struct Node {
@@ -305,7 +314,7 @@ impl Tree {
         Ok(Handle {
             id: n.id,
             _lease: n.lease.clone(),
-            flags,
+            flags: Arc::new(AtomicU64::new(flags & !0x802c0)),
             offset: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -364,7 +373,7 @@ impl Tree {
     }
     pub fn read(&self, h: &Handle, count: usize, copy: impl FnOnce(&[u8]) -> bool) -> Result<i64> {
         let n = &self.nodes[self.index(h)?];
-        if h.flags & 3 == 1 {
+        if h.flags() & 3 == 1 {
             return Err(-9);
         }
         if n.dir() {
@@ -396,13 +405,13 @@ impl Tree {
         Ok(())
     }
     pub fn truncate(&mut self, h: &Handle, end: usize) -> Result<()> {
-        if h.flags & 3 == 0 {
+        if h.flags() & 3 == 0 {
             return Err(-9);
         }
         self.resize(self.index(h)?, end)
     }
     pub fn write(&mut self, h: &Handle, bytes: &[u8]) -> Result<i64> {
-        if h.flags & 3 == 0 {
+        if h.flags() & 3 == 0 {
             return Err(-9);
         }
         if bytes.is_empty() {
@@ -410,7 +419,7 @@ impl Tree {
         }
         let i = self.index(h)?;
         let n = &self.nodes[i];
-        let pos = if h.flags & 1024 != 0 {
+        let pos = if h.flags() & 1024 != 0 {
             n.data.len()
         } else {
             h.offset.load(Relaxed) as usize

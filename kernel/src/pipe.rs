@@ -10,13 +10,13 @@ const LIMIT: usize = 32;
 pub struct End {
     pub id: usize,
     pub writer: bool,
-    pub nonblock: bool,
 }
 
 struct Pipe {
     bytes: [u8; CAPACITY],
     start: usize,
     len: usize,
+    nonblock: [bool; 2],
     records: bool,
     reader: usize,
     writer: usize,
@@ -27,6 +27,7 @@ impl Pipe {
         bytes: [0; CAPACITY],
         start: 0,
         len: 0,
+        nonblock: [false; 2],
         records: false,
         reader: 0,
         writer: 0,
@@ -49,14 +50,11 @@ impl Pipes {
             .ok_or(-23i64)?;
         p.reader = 1;
         p.writer = 1;
+        p.nonblock = [nonblock; 2];
         p.records = false;
         p.start = 0;
         p.len = 0;
-        let input = End {
-            id,
-            writer: false,
-            nonblock,
-        };
+        let input = End { id, writer: false };
         Ok((
             input,
             End {
@@ -64,6 +62,15 @@ impl Pipes {
                 ..input
             },
         ))
+    }
+
+    // There is one open file description per direction. Duplicating or
+    // inheriting an endpoint shares status flags, never FD_CLOEXEC.
+    pub fn nonblock(&self, end: End) -> bool {
+        self.0[end.id].nonblock[end.writer as usize]
+    }
+    pub fn set_nonblock(&mut self, end: End, enabled: bool) {
+        self.0[end.id].nonblock[end.writer as usize] = enabled;
     }
 
     pub fn records(&mut self, end: End) {
@@ -146,7 +153,8 @@ impl Pipes {
         }
         let n = count.min((CAPACITY - p.len).saturating_sub(header));
         // Small writes are atomic. Larger writes can return a short count.
-        if (p.records && CAPACITY - p.len < header) || (n == 0 && count != 0)
+        if (p.records && CAPACITY - p.len < header)
+            || (n == 0 && count != 0)
             || (count <= CAPACITY && n < count)
         {
             return Err(EAGAIN);
