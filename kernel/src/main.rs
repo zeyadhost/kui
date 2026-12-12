@@ -208,14 +208,19 @@ pub extern "C" fn _start() -> ! {
         wopcm: intel_ggtt_probe || boot_argument(b"intel-wopcm=read"),
         ggtt: intel_ggtt_probe,
     };
-    if crate::drivers::intel_gpu::init(
+    if let Some(intel) = crate::drivers::intel_gpu::init(
         &pci_devs,
         boot_asset(b"mtl_guc_70.bin"),
         intel_options,
-    )
-    .is_some()
-    {
-        boot_log(&mut fb, &mut row, "intel-gpu: Meteor Lake detected; CPU rendering active");
+    ) {
+        let message = match intel.ggtt_probe {
+            Some(Ok(_)) => "intel-gpu: GGTT probe passed; entry restored",
+            Some(Err(_)) => "intel-gpu: GGTT probe failed; open System Hardware",
+            None if intel.wopcm.is_some() => "intel-gpu: WOPCM read passed; GGTT writes off",
+            None if intel.wopcm_failure.is_some() => "intel-gpu: WOPCM read failed; GGTT writes off",
+            None => "intel-gpu: Meteor Lake detected; CPU rendering active",
+        };
+        boot_log(&mut fb, &mut row, message);
     }
     let usb = xhci::init(&pci_devs);
     crate::drivers::block::init();

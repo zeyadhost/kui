@@ -904,8 +904,23 @@ impl Inspector {
                     intel_gpu::FirmwareStatus::Missing => "missing",
                     intel_gpu::FirmwareStatus::Invalid => "rejected",
                 };
+                let wopcm = if gpu.wopcm.is_some() {
+                    "ok"
+                } else if gpu.wopcm_failure.is_some() {
+                    "FAIL"
+                } else {
+                    "off"
+                };
+                let ggtt = match gpu.ggtt_probe {
+                    Some(Ok(_)) => "restored",
+                    Some(Err(intel_gpu::ProbeError::RestoreFailed)) => "RESTORE-FAIL",
+                    Some(Err(intel_gpu::ProbeError::Occupied)) => "occupied",
+                    Some(Err(_)) => "failed",
+                    None if gpu.ggtt_requested => "not-run",
+                    None => "off",
+                };
                 format!(
-                    "Graphics {graphics}   GuC {guc}   CPU rendering; native execution disabled"
+                    "IP {graphics}   GuC {guc}   WOPCM {wopcm}   GGTT {ggtt}   CPU rendering"
                 )
             } else {
                 format!(
