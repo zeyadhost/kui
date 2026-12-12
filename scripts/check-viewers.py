@@ -31,8 +31,11 @@ def boot(temp, label, image=None, demo=False, *, delay=.16, captures=None,
             "-drive", f"file={temp/'state'},format=raw,if=none,id=state",
             "-device", "ide-hd,drive=state,bus=ide.0,unit=1,serial=kui-widget-state",
             "-qmp", f"unix:{qmp},server=on,wait=off", "-nic", nic, *devices]
-    if os.access("/dev/kvm", os.R_OK | os.W_OK):
+    if not os.getenv("KUI_TCG") and os.access("/dev/kvm", os.R_OK | os.W_OK):
         args += ["-enable-kvm", "-cpu", "host"]
+    else:
+        args += ["-accel", "tcg", "-cpu", "max"]
+        delay = max(delay, .14)
     if image:
         args += ["-drive", f"file={image},format=raw,if=none,id=data,readonly=on,media=cdrom",
                  "-device", "ide-cd,drive=data,bus=ide.0,unit=0,serial=kui-data"]

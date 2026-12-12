@@ -135,23 +135,13 @@ fn dispatch(
             .as_bytes(),
         ),
         "status" => write(1, alloc::format!("{status}\n").as_bytes()),
-        "cd" | "ls" => {
-            let path = resolve(here, arg.unwrap_or(if op == CD { "/" } else { "." }));
-            if path.len() > cwd.len() {
-                return Err("Path too long");
-            }
-            if op == CD {
-                let name = alloc::ffi::CString::new(path.as_str()).map_err(|_| "Invalid path")?;
-                if call(80, name.as_ptr() as u64, core::ptr::null(), 0) < 0 {
-                    return Err("No such directory or permission denied");
-                }
-            }
-            let result = request(op, path.as_bytes());
-            if result == 0 && op == CD {
-                *len = path.len();
-                cwd[..*len].copy_from_slice(path.as_bytes())
-            }
-            return Ok(result);
+        "cd" => {
+            *len = launch::change_directory(arg.unwrap_or("/"), cwd)?;
+            return Ok(request(CD, &cwd[..*len]));
+        }
+        "ls" => {
+            let path = resolve(here, arg.unwrap_or("."));
+            return Ok(request(LIST, path.as_bytes()));
         }
         _ => return Ok(request(op, arg.unwrap_or("").as_bytes())),
     }

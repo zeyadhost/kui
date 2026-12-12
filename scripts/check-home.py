@@ -43,7 +43,10 @@ with tempfile.TemporaryDirectory() as tmp:
         check("folder", "/home/docs")
         keys("q")
         time.sleep(.35)
-        command("cd /home/docs")
+        command("ln -s /home/docs /tmp/work")
+        command("cd /tmp/work")
+        command("pwd")
+        check("resolved", "/home/docs")
         command("echo alpha > log")
         command("echo beta >> log")
         command("chmod 600 log")
@@ -51,6 +54,8 @@ with tempfile.TemporaryDirectory() as tmp:
         command("guest cat log")
         command("status")
         check("ownership", "guest", "exit 1")
+        command("ln log alias")
+        command("ln -s alias symbolic")
         command("clear")
         command("tcc -static -o demo /usr/src/hello.c")
         time.sleep(.6)
@@ -65,7 +70,7 @@ with tempfile.TemporaryDirectory() as tmp:
     with boot(temp, "read", devices=devices, delay=.085, captures=out) as (keys, snap):
         keys("f3")
         time.sleep(.45)
-        command("cat /home/docs/log")
+        command("cat /home/docs/symbolic")
         command("greet")
         check("reboot", "alpha", "beta", "Hello from kui")
     # Read a real image produced by the guest with an independent decoder.
@@ -73,6 +78,9 @@ with tempfile.TemporaryDirectory() as tmp:
     recovery = [sys.executable, "scripts/recover-home.py", str(disk)]
     subprocess.run([*recovery, "--extract", temp / "saved"], check=True)
     assert (temp / "saved/docs/log").read_bytes() == b"alpha\nbeta\n"
+    assert (temp / "saved/docs/alias").samefile(temp / "saved/docs/log")
+    link = temp / "saved/docs/symbolic"
+    assert not link.is_symlink() and link.read_bytes() == b"alias"
     assert (temp / "saved/bin/greet").read_bytes().startswith(b"\x7fELF")
     assert disk.read_bytes() == before
     # Lose the most recent payload. A prior generation must still be usable.

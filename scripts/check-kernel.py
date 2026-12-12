@@ -43,6 +43,11 @@ home.write(b"kui-home-volume-v1\n")
 home.seek(64)
 home.write(b"kui-home-test-only\n")
 home.truncate(4 * 1024 * 1024)
+# Seed the older on-disk format and verify migration on both boots.
+legacy = struct.pack("<5I", 0o100644, 1000, 1000, len(b"/home/legacy"), 2) + b"/home/legacyv1"
+header = struct.pack("<8sQI", b"KUIHOME1", 2, len(legacy))
+home.seek(512)
+home.write((header + struct.pack("<I", zlib.crc32(header + legacy))).ljust(512, bytes(1)) + legacy)
 home.flush()
 
 for ram, cpus in [(128, 1), (1024, 4)]:

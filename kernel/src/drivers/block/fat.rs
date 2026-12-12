@@ -67,7 +67,7 @@ impl<'a> Volume<'a> {
             first: start + first,
             clusters,
             size,
-            budget: 4096,
+            budget: 24576,
         })
     }
     fn sector(&mut self, n: u64) -> Option<[u8; 512]> {
@@ -77,6 +77,9 @@ impl<'a> Volume<'a> {
     }
     fn read(&mut self, mut cluster: u32, length: Option<usize>) -> Option<Vec<u8>> {
         let mut data = Vec::new();
+        if let Some(n) = length {
+            data.try_reserve_exact(n).ok()?;
+        }
         if length == Some(0) {
             return Some(data);
         }
@@ -113,7 +116,7 @@ impl<'a> Volume<'a> {
         let mut pending = alloc::vec![(String::from("/media"), self.root)];
         let mut seen = alloc::vec![self.root];
         let mut entries = Vec::new();
-        let mut left = 512usize * 1024;
+        let mut left = 4usize * 1024 * 1024;
         while let Some((base, cluster)) = pending.pop() {
             let mut long = LongName::default();
             for item in self.read(cluster, None)?.chunks_exact(32) {
@@ -146,6 +149,9 @@ impl<'a> Volume<'a> {
                     None
                 } else {
                     let n = dword(item, 28) as usize;
+                    if n > 1024 * 1024 {
+                        return None;
+                    }
                     left = left.checked_sub(n)?;
                     Some(self.read(c, Some(n))?)
                 };

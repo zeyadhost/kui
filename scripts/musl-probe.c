@@ -4,6 +4,8 @@
 #include <sys/auxv.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <time.h>
+#include <sys/wait.h>
 #include <string.h>
 
 #define CHECK(test) do { if (!(test)) return __LINE__; } while (0)
@@ -26,13 +28,50 @@ int main(void) {
     char buf[3];
     CHECK(read(fd, buf, 2) == 2 && !memcmp(buf, "ax", 2));
     CHECK(lseek(other, 0, SEEK_CUR) == 2);
+    struct stat s, t;
+    CHECK(linkat(dir, "test", dir, "hard", 0) == 0);
+    CHECK(symlinkat("hard", dir, "soft") == 0);
+    CHECK(fstatat(dir, "soft", &s, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(s.st_mode));
+    CHECK(readlinkat(dir, "soft", buf, sizeof buf) == 3 && !memcmp(buf, "har", 3));
+    CHECK(openat(dir, "soft", O_NOFOLLOW) == -1 && errno == ELOOP);
+    struct timespec times[] = {{12345, 0}, {67890, 0}};
+    CHECK(futimens(fd, times) == 0);
+    times[0].tv_nsec = UTIME_OMIT;
+    times[1].tv_sec = 98765;
+    CHECK(utimensat(dir, "soft", times, 0) == 0);
+    CHECK(fstatat(dir, "soft", &s, 0) == 0 && s.st_atime == 12345 && s.st_mtime == 98765);
+    CHECK(fstat(fd, &t) == 0 && t.st_ino == s.st_ino && t.st_nlink == 2);
     CHECK(unlinkat(dir, "test", 0) == 0);
+    CHECK(fstat(fd, &t) == 0 && t.st_nlink == 1);
+    CHECK(unlinkat(dir, "hard", 0) == 0);
+    CHECK(fstat(fd, &t) == 0 && t.st_nlink == 0);
+    CHECK(openat(dir, "soft", O_RDONLY) == -1 && errno == ENOENT);
+    CHECK(unlinkat(dir, "soft", 0) == 0);
     CHECK(pread(other, buf, 3, 0) == 3 && !memcmp(buf, "axc", 3));
     CHECK(fcntl(other, F_SETFL, O_APPEND) == 0);
     CHECK((fcntl(fd, F_GETFL) & (O_APPEND | O_ACCMODE)) == (O_APPEND | O_RDWR));
     CHECK(write(fd, "z", 1) == 1 && lseek(other, 0, SEEK_CUR) == 4);
     CHECK(fcntl(fd, F_GETFD) == 0 && fcntl(other, F_GETFD) == FD_CLOEXEC);
     CHECK(close(other) == 0 && close(fd) == 0 && close(dir) == 0);
+    const char script[] = "#!/bin/sh\nexit 42\n";
+    fd = open("/tmp/script", O_WRONLY | O_CREAT | O_TRUNC, 0700);
+    CHECK(fd >= 0 && write(fd, script, sizeof script - 1) == sizeof script - 1);
+    CHECK(close(fd) == 0);
+    int status, pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        char *const args[] = {"script", NULL};
+        execve("/tmp/script", args, NULL);
+        _exit(1);
+    }
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 42);
+    CHECK(unlink("/tmp/script") == 0);
+    fd = open("/dev/null", O_RDWR);
+    CHECK(fd >= 0 && write(fd, "abc", 3) == 3 && read(fd, buf, 3) == 0);
+    CHECK(fstat(fd, &t) == 0 && S_ISCHR(t.st_mode) && close(fd) == 0);
+    fd = open("/dev/zero", O_RDONLY);
+    CHECK(fd >= 0 && read(fd, buf, 3) == 3 && !memcmp(buf, "\0\0\0", 3));
+    CHECK(close(fd) == 0);
     int ends[2];
     CHECK(pipe(ends) == 0);
     int copy = dup(ends[0]);

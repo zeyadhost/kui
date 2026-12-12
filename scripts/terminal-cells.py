@@ -1,5 +1,6 @@
 from pathlib import Path
 import subprocess
+import shutil
 
 # Match grayscale terminal cells by their ink masks. The threshold varies
 # slightly across prompt, stdout and stderr colors.
@@ -12,7 +13,7 @@ chars = {mask(atlas[i:i+128], cutoff): chr(32+i//128)
          for i in range(0, len(atlas), 128) for cutoff in range(70, 126, 5)}
 
 def rows(image):
-    pixels = subprocess.check_output(["magick", str(image), "-crop", "304x342+317+171",
+    pixels = subprocess.check_output([shutil.which("magick") or "convert", str(image), "-crop", "304x342+317+171",
                                       "+repage", "-depth", "8", "gray:-"])
     def cell(x, y):
         data = b"".join(pixels[i:i+8] for i in range(y*304+x, (y+16)*304+x, 304))

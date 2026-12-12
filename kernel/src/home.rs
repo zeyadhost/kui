@@ -1,6 +1,24 @@
 //! Writable namespaces. Sector zero is owned by the disk selector. Commits
 //! alternate slots, with a data flush before publishing a checksummed header.
 extern crate alloc;
+#[path = "home/links.rs"]
+mod links;
+#[path = "home/storage.rs"]
+mod storage;
+use storage::{Page, PAGE};
+const RECORD: usize = 48;
+const SYMLINK: u32 = 0o120000;
+pub type Metadata = (u64, u32, u32, u32, usize, [i64; 3], u64);
+pub fn now() -> i64 {
+    #[cfg(not(test))]
+    {
+        crate::drivers::rtc::unix_seconds().unwrap_or(0) as i64
+    }
+    #[cfg(test)]
+    {
+        1234567890
+    }
+}
 #[cfg(not(test))]
 use crate::drivers::block;
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
@@ -9,7 +27,7 @@ use spin::Mutex;
 
 const DIR: u32 = 0o40000;
 const FILE: u32 = 0o100000;
-const MAX_NODES: usize = 256;
+const MAX_NODES: usize = 1024;
 const MAX_BYTES: usize = 1024 * 1024;
 pub type Result<T> = core::result::Result<T, i64>;
 #[derive(Clone)]
@@ -32,10 +50,13 @@ impl Handle {
 struct Node {
     id: u64,
     path: String,
+    aliases: Vec<String>,
+    times: [i64; 3],
     mode: u32,
     uid: u32,
     gid: u32,
     data: Vec<u8>,
+    pages: [Vec<Option<Page>>; 2],
     asset: Option<&'static [u8]>,
     lease: Arc<()>,
 }
@@ -139,9 +160,14 @@ impl Tree {
             ("/tmp", 0o777, 0),
             ("/home", 0o755, 1000),
             ("/bin", 0o555, 0),
+            ("/dev", 0o555, 0),
+            ("/dev/pts", 0o555, 0),
             ("/data", 0o555, 0),
         ] {
             fs.insert(p, DIR | mode, uid);
+        }
+        for device in ["/dev/null", "/dev/zero"] {
+            fs.insert(device, 0o20666, 0);
         }
         fs
     }
@@ -149,10 +175,13 @@ impl Tree {
         self.nodes.push(Node {
             id: self.next,
             path: p.into(),
+            aliases: Vec::new(),
+            times: [if writable(p) { now() } else { 0 }; 3],
             mode,
             uid,
             gid: uid,
             data: Vec::new(),
+            pages: Default::default(),
             asset: None,
             lease: Arc::new(()),
         });
@@ -212,7 +241,7 @@ impl Tree {
         }
         self.nodes
             .iter()
-            .position(|n| n.path == p && !p.is_empty())
+            .position(|n| !p.is_empty() && (n.path == p || n.aliases.iter().any(|a| a == p)))
             .ok_or(-2)
     }
     fn index(&self, h: &Handle) -> Result<usize> {
@@ -235,7 +264,7 @@ impl Tree {
             .nodes
             .iter()
             .filter(|n| (writable(&n.path) || n.path.is_empty()) && home(&n.path) == persistent)
-            .map(|n| n.data.len() + n.path.len() + 20)
+            .map(|n| n.record_len())
             .sum();
         let limit = if persistent {
             self.limit()
@@ -259,17 +288,13 @@ impl Tree {
         }
         self.nodes
             .retain(|n| !n.path.is_empty() || Arc::strong_count(&n.lease) > 1);
-        if self
-            .nodes
-            .iter()
-            .filter(|n| writable(&n.path) || n.path.is_empty())
-            .count()
-            >= MAX_NODES
-        {
+        if self.entry_count() >= MAX_NODES {
             return Err(-28);
         }
-        self.space(home(p), 20 + p.len())?;
+        self.space(home(p), RECORD + p.len())?;
         self.dirty |= home(p);
+        let d = self.lookup(parent(p))?;
+        self.nodes[d].changed(true);
         Ok(self.insert(p, mode, uid))
     }
     pub fn mkdir(&mut self, p: &str, mode: u32, uid: u32) -> Result<()> {
@@ -279,7 +304,8 @@ impl Tree {
     pub fn open(&mut self, p: &str, flags: u64, mode: u32, uid: u32) -> Result<Handle> {
         self.traverse(p, uid)?;
         let access = flags & 3;
-        if !writable(p) && (access != 0 || flags & 512 != 0) {
+        let device = matches!(p, "/dev/null" | "/dev/zero");
+        if !device && !writable(p) && (access != 0 || flags & 512 != 0) {
             return Err(-30);
         }
         if access == 3 {
@@ -292,6 +318,9 @@ impl Tree {
                     return Err(-17);
                 }
                 let n = &self.nodes[i];
+                if n.mode & !0o777 == SYMLINK {
+                    return Err(-40);
+                }
                 if n.dir() && (access != 0 || flags & 512 != 0) {
                     return Err(-21);
                 }
@@ -307,8 +336,10 @@ impl Tree {
             Err(e) => return Err(e),
         };
         let n = &mut self.nodes[idx];
-        if flags & 512 != 0 && access != 0 {
+        if !device && flags & 512 != 0 && access != 0 {
             n.data.clear();
+            n.pages = Default::default();
+            n.changed(true);
             self.dirty |= home(p)
         }
         Ok(Handle {
@@ -321,14 +352,14 @@ impl Tree {
     pub fn path(&self, h: &Handle) -> Result<String> {
         Ok(self.nodes[self.index(h)?].path.clone())
     }
-    pub fn metadata(&self, h: &Handle) -> Result<(u64, u32, u32, u32, usize)> {
+    pub fn metadata(&self, h: &Handle) -> Result<Metadata> {
         let n = &self.nodes[self.index(h)?];
-        Ok((n.id, n.mode, n.uid, n.gid, n.bytes().len()))
+        Ok(n.metadata())
     }
-    pub fn stat(&self, p: &str, uid: u32) -> Result<(u64, u32, u32, u32, usize)> {
+    pub fn stat(&self, p: &str, uid: u32) -> Result<Metadata> {
         self.traverse(p, uid)?;
         let n = &self.nodes[self.lookup(p)?];
-        Ok((n.id, n.mode, n.uid, n.gid, n.bytes().len()))
+        Ok(n.metadata())
     }
     pub fn chmod(&mut self, p: &str, mode: u32, uid: u32) -> Result<()> {
         self.traverse(p, uid)?;
@@ -340,44 +371,58 @@ impl Tree {
         if uid != 0 && uid != n.uid {
             return Err(-1);
         }
+        n.changed(false);
         n.mode = (n.mode & !0o777) | (mode & 0o777);
         self.dirty |= home(p);
         Ok(())
     }
-    pub fn list(&self, p: &str, uid: u32) -> Result<Vec<(String, u64, bool)>> {
+    pub fn list(&self, p: &str, uid: u32) -> Result<Vec<(String, u64, u8)>> {
         self.traverse(p, uid)?;
         let dir = &self.nodes[self.lookup(p)?];
         if !dir.dir() {
             return Err(-20);
         }
         dir.check(uid, 5)?;
-        let mut items: Vec<_> = self
-            .nodes
-            .iter()
-            .filter(|n| {
-                !n.path.is_empty()
-                    && n.path != "/"
-                    && parent(&n.path) == p
-                    && (self.mounted || !home(&n.path))
-            })
-            .map(|n| {
-                (
-                    String::from(n.path.rsplit('/').next().unwrap()),
-                    n.id,
-                    n.dir(),
-                )
-            })
-            .collect();
+        let mut items = Vec::new();
+        for n in &self.nodes {
+            for name in n.paths() {
+                if !name.is_empty()
+                    && name != "/"
+                    && parent(name) == p
+                    && (self.mounted || !home(name))
+                {
+                    items.push((
+                        String::from(name.rsplit('/').next().unwrap()),
+                        n.id,
+                        (n.mode >> 12) as u8,
+                    ));
+                }
+            }
+        }
         items.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(items)
     }
-    pub fn read(&self, h: &Handle, count: usize, copy: impl FnOnce(&[u8]) -> bool) -> Result<i64> {
+    pub fn read(
+        &mut self,
+        h: &Handle,
+        count: usize,
+        copy: impl FnOnce(&[u8]) -> bool,
+    ) -> Result<i64> {
         let n = &self.nodes[self.index(h)?];
         if h.flags() & 3 == 1 {
             return Err(-9);
         }
         if n.dir() {
             return Err(-21);
+        }
+        if n.path == "/dev/zero" {
+            static ZEROES: [u8; 4096] = [0; 4096];
+            let count = count.min(ZEROES.len());
+            return if count == 0 || copy(&ZEROES[..count]) {
+                Ok(count as i64)
+            } else {
+                Err(-14)
+            };
         }
         let bytes = n
             .bytes()
@@ -386,6 +431,15 @@ impl Tree {
         let len = count.min(bytes.len());
         if len > 0 && !copy(&bytes[..len]) {
             return Err(-14);
+        }
+        if len > 0 && writable(&n.path) {
+            let i = self.index(h)?;
+            let now = now();
+            let n = &mut self.nodes[i];
+            if n.times[0] <= n.times[1].max(n.times[2]) || now.saturating_sub(n.times[0]) >= 86400 {
+                n.times[0] = now;
+                self.dirty |= home(&n.path);
+            }
         }
         h.offset.fetch_add(len as u64, Relaxed);
         Ok(len as i64)
@@ -397,10 +451,15 @@ impl Tree {
         let persistent = home(&self.nodes[i].path);
         if end > self.nodes[i].data.len() {
             let extra = end - self.nodes[i].data.len();
-            self.space(persistent, extra)?;
+            let pages = end / PAGE - self.nodes[i].data.len() / PAGE;
+            self.space(persistent, extra + pages * 8)?;
             self.nodes[i].data.try_reserve(extra).map_err(|_| -12i64)?;
         }
+        for pages in &mut self.nodes[i].pages {
+            pages.truncate(end / PAGE);
+        }
         self.nodes[i].data.resize(end, 0);
+        self.nodes[i].changed(true);
         self.dirty |= persistent;
         Ok(())
     }
@@ -408,7 +467,11 @@ impl Tree {
         if h.flags() & 3 == 0 {
             return Err(-9);
         }
-        self.resize(self.index(h)?, end)
+        let i = self.index(h)?;
+        if self.nodes[i].mode & !0o777 != FILE {
+            return Err(-22);
+        }
+        self.resize(i, end)
     }
     pub fn write(&mut self, h: &Handle, bytes: &[u8]) -> Result<i64> {
         if h.flags() & 3 == 0 {
@@ -419,6 +482,9 @@ impl Tree {
         }
         let i = self.index(h)?;
         let n = &self.nodes[i];
+        if n.mode & !0o777 == 0o20000 {
+            return Ok(bytes.len() as i64);
+        }
         let pos = if h.flags() & 1024 != 0 {
             n.data.len()
         } else {
@@ -426,6 +492,12 @@ impl Tree {
         };
         let end = pos.checked_add(bytes.len()).ok_or(-27i64)?;
         self.resize(i, end.max(n.data.len()))?;
+        for pages in &mut self.nodes[i].pages {
+            let last = pages.len().min(end.div_ceil(PAGE));
+            if pos / PAGE < last {
+                pages[pos / PAGE..last].fill(None);
+            }
+        }
         self.nodes[i].data[pos..end].copy_from_slice(bytes);
         h.offset.store(end as u64, Relaxed);
         Ok(bytes.len() as i64)
@@ -465,11 +537,24 @@ impl Tree {
         if self.nodes[i].dir() != dir {
             return Err(if dir { -20 } else { -21 });
         }
-        if dir && self.nodes.iter().any(|n| parent(&n.path) == p) {
+        if dir
+            && self
+                .nodes
+                .iter()
+                .any(|n| n.paths().any(|name| parent(name) == p))
+        {
             return Err(-39);
         }
-        self.nodes[i].path.clear();
-        if Arc::strong_count(&self.nodes[i].lease) == 1 {
+        let d = self.lookup(parent(p))?;
+        self.nodes[d].changed(true);
+        let node = &mut self.nodes[i];
+        node.changed(false);
+        if node.path == p {
+            node.path = node.aliases.pop().unwrap_or_default();
+        } else {
+            node.aliases.retain(|a| a != p);
+        }
+        if node.path.is_empty() && Arc::strong_count(&node.lease) == 1 {
             self.nodes.remove(i);
         }
         self.dirty |= home(p);
@@ -488,35 +573,40 @@ impl Tree {
             return Err(-1);
         }
         let dir = node.dir();
-        if p == to {
+        if self.lookup(p) == self.lookup(to) {
             return Ok(());
         }
         let prefix = format!("{p}/");
         if to.starts_with(&prefix) {
             return Err(-22);
         }
-        if self
+        let mut count = 0;
+        for name in self
             .nodes
             .iter()
-            .any(|n| n.path.starts_with(&prefix) && n.path.len() + to.len() - p.len() >= 256)
+            .flat_map(Node::paths)
+            .filter(|s| s.starts_with(&prefix))
         {
-            return Err(-36);
+            if name.len() + to.len() - p.len() >= 256 {
+                return Err(-36);
+            }
+            count += 1;
         }
-        let delta = to.len().saturating_sub(p.len());
-        if delta != 0 {
-            let children = self
-                .nodes
-                .iter()
-                .filter(|n| n.path.starts_with(&prefix))
-                .count();
-            self.space(home(p), delta * (children + 1))?;
-        }
+        self.space(home(p), to.len().saturating_sub(p.len()) * (count + 1))?;
         if self.lookup(to).is_ok() {
             self.remove(to, dir, uid)?
         }
         for n in &mut self.nodes {
-            if n.path == p || n.path.starts_with(&prefix) {
-                n.path.replace_range(..p.len(), to)
+            if n.path == parent(p) || n.path == parent(to) {
+                n.changed(true);
+            }
+            if n.paths().any(|name| name == p) {
+                n.changed(false);
+            }
+            for name in core::iter::once(&mut n.path).chain(n.aliases.iter_mut()) {
+                if name == p || name.starts_with(&prefix) {
+                    name.replace_range(..p.len(), to);
+                }
             }
         }
         self.dirty |= home(p);
@@ -526,131 +616,7 @@ impl Tree {
         if self.sectors == 0 {
             2 * MAX_BYTES
         } else {
-            (((self.sectors - 1) / 2 - 1).min(8192) as usize) * 512
-        }
-    }
-    fn encode(&self) -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        for n in self.nodes.iter().filter(|n| n.path.starts_with("/home/")) {
-            if bytes.len() + 20 + n.path.len() + n.data.len() > self.limit() {
-                return Err(-28);
-            }
-            for word in [
-                n.mode,
-                n.uid,
-                n.gid,
-                n.path.len() as u32,
-                n.data.len() as u32,
-            ] {
-                bytes.extend_from_slice(&word.to_le_bytes())
-            }
-            bytes.extend_from_slice(n.path.as_bytes());
-            bytes.extend_from_slice(&n.data);
-        }
-        Ok(bytes)
-    }
-    fn decode(payload: &[u8], sectors: u64, generation: u64) -> Result<Self> {
-        let mut fs = Tree::new(sectors);
-        let mut tail = payload;
-        while !tail.is_empty() {
-            if tail.len() < 20 || fs.nodes.len() >= MAX_NODES + 5 {
-                return Err(-5);
-            }
-            let word =
-                |offset: usize| u32::from_le_bytes(tail[offset..offset + 4].try_into().unwrap());
-            let (mode, uid, gid, p, n) = (
-                word(0),
-                word(4),
-                word(8),
-                word(12) as usize,
-                word(16) as usize,
-            );
-            if p >= 256
-                || n > MAX_BYTES
-                || 20 + p + n > tail.len()
-                || !matches!(mode & !0o777, FILE | DIR)
-                || mode & DIR != 0 && n != 0
-            {
-                return Err(-5);
-            }
-            let path = core::str::from_utf8(&tail[20..20 + p]).map_err(|_| -5i64)?;
-            if !path.starts_with("/home/") || resolve("/", path)? != path || fs.lookup(path).is_ok()
-            {
-                return Err(-5);
-            }
-            let i = fs.insert(path, mode, uid);
-            fs.nodes[i].gid = gid;
-            fs.nodes[i]
-                .data
-                .extend_from_slice(&tail[20 + p..20 + p + n]);
-            tail = &tail[20 + p + n..];
-        }
-        for n in &fs.nodes {
-            fs.traverse(&n.path, 0)?
-        }
-        fs.generation = generation;
-        Ok(fs)
-    }
-    pub fn sync(&mut self) -> Result<()> {
-        if !self.dirty || self.sectors == 0 {
-            return Ok(());
-        }
-        let mut bytes = self.encode()?;
-        let generation = self.generation.checked_add(1).ok_or(-5i64)?;
-        let mut header = [0; 512];
-        header[..8].copy_from_slice(b"KUIHOME1");
-        header[8..16].copy_from_slice(&generation.to_le_bytes());
-        header[16..20].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-        let checksum = crc(&header[..20], &bytes);
-        header[20..24].copy_from_slice(&checksum.to_le_bytes());
-        bytes.resize(bytes.len().next_multiple_of(512), 0);
-        let start = 1 + (generation % 2) * ((self.sectors - 1) / 2);
-        if (!bytes.is_empty() && !block::write_many(start + 1, &bytes))
-            || !block::flush()
-            || !block::write(start, &header)
-            || !block::flush()
-        {
-            return Err(-5);
-        }
-        self.generation = generation;
-        self.dirty = false;
-        Ok(())
-    }
-    fn load(sectors: u64) -> Result<Self> {
-        let mut best = None;
-        let mut blank = true;
-        for slot in 0..2 {
-            let lba = 1 + slot * ((sectors - 1) / 2);
-            let mut h = [0; 512];
-            if !block::read(lba, &mut h) {
-                return Err(-5);
-            }
-            blank &= h.iter().all(|&b| b == 0);
-            if &h[..8] != b"KUIHOME1" {
-                continue;
-            }
-            let g = u64::from_le_bytes(h[8..16].try_into().unwrap());
-            let n = u32::from_le_bytes(h[16..20].try_into().unwrap()) as usize;
-            if g == 0 || g % 2 != slot || n > Tree::new(sectors).limit() {
-                continue;
-            }
-            let mut bytes = vec![0; n.next_multiple_of(512)];
-            if n != 0 && !block::read_many(lba + 1, &mut bytes) {
-                return Err(-5);
-            }
-            if crc(&h[..20], &bytes[..n]).to_le_bytes() != h[20..24] {
-                continue;
-            }
-            if let Ok(fs) = Self::decode(&bytes[..n], sectors, g) {
-                if best.as_ref().is_none_or(|old: &Tree| old.generation < g) {
-                    best = Some(fs)
-                }
-            }
-        }
-        if blank {
-            Ok(Self::new(sectors))
-        } else {
-            best.ok_or(-5)
+            (((self.sectors - 1) / 2 - 1).min(16384) as usize) * 512
         }
     }
     pub fn mount(&mut self, enable: bool) -> Result<()> {
@@ -762,6 +728,7 @@ mod block {
     use std::cell::{Cell, RefCell};
     std::thread_local! {
         static IMAGE: RefCell<Vec<u8>> = RefCell::new(vec![0; 4096 * 512]);
+        pub static WRITTEN: Cell<usize> = const { Cell::new(0) };
         static FAIL_AT: Cell<usize> = const { Cell::new(0) };
     }
     pub fn fail_at(step: usize) {
@@ -789,6 +756,7 @@ mod block {
         }
         let s = l as usize * 512;
         assert!(l > 0);
+        WRITTEN.set(WRITTEN.get() + b.len());
         IMAGE.with(|d| d.borrow_mut()[s..s + b.len()].copy_from_slice(b));
         true
     }
@@ -874,8 +842,9 @@ mod tests {
     fn metadata_also_consumes_volume_space() {
         let mut fs = Tree::new(4096);
         let h = fs.open("/home/item", 65, 0o600, 1000).unwrap();
-        fs.truncate(&h, fs.limit() - 20 - "/home/item".len())
-            .unwrap();
+        let available = fs.limit() - RECORD - "/home/item".len();
+        let size = available - (available / (PAGE + 8)) * 8;
+        fs.truncate(&h, size).unwrap();
         assert_eq!(fs.mkdir("/home/full", 0o755, 1000), Err(-28));
         assert_eq!(fs.rename("/home/item", "/home/longer", 1000), Err(-28));
         fs.sync().unwrap();
@@ -885,7 +854,7 @@ mod tests {
                 .stat("/home/item", 1000)
                 .unwrap()
                 .4,
-            fs.limit() - 30
+            size
         );
     }
     #[test]

@@ -89,9 +89,43 @@ impl Scheduler {
         let mut env = [""; MAX_ARGS];
         let argc = vector(image, f.rsi, &mut args, &mut argv)?;
         let envc = vector(image, f.rdx, &mut vars, &mut env)?;
-        let program = Program::Linux {
-            bytes,
-            argv: &argv[..argc.max(1)],
+        // Local scripts may name a single ELF interpreter. Keep imported
+        // programs confined to their existing read-only capability.
+        let interpreter;
+        let mut script_args = Vec::new();
+        let program = if files.local && !imported && bytes.starts_with(b"#!") {
+            let line = bytes
+                .iter()
+                .take(256)
+                .position(|b| *b == b'\n')
+                .ok_or(-8i64)?;
+            let spec = core::str::from_utf8(&bytes[2..line])
+                .map_err(|_| -8i64)?
+                .trim();
+            let (name, option) = spec.split_once([' ', '\t']).unwrap_or((spec, ""));
+            if !name.starts_with('/') || spec.contains('\0') {
+                return Err(-8);
+            }
+            let target = files.path((-100i64) as u64, name)?;
+            interpreter = crate::home::with(|fs| fs.executable(&target, files.uid))?;
+            script_args.push(name);
+            if !option.is_empty() {
+                script_args.push(option.trim_start());
+            }
+            script_args.push(path);
+            script_args.extend_from_slice(&argv[1..argc.max(1)]);
+            if script_args.len() > MAX_ARGS {
+                return Err(-7);
+            }
+            Program::Linux {
+                bytes: interpreter.as_ref(),
+                argv: &script_args,
+            }
+        } else {
+            Program::Linux {
+                bytes,
+                argv: &argv[..argc.max(1)],
+            }
         };
         let next = UserImage::new_with_env(program, &env[..envc]).ok_or(-8)?; // ENOEXEC
         let mask = files.exec_mask();

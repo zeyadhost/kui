@@ -41,6 +41,10 @@ check-shell: iso
 check-hardware: iso
 	python3 scripts/check-hardware.py
 
+.PHONY: check-install
+check-install: iso
+	python3 scripts/check-install.py
+
 .PHONY: check-home
 check-home: iso
 	python3 scripts/check-home.py

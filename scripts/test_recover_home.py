@@ -1,6 +1,7 @@
 """Host coverage for the offline decoder, including hostile paths and bad slots."""
 from pathlib import Path
 import runpy
+import io
 import struct
 import tempfile
 import unittest
@@ -23,6 +24,44 @@ class RecoveryTests(unittest.TestCase):
                      record("/home/link", b"/etc", 0o120777)]:
             with self.subTest(data=data), self.assertRaises(ValueError):
                 recover["entries"](data)
+
+    def test_link_safety(self):
+        def v2(name, data, aliases=(), mode=0o100600):
+            item = record(name, data, mode)
+            links = b"".join(bytes([len(a)]) + a for a in aliases)
+            return item[:20] + struct.pack("<3qI", 1, 2, 3, len(aliases)) + item[20:] + links
+
+        for alias in [b"/home/../escape", b"/home/a", b"/home/missing/a", b"/etc/passwd"]:
+            with self.subTest(alias=alias), self.assertRaises(ValueError):
+                recover["entries"](v2("/home/a", b"x", [alias]), True)
+        item = v2("/home/z", b"ok", [b"/home/a"])
+        symbolic = v2("/home/link", b"../../outside", mode=0o120777)
+        with self.assertRaises(ValueError):
+            recover["entries"](item[:-1], True)
+        with self.assertRaises(ValueError):
+            recover["entries"](symbolic + v2("/home/link/escape", b"x"), True)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "saved"
+            recover["extract"](recover["entries"](item + symbolic, True), out)
+            self.assertTrue((out / "z").samefile(out / "a"))
+            self.assertFalse((out / "link").is_symlink())
+            self.assertEqual((out / "link").read_bytes(), b"../../outside")
+
+    def test_indexed_pages(self):
+        page = b"P" * 4096
+        crc = zlib.crc32(page)
+        name = b"/home/big"
+
+        def read(*refs):
+            catalog = struct.pack("<5I3qI", 0o100600, 1000, 1000, len(name),
+                                  len(refs) * 4096 + 1, 0, 0, 0, 0) + name
+            catalog += b"".join(struct.pack("<II", index, checksum) for index, checksum in refs)
+            return recover["entries"](catalog + b"!", True, io.BytesIO(page), 4096, 4096)
+
+        self.assertEqual(read((0, crc))["/home/big"], page + b"!")
+        for refs in [[(1, crc)], [(0, crc + 1)], [(0, crc), (0, crc)]]:
+            with self.subTest(refs=refs), self.assertRaises(ValueError):
+                read(*refs)
 
     def test_no_clobber(self):
         with tempfile.TemporaryDirectory() as tmp:

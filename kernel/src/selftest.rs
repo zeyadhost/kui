@@ -438,14 +438,18 @@ fn check_local(volume: &'static crate::drivers::data::Volume) {
         b"nested"
     );
     assert!(volume.list("nested").unwrap().iter().any(|n| n == "src/"));
-    let large=volume.grant("/data/nested/large").unwrap().bytes;
-    assert_eq!(large.len(),262144);
-    assert!(large.iter().enumerate().all(|(i,&b)|b==i as u8));
+    let large = volume.grant("/data/nested/large").unwrap().bytes;
+    assert_eq!(large.len(), 262144);
+    assert!(large.iter().enumerate().all(|(i, &b)| b == i as u8));
     let musl = crate::boot_asset(b"musl-probe.elf").unwrap();
     run_local(musl, &["musl-probe"], 0);
     serial_println!("KUI_TEST tls=ok descriptors=ok");
     let bb = crate::boot_asset(b"busybox.elf").unwrap();
     let app = |args: &[&str]| run_local(bb, args, 0);
+    assert_eq!(
+        home::with(|fs| fs.bytes("/home/legacy", 1000, false)).unwrap(),
+        b"v1"
+    );
     let reboot = home::with(|fs| fs.stat("/home/docs", 1000)).is_ok();
     if !reboot {
         app(&["mkdir", "docs"]);
@@ -462,8 +466,15 @@ fn check_local(volume: &'static crate::drivers::data::Volume) {
     assert_eq!(app(&["grep", "beta", "docs/copy"]), b"beta\n");
     assert_eq!(app(&["ls", "docs"]), b"copy\nsource\n");
     assert_eq!(app(&["ash", "-c", "echo ash"]), b"ash\n");
-    app(&["ash","-c","PATH=/bin; export PATH; echo first | uppercase > /tmp/pipe; echo second >> /tmp/pipe"]);
-    assert_eq!(home::with(|fs|fs.bytes("/tmp/pipe",1000,false)).unwrap(),b"FIRST\nsecond\n");
+    app(&[
+        "ash",
+        "-c",
+        "PATH=/bin; export PATH; echo first | uppercase > /tmp/pipe; echo second >> /tmp/pipe",
+    ]);
+    assert_eq!(
+        home::with(|fs| fs.bytes("/tmp/pipe", 1000, false)).unwrap(),
+        b"FIRST\nsecond\n"
+    );
     serial_println!("KUI_TEST ash=ok pipeline=ok redirect=ok");
     assert_eq!(
         home::with(|fs| fs.bytes("/home/docs/copy", 1001, false)),

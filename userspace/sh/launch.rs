@@ -29,6 +29,20 @@ fn redirect(path: &str, fd: i64, flags: usize) {
     }
     close(file);
 }
+pub fn change_directory(path: &str, cwd: &mut [u8; MAX_ARGUMENT]) -> Result<usize, &'static str> {
+    if sys(80, c(path).as_ptr() as i64, 0, 0) < 0 {
+        return Err("No such directory or permission denied");
+    }
+    // Ask the VFS for the physical directory after following links.
+    let mut buf = [0u8; MAX_ARGUMENT + 1];
+    let n = sys(79, buf.as_mut_ptr() as i64, buf.len(), 0);
+    if n <= 0 || n as usize > buf.len() {
+        return Err("Cannot read working directory");
+    }
+    let len = n as usize - 1;
+    cwd[..len].copy_from_slice(&buf[..len]);
+    Ok(len)
+}
 fn child(cmd: &Command, n: usize, guest: bool, prev: i64, pair: [i32; 2]) -> ! {
     if guest && sys(105, 1001, 0, 0) != 0 {
         fail(b"Cannot enter guest account\n");
@@ -112,7 +126,10 @@ pub fn launch(mut cmd: Command, cwd: &str) -> Result<i64, &'static str> {
     }
     if let Some(p) = &cmd.output {
         let path = resolve(cwd, p);
-        if !path.starts_with("/home/") && !path.starts_with("/tmp/") {
+        if !path.starts_with("/home/")
+            && !path.starts_with("/tmp/")
+            && !matches!(path.as_str(), "/dev/null" | "/dev/zero")
+        {
             return Err("Output must be in /home or /tmp");
         }
     }

@@ -10,28 +10,64 @@ import zlib
 MARKER = b"kui-home-volume-v1\n"
 
 
-def entries(payload):
-    """Validate the entire tree before creating any host files."""
-    files = {}
+class Tree(dict):
+    def __init__(self):
+        super().__init__()
+        self.aliases = {}
+
+
+def entries(payload, v2=False, source=None, end=0, room=0):
+    """Validate every name, including hard links, before touching the host."""
+    files = Tree()
     offset = 0
-    while offset < len(payload):
-        if offset + 20 > len(payload) or len(files) >= 256:
-            raise ValueError("invalid directory record count or length")
-        mode, _, _, plen, size = struct.unpack_from("<5I", payload, offset)
-        offset += 20
-        kind = mode & ~0o777
-        if (plen >= 256 or size > 1024 ** 2 or offset + plen + size > len(payload)
-                or kind not in (0o40000, 0o100000) or (kind == 0o40000 and size)):
-            raise ValueError("invalid file type or size")
-        name = payload[offset:offset + plen].decode("utf-8")
-        offset += plen
+    used = set()
+
+    def take(n):
+        nonlocal offset
+        if offset + n > len(payload):
+            raise ValueError("short directory record")
+        offset += n
+        return payload[offset - n:offset]
+
+    def path(length):
+        name = take(length).decode("utf-8")
         parts = name.split("/")
-        if (parts[:2] != ["", "home"] or len(parts) < 3 or name in files
+        if (length >= 256 or parts[:2] != ["", "home"] or len(parts) < 3 or name in files
                 or any(p in ("", ".", "..") or len(p.encode()) > 64
                        or any(ord(c) < 32 for c in p) for p in parts[2:])):
             raise ValueError("invalid or duplicate path")
-        files[name] = None if kind == 0o40000 else payload[offset:offset + size]
-        offset += size
+        return name
+
+    while offset < len(payload):
+        mode, _, _, plen, size = struct.unpack("<5I", take(20))
+        aliases = struct.unpack("<3qI", take(28))[3] if v2 else 0
+        kind = mode & ~0o777
+        if (size > 1024 ** 2 or len(files) + 1 + aliases > 1024 or aliases > 63
+                or (aliases and kind != 0o100000) or kind not in (0o40000, 0o100000, 0o120000)
+                or (kind == 0o40000 and size) or (kind == 0o120000 and (not v2 or not 0 < size < 256))):
+            raise ValueError("invalid file type, count or size")
+        name = path(plen)
+        blocks = []
+        if v2:
+            for _ in range(size // 4096):
+                index, checksum = struct.unpack("<II", take(8))
+                if source is None or index in used or index >= room // 4096:
+                    raise ValueError("invalid or overlapping block")
+                used.add(index)
+                source.seek(end - (index + 1) * 4096)
+                block = source.read(4096)
+                if len(block) != 4096 or zlib.crc32(block) != checksum:
+                    raise ValueError("block checksum mismatch")
+                blocks.append(block)
+        data = b"".join(blocks) + take(size - len(blocks) * 4096)
+        # A guest symlink is always recovered as inert text, never a host link.
+        if kind == 0o120000 and "\0" in data.decode("utf-8"):
+            raise ValueError("invalid symlink target")
+        files[name] = None if kind == 0o40000 else data
+        for _ in range(aliases):
+            alias = path(take(1)[0])
+            files[alias] = data
+            files.aliases[alias] = name
     for path in files:
         parent = path.rsplit("/", 1)[0]
         if parent != "/home" and files.get(parent, False) is not None:
@@ -54,13 +90,15 @@ def snapshots(image):
                 continue
             try:
                 magic, gen, length, crc = struct.unpack_from("<8sQII", header)
-                if (magic != b"KUIHOME1" or not gen or gen % 2 != slot
-                        or length > min(span - 1, 8192) * 512):
+                if (magic not in (b"KUIHOME1", b"KUIHOME2") or not gen or gen % 2 != slot
+                        or length > min(span - 1, 16384) * 512):
                     raise ValueError("invalid header")
                 payload = source.read(length)
                 if len(payload) != length or zlib.crc32(payload, zlib.crc32(header[:20])) != crc:
                     raise ValueError("checksum mismatch")
-                valid[gen] = entries(payload)
+                capacity = min(span - 1, 16384) * 512
+                end = (2 + slot * span) * 512 + capacity
+                valid[gen] = entries(payload, magic == b"KUIHOME2", source, end, capacity - length)
                 print(f"Slot {slot} holds generation {gen} with {len(valid[gen])} entries")
             except (ValueError, struct.error) as error:
                 print(f"Skipping slot {slot} ({error})", file=sys.stderr)
@@ -74,12 +112,17 @@ def extract(files, destination):
     destination.mkdir(mode=0o700)
     for path, data in sorted(files.items()):
         output = destination / path[len("/home/"):]
+        if path in files.aliases:
+            continue
         if data is None:
             output.mkdir(mode=0o700)
         else:
             with output.open("xb") as f:
                 os.fchmod(f.fileno(), 0o600)
                 f.write(data)
+    for alias, source in files.aliases.items():
+        os.link(destination / source[len("/home/"):], destination / alias[len("/home/"):],
+                follow_symlinks=False)
 
 
 def main():

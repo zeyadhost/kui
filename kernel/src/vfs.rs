@@ -129,20 +129,22 @@ impl Files {
             .ok_or(EMFILE)
     }
     pub fn path(&self, dir: u64, name: &str) -> Result<String, i64> {
-        if name.starts_with('/') || dir as i32 == -100 {
-            return home::resolve(&self.cwd, name);
-        }
-        let h = self.local_handle(dir).ok_or(EBADF)?;
+        self.walk(dir, name, true)
+    }
+    pub fn walk(&self, dir: u64, name: &str, follow: bool) -> Result<String, i64> {
         home::with(|fs| {
-            let base = fs.path(&h)?;
+            if name.starts_with('/') || dir as i32 == -100 {
+                return fs.walk(&self.cwd, name, self.uid, follow);
+            }
+            let h = self.local_handle(dir).ok_or(EBADF)?;
             if fs.metadata(&h)?.1 & 0o40000 == 0 {
                 return Err(-20);
             }
-            home::resolve(&base, name)
+            fs.walk(&fs.path(&h)?, name, self.uid, follow)
         })
     }
     pub fn open_path(&mut self, path: &str, flags: u64, mode: u32) -> Result<i64, i64> {
-        if path.starts_with("/dev/")
+        if path == "/dev/ptmx"
             || (path.starts_with(DATA_ROOT)
                 && !self.browser
                 && !home::with(|fs| fs.stat(path, self.uid)).is_ok_and(|s| s.1 & 0o40000 != 0))

@@ -72,7 +72,7 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["mkfs.fat", "-F", "32", "-n", "KUIIMPORT", volume], check=True)
     source = temp / "docs"
     source.mkdir()
-    (source / "readme").write_text("kui\n" * 512 + "import complete\n")
+    (source / "readme").write_text("kui\n" * 150000 + "import complete\n")
     (source / "longfilenameexample").write_text("long name ok\n")
     subprocess.run(["mcopy", "-i", volume, "-s", source, "::/"], check=True)
     home = temp / "home"

@@ -34,7 +34,11 @@ The bootloader supplies a read-only USTAR volume mounted at `/bin`. Its director
 
 Open `files` for the directory browser. Enter opens a directory or previews a file, Backspace goes up, and `m`, `c`, `r`, `d` and `q` create a directory, copy, rename, delete and quit. Use `edit /home/notes` to write a text file. Ctrl+S saves it and Ctrl+Q exits. The desktop session runs programs as kui (UID 1000). Prefix a pipeline with `guest` to run it as UID 1001. This is a local permissions boundary with two fixed identities. There is no login service.
 
-To inspect a home image offline, stop the VM and run `python3 scripts/recover-home.py path/to/home.img`. Add `--extract recovered` to copy the newest intact snapshot into a new private directory or `--generation N` to select an older valid snapshot. The tool opens the image read-only and omits guest privileges on extracted files.
+Both writable directories support hard links to owned regular files, symbolic links and second-resolution access, modification and change times. Try `ln notes backup`, `ln -s notes shortcut` and `readlink shortcut`. Hard links stay on one volume and share contents and permissions. The kernel follows up to 40 symbolic links and supports local executable scripts with a single ELF interpreter such as `#!/bin/sh`.
+
+Back up older home images before upgrading. The kernel reads v1 images and writes v2 on the next commit. Older kernels cannot read v2. A nearly full v1 disk may need free space for the new metadata.
+
+To inspect a home image offline, stop the VM and run `python3 scripts/recover-home.py path/to/home.img`. Add `--extract recovered` to copy the newest intact snapshot into a new private directory or `--generation N` to select an older valid snapshot. The tool opens the image read-only and omits guest privileges on extracted files. It recreates validated hard links inside the destination and saves each symbolic link as a regular file containing its target text.
 
 Compile and install a program **inside kui** with the following Terminal commands.
 
@@ -52,14 +56,16 @@ pkg remove greet
 
 The SDK includes musl headers, startup objects and a static library. [scripts/kui-cc.sh](scripts/kui-cc.sh) builds the same ABI on the host. Local packages are single x86-64 ELF files stored in `/home/bin`. Only install programs you trust. They get the session's filesystem and network permissions. Built-in commands take precedence. A program launched directly from `/data` has restricted access. The interactive file browser can read the entire imported image. The viewer picker retains its separate file grants.
 
+To install a trusted binary from a local HTTP server, enter `login` and use `wget http://10.0.2.2:8000/example` in `/home` with QEMU user networking. Verify the digest against a value obtained independently, for example `echo 'EXPECTED_SHA256  example' | sha256sum -c - && pkg install example hello`. Replace the placeholder with the trusted 64-digit hex digest. The bundled wget supports HTTP over IPv4. HTTPS is disabled. The installed program runs as `hello` after reboot when home is persistent.
+
 Run `paint` for a userspace graphics example. Choose a color on the top strip, draw with the left button, erase with the right, press S to save `/home/sketch.ppm`, and Q to quit. The application submits a 256 × 144 XRGB8888 surface using [kui.h](userspace/kui.h). The kernel owns the window stack, clipping, input routing and scanout. The guest includes the source at `/usr/src/paint.c`.
 
 | Storage | Behavior and limits |
 | --- | --- |
-| Home | IDE, AHCI, NVMe, VirtIO block and xHCI USB mass storage with 512-byte sectors. Two alternating, checksummed snapshots with flush barriers. Up to 4 MiB per snapshot depending on volume size. |
-| Writable files | Up to 256 entries across home and scratch, 1 MiB per file and 2 MiB of scratch storage. Paths are limited to 255 bytes with 64-byte components. |
+| Home | IDE, AHCI, NVMe, VirtIO block and xHCI USB mass storage with 512-byte sectors. Two independent commit slots with flush barriers. Each slot reuses unchanged 4 KiB blocks, checksums each block and stores partial blocks inline with the catalog. Up to 8 MiB per slot depending on volume size. Mounted files reside in RAM. |
+| Writable files | Up to 1,024 entries across home and scratch, 64 names per regular file, 1 MiB per file and 2 MiB of scratch storage. Paths are limited to 255 bytes with 64-byte components. |
 | ISO9660 | `--include` accepts files or nested directories. The image supports 64 entries, 1 MiB per file and 4 MiB total. New images carry the KUI-DATA application ID. Set `KUI_DATA_BUS=virtio` to use a read-only block device, or use the default ATAPI transport, which also accepts legacy images with the kui-data serial. |
-| FAT32 | Set `KUI_IMPORT_DISK` to an image with a FAT32 volume labeled `KUIIMPORT`. It can occupy the entire disk, a primary MBR FAT32 partition or a GPT partition (up to 256 standard 128-byte entries). The launcher attaches it as read-only VirtIO at `/media`. Import preserves valid VFAT long names within the component limit, falling back to lowercase short names. Limits are 64 entries and 512 KiB total. |
+| FAT32 | Set `KUI_IMPORT_DISK` to an image with a FAT32 volume labeled `KUIIMPORT`. It can occupy the entire disk, a primary MBR FAT32 partition or a GPT partition (up to 256 standard 128-byte entries). The launcher attaches it as read-only VirtIO at `/media`. Import preserves valid VFAT long names within the component limit, falling back to lowercase short names. Limits are 64 entries, 1 MiB per file and 4 MiB total. |
 
 With the data image attached, type `/linux /data/server.log` in Run. The bundled Linux ELF previews the beginning and end of that file offline. The path is a read-only grant for that launch. A program supplied via `KUI_LINUX_ELF` receives the same path in `argv[1]`. To include a local file, create a separate image with `python3 scripts/make-data.py build/extra.iso --include notes.txt` and set `KUI_DATA_DISK=build/extra.iso`.
 
@@ -98,7 +104,7 @@ Run `make check-kernel` to boot the test ISO on one and four CPUs. Use `KUI_TCG=
 
 ## Device checks
 
-`make check-home` tests permissions, file browsing, compiling and reboot persistence. `make check-fat` uses dosfstools, mtools and sfdisk to test whole volumes, partitioned images and malformed partition tables. `make check-paint` sends pointer and keyboard events and checks the saved image. `make check-hardware` exercises Bochs display page flips, HDA playback, modern VirtIO networking, DHCP and IPv4 TCP client and server connections and UDP datagrams. These desktop checks use QEMU and ImageMagick 7.
+`make check-install` uses an isolated local HTTP endpoint to test the interactive ash shell, compilation, a checksum-verified download, package installation and offline execution after reboot. `make check-home` tests permissions, links, file browsing, compiling, reboot persistence and offline recovery. `make check-fat` uses dosfstools, mtools and sfdisk to test whole volumes, partitioned images and malformed partition tables. `make check-paint` sends pointer and keyboard events and checks the saved image. `make check-hardware` exercises Bochs display page flips, HDA playback, modern VirtIO networking, DHCP and IPv4 TCP client and server connections and UDP datagrams. These desktop checks use QEMU and ImageMagick 7.
 
 ## Licenses
 

@@ -284,10 +284,10 @@ impl Terminal {
         Ok(match dir {
             "/data" => disk?.list("")?,
             _ if dir.starts_with("/data/") => disk?.list(&dir[6..])?,
-            _ => crate::home::with(|fs| fs.list(dir, 1000))
+            _ => crate::home::with(|fs| fs.list(&fs.walk("/", dir, 1000, true)?, 1000))
                 .map_err(|_| "No such directory or permission denied")?
                 .into_iter()
-                .map(|(name, _, is_dir)| if is_dir { format!("{name}/") } else { name })
+                .map(|(name, _, kind)| if kind == 4 { format!("{name}/") } else { name })
                 .collect(),
         })
     }

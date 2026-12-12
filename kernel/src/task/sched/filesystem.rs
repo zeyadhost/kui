@@ -46,13 +46,16 @@ fn put(img: &UserImage, addr: u64, bytes: &[u8]) -> Result<i64> {
 fn stat(
     img: &UserImage,
     addr: u64,
-    (ino, mode, uid, gid, size): (u64, u32, u32, u32, usize),
+    (ino, mode, uid, gid, size, times, links): home::Metadata,
 ) -> Result<i64> {
     let mut b = [0; 144];
     for (i, x) in [
         (0, 1u64),
         (8, ino),
-        (16, 1),
+        (16, links),
+        (72, times[0] as u64),
+        (88, times[1] as u64),
+        (104, times[2] as u64),
         (48, size as u64),
         (56, 4096),
         (64, size.div_ceil(512) as u64),
@@ -64,12 +67,12 @@ fn stat(
     }
     put(img, addr, &b)
 }
-fn path_stat(files: &Files, p: &str) -> Result<(u64, u32, u32, u32, usize)> {
+fn path_stat(files: &Files, p: &str) -> Result<home::Metadata> {
     if let Some(file) = files
         .granted()
         .filter(|f| p.strip_prefix("/data/") == Some(f.name))
     {
-        return Ok((43, 0o100444, 0, 0, file.bytes.len()));
+        return Ok((43, 0o100444, 0, 0, file.bytes.len(), [0; 3], 1));
     }
     home::with(|fs| fs.stat(p, files.uid))
 }
@@ -128,7 +131,7 @@ impl Scheduler {
                 if !files.local {
                     return files.open(name.as_bytes(), flags);
                 }
-                let path = files.path(dir, &name)?;
+                let path = files.walk(dir, &name, flags & 0x20000 == 0 && flags & 0xc0 != 0xc0)?;
                 if let Some(n) = path
                     .strip_prefix("/dev/pts/")
                     .and_then(|s| s.parse::<u32>().ok())
@@ -150,7 +153,13 @@ impl Scheduler {
         let at = -100i64 as u64;
         let get = || h.as_ref().ok_or(EBADF);
         let result: Result<i64> = (|| {
-            let path = |dir, addr| files.path(dir, &string(img, addr)?);
+            let path = |dir, addr| {
+                files.walk(
+                    dir,
+                    &string(img, addr)?,
+                    !matches!(nr, 82 | 83 | 84 | 87 | 89 | 258 | 263 | 264 | 267 | 316),
+                )
+            };
             match nr {
                 1 | 18 if h.is_some() => {
                     let mut data = alloc::vec![0;(c as usize).min(16384)];
@@ -183,7 +192,14 @@ impl Scheduler {
                     if name.is_empty() && nr == 262 && d & 4096 != 0 {
                         return stat(img, out, home::with(|fs| fs.metadata(get()?))?);
                     }
-                    stat(img, out, path_stat(files, &files.path(dir, &name)?)?)
+                    stat(
+                        img,
+                        out,
+                        path_stat(
+                            files,
+                            &files.walk(dir, &name, nr != 6 && !(nr == 262 && d & 256 != 0))?,
+                        )?,
+                    )
                 }
                 5 => {
                     if !files.valid(a) {
@@ -192,7 +208,7 @@ impl Scheduler {
                     if let Some(h) = &h {
                         stat(img, b, home::with(|fs| fs.metadata(h))?)
                     } else if let Some(file) = files.regular(a) {
-                        stat(img, b, (43, 0o100444, 0, 0, file.bytes.len()))
+                        stat(img, b, (43, 0o100444, 0, 0, file.bytes.len(), [0; 3], 1))
                     } else {
                         stat(
                             img,
@@ -207,6 +223,8 @@ impl Scheduler {
                                 uid,
                                 uid,
                                 0,
+                                [0; 3],
+                                1,
                             ),
                         )
                     }
@@ -217,7 +235,7 @@ impl Scheduler {
                     } else {
                         (path(a, b)?, c)
                     };
-                    let (_, mode, owner, group, _) = path_stat(files, &p)?;
+                    let (_, mode, owner, group, ..) = path_stat(files, &p)?;
                     let bits = mode
                         >> if uid == owner {
                             6
@@ -324,7 +342,98 @@ impl Scheduler {
                     })?;
                     Ok(0)
                 }
-                89 | 267 => Err(EINVAL),
+                86 | 265 => {
+                    if nr == 265 && e & !0x400 != 0 {
+                        return Err(EINVAL);
+                    }
+                    let (from, to) = if nr == 86 {
+                        (
+                            files.walk(at, &string(img, a)?, false)?,
+                            files.walk(at, &string(img, b)?, false)?,
+                        )
+                    } else {
+                        (
+                            files.walk(a, &string(img, b)?, e & 0x400 != 0)?,
+                            files.walk(c, &string(img, d)?, false)?,
+                        )
+                    };
+                    home::with(|fs| {
+                        fs.link(&from, &to, uid)?;
+                        fs.sync()
+                    })?;
+                    Ok(0)
+                }
+                88 | 266 => {
+                    let target = string(img, a)?;
+                    let to = if nr == 88 {
+                        files.walk(at, &string(img, b)?, false)?
+                    } else {
+                        files.walk(b, &string(img, c)?, false)?
+                    };
+                    home::with(|fs| {
+                        fs.symlink(&target, &to, uid)?;
+                        fs.sync()
+                    })?;
+                    Ok(0)
+                }
+                89 | 267 => {
+                    let (name, buf, len) = if nr == 89 {
+                        (path(at, a)?, b, c)
+                    } else {
+                        (path(a, b)?, c, d)
+                    };
+                    if len == 0 {
+                        return Err(EINVAL);
+                    }
+                    home::with(|fs| {
+                        let target = fs.readlink(&name, uid)?;
+                        let n = target.len().min(len as usize);
+                        put(img, buf, &target[..n])?;
+                        Ok(n as i64)
+                    })
+                }
+                280 => {
+                    if d & !0x100 != 0 {
+                        return Err(EINVAL);
+                    }
+                    let p = if b == 0 {
+                        home::with(|fs| fs.path(get()?))?
+                    } else {
+                        files.walk(a, &string(img, b)?, d & 256 == 0)?
+                    };
+                    let mut times = None;
+                    if c != 0 {
+                        let mut raw = [0; 32];
+                        if !img.copy_from_user(c, &mut raw) {
+                            return Err(EFAULT);
+                        }
+                        let mut values = [None; 2];
+                        let mut both_now = true;
+                        for (item, ts) in values.iter_mut().zip(raw.chunks_exact(16)) {
+                            let ns = i64::from_le_bytes(ts[8..].try_into().unwrap());
+                            both_now &= ns == 0x3fffffff;
+                            *item = match ns {
+                                0x3fffffff => Some(home::now()),
+                                0x3ffffffe => None,
+                                0..=999999999 => {
+                                    Some(i64::from_le_bytes(ts[..8].try_into().unwrap()))
+                                }
+                                _ => return Err(EINVAL),
+                            };
+                        }
+                        if values == [None; 2] {
+                            return Ok(0);
+                        }
+                        if !both_now {
+                            times = Some(values);
+                        }
+                    }
+                    home::with(|fs| {
+                        fs.utime(&p, uid, times)?;
+                        fs.sync()
+                    })?;
+                    Ok(0)
+                }
                 90 | 91 | 268 => {
                     let (p, mode) = match nr {
                         91 => (home::with(|fs| fs.path(get()?))?, b),
@@ -375,11 +484,11 @@ impl Scheduler {
                 217 => {
                     let h = get()?;
                     let mut list = home::with(|fs| fs.list(&fs.path(h)?, uid))?;
-                    list.insert(0, (".".into(), 1, true));
-                    list.insert(1, ("..".into(), 2, true));
+                    list.insert(0, (".".into(), 1, 4));
+                    list.insert(1, ("..".into(), 2, 4));
                     let mut idx = h.offset.load(Relaxed) as usize;
                     let mut data = Vec::new();
-                    for (name, id, dir) in list.iter().skip(idx) {
+                    for (name, id, kind) in list.iter().skip(idx) {
                         let size = (20 + name.len()).next_multiple_of(8);
                         if data.len() + size > c as usize {
                             if data.is_empty() {
@@ -392,7 +501,7 @@ impl Scheduler {
                         data.extend_from_slice(&id.to_le_bytes());
                         data.extend_from_slice(&(idx as u64).to_le_bytes());
                         data.extend_from_slice(&(size as u16).to_le_bytes());
-                        data.push(if *dir { 4 } else { 8 });
+                        data.push(*kind);
                         data.extend_from_slice(name.as_bytes());
                         data.resize(off + size, 0);
                     }
