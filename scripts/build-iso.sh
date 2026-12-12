@@ -70,6 +70,10 @@ build_program linux-edit
 build_program linux-supervise
 rustc --edition=2021 --target x86_64-unknown-none -C panic=abort -C opt-level=s -C relocation-model=static -C link-arg=-zseparate-code -C strip=symbols userspace/sh/main.rs -o "$ISO_ROOT/boot/sh.elf"
 cp assets/icons/kui-icons.rgba "$ISO_ROOT/boot/"
+echo "7794f0b6abe5fcd9c6f47035dafe2199f30a6e7d230bd5a53fbf8005a60e5911  assets/firmware/mtl/mtl_guc_70.bin" | sha256sum --check --status
+cp assets/firmware/mtl/mtl_guc_70.bin "$ISO_ROOT/boot/"
+mkdir -p "$ISO_ROOT/firmware-source"
+cp assets/firmware/mtl/{LICENSE.i915,source.json} "$ISO_ROOT/firmware-source/"
 mkdir -p "$ISO_ROOT/icon-source/assets" "$ISO_ROOT/icon-source/scripts"
 cp -r assets/icons "$ISO_ROOT/icon-source/assets/"
 cp assets/logo.svg "$ISO_ROOT/icon-source/assets/"

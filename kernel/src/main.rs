@@ -193,6 +193,9 @@ pub extern "C" fn _start() -> ! {
     let pci_devs = pci::scan_all();
     fb.enable_page_flips(&pci_devs);
     crate::drivers::gpu::init(&pci_devs);
+    if crate::drivers::intel_gpu::init(&pci_devs, boot_asset(b"mtl_guc_70.bin")).is_some() {
+        boot_log(&mut fb, &mut row, "intel-gpu: Meteor Lake detected; CPU rendering active");
+    }
     let usb = xhci::init(&pci_devs);
     crate::drivers::block::init();
     crate::home::init();

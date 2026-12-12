@@ -10,7 +10,7 @@ use openui_core::{eval::KernelHost, Value};
 
 use crate::{
     arch::{pic_pit, smp},
-    drivers::{ac97, ps2::KeyEvent, xhci},
+    drivers::{ac97, intel_gpu, ps2::KeyEvent, xhci},
     gfx::{
         controls::{compact, compact_tab_rects, ButtonRole, ControlState, ControlStyle},
         lighten, Framebuffer, Rect,
@@ -892,19 +892,36 @@ impl Inspector {
             .and_then(|key| rows.iter().position(|row| row.key == *key));
         if let Some(i) = selected {
             let dev = &devices[i];
-            detail(
-                fb,
-                style,
-                details,
-                &format!("{}   {}", dev.class_name(), rows[i].key),
-                &format!(
+            let native = intel_gpu::inventory().filter(|gpu| gpu.device_id == dev.device_id);
+            let description = if let Some(gpu) = native {
+                let graphics = gpu.graphics.map_or_else(
+                    || "unavailable".into(),
+                    |ip| format!("{}.{}", ip.architecture, ip.release),
+                );
+                let guc = match gpu.firmware {
+                    intel_gpu::FirmwareStatus::Ready(_) => "validated",
+                    intel_gpu::FirmwareStatus::Missing => "missing",
+                    intel_gpu::FirmwareStatus::Invalid => "rejected",
+                };
+                format!(
+                    "Graphics {graphics}   GuC {guc}   CPU rendering; native execution disabled"
+                )
+            } else {
+                format!(
                     "{}   {}   Class {:02x}:{:02x}   IRQ {}",
                     dev.vendor_name(),
                     rows[i].cells[2],
                     dev.class_code,
                     dev.subclass,
                     dev.irq_line
-                ),
+                )
+            };
+            detail(
+                fb,
+                style,
+                details,
+                &format!("{}   {}", dev.class_name(), rows[i].key),
+                &description,
             );
         } else {
             detail(

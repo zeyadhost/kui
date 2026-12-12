@@ -80,7 +80,7 @@ The optional host renderer uses Vulkan compute for desktop layers and OpenGL ES 
 
 If the helper is unavailable or stops responding, the desktop and 3D application continue with their CPU rasterizers. `make check-gpu` requires hardware acceleration and ImageMagick; it rejects software Vulkan/GLES and tests occluded composition, both horse paths, renderer loss and offline rendering. Reported frame rates include shared-memory transfers, GPU readback and window updates, so they are not comparable with native upstream glmark2 scores.
 
-This is **host GPU acceleration for QEMU**, not a bare-metal Intel GPU driver. A physical boot still uses the firmware framebuffer and CPU rendering.
+This is **host GPU acceleration for QEMU**, not bare-metal acceleration. The native Meteor Lake bring-up recognizes the five Intel MTL display IDs, reads the always-on graphics and media IP registers without enabling bus mastering, and validates the pinned GuC 70.53.0 image and its submission ABI. It does not yet program the GGTT, load GuC or submit native commands. A physical boot therefore continues using the firmware framebuffer and CPU rendering.
 
 `make check-hardware` includes an xHCI absolute USB tablet and a test that wakes the display with pointer motion. Boot diagnostics report constant battery, AC adapter and I²C HID IDs found in ACPI tables. Method-based discovery and generic device initialization remain incomplete. Only the matching Latitude 5450 profile enables its embedded controller battery reader and clickpad driver.
 

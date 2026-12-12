@@ -19,3 +19,4 @@ pub mod bochs;
 pub mod virtio_net;
 pub mod hda;
 pub mod gpu;
+pub mod intel_gpu;
