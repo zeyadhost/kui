@@ -1,5 +1,4 @@
-//! Anonymous byte streams. One reader and one writer per pipe until dup/fork
-//! exist. All access is serialized by the scheduler, including endpoint close.
+//! Anonymous byte streams. Each inherited or duplicated endpoint owns a reference. All access is serialized by the scheduler, including endpoint close.
 use super::{EBADF, EFAULT};
 
 pub const CAPACITY: usize = 4096;
@@ -18,8 +17,9 @@ struct Pipe {
     bytes: [u8; CAPACITY],
     start: usize,
     len: usize,
-    reader: bool,
-    writer: bool,
+    records: bool,
+    reader: usize,
+    writer: usize,
 }
 
 impl Pipe {
@@ -27,8 +27,9 @@ impl Pipe {
         bytes: [0; CAPACITY],
         start: 0,
         len: 0,
-        reader: false,
-        writer: false,
+        records: false,
+        reader: 0,
+        writer: 0,
     };
 }
 
@@ -44,10 +45,11 @@ impl Pipes {
             .0
             .iter_mut()
             .enumerate()
-            .find(|(_, p)| !p.reader && !p.writer)
+            .find(|(_, p)| p.reader == 0 && p.writer == 0)
             .ok_or(-23i64)?;
-        p.reader = true;
-        p.writer = true;
+        p.reader = 1;
+        p.writer = 1;
+        p.records = false;
         p.start = 0;
         p.len = 0;
         let input = End {
@@ -64,12 +66,25 @@ impl Pipes {
         ))
     }
 
+    pub fn records(&mut self, end: End) {
+        self.0[end.id].records = true;
+    }
+
+    pub fn retain(&mut self, end: End) {
+        let p = &mut self.0[end.id];
+        if end.writer {
+            p.writer += 1
+        } else {
+            p.reader += 1
+        }
+    }
+
     pub fn close(&mut self, end: End) {
         let p = &mut self.0[end.id];
         if end.writer {
-            p.writer = false;
+            p.writer -= 1;
         } else {
-            p.reader = false;
+            p.reader -= 1;
         }
     }
 
@@ -80,14 +95,25 @@ impl Pipes {
         copy: impl FnOnce(&[u8]) -> bool,
     ) -> Result<i64, i64> {
         let p = &mut self.0[end.id];
-        if end.writer || !p.reader {
+        if end.writer || p.reader == 0 {
             return Err(EBADF);
         }
         if count == 0 {
             return Ok(0);
         }
         if p.len == 0 {
-            return if p.writer { Err(EAGAIN) } else { Ok(0) };
+            return if p.writer != 0 { Err(EAGAIN) } else { Ok(0) };
+        }
+        if p.records {
+            let start = p.start;
+            let size = u16::from_le_bytes([p.bytes[start], p.bytes[start + 1]]) as usize;
+            let n = size.min(count);
+            if n != 0 && !copy(&p.bytes[start + 2..start + 2 + n]) {
+                return Err(EFAULT);
+            }
+            p.start += size + 2;
+            p.len -= size + 2;
+            return Ok(n as i64);
         }
         let n = p.len.min(count);
         if !copy(&p.bytes[p.start..p.start + n]) {
@@ -105,29 +131,38 @@ impl Pipes {
         copy: impl FnOnce(&mut [u8]) -> bool,
     ) -> Result<i64, i64> {
         let p = &mut self.0[end.id];
-        if !end.writer || !p.writer {
+        if !end.writer || p.writer == 0 {
             return Err(EBADF);
         }
-        if count == 0 {
+        if count == 0 && !p.records {
             return Ok(0);
         }
-        if !p.reader {
+        if p.reader == 0 {
             return Err(EPIPE);
         }
-        let n = count.min(CAPACITY - p.len);
+        let header = if p.records { 2 } else { 0 };
+        if p.records && count > CAPACITY - 2 {
+            return Err(-90);
+        }
+        let n = count.min((CAPACITY - p.len).saturating_sub(header));
         // Small writes are atomic. Larger writes can return a short count.
-        if n == 0 || (count <= CAPACITY && n < count) {
+        if (p.records && CAPACITY - p.len < header) || (n == 0 && count != 0)
+            || (count <= CAPACITY && n < count)
+        {
             return Err(EAGAIN);
         }
-        if p.start + p.len + n > CAPACITY {
+        if p.start + p.len + n + header > CAPACITY {
             p.bytes.copy_within(p.start..p.start + p.len, 0);
             p.start = 0;
         }
         let pos = p.start + p.len;
-        if !copy(&mut p.bytes[pos..pos + n]) {
+        if header != 0 {
+            p.bytes[pos..pos + 2].copy_from_slice(&(n as u16).to_le_bytes());
+        }
+        if n != 0 && !copy(&mut p.bytes[pos + header..pos + header + n]) {
             return Err(EFAULT);
         }
-        p.len += n;
+        p.len += n + header;
         Ok(n as i64)
     }
 }

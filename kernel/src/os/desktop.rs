@@ -69,6 +69,7 @@ fn window_icon(kind: WindowKind, title: &str, name: Option<&str>) -> IconKind {
         WindowKind::Viewer(_) => IconKind::App,
         WindowKind::Run => IconKind::RunPrompt,
         WindowKind::System => IconKind::Computer,
+        WindowKind::Terminal => IconKind::Console,
         WindowKind::Monitor => IconKind::OpenUi,
         WindowKind::ThemePreview | WindowKind::SetupPreview => IconKind::Theme,
         WindowKind::About => IconKind::KuiLogo,
@@ -174,7 +175,7 @@ impl KuiOs {
             win.restore_rect.is_some(),
             win.streaming,
             match win.kind {
-                WindowKind::Files | WindowKind::Viewer(_) => WindowFooter::ResizeOnly,
+                WindowKind::Terminal | WindowKind::Files | WindowKind::Viewer(_) => WindowFooter::ResizeOnly,
                 WindowKind::About => WindowFooter::None,
                 WindowKind::Run if controls.is_compact() => WindowFooter::ResizeOnly,
                 _ => WindowFooter::Status,
@@ -215,6 +216,7 @@ impl KuiOs {
             WindowKind::Power(action) => {
                 self.draw_power_dialog(fb, chrome.body, action, &mut native);
             }
+            WindowKind::Terminal => self.terminal.draw(fb, chrome.body, active && self.shell.menu.is_none(), controls.is_compact()),
             WindowKind::Monitor => {
                 self.draw_console(fb, chrome.body, controls);
                 fb.set_clip(None);

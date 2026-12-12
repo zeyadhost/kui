@@ -58,6 +58,11 @@ static int print_count(unsigned long words)
 int linux_text_main(unsigned long argc, const char **argv)
 {
     const char *mode = argc == 2 ? argv[1] : "";
+    if (argc == 1) {
+        mode = argv[0];
+        for (const char *p = mode; *p; ++p)
+            if (*p == '/') mode = p + 1;
+    }
     int count_words = equals(mode, "words");
     int count_lines = equals(mode, "lines");
     int uppercase = equals(mode, "uppercase");

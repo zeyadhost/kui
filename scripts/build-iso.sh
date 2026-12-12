@@ -31,7 +31,7 @@ cp "$KERNEL_ELF" "$ISO_ROOT/boot/kui-kernel"
 build_program() {
   cc -Os -mgeneral-regs-only -fno-builtin -fno-stack-protector -fno-pie \
     -fno-asynchronous-unwind-tables -nostdlib -static -no-pie -Wl,-z,separate-code \
-    -o "$ISO_ROOT/boot/$1.elf" "scripts/$1.c"
+    "${@:2}" -o "$ISO_ROOT/boot/$1.elf" "scripts/$1.c"
 }
 if [ -n "${KUI_LINUX_ELF:-}" ]; then
   cp -- "$KUI_LINUX_ELF" "$ISO_ROOT/boot/linux-demo.elf"
@@ -40,6 +40,10 @@ else
 fi
 build_program linux-text
 build_program linux-cat
+build_program linux-echo
+build_program linux-sleep
+build_program linux-supervise
+rustc --edition=2021 --target x86_64-unknown-none -C panic=abort -C opt-level=s -C relocation-model=static -C link-arg=-zseparate-code -C strip=symbols userspace/sh/main.rs -o "$ISO_ROOT/boot/sh.elf"
 cp assets/icons/kui-icons.rgba "$ISO_ROOT/boot/"
 mkdir -p "$ISO_ROOT/icon-source/assets" "$ISO_ROOT/icon-source/scripts"
 cp -r assets/icons "$ISO_ROOT/icon-source/assets/"
@@ -48,11 +52,19 @@ cp scripts/pack-icons.py "$ISO_ROOT/icon-source/scripts/"
 cp LICENSE Makefile "$ISO_ROOT/icon-source/"
 mkdir -p "$ISO_ROOT/font-source/assets/fonts/compact-ui" "$ISO_ROOT/font-source/scripts"
 cp assets/fonts/compact-ui/{OFL.txt,source.json} "$ISO_ROOT/font-source/assets/fonts/compact-ui/"
-cp scripts/pack-ui-font.py "$ISO_ROOT/font-source/scripts/"
+mkdir -p "$ISO_ROOT/font-source/assets/fonts/terminal"
+cp assets/fonts/terminal/OFL.txt "$ISO_ROOT/font-source/assets/fonts/terminal/"
+cp scripts/pack-terminal-font.py scripts/pack-ui-font.py "$ISO_ROOT/font-source/scripts/"
 cp kernel/limine.conf "$ISO_ROOT/boot/limine/limine.conf"
+bash scripts/build-dynamic.sh "$ISO_ROOT"
 if [[ ${KUI_SELFTEST:-0} == 1 ]]; then
+  build_program linux-supervise -DKUI_SELFTEST
   build_program file-probe
+  build_program lifecycle-probe
+  sed -i '/module_path: .*linux-text.elf/a\    module_path: boot():/boot/lifecycle-probe.elf' "$ISO_ROOT/boot/limine/limine.conf"
   build_program pipe-probe
+  build_program tty-probe
+  sed -i '/module_path: .*linux-text.elf/a\    module_path: boot():/boot/tty-probe.elf' "$ISO_ROOT/boot/limine/limine.conf"
   sed -i '/module_path: .*linux-text.elf/a\    module_path: boot():/boot/pipe-probe.elf' "$ISO_ROOT/boot/limine/limine.conf"
   sed -i '/module_path: .*linux-text.elf/a\    module_path: boot():/boot/file-probe.elf' "$ISO_ROOT/boot/limine/limine.conf"
   as --64 -o build/memory-probe.o scripts/memory-probe.S

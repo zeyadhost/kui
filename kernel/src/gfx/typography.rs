@@ -14,6 +14,7 @@ pub enum TextFace {
     #[default]
     Bitmap,
     Compact,
+    Terminal,
 }
 
 pub(super) struct Glyph {
@@ -75,7 +76,7 @@ pub(super) fn glyph(ch: char, semibold: bool) -> Glyph {
 impl TextFace {
     pub fn line_height(self) -> i32 {
         match self {
-            Self::Bitmap => CHAR_H,
+            Self::Bitmap | Self::Terminal => CHAR_H,
             Self::Compact => i32::from(REGULAR[3]),
         }
     }
@@ -86,7 +87,7 @@ impl TextFace {
 
     pub fn advance(self, ch: char, semibold: bool) -> i32 {
         match self {
-            Self::Bitmap => CHAR_W,
+            Self::Bitmap | Self::Terminal => CHAR_W,
             Self::Compact => i32::from(glyph_record(atlas(semibold), ch)[8]),
         }
     }
@@ -120,5 +121,15 @@ impl TextFace {
             start += advance;
         }
         text.len()
+    }
+}
+
+pub(super) fn terminal_glyph(ch: char) -> Glyph {
+    const CELLS: &[u8; 95 * 128] = include_bytes!("../../../assets/fonts/terminal/regular.atlas");
+    let code = if (' '..='~').contains(&ch) { ch } else { '?' };
+    let start = (code as usize - 32) * 128;
+    Glyph {
+        pixels: &CELLS[start..start + 128],
+        width: 8, height: 16, left: 0, top: 0, advance: 8,
     }
 }

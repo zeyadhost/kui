@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use spin::Once;
 
 use crate::arch::gdt_idt::without_interrupts;
@@ -19,7 +19,27 @@ static ELAPSED_NS: AtomicU64 = AtomicU64::new(0);
 static IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 static LAPIC_TIMER: Once<lapic::Timer> = Once::new();
 
-pub fn init_pic() {
+static IOAPIC: Once<super::ioapic::Routes> = Once::new();
+static ROUTED: AtomicBool = AtomicBool::new(false);
+
+pub fn init_controllers(madt: Option<&[u8]>) {
+    init_pic();
+    let Some(id) = lapic::init_local().filter(|id| *id < 255) else {
+        return;
+    };
+    let Some(routes) = madt.and_then(super::ioapic::Routes::discover) else {
+        return;
+    };
+    unsafe {
+        outb(PIC1_DATA, 0xff);
+        outb(PIC2_DATA, 0xff);
+    }
+    IOAPIC.call_once(|| routes);
+    ROUTED.store(true, Ordering::Release);
+    routes.enable(id as u8);
+}
+
+fn init_pic() {
     unsafe {
         // ICW1: start init in cascade mode
         outb(PIC1_CMD, 0x11);
@@ -72,8 +92,18 @@ pub fn set_timer_rate(hz: u32) {
 }
 
 pub fn start_timer() -> Option<&'static str> {
+    if ROUTED.load(Ordering::Acquire) {
+        if receives_ticks() {
+            return Some("8254 PIT via I/O APIC");
+        }
+        without_interrupts(|| {
+            IOAPIC.get().unwrap().disable();
+            ROUTED.store(false, Ordering::Release);
+            init_pic();
+        });
+    }
     if receives_ticks() {
-        return Some("8254 PIT");
+        return Some("8254 PIT via PIC");
     }
 
     let lapic_ready = without_interrupts(|| {
@@ -118,6 +148,10 @@ pub fn on_lapic_timer_irq() {
 
 pub fn send_eoi(irq: u8) {
     IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
+    if ROUTED.load(Ordering::Acquire) {
+        lapic::eoi();
+        return;
+    }
     unsafe {
         if irq >= 8 {
             outb(PIC2_CMD, 0x20);

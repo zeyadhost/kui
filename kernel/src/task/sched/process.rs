@@ -1,0 +1,384 @@
+//! Linux process transitions are serialized under SCHED.
+use super::*;
+use alloc::{boxed::Box, sync::Arc};
+type Handlers = Arc<Mutex<Vec<(u64, [u64; 4])>>>;
+use vfs::{EFAULT, EINVAL};
+const USER_END: u64 = 1 << 47;
+type Result64 = Result<i64, i64>;
+pub(super) struct Process {
+    pub fp: Box<fpu::State>,
+    signal_fp: Option<Box<fpu::State>>,
+    pub parent: u32,
+    pub job: u32,
+    pub group: u32,
+    pub fs: u64,
+    nice: i8,
+    policy: u8,
+    pub signal: u8,
+    handlers: Handlers,
+    interrupted: Option<TrapFrame>,
+    pub clear_tid: u64,
+    pub queues: Vec<messages::Handle>,
+}
+impl Process {
+    pub fn new(pid: u32) -> Self {
+        Self {
+            fp: Box::new(fpu::State::reset()),
+            signal_fp: None,
+            parent: 0,
+            job: pid,
+            group: pid,
+            fs: 0,
+            nice: 0,
+            policy: 0,
+            signal: 0,
+            handlers: Arc::new(Mutex::new(Vec::new())),
+            interrupted: None,
+            clear_tid: 0,
+            queues: Vec::new(),
+        }
+    }
+    pub fn after_exec(&mut self) {
+        *self.fp = fpu::State::reset();
+        self.fp.restore();
+        self.signal_fp = None;
+        self.fs = 0;
+        self.handlers.lock().retain(|(_, a)| a[0] == 1);
+        self.interrupted = None;
+        self.clear_tid = 0;
+    }
+    pub fn quantum(&self) -> u8 {
+        // Weighted round robin with bounded latency even at nice -20.
+        match self.policy {
+            5 => 1,
+            3 => QUANTUM + 2,
+            _ => match self.nice {
+                -20..=-10 => 4,
+                -9..=-1 => 3,
+                0..=9 => QUANTUM,
+                _ => 1,
+            },
+        }
+    }
+}
+pub(super) fn set_fs(base: u64) {
+    debug_assert!(base < USER_END);
+    unsafe {
+        core::arch::asm!("wrmsr",in("ecx")0xc0000100u32,in("eax")base as u32,in("edx")(base>>32) as u32,options(nostack))
+    };
+}
+fn read<const N: usize>(img: &UserImage, addr: u64) -> Result<[u8; N], i64> {
+    let mut buf = [0; N];
+    img.copy_from_user(addr, &mut buf)
+        .then_some(buf)
+        .ok_or(EFAULT)
+}
+fn put(img: &UserImage, addr: u64, bytes: &[u8]) -> Result<(), i64> {
+    img.copy_to_user(addr, bytes).ok_or(EFAULT)
+}
+impl Scheduler {
+    fn clone_task(&mut self, f: &TrapFrame) -> Result64 {
+        let flags = if f.rax == 57 { 17 } else { f.rdi };
+        let thread = flags & 0x10000 != 0;
+        if thread {
+            if flags & 0x10900 != 0x10900
+                || flags & !(0x10900 | 0x80000 | 0x200000) != 0
+                || f.rsi == 0
+                || f.rsi >= USER_END
+                || (flags & 0x80000 != 0 && f.r8 >= USER_END)
+            {
+                return Err(EINVAL);
+            }
+        } else if flags != 17 || (f.rax == 56 && f.rsi != 0) {
+            return Err(EINVAL);
+        }
+        let p = &self.tasks[self.current];
+        if p.tty.as_ref().is_some_and(|t| t.binding.shell) {
+            return Err(-1);
+        }
+        let src = p.image.as_ref().unwrap();
+        let image = if thread {
+            src.thread(f, f.rsi)
+        } else {
+            src.fork(f)
+        }
+        .ok_or(-12i64)?;
+        let name = alloc::format!(
+            "{}#{}",
+            p.name.split('#').next().unwrap_or("child"),
+            self.next_pid.ok_or(-11i64)?
+        );
+        let pid = self.install(&name, true, false, image).ok_or(-11i64)?;
+        let p = &self.tasks[self.current];
+        let mut proc = Process::new(pid);
+        proc.fp.save();
+        proc.parent = if thread { 0 } else { p.process.group };
+        proc.fs = if thread && flags & 0x80000 != 0 {
+            f.r8
+        } else {
+            p.process.fs
+        };
+        proc.policy = p.process.policy;
+        proc.nice = p.process.nice;
+        proc.job = p.process.job;
+        proc.handlers = if thread {
+            p.process.handlers.clone()
+        } else {
+            Arc::new(Mutex::new(p.process.handlers.lock().clone()))
+        };
+        proc.queues = p.process.queues.clone();
+        if thread {
+            proc.group = p.process.group;
+            if flags & 0x200000 != 0 {
+                proc.clear_tid = f.r10;
+            }
+        } else {
+            proc.interrupted = p.process.interrupted;
+            proc.signal_fp = p.process.signal_fp.clone();
+        }
+        let stdin = p.stdin[p.stdin_offset..].to_vec();
+        let files = p.files.clone().unwrap();
+        for end in files.ends() {
+            self.pipes.retain(end)
+        }
+        let child = self.tasks.iter_mut().find(|t| t.pid == pid).unwrap();
+        child.files = Some(files);
+        child.stdin = stdin;
+        child.process = proc;
+        child.private_output = true;
+        Ok(pid as i64)
+    }
+    pub(super) fn wake_futex(&mut self, i: usize, addr: u64, count: u64) -> i64 {
+        let cr3 = self.tasks[i].cr3;
+        let mut n = 0;
+        for t in &mut self.tasks {
+            if n >= count {
+                break;
+            }
+            if t.cr3 == cr3 && t.state == TaskState::Futex(addr) {
+                unsafe { (*(t.saved_rsp as *mut TrapFrame)).rax = 0 };
+                t.state = TaskState::Ready;
+                n += 1;
+            }
+        }
+        n as i64
+    }
+    fn sigaction(&mut self, f: &TrapFrame) -> Result64 {
+        let sig = f.rdi;
+        if !(1..=64).contains(&sig) || matches!(sig, 9 | 19) || f.r10 != 8 {
+            return Err(EINVAL);
+        }
+        let t = &mut self.tasks[self.current];
+        let img = t.image.as_ref().unwrap();
+        let mut table = t.process.handlers.lock();
+        let action = if f.rsi != 0 {
+            let raw = read::<32>(img, f.rsi)?;
+            let a: [u64; 4] = core::array::from_fn(|i| {
+                u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap())
+            });
+            // Simple handlers use the Linux SA_RESTORER calling convention.
+            if a[0] >= USER_END
+                || a[1] & !0x04000000 != 0
+                || a[3] != 0
+                || (a[0] > 1 && (a[2] == 0 || a[2] >= USER_END))
+            {
+                return Err(EINVAL);
+            }
+            Some(a)
+        } else {
+            None
+        };
+        if f.rdx != 0 {
+            let old = table.iter().find(|x| x.0 == sig).map_or([0; 4], |x| x.1);
+            put(img, f.rdx, old.map(u64::to_le_bytes).as_flattened())?;
+        }
+        if let Some(a) = action {
+            table.retain(|x| x.0 != sig);
+            if a[0] != 0 {
+                table.push((sig, a));
+            }
+        }
+        Ok(0)
+    }
+    fn signal(&mut self, f: &mut TrapFrame) -> Result<u64, i64> {
+        let rsp = f as *mut _ as u64;
+        let sig = f.rsi;
+        if sig > 64 {
+            return Err(EINVAL);
+        }
+        let me = self.current;
+        let sender = &self.tasks[me];
+        let i = self
+            .tasks
+            .iter()
+            .position(|t| {
+                t.linux
+                    && t.state != TaskState::Exited
+                    && t.pid as u64 == f.rdi
+                    && (t.process.group == sender.process.group
+                        || t.process.parent == sender.process.group)
+            })
+            .ok_or(-3i64)?;
+        let t = &mut self.tasks[i];
+        let action = t
+            .process
+            .handlers
+            .lock()
+            .iter()
+            .find(|x| x.0 == sig)
+            .map_or([0; 4], |x| x.1);
+        f.rax = 0;
+        if sig == 0 || action[0] == 1 || (action[0] == 0 && matches!(sig, 17 | 18 | 23 | 28)) {
+            return Ok(rsp);
+        }
+        if action[0] == 0 {
+            if !matches!(sig,1..=16|24..=27|29..=31|34..=64) {
+                return Err(EINVAL);
+            }
+            let group = t.process.group;
+            for slot in 1..self.tasks.len() {
+                if slot != me
+                    && self.tasks[slot].process.group == group
+                    && self.tasks[slot].state != TaskState::Exited
+                {
+                    self.tasks[slot].process.signal = sig as u8;
+                    self.finish(slot);
+                    self.tasks[slot].image = None;
+                }
+            }
+            if self.tasks[me].process.group == group {
+                self.tasks[me].process.signal = sig as u8;
+                return Ok(self.exit(rsp));
+            }
+            return Ok(rsp);
+        }
+        if t.process.interrupted.is_some() {
+            return Err(-11);
+        }
+        let dst = if i == me {
+            f
+        } else {
+            unsafe { &mut *(t.saved_rsp as *mut TrapFrame) }
+        };
+        let sp = (dst.rsp.checked_sub(128).ok_or(EFAULT)? & !15)
+            .checked_sub(8)
+            .ok_or(EFAULT)?;
+        put(t.image.as_ref().unwrap(), sp, &action[2].to_le_bytes())?;
+        if i != me && t.state != TaskState::Ready {
+            dst.rax = (-4i64) as u64;
+            t.state = TaskState::Ready;
+        }
+        // Keep the original selectors, flags and register context kernel-owned.
+        if i == me {
+            t.process.fp.save();
+        }
+        t.process.signal_fp = Some(t.process.fp.clone());
+        t.process.interrupted = Some(*dst);
+        dst.rip = action[0];
+        dst.rsp = sp;
+        dst.rdi = sig;
+        Ok(rsp)
+    }
+    pub(super) fn process_call(&mut self, f: &mut TrapFrame) -> Option<u64> {
+        let rsp = f as *mut _ as u64;
+        let i = self.current;
+        let t = &mut self.tasks[i];
+        let img = t.image.as_ref().unwrap();
+        let p = &mut t.process;
+        let result = match f.rax {
+            13 => self.sigaction(f),
+            15 => {
+                if let Some(saved) = p.interrupted.take() {
+                    if let Some(fp) = p.signal_fp.take() {
+                        fp.restore();
+                    }
+                    *f = saved;
+                    return Some(rsp);
+                } else {
+                    Err(EINVAL)
+                }
+            }
+            24 => {
+                f.rax = 0;
+                return Some(self.switch(rsp, TaskState::Ready));
+            }
+            32 => self.duplicate(f.rdi, None, false),
+            33 => self.duplicate(f.rdi, Some(f.rsi), false),
+            292 if f.rdi == f.rsi || f.rdx & !0x80000 != 0 => Err(EINVAL),
+            292 => self.duplicate(f.rdi, Some(f.rsi), f.rdx != 0),
+            53 => self.socketpair(f),
+            56 | 57 => self.clone_task(f),
+            59 => match self.exec(f) {
+                Ok(new) => return Some(new),
+                Err(e) => Err(e),
+            },
+            61 => match self.wait_child(i, f) {
+                Some(r) => r,
+                None => return Some(self.switch(rsp, TaskState::Waiting)),
+            },
+            62 => match self.signal(f) {
+                Ok(new) => return Some(new),
+                Err(e) => Err(e),
+            },
+            110 => Ok(p.parent as i64),
+            140 | 141 if f.rdi != 0 || (f.rsi != 0 && f.rsi != t.pid as u64) => Err(EINVAL),
+            140 => Ok(20 - p.nice as i64),
+            141 => {
+                p.nice = (f.rdx as i32).clamp(-20, 19) as i8;
+                Ok(0)
+            }
+            144 | 145 if f.rdi != 0 && f.rdi != t.pid as u64 => Err(-3),
+            144 => match read::<4>(img, f.rdx) {
+                Ok([0, 0, 0, 0]) if matches!(f.rsi, 0 | 3 | 5) => {
+                    p.policy = f.rsi as u8;
+                    Ok(0)
+                }
+                Ok(_) => Err(EINVAL),
+                Err(e) => Err(e),
+            },
+            145 => Ok(p.policy as i64),
+            158 => match f.rdi {
+                0x1002 if f.rsi < USER_END => {
+                    p.fs = f.rsi;
+                    set_fs(p.fs);
+                    Ok(0)
+                }
+                0x1003 => put(img, f.rsi, &p.fs.to_le_bytes()).map(|_| 0),
+                _ => Err(EINVAL),
+            },
+            186 => Ok(t.pid as i64),
+            202 if f.rdi % 4 != 0 => Err(EINVAL),
+            202 => match f.rsi & !128 {
+                0 if f.r10 == 0 => match read(img, f.rdi) {
+                    Ok(word) if u32::from_le_bytes(word) == f.rdx as u32 => {
+                        return Some(self.switch(rsp, TaskState::Futex(f.rdi)))
+                    }
+                    Ok(_) => Err(-11),
+                    Err(e) => Err(e),
+                },
+                1 => Ok(self.wake_futex(i, f.rdi, f.rdx)),
+                _ => Err(-38),
+            },
+            218 => {
+                p.clear_tid = f.rdi;
+                Ok(t.pid as i64)
+            }
+            228 if matches!(f.rdi, 1 | 4 | 7) => {
+                let ms = pic_pit::uptime_ms();
+                put(
+                    img,
+                    f.rsi,
+                    [
+                        (ms / 1000).to_le_bytes(),
+                        ((ms % 1000) * 1000000).to_le_bytes(),
+                    ]
+                    .as_flattened(),
+                )
+                .map(|_| 0)
+            }
+            _ => return None,
+        };
+        f.rax = abi(result);
+        Some(rsp)
+    }
+}

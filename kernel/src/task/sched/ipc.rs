@@ -4,32 +4,6 @@ use super::*;
 use crate::vfs::pipe::{End, Pipes, EAGAIN};
 
 impl Scheduler {
-    pub(super) fn create_pipe(&mut self, ptr: u64, flags: u64) -> Result<i64, i64> {
-        if flags & !(0x800 | 0x80000) != 0 {
-            return Err(vfs::EINVAL);
-        }
-        let task = &mut self.tasks[self.current];
-        let files = task.files.as_mut().ok_or(vfs::EBADF)?;
-        let [a, b] = files.free_pair()?;
-        let (r, w) = self.pipes.pair(flags & 0x800 != 0)?;
-        let mut pair = [0; 8];
-        pair[..4].copy_from_slice(&(a as i32).to_le_bytes());
-        pair[4..].copy_from_slice(&(b as i32).to_le_bytes());
-        if task
-            .image
-            .as_ref()
-            .and_then(|img| img.copy_to_user(ptr, &pair))
-            .is_none()
-        {
-            self.pipes.close(r);
-            self.pipes.close(w);
-            return Err(vfs::EFAULT);
-        }
-        files.attach(a, r);
-        files.attach(b, w);
-        Ok(0)
-    }
-
     fn transfer(
         pipes: &mut Pipes,
         end: End,
@@ -55,7 +29,8 @@ impl Scheduler {
             return self.switch(rsp, TaskState::Blocked(end));
         }
         frame.rax = abi(result);
-        if matches!(result, Ok(n) if n > 0) {
+        // An empty datagram still uses a record header and can unblock a peer.
+        if result.is_ok() {
             self.wake_peer(end);
         }
         rsp
@@ -77,20 +52,19 @@ impl Scheduler {
                 frame.rax = abi(result);
                 task.state = TaskState::Ready;
             }
-            break;
         }
     }
 
-    fn disconnect(&mut self, end: End) {
+    pub(super) fn disconnect(&mut self, end: End) {
         self.pipes.close(end);
         self.wake_peer(end);
     }
 
     pub(super) fn close_fd(&mut self, fd: u64) -> Result<i64, i64> {
         let files = self.tasks[self.current].files.as_mut().ok_or(vfs::EBADF)?;
-        let end = files.pipe_end(fd);
+        let ends = files.endpoints(fd);
         files.close(fd)?;
-        if let Some(end) = end {
+        for end in ends.into_iter().flatten() {
             self.disconnect(end);
         }
         Ok(0)
@@ -105,46 +79,151 @@ impl Scheduler {
     }
 }
 
-/// Wire producer stdout to consumer stdin before either process is runnable.
-/// Only the producer receives the grant. The sink's output is private too.
+pub struct Stage<'a> {
+    pub image: &'a [u8],
+    pub argv: Vec<&'a str>,
+}
+
+// A shell result pins its exited slot until collected by PID. Byte buffers
+// are reserved before dispatch so write(2) never takes the kernel heap lock.
+#[derive(Default)]
+pub struct JobOutput {
+    pub out: Vec<u8>,
+    pub err: Vec<u8>,
+    pub tail: Vec<(bool, u8)>,
+    pub overflow: bool,
+    pub status: u8,
+}
+
+pub fn take_job(pid: u32) -> Option<JobOutput> {
+    gdt_idt::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        let task = sched
+            .tasks
+            .iter_mut()
+            .find(|t| t.pid == pid && t.state == TaskState::Exited)?;
+        let mut output = task.capture.take()?;
+        if let Some(tty) = task.tty.take() {
+            output.tail = tty.bytes;
+        }
+        task.stdin = Vec::new();
+        task.stdin_offset = 0;
+        output.status = task
+            .exit_code
+            .unwrap_or_else(|| task.fault.map_or(130, |v| 128 + v));
+        if output.overflow {
+            output.status = 1;
+        }
+        Some(output)
+    })
+}
+
 pub fn run_pipeline(
     producer: (&[u8], &[&str]),
     consumer: (&[u8], &[&str]),
     file: Option<vfs::File>,
 ) -> Option<(u32, u32)> {
-    if !LINUX_ABI.load(Ordering::Acquire) {
+    if producer.1.first()? == consumer.1.first()? {
         return None;
     }
-    let src = *producer.1.first()?;
-    let dst = *consumer.1.first()?;
-    if src == dst {
+    let stages = [
+        Stage {
+            image: producer.0,
+            argv: producer.1.to_vec(),
+        },
+        Stage {
+            image: consumer.0,
+            argv: consumer.1.to_vec(),
+        },
+    ];
+    let pids = launch(&stages, Vec::new(), file, false, None)?;
+    Some((pids[0], pids[1]))
+}
+
+#[cfg(feature="selftest")]
+pub fn spawn_job(
+    stages: &[Stage<'_>],
+    input: Vec<u8>,
+    file: Option<vfs::File>,
+) -> Option<Vec<u32>> {
+    launch(stages, input, file, true, None)
+}
+
+pub fn spawn_terminal(
+    stages: &[Stage<'_>],
+    input: Vec<u8>,
+    file: Option<vfs::File>,
+    binding: tty::Binding,
+) -> Option<Vec<u32>> {
+    launch(stages, input, file, true, Some(binding))
+}
+
+fn launch(
+    stages: &[Stage<'_>],
+    input: Vec<u8>,
+    file: Option<vfs::File>,
+    capture: bool,
+    terminal: Option<tty::Binding>,
+) -> Option<Vec<u32>> {
+    if !LINUX_ABI.load(Ordering::Acquire) || !(1..=4).contains(&stages.len()) || input.len() > 65536
+    {
         return None;
     }
+    let mut pids = Vec::with_capacity(stages.len());
+    let mut slots = Vec::with_capacity(stages.len());
     gdt_idt::without_interrupts(|| {
         let mut sched = SCHED.lock();
-        let (read, write) = sched.pipes.pair(false).ok()?;
-        let mut start = |name: &str, (bytes, argv): (&[u8], &[&str]), end: End| {
-            let pid = sched.spawn(name, Program::Linux { bytes, argv })?;
-            let i = sched.tasks.iter().position(|t| t.pid == pid)?;
-            let task = &mut sched.tasks[i];
-            let mut files = Files::new(if end.writer { file } else { None });
-            files.attach(usize::from(end.writer), end);
-            task.files = Some(files);
-            task.private_output = true;
-            Some((i, pid))
-        };
-        let Some((index, reader)) = start(dst, consumer, read) else {
-            sched.pipes.close(read);
-            sched.pipes.close(write);
+        // Install all images and descriptors while neither timers nor the
+        // scheduler can observe a half-initialized pipeline.
+        let started = (|| {
+            for (n, stage) in stages.iter().enumerate() {
+                let pid = sched.spawn(
+                    stage.argv.first()?,
+                    Program::Linux {
+                        bytes: stage.image,
+                        argv: &stage.argv,
+                    },
+                )?;
+                let i = sched.tasks.iter().position(|t| t.pid == pid)?;
+                slots.push(i);
+                pids.push(pid);
+                let task = &mut sched.tasks[i];
+                task.files = Some(Files::new(if n == 0 { file } else { None }));
+                task.private_output = true;
+                if capture {
+                    let mut output = JobOutput::default();
+                    if let Some(mut b) = terminal {
+                        b.input &= n == 0;
+                        b.output &= n + 1 == stages.len();
+                        task.tty = Some(tty::Endpoint::new(b));
+                    }
+                    if n + 1 == stages.len() && !terminal.is_some_and(|b| b.output) {
+                        output.out.try_reserve_exact(65536).ok()?;
+                    }
+                    output.err.try_reserve_exact(2048).ok()?;
+                    task.capture = Some(output);
+                }
+            }
+            sched.tasks[slots[0]].stdin = input;
+            for pair in slots.windows(2) {
+                let (r, w) = sched.pipes.pair(false).ok()?;
+                sched.tasks[pair[0]].files.as_mut()?.attach(1, w);
+                sched.tasks[pair[1]].files.as_mut()?.attach(0, r);
+            }
+            Some(())
+        })();
+        if started.is_none() {
+            for i in slots {
+                sched.release_files(i);
+                let task = &mut sched.tasks[i];
+                task.state = TaskState::Exited;
+                task.capture = None;
+                task.tty = None;
+                task.image = None;
+                task.stdin = Vec::new();
+            }
             return None;
-        };
-        let Some((_, writer)) = start(src, producer, write) else {
-            sched.tasks[index].state = TaskState::Exited;
-            sched.release_files(index);
-            sched.pipes.close(write);
-            drop(sched.tasks[index].image.take());
-            return None;
-        };
-        Some((writer, reader))
+        }
+        Some(pids)
     })
 }

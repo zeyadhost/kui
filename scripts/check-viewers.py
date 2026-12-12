@@ -18,11 +18,12 @@ iso = Path("build/kui.iso").resolve()
 
 
 @contextlib.contextmanager
-def boot(temp, label, image=None, demo=False):
+def boot(temp, label, image=None, demo=False, *, delay=.16, captures=None):
     qmp, uart = temp / "qmp", temp / "uart"
     for path in (qmp, uart):
         path.unlink(missing_ok=True)
-    log = out / (label + ".log")
+    folder = captures or out
+    log = folder / (label + ".log")
     args = ["qemu-system-x86_64", "-display", "none", "-m", "512M", "-smp", "2",
             "-drive", f"file={iso},format=raw,if=none,id=boot,readonly=on,media=cdrom",
             "-device", "ide-cd,drive=boot,bus=ide.1,unit=0,bootindex=1",
@@ -70,12 +71,12 @@ def boot(temp, label, image=None, demo=False):
 
             def keys(*codes):
                 for code in codes:
-                    rpc("send-key", keys=[dict(type="qcode", data=code)], **{"hold-time": 35})
-                    time.sleep(.16)
+                    rpc("send-key", keys=[dict(type="qcode", data=k) for k in code.split("+")], **{"hold-time": 35})
+                    time.sleep(delay)
 
             def snap(name):
                 time.sleep(.35)
-                path = out / (name+".png")
+                path = folder / (name+".png")
                 rpc("screendump", filename=str(path), format="png")
                 print(name, flush=True)
                 return path

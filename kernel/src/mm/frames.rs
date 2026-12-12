@@ -15,6 +15,9 @@ struct Region {
     used: usize,
     first_free: usize,
     bits: Vec<u64>,
+    // Additional PTE owners beyond the original. Up to 256 processes;
+    // preallocate so neither fork nor the fault handler needs the heap.
+    extra: Vec<u8>,
 }
 
 impl Frames {
@@ -37,6 +40,7 @@ impl Frames {
                     count,
                     used: 0,
                     first_free: 0,
+                    extra: vec![0; count],
                     bits: vec![0; count.div_ceil(64)],
                 });
             }
@@ -81,6 +85,31 @@ impl Frames {
         None
     }
 
+    fn owner_count(&mut self, base: u64) -> Option<&mut u8> {
+        if base % PAGE != 0 {
+            return None;
+        }
+        for r in &mut self.regions {
+            if let Some(offset) = base.checked_sub(r.base) {
+                let i = (offset / PAGE) as usize;
+                if i < r.count && r.taken(i) {
+                    return Some(&mut r.extra[i]);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn retain(&mut self, base: u64) -> Option<()> {
+        let count = self.owner_count(base)?;
+        *count = count.checked_add(1)?;
+        Some(())
+    }
+
+    pub fn exclusive(&mut self, base: u64) -> bool {
+        self.owner_count(base).is_some_and(|n| *n == 0)
+    }
+
     pub fn release(&mut self, base: u64, n: usize) -> bool {
         if n == 0 || base % PAGE != 0 {
             return false;
@@ -94,6 +123,13 @@ impl Frames {
                 continue;
             }
             if !(start..start + n).all(|i| r.taken(i)) {
+                return false;
+            }
+            if n == 1 && r.extra[start] != 0 {
+                r.extra[start] -= 1;
+                return true;
+            }
+            if r.extra[start..start + n].iter().any(|&n| n != 0) {
                 return false;
             }
             for i in start..start + n {
@@ -131,6 +167,30 @@ mod tests {
         assert_eq!(f.stats(), (5, 6));
         assert_eq!(f.take(1, u64::MAX), Some(PAGE));
     }
+    #[test]
+    fn shared_pages_survive_releases_and_refcount_pressure() {
+        let mut f = Frames::new();
+        f.add(PAGE, 3 * PAGE, 0..0);
+        assert_eq!(f.take(2, u64::MAX), Some(PAGE));
+        assert!(f.exclusive(PAGE));
+        assert!(f.retain(PAGE + 1).is_none());
+        for _ in 0..255 {
+            f.retain(PAGE).unwrap();
+        }
+        assert_eq!(f.retain(PAGE), None);
+        assert!(!f.release(PAGE, 2));
+        for _ in 0..255 {
+            assert!(!f.exclusive(PAGE));
+            assert!(f.release(PAGE, 1));
+            assert_eq!(f.stats(), (2, 2));
+            assert!(f.take(1, u64::MAX).is_none());
+        }
+        assert!(f.exclusive(PAGE));
+        assert!(f.release(PAGE, 2));
+        assert_eq!(f.retain(PAGE), None);
+        assert_eq!(f.stats(), (0, 2));
+    }
+
     #[test]
     fn dma_limit_and_large_region_reuse() {
         let mut f = Frames::new();

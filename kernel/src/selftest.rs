@@ -16,6 +16,8 @@ fn wait(mut ready: impl FnMut() -> bool) {
 
 pub fn run(volume: &'static crate::drivers::data::Volume) {
     let baseline = pmm::stats();
+    assert!(mm::paging::selftest());
+    task::sched::check_ap_fault();
     serial_println!("KUI_TEST frames={} used={}", baseline.1, baseline.0);
     let page = pmm::alloc_frame().unwrap();
     unsafe { mm::phys_to_virt(page).write_bytes(0xa5, pmm::PAGE_SIZE) };
@@ -47,7 +49,9 @@ pub fn run(volume: &'static crate::drivers::data::Volume) {
         }
         assert_eq!(baseline, pmm::stats());
     }
-    serial_println!("KUI_TEST workers=256");
+    let cores = (crate::arch::smp::info().online_cpus - 1).min(8) as u32;
+    assert_eq!(task::sched::worker_count(), cores);
+    serial_println!("KUI_TEST workers=256 native_ap_cores={}", cores);
     let elf = crate::boot_asset(b"linux-text.elf").unwrap();
     assert!(task::run_linux(elf, &["invalid", "bad\0arg"], b"").is_none());
     assert_eq!(baseline, pmm::stats());
@@ -74,6 +78,34 @@ pub fn run(volume: &'static crate::drivers::data::Volume) {
         wait(|| pmm::stats() == baseline);
     }
     serial_println!("KUI_TEST elf=320");
+    crate::task::elf::check_dynamic();
+    let probe = crate::boot_asset(b"lifecycle-probe.elf").unwrap();
+    for _ in 0..8 {
+        let pid = task::run_linux(probe, &["lifecycle"], &[]).unwrap();
+        wait(|| {
+            let result = task::linux_snapshot("lifecycle").unwrap();
+            if result.pid != pid || result.state != "exited" {
+                return false;
+            }
+            assert_eq!(result.exit, Some(0), "lifecycle fault={:?}", result.fault);
+            true
+        });
+        wait(|| pmm::stats().0 == baseline.0);
+    }
+    serial_println!("KUI_TEST lifecycle=ok rounds=8 x87=ok sse2=ok");
+    let supervisor = crate::boot_asset(b"linux-supervise.elf").unwrap();
+    let pid = task::run_linux(supervisor, &["supervise", "/bin/echo", "recovered"], &[]).unwrap();
+    wait(|| {
+        let result = task::linux_snapshot("supervise").unwrap();
+        if result.pid != pid || result.state != "exited" {
+            return false;
+        }
+        assert_eq!(result.exit, Some(0));
+        assert_eq!(result.output, "supervise: restarting child\nrecovered\n");
+        true
+    });
+    wait(|| pmm::stats() == baseline);
+    serial_println!("KUI_TEST supervisor=ok queues=ok");
     let file_probe = crate::boot_asset(b"file-probe.elf").unwrap();
     let log = "/data/server.log";
     let csv = "/data/metrics.csv";
@@ -109,6 +141,8 @@ pub fn run(volume: &'static crate::drivers::data::Volume) {
     wait(|| pmm::stats() == baseline);
     serial_println!("KUI_TEST vfs=ok isolated_readers=4");
     check_ipc(volume);
+    check_shell_jobs();
+    check_tty();
     let probe = crate::boot_asset(b"memory-probe.elf").unwrap();
     // No syscalls or yields. Only timer preemption can return control here.
     let spinner = task::run_linux(probe, &["spin", "until", "killed"], &[]).unwrap();
@@ -247,4 +281,120 @@ fn check_ipc(volume: &'static crate::drivers::data::Volume) {
     }
     wait(|| pmm::stats() == baseline);
     crate::serial_println!("KUI_TEST ipc=ok bytes=8193");
+}
+
+fn check_shell_jobs() {
+    use alloc::vec;
+    let before = pmm::stats();
+    let echo = crate::boot_asset(b"linux-echo.elf").unwrap();
+    let cat = crate::boot_asset(b"linux-cat.elf").unwrap();
+    let sleep = crate::boot_asset(b"linux-sleep.elf").unwrap();
+    let collect = |pid| {
+        let mut result = None;
+        wait(|| {
+            result = task::take_job(pid);
+            result.is_some()
+        });
+        assert!(task::take_job(pid).is_none());
+        result.unwrap()
+    };
+    // Identically named jobs can finish before the shell collects either.
+    let first = task::spawn_job(
+        &[task::Stage {
+            image: echo,
+            argv: vec!["echo", "first"],
+        }],
+        vec![],
+        None,
+    )
+    .unwrap()[0];
+    wait(|| {
+        task::snapshot()
+            .iter()
+            .any(|t| t.pid == first && t.state == "exited")
+    });
+    let second = task::spawn_job(
+        &[task::Stage {
+            image: echo,
+            argv: vec!["echo", "second"],
+        }],
+        vec![],
+        None,
+    )
+    .unwrap()[0];
+    assert_eq!(collect(second).out, b"second\n");
+    assert_eq!(collect(first).out, b"first\n");
+
+    let input: Vec<u8> = (0..65536).map(|n| n as u8).collect();
+    let stages: Vec<_> = (0..4)
+        .map(|_| task::Stage {
+            image: cat,
+            argv: vec!["cat"],
+        })
+        .collect();
+    let ids = task::spawn_job(&stages, input.clone(), None).unwrap();
+    for (i, pid) in ids.into_iter().enumerate() {
+        let result = collect(pid);
+        assert_eq!(result.status, 0);
+        if i == 3 {
+            assert!(result.out == input);
+        } else {
+            assert!(result.out.is_empty());
+        }
+    }
+
+    let start = pic_pit::uptime_ms();
+    let sleeper = task::spawn_job(
+        &[task::Stage {
+            image: sleep,
+            argv: vec!["sleep", "1"],
+        }],
+        vec![],
+        None,
+    )
+    .unwrap()[0];
+    wait(|| {
+        task::snapshot()
+            .iter()
+            .any(|t| t.pid == sleeper && t.state == "sleeping")
+    });
+    assert_eq!(collect(sleeper).status, 0);
+    assert!(pic_pit::uptime_ms() >= start + 1000);
+    wait(|| pmm::stats() == before);
+    serial_println!("KUI_TEST shell=ok stages=4 bytes=65536");
+}
+
+fn check_tty() {
+    use task::sched::{spawn_terminal, tty};
+    let before = pmm::stats();
+    let stage = task::Stage {
+        image: crate::boot_asset(b"tty-probe.elf").unwrap(),
+        argv: alloc::vec!["tty-probe"],
+    };
+    let binding = tty::Binding {
+        shell: false,
+        input: true,
+        output: true,
+        size: [24, 80, 0, 0],
+    };
+    let pid = spawn_terminal(&[stage], Vec::new(), None, binding).unwrap()[0];
+    let mut bytes = Vec::new();
+    let size = [21, 80, 640, 378];
+    wait(|| tty::drain(pid, size, &mut bytes));
+    assert!(tty::submit(pid, Some(b"ab\n")));
+    // Leave the 4 KiB queue full until the writer sleeps.
+    wait(|| {
+        task::snapshot()
+            .iter()
+            .any(|t| t.pid == pid && t.state == "tty")
+    });
+    wait(|| tty::drain(pid, size, &mut bytes));
+    assert_eq!(bytes.len(), 81920);
+    for (i, &pair) in bytes.iter().enumerate() {
+        assert_eq!(pair, (i / 128 % 2 == 1, (i % 128) as u8));
+    }
+    assert!(tty::submit(pid, Some(b"")));
+    wait(|| task::take_job(pid).is_some_and(|r| r.status == 0));
+    wait(|| pmm::stats() == before);
+    serial_println!("KUI_TEST tty=ok bytes=81920");
 }

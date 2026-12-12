@@ -56,6 +56,10 @@ struct FileEntry {
 }
 
 impl Volume {
+    pub fn entries(&self) -> impl Iterator<Item = &str> {
+        self.files.iter().map(|entry| entry.name.as_str())
+    }
+
     fn lookup(&self, name: &str) -> Result<&FileEntry, &'static str> {
         self.files.iter().find(|entry| entry.name == name).ok_or("Data file not found")
     }

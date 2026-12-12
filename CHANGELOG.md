@@ -6,6 +6,11 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 ### Added
 
+- Run a dynamically linked PIE with `dyncheck` or restart a failed program with `supervise /bin/PROGRAM`.
+- Linux programs can fork, exec, wait for children, handle signals, start shared-memory threads, duplicate descriptors and exchange messages through local socket pairs or private queues.
+- Added demand allocation, copy-on-write memory, anonymous page protection, thread-local storage, futex waits and x87/SSE context switching.
+
+- Open Terminal from Start or press F3. Run static Linux programs from the data disk, chain up to four processes, redirect output to temporary files and manage background jobs. The userspace shell supports history and tab completion. Interactive programs receive typed lines and stream output as they run. Ctrl+C interrupts the foreground job and Ctrl+D sends EOF on an empty line.
 - Pipe a file into a separate Linux process with `/linux /data/server.log | words` or `| lines` in Run. Only the file reader receives access to the source file.
 - Run `/linux /data/server.log` to preview a file offline. Static Linux programs can open, read, seek and close the one file named at launch. Use `--include` when building a data image to add your own files.
 - Static Linux programs can allocate and release up to 2 MiB of private, non-executable memory per process with anonymous `mmap` and `munmap`.
@@ -14,7 +19,7 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 ### Changed
 
-- kui sizes its kernel heap at boot, uses multiple regions of available RAM for pages, and grows the task table from four slots to as many as 256. Idle secondary CPUs now halt while the boot CPU schedules processes.
+- kui sizes its kernel heap at boot, uses multiple regions of available RAM for pages, and grows the task table from four slots to as many as 256. Secondary CPUs run framebuffer jobs and bounded native user tasks, then halt until the next work interrupt. Legacy interrupts use I/O APIC routing with a PIC fallback.
 - Shortened the setup guide for trying the ISO and running demo, live, or offline sessions.
 - The ISO now includes the Inter source URL, checksum, and tool versions in `source.json`.
 

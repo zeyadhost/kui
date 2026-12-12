@@ -1,4 +1,5 @@
 //! Fixed-layout, private address spaces for the built-in userspace programs.
+use alloc::sync::Arc;
 use core::arch::{asm, global_asm, x86_64::__cpuid};
 use core::mem::size_of;
 use core::ptr::{addr_of, copy_nonoverlapping};
@@ -11,7 +12,6 @@ const DATA: u64 = 0x0040_1000;
 pub(super) const STACK: u64 = 0x7fff_f000;
 const STACK_PAGES: usize = 4;
 pub(super) const PAGE_SIZE: u64 = pmm::PAGE_SIZE as u64;
-const PHYS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const USER_END: u64 = 0x0000_8000_0000_0000;
 
 pub(super) enum Program<'a> {
@@ -150,7 +150,7 @@ pub(super) struct AddressSpace(u64);
 
 impl AddressSpace {
     pub(super) fn map_fresh(&self, virt: u64, writable: bool, executable: bool) -> Option<u64> {
-        let phys = pmm::alloc_frame()?;
+        let phys = pmm::alloc_user_frame()?;
         if paging::map_user_page(self.0, virt, phys, writable, executable) {
             Some(phys)
         } else {
@@ -166,74 +166,69 @@ impl AddressSpace {
     }
 
     fn translate(&self, addr: u64, writable: bool) -> Option<u64> {
-        if addr >= USER_END {
-            return None;
-        }
-        let required = paging::PTE_USER | paging::PTE_PRESENT
-            | if writable { paging::PTE_WRITABLE } else { 0 };
-        let mut phys = self.0;
-        for shift in [39, 30, 21, 12] {
-            let index = ((addr >> shift) & 511) as usize;
-            let entry = unsafe { phys_to_virt(phys).cast::<u64>().add(index).read_volatile() };
-            if entry & required != required || (shift != 12 && entry & paging::PTE_HUGE != 0) {
-                return None;
-            }
-            phys = entry & PHYS_MASK;
-        }
-        Some(phys + (addr & (PAGE_SIZE - 1)))
+        paging::translate_user(self.0, addr, writable)
     }
-}
-
-// This tree contains only private 4 KiB mappings in PML4 entries 0..256.
-// Recursing over present entries also unwinds partially constructed mappings.
-unsafe fn free_table(table: u64, level: u8) {
-    let entries = phys_to_virt(table).cast::<u64>();
-    for index in 0..if level == 4 { 256 } else { 512 } {
-        let entry = entries.add(index).read_volatile();
-        if entry & paging::PTE_PRESENT != 0 {
-            let child = entry & PHYS_MASK;
-            if level == 1 {
-                pmm::free_contiguous(child, 1);
-            } else {
-                free_table(child, level - 1);
-            }
-        }
-    }
-    pmm::free_contiguous(table, 1);
 }
 
 impl Drop for AddressSpace {
     fn drop(&mut self) {
-        unsafe { free_table(self.0, 4) };
+        unsafe { paging::free_user_space(self.0) };
     }
 }
 
 pub(super) struct UserImage {
-    pub(super) space: AddressSpace,
+    pub(super) space: Arc<AddressSpace>,
     kernel_stack_phys: u64,
 }
 
 impl UserImage {
     pub(super) fn new(program: Program<'_>) -> Option<Self> {
+        Self::new_with_env(program, &[])
+    }
+
+    pub(super) fn new_with_env(program: Program<'_>, env: &[&str]) -> Option<Self> {
         if !enable_nx() {
             return None;
         }
-        let space = AddressSpace(paging::create_user_address_space()?);
+        let space = Arc::new(AddressSpace(paging::create_user_address_space()?));
         let (rip, rsp) = if let Program::Linux { bytes, argv } = program {
-            super::elf::load_elf(&space, bytes, argv)?
+            super::elf::load_elf(&space, bytes, argv, env)?
         } else {
             Self::load_builtin(&space, program)?;
             (CODE, STACK + PAGE_SIZE - 32)
         };
         let image = Self {
             space,
-            kernel_stack_phys: pmm::alloc_contiguous(STACK_PAGES)?,
+            kernel_stack_phys: pmm::alloc_user_contiguous(STACK_PAGES)?,
         };
         let frame = image.initial_frame() as *mut TrapFrame;
         unsafe {
             frame.write(TrapFrame { rip, cs: USER_CS, rflags: 0x202, rsp, ss: USER_SS, ..TrapFrame::default() });
         }
         Some(image)
+    }
+
+    fn child(space: Arc<AddressSpace>, mut frame: TrapFrame) -> Option<Self> {
+        let image = Self {
+            space,
+            kernel_stack_phys: pmm::alloc_user_contiguous(STACK_PAGES)?,
+        };
+        frame.rax = 0;
+        unsafe { (image.initial_frame() as *mut TrapFrame).write(frame) };
+        Some(image)
+    }
+
+    pub(super) fn fork(&self, frame: &TrapFrame) -> Option<Self> {
+        let root = paging::fork_user_space(self.cr3())?;
+        Self::child(Arc::new(AddressSpace(root)), *frame)
+    }
+
+    pub(super) fn thread(&self, frame: &TrapFrame, rsp: u64) -> Option<Self> {
+        self.space.translate(rsp.checked_sub(1)?, true)?;
+        if rsp >= USER_END {
+            return None;
+        }
+        Self::child(self.space.clone(), TrapFrame { rsp, ..*frame })
     }
 
     fn load_builtin(space: &AddressSpace, program: Program<'_>) -> Option<()> {

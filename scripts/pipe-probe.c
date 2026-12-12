@@ -5,6 +5,14 @@
 #define WRITE(fd) call(1, fd, (long)buf, sizeof(buf))
 #define CLOSE(fd) call(3, fd, 0, 0)
 
+static long socketpair(long type, long address) {
+    register long arg4 __asm__("r10") = address;
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(53L), "D"(1L), "S"(type), "d"(0L), "r"(arg4)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+
 int program(long argc, char **argv) {
     char buf[256] = {0};
     int fds[2];
@@ -35,6 +43,24 @@ int program(long argc, char **argv) {
         default: return 1;
         }
     }
+    for (int i = 0; i < 40; i++) CHECK(socketpair(1, -1) == -14);
+    CHECK(socketpair(1 | 0x80800, (long)fds) == 0);
+    CHECK(fds[0] == 3 && fds[1] == 4);
+    CHECK(call(32, 3, 0, 0) == 5 && CLOSE(3) == 0);
+    CHECK(call(33, 5, 5, 0) == 5 && call(292, 5, 5, 0) == -22);
+    CHECK(call(292, 5, 3, 0x80000) == 3);
+    CHECK(call(33, 15, 3, 0) == -9);
+    CHECK(WRITE(3) == sizeof(buf) && READ(4) == sizeof(buf));
+    CHECK(WRITE(4) == sizeof(buf) && READ(5) == sizeof(buf));
+    CHECK(READ(3) == -11 && CLOSE(3) == 0);
+    CHECK(call(33, 4, 5, 0) == 5 && READ(4) == 0);
+    CHECK(CLOSE(4) == 0 && CLOSE(5) == 0);
+    CHECK(socketpair(2, (long)fds) == 0);
+    CHECK(call(1, 3, (long)"abc", 3) == 3);
+    CHECK(call(1, 3, (long)"xyz", 3) == 3);
+    CHECK(call(0, 4, (long)buf, 1) == 1 && buf[0] == 'a');
+    CHECK(READ(4) == 3 && buf[0] == 'x' && buf[2] == 'z');
+    CHECK(CLOSE(3) == 0 && CLOSE(4) == 0);
     CHECK(call(293, (long)fds, 1, 0) == -22);
     for (int i = 0; i < 40; i++) CHECK(call(22, -1, 0, 0) == -14);
     CHECK(call(293, (long)fds, 0x80800, 0) == 0);

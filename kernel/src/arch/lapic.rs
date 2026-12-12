@@ -4,6 +4,7 @@ use core::ptr::{read_volatile, write_volatile};
 use crate::{drivers::rtc, mm::paging};
 
 pub const TIMER_VECTOR: u8 = 0x40;
+pub const WORK_VECTOR: u8 = 0x41;
 pub const SPURIOUS_VECTOR: u8 = 0xff;
 
 const IA32_APIC_BASE: u32 = 0x1b;
@@ -53,21 +54,7 @@ impl Access {
 impl Timer {
     // Caller masks interrupts until the timer and its interrupt handler are ready.
     pub fn init() -> Option<Self> {
-        if __cpuid(1).edx & (1 << 9) == 0 {
-            return None;
-        }
-        let apic_base = unsafe { read_msr(IA32_APIC_BASE) };
-        if apic_base & APIC_ENABLE == 0 {
-            unsafe { write_msr(IA32_APIC_BASE, apic_base | APIC_ENABLE) };
-        }
-        let access = if apic_base & X2APIC_ENABLE != 0 {
-            Access::X2Apic
-        } else {
-            let phys = apic_base & 0x000f_ffff_ffff_f000;
-            Access::Mmio(paging::map_mmio(phys, 4096))
-        };
-
-        access.write(SPURIOUS, (1 << 8) | u32::from(SPURIOUS_VECTOR));
+        let access = *LOCAL.get()?;
         access.write(LVT_TIMER, MASKED | u32::from(TIMER_VECTOR));
         access.write(DIVIDE_CONFIG, 0b0011); // Divide the APIC timer input by 16.
         access.write(INITIAL_COUNT, u32::MAX);
@@ -102,4 +89,68 @@ unsafe fn read_msr(reg: u32) -> u64 {
 
 unsafe fn write_msr(reg: u32, value: u64) {
     asm!("wrmsr", in("ecx") reg, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nostack));
+}
+
+static LOCAL: spin::Once<Access> = spin::Once::new();
+
+/// Map the register bank once on the BSP. Each CPU sees its own registers.
+pub fn init_local() -> Option<u32> {
+    if __cpuid(1).edx & (1 << 9) == 0 {
+        return None;
+    }
+    let base = unsafe { read_msr(IA32_APIC_BASE) };
+    if base & APIC_ENABLE == 0 {
+        unsafe { write_msr(IA32_APIC_BASE, base | APIC_ENABLE) };
+    }
+    let access = *LOCAL.call_once(|| {
+        if base & X2APIC_ENABLE != 0 {
+            Access::X2Apic
+        } else {
+            Access::Mmio(paging::map_mmio(base & 0x000f_ffff_ffff_f000, 4096))
+        }
+    });
+    if matches!(access, Access::X2Apic) != (base & X2APIC_ENABLE != 0) {
+        return None;
+    }
+    access.write(SPURIOUS, (1 << 8) | u32::from(SPURIOUS_VECTOR));
+    let id = access.read(0x20);
+    Some(match access {
+        Access::Mmio(_) => id >> 24,
+        Access::X2Apic => id,
+    })
+}
+
+pub fn init_worker() -> Option<u32> {
+    let id = init_local()?;
+    let access = *LOCAL.get()?;
+    for reg in [LVT_TIMER, 0x350, 0x360] {
+        access.write(reg, MASKED);
+    }
+    access.write(0x80, 0); // task priority
+    Some(id)
+}
+
+pub fn eoi() {
+    if let Some(access) = LOCAL.get() {
+        access.write(EOI, 0);
+    }
+}
+
+pub fn wake(id: u32) {
+    let access = *LOCAL.get().unwrap();
+    // Fixed delivery, physical destination, edge triggered, assert.
+    let command = (1 << 14) | u32::from(WORK_VECTOR);
+    match access {
+        Access::X2Apic => unsafe {
+            core::arch::asm!("mfence", "lfence", options(nostack));
+            write_msr(0x830, (u64::from(id) << 32) | u64::from(command));
+        },
+        Access::Mmio(_) => {
+            while access.read(0x300) & (1 << 12) != 0 {
+                core::hint::spin_loop();
+            }
+            access.write(0x310, id << 24);
+            access.write(0x300, command);
+        }
+    }
 }

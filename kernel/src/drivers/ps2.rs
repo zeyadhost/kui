@@ -22,6 +22,10 @@ pub enum KeyEvent {
     SelectHome,
     SelectEnd,
     SelectAll,
+    Interrupt,
+    Eof,
+    PageUp,
+    PageDown,
     F1,
     F2,
     F3,
@@ -275,6 +279,8 @@ fn keyboard_byte(scancode: u8) {
             0x1D => { st.ctrl |= 2; None }
             0x9D => { st.ctrl &= !2; None }
             0x47 => Some(if st.shift != 0 { KeyEvent::SelectHome } else { KeyEvent::Home }),
+            0x49 => Some(KeyEvent::PageUp),
+            0x51 => Some(KeyEvent::PageDown),
             0x48 => Some(KeyEvent::Up),
             0x4B => Some(if st.shift != 0 { KeyEvent::SelectLeft } else { KeyEvent::Left }),
             0x4D => Some(if st.shift != 0 { KeyEvent::SelectRight } else { KeyEvent::Right }),
@@ -312,6 +318,8 @@ fn keyboard_byte(scancode: u8) {
     }
 
     let ev = match scancode {
+        0x20 if st.ctrl != 0 => Some(KeyEvent::Eof),
+        0x2E if st.ctrl != 0 => Some(KeyEvent::Interrupt),
         0x1E if st.ctrl != 0 => Some(KeyEvent::SelectAll),
         0x01 => Some(KeyEvent::Escape),
         0x0E => Some(KeyEvent::Backspace),
@@ -409,6 +417,10 @@ pub(super) fn usb_key(usage: u8, modifiers: u8) {
     use KeyEvent::*;
     let shift = modifiers & 0x22 != 0;
     let key = match usage {
+        0x4B => PageUp,
+        0x4E => PageDown,
+        0x07 if modifiers & 0x11 != 0 => Eof,
+        0x06 if modifiers & 0x11 != 0 => Interrupt,
         0x04 if modifiers & 0x11 != 0 => SelectAll,
         0x04..=0x1D => Char(char::from(if shift { b'A' } else { b'a' } + usage - 4)),
         0x1E..=0x27 => Char(scancode_to_char(usage - 0x1C, shift).unwrap()),

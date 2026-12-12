@@ -1,0 +1,106 @@
+//! Replace the current image atomically. No descriptors or scheduler state
+//! change until the replacement image, arguments, and initial frame are ready.
+use super::*;
+use crate::task::{elf::MAX_ARGS, PROGRAMS};
+
+fn string<'a>(image: &UserImage, address: u64, buf: &'a mut [u8]) -> Result<&'a str, i64> {
+    for i in 0..buf.len() {
+        let p = address.checked_add(i as u64).ok_or(vfs::EFAULT)?;
+        if !image.copy_from_user(p, &mut buf[i..=i]) {
+            return Err(vfs::EFAULT);
+        }
+        if buf[i] == 0 {
+            return core::str::from_utf8(&buf[..i]).map_err(|_| vfs::EINVAL);
+        }
+    }
+    Err(-7) // E2BIG
+}
+
+fn vector<'a>(
+    image: &UserImage,
+    address: u64,
+    storage: &'a mut [[u8; 129]; MAX_ARGS],
+    out: &mut [&'a str; MAX_ARGS],
+) -> Result<usize, i64> {
+    if address == 0 {
+        return Ok(0);
+    }
+    let mut slots = storage.iter_mut();
+    for i in 0..=MAX_ARGS {
+        let p = address.checked_add(i as u64 * 8).ok_or(vfs::EFAULT)?;
+        let mut raw = [0; 8];
+        if !image.copy_from_user(p, &mut raw) {
+            return Err(vfs::EFAULT);
+        }
+        let ptr = u64::from_le_bytes(raw);
+        if ptr == 0 {
+            return Ok(i);
+        }
+        let slot = slots.next().ok_or(-7)?;
+        out[i] = string(image, ptr, slot)?;
+    }
+    Err(-7)
+}
+
+impl Scheduler {
+    pub(super) fn exec(&mut self, f: &TrapFrame) -> Result<u64, i64> {
+        let t = &self.tasks[self.current];
+        if t.tty.as_ref().is_some_and(|tty| tty.binding.shell) {
+            return Err(-1);
+        }
+        if t.process.group != t.pid
+            || self.tasks.iter().any(|other| {
+                other.pid != t.pid
+                    && other.state != TaskState::Exited
+                    && other.process.group == t.process.group
+            })
+        {
+            return Err(-16); // EBUSY until the other threads exit
+        }
+        let image = t.image.as_ref().ok_or(vfs::EFAULT)?;
+        let files = t.files.as_ref().ok_or(vfs::EBADF)?;
+        let mut path = [0; vfs::PATH_MAX];
+        let path = string(image, f.rdi, &mut path).map_err(|e| if e == -7 { -36 } else { e })?;
+        let bytes = if let Some(name) = path.strip_prefix("/bin/") {
+            let (_, module) = PROGRAMS
+                .iter()
+                .find(|(program, _)| *program == name)
+                .ok_or(-2)?;
+            crate::boot_asset(module).ok_or(-2)?
+        } else {
+            let file = files.granted().ok_or(-2)?;
+            if path.strip_prefix(vfs::DATA_ROOT) != Some(file.name) {
+                return Err(-2);
+            }
+            file.bytes
+        };
+        let mut args = [[0; 129]; MAX_ARGS];
+        let mut vars = [[0; 129]; MAX_ARGS];
+        let mut argv = [""; MAX_ARGS];
+        let mut env = [""; MAX_ARGS];
+        let argc = vector(image, f.rsi, &mut args, &mut argv)?;
+        let envc = vector(image, f.rdx, &mut vars, &mut env)?;
+        let program = Program::Linux {
+            bytes,
+            argv: &argv[..argc.max(1)],
+        };
+        let next = UserImage::new_with_env(program, &env[..envc]).ok_or(-8)?; // ENOEXEC
+        let mask = files.exec_mask();
+        for fd in 0..u16::BITS {
+            if mask & (1 << fd) != 0 {
+                let _ = self.close_fd(fd as u64);
+            }
+        }
+        let t = &mut self.tasks[self.current];
+        t.process.after_exec();
+        t.saved_rsp = next.initial_frame();
+        t.kernel_stack_top = next.kernel_stack_top();
+        t.cr3 = next.cr3();
+        // The syscall still runs on the old stack until iretq switches RSP.
+        self.old_image = t.image.replace(next);
+        gdt_idt::set_tss_rsp0(t.kernel_stack_top);
+        super::process::set_fs(0);
+        unsafe { paging::switch_cr3(t.cr3) };
+        Ok(t.saved_rsp)
+    }
+}

@@ -25,6 +25,8 @@ def journal(disk, torn):
 
 
 for ram, cpus in [(128, 1), (1024, 4)]:
+    if cpus > 1 and os.getenv("KUI_NO_ACPI"):
+        continue
     kvm = not os.getenv("KUI_TCG") and os.access("/dev/kvm", os.R_OK | os.W_OK)
     accel = ["-enable-kvm", "-cpu", "host"] if kvm else ["-accel", "tcg", "-cpu", "max"]
     command = ["qemu-system-x86_64", *accel, "-display", "none", "-serial", "stdio",
@@ -33,6 +35,8 @@ for ram, cpus in [(128, 1), (1024, 4)]:
                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]
     print(f"QEMU {ram} MiB, {cpus} vCPU", flush=True)
     torn = cpus == 1
+    if os.getenv("KUI_NO_ACPI"):
+        command += ["-machine", "acpi=off"]
     with tempfile.NamedTemporaryFile() as disk, tempfile.TemporaryDirectory() as tmp:
         data = Path(tmp) / "data.iso"
         blob = Path(tmp) / "sample.bin"
@@ -49,10 +53,23 @@ for ram, cpus in [(128, 1), (1024, 4)]:
         except subprocess.TimeoutExpired as error:
             raise SystemExit((error.stdout or b"").decode(errors="replace") + "\nKernel timeout")
     log = run.stdout.decode(errors="replace")
+    route = "PIC" if os.getenv("KUI_NO_ACPI") else "I/O APIC"
+    if f"timer: 8254 PIT via {route} at " not in log:
+        raise SystemExit(log + f"\nExpected timer route {route}")
+    print(f"Timer via {route}")
     frames = re.search(r"KUI_TEST frames=(\d+)", log)
     if (run.returncode != 33 or "KUI_TEST PASS" not in log or
             "KUI_TEST vfs=ok" not in log or
+            (cpus > 1 and "KUI_TEST ap_fault=14" not in log) or
+            f"KUI_TEST workers=256 native_ap_cores={cpus-1}" not in log or
+            "KUI_TEST supervisor=ok queues=ok" not in log or
+            "KUI_TEST lazy=512 cow=ok heap=3072 pressure=ok" not in log or
+            "KUI_TEST lifecycle=ok rounds=8 x87=ok sse2=ok" not in log or
+            "KUI_TEST dynamic=ok" not in log or
+            f"KUI_TEST smp_workers={cpus-1}" not in log or
             "KUI_TEST ipc=ok" not in log or
+            "KUI_TEST tty=ok" not in log or
+            "KUI_TEST shell=ok" not in log or
             f"KUI_TEST app_generation={7 if torn else 8}\n" not in log.replace("\r", "") or
             ("[APP] Ignoring incomplete or corrupt save in slot 1" in log) != torn or
             not frames or int(frames[1]) < ram * 128 or f"smp: {cpus}/{cpus}" not in log):

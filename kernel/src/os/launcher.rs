@@ -106,6 +106,7 @@ impl KuiOs {
                     Entry::new("Apps", Folder, Action::Page(Page::Apps)),
                     Entry::new("Examples", IconKind::App, Action::Page(Page::Examples)),
                     Entry::new("Open file...", Folder, Window(WindowKind::Files)),
+                    Entry::new("Terminal", IconKind::Console, Window(WindowKind::Terminal)),
                     Entry::new("Event Recorder", Events, App("events".into())),
                     Entry::new("OpenUI", OpenUi, Window(WindowKind::Monitor)),
                     Entry::new("Gateway setup", Gateway, Window(WindowKind::Gateway)),

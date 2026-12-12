@@ -321,12 +321,16 @@ impl Framebuffer {
     pub fn draw_char(&mut self, x: i32, y: i32, ch: char, color: u32, bold: bool) {
         match self.text_face {
             TextFace::Bitmap => self.draw_bitmap_char(x, y, ch, color, bold),
-            TextFace::Compact => { self.draw_atlas_glyph(x, y, ch, color, bold); }
+            TextFace::Compact | TextFace::Terminal => { self.draw_atlas_glyph(x, y, ch, color, bold); }
         }
     }
 
     fn draw_atlas_glyph(&mut self, x: i32, y: i32, ch: char, color: u32, semibold: bool) -> i32 {
-        let glyph = typography::glyph(ch, semibold);
+        let glyph = if self.text_face == TextFace::Terminal {
+            typography::terminal_glyph(ch)
+        } else {
+            typography::glyph(ch, semibold)
+        };
         let (cx0, cy0, cx1, cy1) = self.clip_bounds();
         let left = x + glyph.left;
         let top = y + glyph.top;
@@ -384,7 +388,7 @@ impl Framebuffer {
                     self.draw_bitmap_char(pen, y, ch, color, bold);
                     font::CHAR_W
                 }
-                TextFace::Compact => self.draw_atlas_glyph(pen, y, ch, color, bold),
+                TextFace::Compact | TextFace::Terminal => self.draw_atlas_glyph(pen, y, ch, color, bold),
             };
         }
     }
@@ -564,12 +568,36 @@ impl Framebuffer {
         let previous = self
             .presented
             .get_or_insert_with(|| vec![0; self.back.len()]);
+        // Compare horizontal bands on APs. Keep MMIO writes and cursor
+        // composition on the BSP, and join before mutating the saved frame.
+        #[cfg(target_os = "none")]
+        let dirty = if !first && self.height >= 128 && crate::arch::smp::info().online_cpus > 1 {
+            use core::sync::atomic::{AtomicU64, Ordering};
+            let changed = AtomicU64::new(0);
+            let back = self.back.as_slice();
+            let saved = previous.as_slice();
+            let rows = (self.height as usize).div_ceil(64);
+            let pixels = rows * w;
+            crate::arch::smp::parallel_for(back.len().div_ceil(pixels), |band, _| {
+                let range = band * pixels..((band + 1) * pixels).min(back.len());
+                if back[range.clone()] != saved[range] {
+                    changed.fetch_or(1 << band, Ordering::Relaxed);
+                }
+            });
+            Some((changed.into_inner(), rows))
+        } else {
+            None
+        };
         for (y, (row, old)) in self
             .back
             .chunks_exact(w)
             .zip(previous.chunks_exact_mut(w))
             .enumerate()
         {
+            #[cfg(target_os = "none")]
+            if dirty.is_some_and(|(mask, rows)| mask & (1 << (y / rows)) == 0) {
+                continue;
+            }
             let (left, right) = if first {
                 (0, w)
             } else {

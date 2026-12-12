@@ -1,0 +1,77 @@
+//! A secondary CPU can borrow an immutable native process for one bounded
+//! interval ending at INT 80h. Only the counter and heartbeat images qualify.
+//! General ELF images still require the BSP's preemptible syscall path.
+use super::gdt_idt::{TrapFrame, WorkerTables};
+use crate::mm::paging;
+use core::arch::global_asm;
+
+global_asm!(
+    r#"
+    .text
+    .global kui_worker_enter
+    kui_worker_enter:
+        push rbp
+        push rbx
+        push r12
+        push r13
+        push r14
+        push r15
+        push rdi
+        // SysV entry RSP is 8 mod 16. After seven pushes it is aligned,
+        // as required by the hardware stack transition through TSS.RSP0.
+        mov [rsi], rsp
+        mov rsp, rdi
+        jmp kui_restore_frame
+
+    .global kui_worker_return
+    kui_worker_return:
+        push 0
+        push 128
+        push rax
+        push rbx
+        push rcx
+        push rdx
+        push rbp
+        push rsi
+        push rdi
+        push r8
+        push r9
+        push r10
+        push r11
+        push r12
+        push r13
+        push r14
+        push r15
+        cld
+    .global kui_worker_save
+    kui_worker_save:
+        mov rsi, rsp
+        mov rdi, [rsp + 176]
+        mov ecx, 22
+        rep movsq
+        add rsp, 184
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop rbx
+        pop rbp
+        ret
+"#
+);
+
+extern "C" {
+    fn kui_worker_enter(frame: *mut TrapFrame, rsp0: *mut u64);
+    pub(super) fn kui_worker_return();
+}
+
+/// The caller holds SCHED and grants this CPU exclusive access to the
+/// suspended task. Its code is immutable, never supplied by a user or ELF.
+pub(crate) unsafe fn run(index: usize, root: u64, frame: *mut TrapFrame) {
+    let previous = paging::current_cr3();
+    (*frame).rflags &= !0x200;
+    paging::switch_cr3(root);
+    kui_worker_enter(frame, WorkerTables::rsp0(index));
+    paging::switch_cr3(previous);
+    (*frame).rflags |= 0x200;
+}

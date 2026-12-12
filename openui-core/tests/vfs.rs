@@ -27,6 +27,11 @@ fn namespace_and_descriptor_limits() {
         assert_eq!(f.open(PATH, 0), Ok(fd));
     }
     assert_eq!(f.open(PATH, 0), Err(-24));
+    assert!(f.is_stdin());
+    assert_eq!(f.close(0), Ok(0));
+    assert!(!f.is_stdin());
+    assert_eq!(f.open(PATH, 0), Ok(0));
+    assert!(!f.is_stdin());
     assert!(f.can_write(1));
     assert_eq!(f.close(1), Ok(0));
     assert_eq!(f.close(1), Err(EBADF));
@@ -77,4 +82,62 @@ fn pipe_fds_share_the_file_table_and_require_two_free_slots() {
     pool.close(r);
     assert_eq!(table.free_pair(), Ok([3, 15]));
     assert_eq!(table.ends().count(), 1);
+}
+
+#[test]
+fn duplicates_share_offsets_but_not_close_on_exec_flags() {
+    let mut files = Files::new(Some(FILE));
+    assert_eq!(files.open(PATH, 0x80000), Ok(3));
+    assert_eq!(files.duplicate(3, None, false), Ok(4));
+    assert_eq!(files.exec_mask(), 1 << 3);
+    let mut child = files.clone();
+    assert_eq!(child.granted().unwrap().name, FILE.name);
+    assert_eq!(child.seek(4, 1, 0), Ok(1));
+    assert_eq!(files.seek(3, 0, 1), Ok(1));
+    assert_eq!(child.duplicate(4, Some(3), false), Ok(3));
+    assert_eq!(child.exec_mask(), 0);
+    assert_eq!(files.exec_mask(), 1 << 3);
+    assert_eq!(files.duplicate(2, Some(1), true), Ok(1));
+    assert_eq!(files.stdio(1), Some(2));
+    assert_eq!(files.duplicate(1, Some(1), false), Ok(1));
+    assert_eq!(files.exec_mask(), (1 << 3) | (1 << 1));
+    assert_eq!(files.duplicate(15, Some(1), false), Err(EBADF));
+    assert_eq!(files.stdio(1), Some(2));
+}
+
+#[test]
+fn local_datagrams_preserve_boundaries_and_both_endpoint_references() {
+    let mut files = Files::new(None);
+    let mut pipes = pipe::Pipes::new();
+    let (r, w) = pipes.pair(false).unwrap();
+    let (rx, tx) = pipes.pair(false).unwrap();
+    pipes.records(r);
+    pipes.records(rx);
+    files.socket(3, r, tx);
+    files.socket(4, rx, w);
+    assert_eq!(files.io_end(3, false), Some(r));
+    assert_eq!(files.io_end(3, true), Some(tx));
+    assert_eq!(files.ends().count(), 4);
+    pipes.retain(w);
+    pipes.close(w);
+    assert_eq!(pipes.write(w, 4095, |_| panic!()), Err(-90));
+    assert_eq!(pipes.write(w, 0, |_| panic!()), Ok(0));
+    assert_eq!(pipes.read(r, 8, |_| panic!()), Ok(0));
+    for size in [4080, 7] {
+        assert_eq!(
+            pipes.write(w, size, |b| {
+                b.fill(size as u8);
+                true
+            }),
+            Ok(size as i64)
+        );
+    }
+    assert_eq!(pipes.read(r, 3, |_| false), Err(EFAULT));
+    assert_eq!(pipes.read(r, 3, |b| b == [4080u16 as u8; 3]), Ok(3));
+    assert_eq!(pipes.write(w, 4000, |_| true), Ok(4000));
+    assert_eq!(pipes.read(r, 8, |b| b == [7; 7]), Ok(7));
+    assert_eq!(pipes.read(r, 4096, |_| true), Ok(4000));
+    assert_eq!(pipes.read(r, 1, |_| panic!()), Err(pipe::EAGAIN));
+    pipes.close(w);
+    assert_eq!(pipes.read(r, 1, |_| panic!()), Ok(0));
 }

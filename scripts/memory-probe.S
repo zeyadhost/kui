@@ -41,6 +41,34 @@ allocate:
     jne fail
     cmpb $3, 8192(%rbx)
     jne fail
+    # The first read above installed the pinned zero page. Writes must
+    # break COW. A protection round trip keeps data, DONTNEED drops it.
+    movb $9, 4096(%rbx)
+    lea 4096(%rbx), %rdi
+    mov $4096, %esi
+    xor %edx, %edx
+    mov $10, %eax
+    syscall
+    test %rax, %rax
+    jne fail
+    mov $3, %edx
+    mov $10, %eax
+    syscall
+    test %rax, %rax
+    jne fail
+    cmpb $9, 4096(%rbx)
+    jne fail
+    mov $4, %edx
+    mov $28, %eax
+    syscall
+    test %rax, %rax
+    jne fail
+    cmpb $0, 4096(%rbx)
+    jne fail
+    cmpb $1, (%rbx)
+    jne fail
+    cmpb $3, 8192(%rbx)
+    jne fail
     map 2097152
     cmp $-12, %rax
     jne fail

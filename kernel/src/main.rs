@@ -159,7 +159,7 @@ pub extern "C" fn _start() -> ! {
     );
 
     gdt_idt::init();
-    pic_pit::init_pic();
+    pic_pit::init_controllers(acpi.as_ref().and_then(|tables| tables.madt));
     pic_pit::set_timer_rate(100);
     let ps2_ports = ps2::init(width as i32, height as i32);
     gdt_idt::enable_interrupts();
@@ -182,7 +182,7 @@ pub extern "C" fn _start() -> ! {
         &mut fb,
         &mut row,
         &format!(
-            "smp: {}/{} CPUs initialized, 1 scheduling, BSP APIC ID {}",
+            "smp: {}/{} CPUs online, kernel workers + BSP APIC ID {}",
             smp.online_cpus, smp.total_cpus, smp.bsp_lapic_id
         ),
     );

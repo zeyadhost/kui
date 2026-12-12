@@ -99,18 +99,6 @@ pub fn set_tss_rsp0(rsp0: u64) {
     }
 }
 
-pub fn set_linux_fp_disabled(disabled: bool) {
-    // Linux ELF tasks require an FP context before they may use x87 or SSE.
-    let mut cr0: u64;
-    unsafe {
-        asm!("mov {}, cr0", out(reg) cr0, options(nostack));
-        let next = if disabled { cr0 | (1 << 3) } else { cr0 & !(1 << 3) };
-        if next != cr0 {
-            asm!("mov cr0, {}", in(reg) next, options(nostack));
-        }
-    }
-}
-
 pub fn init_syscall() -> bool {
     use core::arch::x86_64::__cpuid;
     if __cpuid(0x8000_0000).eax < 0x8000_0001 || __cpuid(0x8000_0001).edx & (1 << 11) == 0 {
@@ -122,7 +110,10 @@ pub fn init_syscall() -> bool {
     unsafe {
         write_msr(0xc000_0081, 0x08 << 32); // STAR: enter kernel CS 0x08, SS 0x10.
         write_msr(0xc000_0082, linux_syscall_entry as *const () as u64);
-        write_msr(0xc000_0084, (1 << 8) | (1 << 9) | (1 << 10) | (1 << 14) | (1 << 18));
+        write_msr(
+            0xc000_0084,
+            (1 << 8) | (1 << 9) | (1 << 10) | (1 << 14) | (1 << 18),
+        );
         let (lo, hi): (u32, u32);
         asm!("rdmsr", in("ecx") 0xc000_0080u32, out("eax") lo, out("edx") hi, options(nostack));
         write_msr(0xc000_0080, (u64::from(hi) << 32) | u64::from(lo | 1));
@@ -131,7 +122,7 @@ pub fn init_syscall() -> bool {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct TrapFrame {
     pub r15: u64,
     pub r14: u64,
@@ -184,6 +175,7 @@ impl IdtEntry {
     }
 }
 
+static mut WORKER_IDT: [IdtEntry; 256] = [IdtEntry::new(0, 0, 0); 256];
 static mut IDT: [IdtEntry; 256] = [IdtEntry::new(0, 0, 0); 256];
 
 global_asm!(
@@ -214,6 +206,7 @@ global_asm!(
         ISR_NOERR \n
     .endr
     ISR_NOERR 128
+    ISR_NOERR 65
     ISR_NOERR {lapic_timer}
     ISR_NOERR {lapic_spurious}
 
@@ -247,10 +240,28 @@ global_asm!(
         push r14
         push r15
         cld
+        // A borrowed native context must return a fault to its coordinator.
+        // Entering the normal fault handler here would deadlock on SCHED.
+        cmp qword ptr [rsp + 120], 32
+        jae .Lnormal_trap
+        cmp qword ptr [rsp + 120], 2
+        je .Lnormal_trap
+        test byte ptr [rsp + 144], 3
+        jz .Lnormal_trap
+        sub rsp, 16
+        sidt [rsp]
+        mov rax, [rsp + 2]
+        add rsp, 16
+        lea rdx, [rip + {worker_idt}]
+        cmp rax, rdx
+        je kui_worker_save
+    .Lnormal_trap:
         mov rdi, rsp
         and rsp, -16
         call rust_isr_dispatch
         mov rsp, rax
+    .global kui_restore_frame
+    kui_restore_frame:
         pop r15
         pop r14
         pop r13
@@ -278,6 +289,7 @@ global_asm!(
     .endr
     .popsection
 "#,
+    worker_idt = sym WORKER_IDT,
     user_rsp = sym SYSCALL_USER_RSP,
     stack_top = sym SYSCALL_STACK_TOP,
     user_ss = const USER_SS,
@@ -291,6 +303,7 @@ extern "C" {
     static kui_isr_handlers: [unsafe extern "C" fn(); 48];
     fn isr_stub_128();
     fn isr_stub_64();
+    fn isr_stub_65();
     fn isr_stub_255();
     fn linux_syscall_entry();
 }
@@ -304,6 +317,9 @@ extern "C" fn rust_isr_dispatch(frame_rsp: u64) -> u64 {
             let cr2: u64;
             unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
             if frame.cs & 3 == 3 {
+                if frame.vector == 14 && crate::task::sched::resolve_fault(cr2, frame.err_code) {
+                    return frame_rsp;
+                }
                 crate::serial_println!(
                     "[kui] Ring-3 fault pid={} vec={} rip={:#x} cr2={:#x}",
                     crate::task::sched::current_pid(),
@@ -315,10 +331,7 @@ extern "C" fn rust_isr_dispatch(frame_rsp: u64) -> u64 {
             }
             crate::fatal(format_args!(
                 "exception: vector={} error={:#x} rip={:#x} cr2={:#x}",
-                frame.vector,
-                frame.err_code,
-                frame.rip,
-                cr2
+                frame.vector, frame.err_code, frame.rip, cr2
             ));
         }
         32 => {
@@ -343,6 +356,7 @@ extern "C" fn rust_isr_dispatch(frame_rsp: u64) -> u64 {
             crate::arch::pic_pit::on_lapic_timer_irq();
             return crate::task::sched::on_timer_tick(frame_rsp);
         }
+        65 => super::lapic::eoi(),
         128 => return crate::task::sched::on_syscall(frame_rsp),
         LINUX_SYSCALL_VECTOR => return crate::task::sched::on_linux_syscall(frame_rsp),
         _ => {}
@@ -356,7 +370,10 @@ pub fn init() {
         let ist1 = addr_of!(DOUBLE_FAULT_STACK) as u64 + size_of::<InterruptStack>() as u64;
         let ist2 = addr_of!(NMI_STACK) as u64 + size_of::<InterruptStack>() as u64;
         addr_of_mut!(TSS.ist).cast::<u64>().write_unaligned(ist1);
-        addr_of_mut!(TSS.ist).cast::<u64>().add(1).write_unaligned(ist2);
+        addr_of_mut!(TSS.ist)
+            .cast::<u64>()
+            .add(1)
+            .write_unaligned(ist2);
 
         let base = addr_of!(TSS) as u64;
         GDT[5] = (size_of::<Tss64>() as u64 - 1)
@@ -388,7 +405,14 @@ pub fn init() {
         );
 
         for (vec, handler) in kui_isr_handlers.iter().enumerate() {
-            let ist = match vec { 8 => 1, 2 => 2, _ => 0 };
+            if vec < 32 {
+                WORKER_IDT[vec] = IdtEntry::new(*handler as usize as u64, 0x8E, 0);
+            }
+            let ist = match vec {
+                8 => 1,
+                2 => 2,
+                _ => 0,
+            };
             IDT[vec] = IdtEntry::new(*handler as usize as u64, 0x8E, ist);
         }
         IDT[128] = IdtEntry::new(isr_stub_128 as *const () as u64, 0xEE, 0);
@@ -396,10 +420,88 @@ pub fn init() {
             IdtEntry::new(isr_stub_64 as *const () as u64, 0x8E, 0);
         IDT[usize::from(super::lapic::SPURIOUS_VECTOR)] =
             IdtEntry::new(isr_stub_255 as *const () as u64, 0x8E, 0);
+        WORKER_IDT[usize::from(super::lapic::WORK_VECTOR)] =
+            IdtEntry::new(isr_stub_65 as *const () as u64, 0x8E, 0);
+        WORKER_IDT[255] = IDT[255];
+        WORKER_IDT[128] = IdtEntry::new(
+            super::worker::kui_worker_return as *const () as u64,
+            0xEE,
+            0,
+        );
         let idt_ptr = DescriptorTablePtr {
             limit: (size_of::<[IdtEntry; 256]>() - 1) as u16,
             base: addr_of!(IDT) as u64,
         };
         asm!("lidt [{ptr}]", ptr = in(reg) &idt_ptr);
     });
+}
+
+// Each LTR requires its own descriptor because the CPU sets the busy bit.
+pub(super) struct WorkerTables {
+    gdt: [u64; 7],
+    tss: Tss64,
+}
+static mut WORKER_TABLES: [WorkerTables; 63] = [const {
+    WorkerTables {
+        gdt: [0; 7],
+        tss: Tss64 {
+            reserved0: 0,
+            rsp0: 0,
+            rsp1: 0,
+            rsp2: 0,
+            reserved1: 0,
+            ist: [0; 7],
+            reserved2: 0,
+            reserved3: 0,
+            iomap_base: 104,
+        },
+    }
+}; 63];
+impl WorkerTables {
+    pub(super) unsafe fn rsp0(index: usize) -> *mut u64 {
+        addr_of_mut!(WORKER_TABLES[index].tss.rsp0)
+    }
+}
+
+pub(super) unsafe fn init_worker(index: usize) {
+    let table = &mut *addr_of_mut!(WORKER_TABLES[index]);
+    core::ptr::copy_nonoverlapping(addr_of!(GDT).cast::<u64>(), table.gdt.as_mut_ptr(), 5);
+    let base = addr_of!(table.tss) as u64;
+    table.gdt[5] = (size_of::<Tss64>() as u64 - 1)
+        | ((base & 0x00FF_FFFF) << 16)
+        | (0x89 << 40)
+        | (((base >> 24) & 0xFF) << 56);
+    table.gdt[6] = base >> 32;
+    let gdt = DescriptorTablePtr {
+        limit: (size_of::<[u64; 7]>() - 1) as u16,
+        base: table.gdt.as_ptr() as u64,
+    };
+    let idt = DescriptorTablePtr {
+        limit: (size_of::<[IdtEntry; 256]>() - 1) as u16,
+        base: addr_of!(WORKER_IDT) as u64,
+    };
+    asm!(
+        "lgdt [{gdt}]",
+        "push 0x08",
+        "lea rax, [rip + 2f]",
+        "push rax",
+        "retfq",
+        "2:",
+        "mov ax, 0x10",
+        "mov ds, ax",
+        "mov es, ax",
+        "mov ss, ax",
+        "mov ax, 0x28",
+        "ltr ax",
+        "lidt [{idt}]",
+        gdt = in(reg) &gdt,
+        idt = in(reg) &idt,
+        out("rax") _,
+    );
+    // User mappings include NX, independently enabled on each logical CPU.
+    let (lo, hi): (u32, u32);
+    asm!("rdmsr",in("ecx")0xc0000080u32,out("eax")lo,out("edx")hi,options(nostack));
+    if core::arch::x86_64::__cpuid(0x80000001).edx & (1 << 20) != 0 {
+        asm!("wrmsr",in("ecx")0xc0000080u32,in("eax")lo|(1<<11),in("edx")hi,options(nostack));
+    }
 }

@@ -3,8 +3,23 @@ use limine::memory_map::EntryType;
 use limine::response::{HhdmResponse, MemoryMapResponse};
 use linked_list_allocator::LockedHeap;
 
+use crate::arch::gdt_idt::without_interrupts;
+use core::alloc::{GlobalAlloc, Layout};
+
+// A preempted lock holder must never be interrupted by an allocating syscall.
+struct IrqHeap(LockedHeap);
+unsafe impl GlobalAlloc for IrqHeap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        without_interrupts(|| self.0.alloc(layout))
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        without_interrupts(|| self.0.dealloc(ptr, layout))
+    }
+}
+
 #[global_allocator]
-pub static ALLOCATOR: LockedHeap = LockedHeap::empty();
+static ALLOCATOR: IrqHeap = IrqHeap(LockedHeap::empty());
 
 static TOTAL_USABLE_KB: AtomicUsize = AtomicUsize::new(0);
 static HEAP_TOTAL_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -34,7 +49,7 @@ pub fn init(memmap: &MemoryMapResponse, hhdm: &HhdmResponse) -> (usize, usize) {
     let heap_virt = (best_base + hhdm_offset) as *mut u8;
 
     unsafe {
-        ALLOCATOR.lock().init(heap_virt, heap_size);
+        without_interrupts(|| ALLOCATOR.0.lock().init(heap_virt, heap_size));
     }
 
     // Initialize physical frame allocator from remaining usable physical memory
@@ -52,8 +67,36 @@ pub fn total_ram_kb() -> usize {
 }
 
 pub fn heap_stats_kb() -> (usize, usize) {
-    let lock = ALLOCATOR.lock();
-    let used = lock.used() / 1024;
+    let used = without_interrupts(|| ALLOCATOR.0.lock().used() / 1024);
     let total = HEAP_TOTAL_BYTES.load(Ordering::Relaxed) / 1024;
     (used, total)
+}
+
+#[cfg(feature = "selftest")]
+pub(super) fn stress() {
+    let used = || without_interrupts(|| ALLOCATOR.0.lock().used());
+    let before = used();
+    let oversized =
+        Layout::from_size_align(HEAP_TOTAL_BYTES.load(Ordering::Relaxed), 4096).unwrap();
+    assert!(unsafe { ALLOCATOR.alloc(oversized) }.is_null());
+    for wave in 0..32 {
+        let mut blocks = [core::ptr::null_mut(); 96];
+        let layout = |i: usize| {
+            Layout::from_size_align(1 + (i * 4093 + wave * 127) % 8192, 1 << (i % 13)).unwrap()
+        };
+        for (i, block) in blocks.iter_mut().enumerate() {
+            *block = unsafe { ALLOCATOR.alloc(layout(i)) };
+            assert!(!block.is_null());
+            assert_eq!(*block as usize % layout(i).align(), 0);
+            unsafe { block.write_bytes(i as u8, layout(i).size()) };
+        }
+        for i in (0..96).map(|n| (n * 37) % 96) {
+            unsafe {
+                let bytes = core::slice::from_raw_parts(blocks[i], layout(i).size());
+                assert!(bytes.iter().all(|&b| b == i as u8));
+                ALLOCATOR.dealloc(blocks[i], layout(i));
+            }
+        }
+        assert_eq!(before, used());
+    }
 }

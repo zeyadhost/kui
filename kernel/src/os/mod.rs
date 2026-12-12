@@ -11,6 +11,7 @@ pub(crate) mod system_inspector;
 mod system_windows;
 mod setups;
 mod state;
+mod terminal;
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -128,6 +129,7 @@ struct DesktopShell {
 }
 
 pub struct KuiOs {
+    terminal: terminal::Terminal,
     pub(crate) data: Result<&'static crate::drivers::data::Volume, &'static str>,
     file_request: u64,
     state: KernelState,
@@ -201,6 +203,7 @@ impl KuiOs {
         chrome_style: ChromeStyle,
     ) -> Self {
         let mut os = Self {
+            terminal: terminal::Terminal::new(),
             data: crate::drivers::data::mount(&pci_devices),
             file_request: 0,
             state: KernelState::new(pci_devices, linux, linux_text, ps2_ports, serial_present),
@@ -320,6 +323,7 @@ impl KuiOs {
                 self.shell.inspector = Inspector::default();
                 ("System", Rect::new(116, 24, system_inspector::WINDOW_WIDTH, system_inspector::WINDOW_HEIGHT))
             }
+            WindowKind::Terminal => { self.terminal.start(); ("Terminal", self.center_window(684, 420)) },
             WindowKind::Monitor => (
                 "OpenUI",
                 Rect::new(self.area.w - 416, 24, 400, 290),
@@ -392,6 +396,9 @@ impl KuiOs {
     }
 
     fn close(&mut self, id: usize) {
+        if self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Terminal) {
+            self.terminal.shutdown();
+        }
         if self.chrome_style == ChromeStyle::Compact
             && self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Run)
         {
@@ -750,6 +757,11 @@ impl KuiOs {
             self.check_control_timeout();
         }
         self.poll_serial();
+        if self.terminal.poll(self.data) || self.terminal.replay(self.data) {
+            if let Some(w) = self.shell.windows.iter().find(|w| w.kind == WindowKind::Terminal) {
+                self.close(w.id);
+            }
+        }
         self.state.poll_stopwatch_recovery();
         self.sync_offline_workspace();
         self.state.run_tasks(now);
@@ -1189,6 +1201,17 @@ impl KuiOs {
     fn handle_key(&mut self, key: KeyEvent) {
         if self.menu_key(key) {
             return;
+        }
+        if key == KeyEvent::F3 {
+            self.open_shell(WindowKind::Terminal);
+            return;
+        }
+        if !matches!(key, KeyEvent::Super | KeyEvent::F2 | KeyEvent::F5) {
+            if let Some(id) = self.active_id().filter(|id| self.shell.windows.iter()
+                .any(|w| w.id == *id && w.kind == WindowKind::Terminal)) {
+                if self.terminal.key(key, self.data) { self.close(id); }
+                return;
+            }
         }
         if let Some(run) = self.active_compact_run() {
             match key {

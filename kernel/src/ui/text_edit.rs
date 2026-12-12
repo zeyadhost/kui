@@ -196,7 +196,12 @@ pub fn paint_field(
         fb.draw_text(end, view.y, &text[range.end..], ink, false);
     }
     if caret_on {
-        if face == TextFace::Bitmap && range.is_empty() && edit.cursor == text.len() {
+        if face == TextFace::Terminal && range.is_empty() {
+            fb.fill_rect(x + caret, view.y + 1, 8, 15, ink);
+            if let Some(ch) = text[edit.cursor..].chars().next() {
+                fb.draw_char(x + caret, view.y, ch, selection_colors.0, false);
+            }
+        } else if face == TextFace::Bitmap && range.is_empty() && edit.cursor == text.len() {
             fb.draw_char(x + caret, view.y, '_', ink, false);
         } else {
             fb.fill_rect(x + caret, view.y + 1, 1, view.h - 2, ink);
