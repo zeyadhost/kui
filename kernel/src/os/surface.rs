@@ -20,7 +20,7 @@ impl KuiOs {
             let title = format!(
                 "{}  [{}]",
                 name.rsplit('/').next().unwrap_or("Application"),
-                pid
+                pid.0
             );
             let win = self.create_window(kind, &title, self.center_window(528, 332));
             self.shell.windows.push(win);
@@ -29,44 +29,65 @@ impl KuiOs {
     }
 }
 
-pub(super) fn paint(fb: &mut Framebuffer, pid: u32, r: Rect, pointer: Option<MouseState>) {
-    let w = surface::WIDTH as i32;
-    let h = surface::HEIGHT as i32;
-    let scale = (r.w / w).min(r.h / h).max(1);
-    let left = r.x + (r.w - w * scale) / 2;
-    let top = r.y + (r.h - h * scale) / 2;
-    let state = pointer
-        .filter(|m| {
-            r.contains(m.x, m.y) && Rect::new(left, top, w * scale, h * scale).contains(m.x, m.y)
-        })
-        .map_or([-1, -1, 0], |m| {
-            [
-                (m.x - left) / scale,
-                (m.y - top) / scale,
-                m.left as i32 | (m.right as i32) << 1,
-            ]
-        });
-    let Some(data) = surface::frame(pid, state) else {
+pub(super) fn paint(fb: &mut Framebuffer, id: surface::Id, r: Rect, pointer: Option<MouseState>) {
+    if r.w <= 0 || r.h <= 0 {
+        return;
+    }
+    let (mut width, mut height, mut area) = (1, 1, r);
+    let Some(data) = surface::frame(id, [r.w, r.h], |[w, h]| {
+        width = w;
+        height = h;
+        let (w, h) = (w as i32, h as i32);
+        let scale = (r.w / w).min(r.h / h);
+        let (dw, dh) = if scale > 0 {
+            (w * scale, h * scale)
+        } else if r.w * h < r.h * w {
+            (r.w, (r.w * h / w).max(1))
+        } else {
+            ((r.h * w / h).max(1), r.h)
+        };
+        area = Rect::new(r.x + (r.w - dw) / 2, r.y + (r.h - dh) / 2, dw, dh);
+        pointer
+            .filter(|m| area.contains(m.x, m.y))
+            .map_or([-1, -1, 0], |m| {
+                [
+                    (m.x - area.x) * w / dw,
+                    (m.y - area.y) * h / dh,
+                    m.left as i32 | (m.right as i32) << 1,
+                ]
+            })
+    }) else {
         return;
     };
     fb.fill_rect(r.x, r.y, r.w, r.h, 0x18212a);
-    // Runs keep large flat areas cheap, with clipping handled by the renderer.
-    for (row, bytes) in data.chunks_exact(surface::WIDTH * 4).enumerate() {
-        let mut start = 0;
-        while start < surface::WIDTH {
-            let pixel = &bytes[start * 4..start * 4 + 4];
-            let mut end = start + 1;
-            while end < surface::WIDTH && &bytes[end * 4..end * 4 + 4] == pixel {
-                end += 1
+    // Ceiling-rounded boundaries implement the same nearest-neighbor
+    // mapping used by pointer hit testing, including downscaled frames.
+    let edge = |i: usize, span: i32, total: usize| (i * span as usize).div_ceil(total) as i32;
+    for (y, row) in data.chunks_exact(width * 4).enumerate() {
+        let top = edge(y, area.h, height);
+        let bottom = edge(y + 1, area.h, height);
+        if top == bottom {
+            continue;
+        }
+        let mut x = 0;
+        while x < width {
+            let pixel = &row[x * 4..x * 4 + 4];
+            let mut end = x + 1;
+            while end < width && &row[end * 4..end * 4 + 4] == pixel {
+                end += 1;
             }
-            fb.fill_rect(
-                left + start as i32 * scale,
-                top + row as i32 * scale,
-                (end - start) as i32 * scale,
-                scale,
-                u32::from_le_bytes(pixel.try_into().unwrap()) & 0xffffff,
-            );
-            start = end;
+            let left = edge(x, area.w, width);
+            let right = edge(end, area.w, width);
+            if left < right {
+                fb.fill_rect(
+                    area.x + left,
+                    area.y + top,
+                    right - left,
+                    bottom - top,
+                    u32::from_le_bytes(pixel.try_into().unwrap()) & 0xffffff,
+                );
+            }
+            x = end;
         }
     }
 }

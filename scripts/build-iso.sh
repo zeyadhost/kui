@@ -39,10 +39,12 @@ else
   build_program linux-demo
 fi
 bash scripts/build-tools.sh
-for app in pkg files paint resolve; do
+for app in files paint resolve; do
   build/tools/sdk/bin/musl-gcc -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie -Wl,-z,separate-code \
     -o "$ISO_ROOT/boot/$app.elf" "userspace/$app.c"
 done
+build/tools/sdk/bin/musl-gcc -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie -Wl,-z,separate-code \
+  -Ibuild/tools/bearssl-0.6/inc -o "$ISO_ROOT/boot/pkg.elf" userspace/pkg.c build/tools/bearssl-0.6/build/libbearssl.a
 build/tools/sdk/bin/musl-gcc -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie -Wl,-z,separate-code \
   -Ibuild/tools/bearssl-0.6/inc -o "$ISO_ROOT/boot/fetch.elf" userspace/fetch.c build/tools/bearssl-0.6/build/libbearssl.a
 cp build/tools/busybox "$ISO_ROOT/boot/busybox.elf"

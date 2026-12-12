@@ -61,11 +61,13 @@ if ! test -x busybox || ! test -f busybox-1.36.1/.x86-64-fetch; then
         touch .x86-64-fetch
     ) >bb.log 2>&1
 fi
-if ! test -x tcc || ! test -f tcc-0.9.27/.static-plt-v1; then
+if ! test -x tcc || ! test -f tcc-0.9.27/.static-got-v2; then
     tar xf tcc.tar.bz2
     (cd tcc-0.9.27
      # Resolve PLT32 calls directly when statically linking GCC-built objects.
      sed -i '/if ((type == R_X86_64_PLT32 || type == R_X86_64_PC32) \&\&/,+1s/(ELFW(ST_VISIBILITY)/(s1->static_link || ELFW(ST_VISIBILITY)/' tccelf.c
+     # Populate static data addresses before tidy_section_headers hides the relocation sections.
+     sed -i "/tidy_section_headers(s1, sec_order);/d; /fill_local_got_entries(s1);/a\        tidy_section_headers(s1, sec_order);" tccelf.c
      # The configure probe must use the same static link as the final binary.
      sed -i 's/if ! \$cc -o \$CONFTEST/if ! $cc -static -no-pie -o $CONFTEST/' configure
      ./configure --cc="$cc" --prefix=/usr --crtprefix=/usr/lib64 --libpaths=/usr/lib64 --config-musl --extra-cflags="$isa -fno-pie -std=gnu11" --extra-ldflags='-static -no-pie -Wl,-z,separate-code'
@@ -73,6 +75,6 @@ if ! test -x tcc || ! test -f tcc-0.9.27/.static-plt-v1; then
      make -j4 tcc
      make -j4 libtcc1.a BCHECK_O=
      strip -o ../tcc tcc
-     touch .static-plt-v1
+     touch .static-got-v2
     ) >tcc.log 2>&1
 fi

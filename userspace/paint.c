@@ -70,7 +70,22 @@ static int redraw(void) {
     return kui_present(frame);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1],"check")) {
+        int32_t size[2];
+        kui_input event;
+        if (kui_present(frame) || kui_window(1, frame[0], 120, 72) ||
+            kui_window(1, frame[0], 180, 90) || kui_input_for(1,&event) ||
+            !kui_window(4, frame[0], 1, 1) || !kui_window(2,frame[0],641,1)) return 1;
+        for (int i=0; i<100; i++) {
+            if (kui_viewport(1,size)) return 1;
+            if (size[0]>0 && size[1]>0) break;
+            usleep(25000);
+        }
+        if (!size[0] || kui_close(1) || !kui_input_for(1,&event) || kui_poll(&event) || kui_close(0)) return 1;
+        puts("Window checks passed");
+        return 0;
+    }
     for (int y = TOP; y < KUI_HEIGHT; y++)
         for (int x = 0; x < KUI_WIDTH; x++) paper[y][x] = PAPER;
     load();

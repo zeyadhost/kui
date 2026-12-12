@@ -76,7 +76,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp:
             peer.sendall(f"HTTP/1.0 200 OK\r\nContent-Length: {len(app)}\r\n\r\n".encode() + app)
         time.sleep(1)
         check("download", "'example' saved")
-        command(f"echo '{digest}  example' | sha256sum -c - && pkg install example hello")
+        command(f"pkg install example hello {digest}")
         command("hello")
         check("installed", "Independent program ran")
     with boot(temp, "offline", devices=devices, delay=.085, captures=out) as (keys, snap):

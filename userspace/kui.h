@@ -7,7 +7,7 @@
 #define KUI_HEIGHT 144
 #define KUI_SURFACE 0x4b02
 
-/* One XRGB8888 window per local terminal job. Pointers are window-relative.
+/* Four XRGB8888 windows per job. Legacy calls address window zero. Pointers are window-relative.
    A negative coordinate means the pointer is outside the active client area. */
 typedef struct { int32_t x, y, buttons, key; } kui_input;
 typedef uint32_t kui_frame[KUI_HEIGHT][KUI_WIDTH];
@@ -18,5 +18,19 @@ static inline int kui_present(const kui_frame pixels) {
 
 static inline int kui_poll(kui_input *input) {
     return syscall(KUI_SURFACE, 1, input, sizeof(*input));
+}
+/* Present also creates or resizes the window buffer. The desktop reports
+   its drawable size after painting. Window IDs are local, from 0 to 3. */
+static inline int kui_window(unsigned id, const uint32_t *pixels, unsigned w, unsigned h) {
+    return syscall(KUI_SURFACE, 2, pixels, id, w, h);
+}
+static inline int kui_input_for(unsigned id, kui_input *input) {
+    return syscall(KUI_SURFACE, 3, input, id);
+}
+static inline int kui_close(unsigned id) {
+    return syscall(KUI_SURFACE, 4, 0, id);
+}
+static inline int kui_viewport(unsigned id, int32_t size[2]) {
+    return syscall(KUI_SURFACE, 5, size, id);
 }
 #endif

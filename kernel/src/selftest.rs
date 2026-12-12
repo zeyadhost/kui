@@ -549,7 +549,19 @@ fn check_local(volume: &'static crate::drivers::data::Volume) {
     let paint = home::with(|fs| fs.bytes("/tmp/paint", 1000, true)).unwrap();
     // Batch jobs have no graphical terminal and must receive an error.
     run_local(&paint, &["/tmp/paint"], 1);
+    run_local(
+        tcc,
+        &["tcc", "-static", "-o", "/tmp/files", "/usr/src/files.c"],
+        0,
+    );
+    let browser = home::with(|fs| fs.bytes("/tmp/files", 1000, true)).unwrap();
+    assert_eq!(
+        run_local(&browser, &["/tmp/files", "/data/nested/src"], 0),
+        b"test\n"
+    );
     let pkg = crate::boot_asset(b"pkg.elf").unwrap();
+    run_local(pkg, &["pkg", "install", "hello", "greet", "bad-digest"], 1);
+    assert!(home::with(|fs| fs.stat("/home/bin/greet", 1000)).is_err());
     run_local(pkg, &["pkg", "install", "hello", "greet"], 0);
     assert_eq!(run_local(pkg, &["pkg", "list"], 0), b"greet\n");
     let installed = home::with(|fs| fs.bytes("/home/bin/greet", 1000, true)).unwrap();

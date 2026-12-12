@@ -398,7 +398,7 @@ impl KuiOs {
 
     fn close(&mut self, id: usize) {
         if let Some(WindowKind::Surface(pid))=self.shell.windows.iter().find(|w|w.id==id).map(|w|w.kind){
-            crate::task::kill_user(pid);
+            crate::task::sched::tty::surface::close(pid);
         }
         if self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Terminal) {
             self.terminal.shutdown();
@@ -1222,7 +1222,7 @@ impl KuiOs {
             let code=match key {
                 KeyEvent::Escape=>Some(27),KeyEvent::Enter=>Some(13),
                 KeyEvent::Char(c)=>Some(c as i32),
-                KeyEvent::Interrupt=>{crate::task::kill_user(pid);return},
+                KeyEvent::Interrupt=>{crate::task::kill_user(pid.0);return},
                 _=>None,
             };
             if let Some(code)=code {crate::task::sched::tty::surface::key(pid,code);return}

@@ -17,7 +17,7 @@ pub struct Binding {
 }
 pub struct Endpoint {
     pub binding: Binding,
-    surface: Option<surface::Surface>,
+    surfaces: [Option<surface::Surface>; 4],
     settings: Termios,
     foreground: Arc<core::sync::atomic::AtomicU32>,
     pub bytes: Arc<Mutex<Vec<(bool, u8)>>>,
@@ -40,7 +40,7 @@ impl Endpoint {
     pub fn new(binding: Binding) -> Self {
         Self {
             binding,
-            surface: None,
+            surfaces: [const {None};4],
             settings: Termios::default(),
             foreground: Arc::new(core::sync::atomic::AtomicU32::new(0)),
             bytes: Arc::new(Mutex::new(Vec::with_capacity(4096))),

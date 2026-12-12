@@ -24,6 +24,10 @@ static int copy_file(const char *source, const char *target, int executable) {
         errno = error;
         return -1;
     }
+#ifdef KUI_PACKAGE
+    br_sha256_context hash;
+    br_sha256_init(&hash);
+#endif
     unsigned char data[4096];
     long total = 0;
     for (;;) {
@@ -41,8 +45,14 @@ static int copy_file(const char *source, const char *target, int executable) {
             if (m <= 0) goto error;
             off += m;
         }
+#ifdef KUI_PACKAGE
+        br_sha256_update(&hash, data, n);
+#endif
         total += n;
     }
+#ifdef KUI_PACKAGE
+    if (!verified(&hash, expected)) goto error;
+#endif
     if (fchmod(out, executable ? 0755 : 0644) || fsync(out)) goto error;
     close(in);
     in = -1;

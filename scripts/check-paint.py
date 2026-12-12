@@ -44,6 +44,9 @@ with tempfile.TemporaryDirectory() as tmp:
         assert center("loaded") == ink
         keys("esc")
         time.sleep(.35)
+        keys(*"paint","spc",*"check","ret")
+        time.sleep(1)
+        assert "Window checks passed" in runpy.run_path("scripts/terminal-cells.py")["rows"](snap("multi"))
         keys(*"pwd", "ret")
         assert "/" in runpy.run_path("scripts/terminal-cells.py")["rows"](snap("returned"))
     print("Userspace window, input and PPM persistence passed")
