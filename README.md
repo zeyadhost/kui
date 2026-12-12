@@ -125,7 +125,7 @@ Start → Examples has demos that run without an API key. For live prompts, set 
 
 Use `./scripts/run.sh --no-bridge` to run saved tools offline. On physical hardware, live prompts require a host bridge connected to COM1. Input, battery, and network support depend on the hardware.
 
-`make check` runs the repository checks. `make check-shell` tests the Terminal in QEMU with ImageMagick 7. [Contributor instructions](AGENTS.md) See [Teal workbench](DESIGN.md) for Compact controls and colour roles. `make check-desktop` exercises Start, Files and file viewers in QEMU. For icon regeneration use `make icons` with librsvg and ImageMagick. For the Compact font source and tool versions see [source.json](assets/fonts/compact-ui/source.json) and [pack-ui-font.py](scripts/pack-ui-font.py).
+`make check` runs the repository checks. `make check-shell` tests the Terminal in QEMU with ImageMagick 7. [Contributor instructions](AGENTS.md) See [Teal workbench](DESIGN.md) for Compact controls and colour roles. `make check-desktop` exercises Start, generated windows, Files and file viewers in QEMU. For icon regeneration use `make icons` with librsvg and ImageMagick. For the Compact font source and tool versions see [source.json](assets/fonts/compact-ui/source.json) and [pack-ui-font.py](scripts/pack-ui-font.py).
 
 ## Processes and memory
 

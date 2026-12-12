@@ -6,6 +6,8 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 ## [0.2.0] - 2026-12-12
 
+The boot ISO grew from 5.35 MB to 28.30 MB. Bundled sources, licenses and build inputs in `/userspace-source` account for 14.75 MB, including 9.37 MB for the glmark2 archive. The guest SDK adds 3.92 MB, the program archive 1.45 MB and Intel firmware 0.32 MB. These files ship on the ISO. A separate data disk is optional.
+
 ### Added
 
 - Compact now uses a teal desktop, adapted Carbon icons and shared focus, selection and error styles. Start has a single column, keyboard navigation and separate icons for each power action. Classic remains available in Limine.

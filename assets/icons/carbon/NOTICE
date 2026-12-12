@@ -13,7 +13,8 @@ The ICONS table in scripts/build-carbon.py maps each symbol to its source.
 fitted.txt supplies pixel-grid drawings at the indicated row count, including
 the small terminal prompt, folder divider, app tiles and restart in a window.
 Chevrons mirror each other. Error adds a second diagonal and Console adds a
-cursor. KuiLogo is drawn separately from assets/logo.svg under the repository
+cursor. The 32 px screen extends two rows upward to align the desktop icons.
+KuiLogo is drawn separately from assets/logo.svg under the repository
 license. It is not a Carbon icon.
 
 Run python3 scripts/build-carbon.py to regenerate offline, or pass --check

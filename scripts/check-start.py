@@ -36,6 +36,17 @@ def menu(pixel, top):
     assert pixel(292, top) != border and pixel(4, top - 1) != border
 
 
+def chevron(pixel, x, y, ink, *, left=False):
+    # Check the full 16x16 mask. A text arrow has different coverage.
+    for j in range(16):
+        offset = min(j, 15-j) - 3
+        expected = set()
+        if offset >= 0:
+            start = 9-offset if left else 5+offset
+            expected = {start, start+1}
+        assert {i for i in range(16) if pixel(x+i, y+j) == ink} == expected, (x, y, j)
+
+
 def move(x, y):
     rpc("input-send-event", events=[
         dict(type="abs", data=dict(axis="x", value=round(x * 32767 / (width - 1)))),
@@ -59,6 +70,12 @@ with tempfile.TemporaryDirectory() as folder:
     (temp / "state").write_bytes(b"kui-widget-state-v1\n".ljust(262144, b"\0"))
     with boot(temp, "start", captures=out, devices=devices, controls=True) as (keys, snap, rpc):
         initial = capture("00-desktop")
+        # Verify the visible ink, independently of the underlying cell origins.
+        for i in range(5):
+            top = 10 + 76*i
+            ink = [y for y in range(top, top+32)
+                   if any(initial(x, y) == 0xF6FCFA for x in range(36, 68))]
+            assert (min(ink), max(ink)) == (top+2, top+29), (i, ink)
         # A flat unboxed tray, a single top rule, and no black label shadow.
         assert all(initial(x, bottom) == 0x748A8C for x in range(width))
         assert all(initial(x, bottom + 4) == 0xDFE9E8 for x in range(1128, 1276))
@@ -74,6 +91,8 @@ with tempfile.TemporaryDirectory() as folder:
         button(False)
         opened = capture("02-start-open")
         menu(opened, root)
+        for y in (root+38, root+66, bottom-26):
+            chevron(opened, 264, y, 0x475F62)
         assert opened(10, 693) == selected and opened(8, root + 18) != focus
         keys("down", "down", "down")
         assert capture("03-open-file")(8, root + 110) == focus
@@ -110,6 +129,7 @@ with tempfile.TemporaryDirectory() as folder:
         keys("up", "up", "ret")
         actions = capture("12-power")
         menu(actions, power)
+        chevron(actions, 16, power+10, 0x172F33, left=True)
         assert actions(8, power + 54) == focus
         # Compare glyph masks independently of row fill and focus.
         icons = {tuple(actions(x, y) == 0x172F33 for x in range(16, 32)

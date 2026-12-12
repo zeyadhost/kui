@@ -541,10 +541,11 @@ impl KuiOs {
         let compact = self.chrome_style == ChromeStyle::Compact;
         let p = self.chrome_style.palette(self.palette());
         let ink = if luma(p.desktop) < 140 { 0xF6FCFA } else { 0x172F33 };
-        let rows = ((self.area.h - 12) / 76).max(1);
+        let pitch = if compact { compact::SHORTCUT_PITCH } else { 76 };
+        let rows = ((self.area.h - 12) / pitch).max(1);
         for (i, (name, label, icon)) in entries.into_iter().enumerate() {
             let x = 4 + i as i32 / rows * 100;
-            let y = 10 + i as i32 % rows * 76;
+            let y = 10 + i as i32 % rows * pitch;
             if compact {
                 icons::symbol_32(fb, x + 32, y, icon, ink);
             } else {

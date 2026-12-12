@@ -14,6 +14,10 @@ use super::{Framebuffer, Rect};
 pub mod compact {
     use super::{Rect, Win95Palette};
 
+    pub const UNIT: i32 = 4;
+    pub const MENU_WIDTH: i32 = 288;
+    pub const MENU_ROW: i32 = 28;
+    pub const SHORTCUT_PITCH: i32 = 76;
     pub const TITLE_HEIGHT: i32 = 28;
     pub const TASKBAR_HEIGHT: i32 = 36;
     pub const STATUS_HEIGHT: i32 = 20;
@@ -28,7 +32,7 @@ pub mod compact {
     pub const TABLE_BOTTOM_PAD: i32 = 4;
     pub const ACTION_HEIGHT: i32 = 28;
     pub const ACTION_WIDTH: i32 = 88;
-    pub const ACTION_GAP: i32 = 8;
+    pub const ACTION_GAP: i32 = 2 * UNIT;
     pub const DIALOG_PAD: i32 = 12;
     // 31 px of chrome, 23 px resize clearance, then header, field,
     // one full feedback line, action row and the gap between them.

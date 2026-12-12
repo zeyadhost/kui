@@ -66,6 +66,10 @@ def masks():
         error[:] = [''.join('#' if '#' in pair else '.' for pair in zip(row, row[::-1]))
                     for row in error]
         if size == 32:
+            # Match the other four default shortcuts at rows 2..29. Extend
+            # the screen up two rows without moving its stand or the label.
+            screen = result['Computer', size]
+            screen[2:6] = screen[4:6] + [screen[6]] * 2
             console = result['Console', size]
             for y in (21, 22):
                 console[y] = console[y][:17] + '######' + console[y][23:]

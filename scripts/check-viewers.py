@@ -19,7 +19,7 @@ iso = Path("build/kui.iso").resolve()
 
 @contextlib.contextmanager
 def boot(temp, label, image=None, demo=False, *, delay=.16, captures=None,
-         nic="none", devices=(), controls=False):
+         nic="none", devices=(), controls=False, manual_bridge=False):
     qmp, uart = temp / "qmp", temp / "uart"
     for path in (qmp, uart):
         path.unlink(missing_ok=True)
@@ -39,7 +39,7 @@ def boot(temp, label, image=None, demo=False, *, delay=.16, captures=None,
     if image:
         args += ["-drive", f"file={image},format=raw,if=none,id=data,readonly=on,media=cdrom",
                  "-device", "ide-cd,drive=data,bus=ide.0,unit=0,serial=kui-data"]
-    if demo:
+    if demo or manual_bridge:
         args += ["-chardev", f"socket,id=uart,path={uart},server=on,wait=off,logfile={log}",
                  "-serial", "chardev:uart"]
     else:

@@ -90,5 +90,6 @@ check-power: iso
 .PHONY: check-desktop
 check-desktop: iso
 	python3 scripts/check-start.py
+	python3 scripts/check-generated.py
 	python3 scripts/check-files.py
 	python3 scripts/check-viewers.py

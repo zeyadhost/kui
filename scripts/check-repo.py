@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check tracked artifact paths and the root router's local links."""
+"""Check artifact paths, local documentation links and design test references."""
 
 import argparse
 import os
@@ -37,6 +37,23 @@ def broken_router_links(source, paths):
                 yield link
 
 
+def design_rule_errors(design, names):
+    rules = re.split(r"(?m)^(?=\d+\. \*\*)", design)[1:]
+    if not rules:
+        yield "no numbered rules found"
+    for rule in rules:
+        number = rule.split(".", 1)[0]
+        sources = MARKDOWN_LINK.findall(rule)
+        if not any(path.startswith(("kernel/", "userspace/")) for path in sources):
+            yield f"rule {number} needs an implementation link"
+        tests = re.findall(r"`(\w+)\(\)`", rule)
+        if not tests and not any(path.startswith("scripts/check-") for path in sources):
+            yield f"rule {number} needs a test"
+        for name in tests:
+            if name not in names:
+                yield f"rule {number} refers to missing Rust test {name}"
+
+
 def repository_paths(root):
     if (root / ".git").exists():
         listed = subprocess.check_output(["git", "ls-files", "-z"], cwd=root)
@@ -50,6 +67,14 @@ def repository_paths(root):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_design_cites_code_and_a_real_test_per_rule(self):
+        rule = "1. **Start.** [paint](kernel/start.rs) "
+        self.assertEqual(list(design_rule_errors(rule + "`arrow()`", {"arrow"})), [])
+        self.assertEqual(list(design_rule_errors(rule + "[check](scripts/check-start.py)", set())), [])
+        self.assertIn("missing Rust test", next(design_rule_errors(rule + "`old()`", set())))
+        self.assertIn("needs a test", next(design_rule_errors(rule, set())))
+        self.assertIn("implementation link", next(design_rule_errors("1. **Start.**", set())))
+
     def test_only_artifact_paths_are_blocked(self):
         blocked = {
             "plans/active.md", ".claude/Plans/run.md", "docs/files/figure.png",
@@ -91,6 +116,15 @@ def main():
             problems.append(f"AGENTS.md: keep the router within {ROUTER_LIMIT_BYTES} bytes")
         problems.extend(f"AGENTS.md: untracked or missing link {path}"
                         for path in broken_router_links(router.decode(), paths))
+    if "DESIGN.md" in paths:
+        design = (root / "DESIGN.md").read_text()
+        problems.extend(f"DESIGN.md: missing link {path}"
+                        for path in broken_router_links(design, paths)
+                        if not (root / path).is_file())
+        tests = "\n".join((root / path).read_text() for path in
+                          ("tests/framebuffer.rs", "kernel/src/gfx/icons/tests.rs"))
+        names = set(re.findall(r"#\[test\]\s+fn (\w+)\(", tests))
+        problems.extend(f"DESIGN.md: {error}" for error in design_rule_errors(design, names))
     if problems:
         raise SystemExit("\n".join(problems))
 

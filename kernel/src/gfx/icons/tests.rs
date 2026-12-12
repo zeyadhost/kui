@@ -94,6 +94,26 @@ fn compact_symbols_use_only_ink_and_preserve_the_clip() {
 }
 
 #[test]
+fn default_shortcuts_share_visible_bounds() {
+    let tokens = include_str!("../../../../DESIGN.md")
+        .split("---")
+        .nth(1)
+        .unwrap();
+    for (name, len) in [
+        ("symbol", carbon::small(Computer).len()),
+        ("shortcut", carbon::large(Computer).len()),
+    ] {
+        let line = format!("  {name}: {len}");
+        assert!(tokens.lines().any(|s| s == line), "{name}");
+    }
+    for kind in [Computer, RunPrompt, OpenUi, Events, Linux] {
+        let mask = carbon::large(kind);
+        assert_eq!(mask.iter().position(|&row| row != 0), Some(2), "{kind:?}");
+        assert_eq!(mask.iter().rposition(|&row| row != 0), Some(29), "{kind:?}");
+    }
+}
+
+#[test]
 fn small_prompt_cursor_power_stem_and_paired_chevrons_survive() {
     let terminal = carbon::small(Console);
     for (y, x) in [4, 5, 6, 5, 4].into_iter().enumerate() {

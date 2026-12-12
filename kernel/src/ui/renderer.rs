@@ -241,16 +241,18 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                 "accent" => (1, p.accent, 16),
                 _ => (1, p.text, 16),
             };
-            let mut cy = bounds.y;
-            for line in wrap_text(&text, bounds.w, face, scale == 2).into_iter().take(6) {
-                if cy + line_h > bounds.y + bounds.h {
-                    break;
-                }
-                ctx.fb
-                    .draw_text_clipped(bounds.x, cy, bounds.w, &line, color, scale == 2);
-                cy += line_h;
+            let mut lines = wrap_text(&text, bounds.w, face, scale == 2);
+            let visible = lines.len().min(6).min((bounds.h / line_h) as usize);
+            if style.is_compact() && visible > 0 && visible < lines.len() {
+                // The label painter reserves suffix width if this line was already full.
+                lines[visible - 1].push('…');
             }
-            (cy - bounds.y).max(line_h)
+            for (i, line) in lines.iter().take(visible).enumerate() {
+                ctx.fb.draw_text_clipped(
+                    bounds.x, bounds.y + i as i32 * line_h, bounds.w, line, color, scale == 2,
+                );
+            }
+            visible.max(1) as i32 * line_h
         }
         "Stat" => {
             let label = node.display_arg(0);
@@ -545,7 +547,15 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
         "Table" => {
             let cols = node.children_arg(0);
             if cols.is_empty() {
-                return 0;
+                if !style.is_compact() {
+                    return 0;
+                }
+                let h = table_row_height(face);
+                if bounds.h >= h {
+                    ctx.fb.draw_text_clipped(bounds.x + 8, face.center_line(bounds.y, h),
+                        bounds.w - 16, "No rows", p.muted, false);
+                }
+                return h + 4;
             }
             let num_cols = cols.len() as i32;
             let inset = if style.is_compact() { 1 } else { 2 };
@@ -617,6 +627,12 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                         );
                     }
                 }
+            }
+            if style.is_compact() && max_rows == 0
+                && rows_y + row_h + compact::TABLE_BOTTOM_PAD <= bounds.y + total_h
+            {
+                ctx.fb.draw_text_clipped(bounds.x + 8, face.center_line(rows_y, row_h),
+                    bounds.w - 16, "No rows", p.muted, false);
             }
             if overflow {
                 let y = rows_y + shown_rows as i32 * row_h;
@@ -972,8 +988,8 @@ fn table_height(rows: usize, face: TextFace) -> i32 {
     } else {
         28
     };
-    let limit = if face == TextFace::Compact { 6 } else { 5 };
-    frame + rows.min(limit) as i32 * table_row_height(face)
+    let lines = if face == TextFace::Compact { rows.clamp(1, 6) } else { rows.min(5) };
+    frame + lines as i32 * table_row_height(face)
 }
 
 /// Natural client height at the actual layout width, without running a canvas or dispatching actions.
@@ -1027,6 +1043,7 @@ pub fn estimate_height(node: &UiNode, width: i32, face: TextFace) -> i32 {
         "Toggle" | "Switch" => 22,
         "BarChart" => node.num_arg(5).unwrap_or(110.0).clamp(60.0, 180.0) as i32 + 4,
         "Sparkline" => 58,
+        "Table" if children.is_empty() && face == TextFace::Compact => table_row_height(face) + 4,
         "Table" => children
             .iter()
             .map(|col| array_len(col.args.get(1)))

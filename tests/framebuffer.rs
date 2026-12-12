@@ -171,6 +171,10 @@ fn workbench_palette_and_metrics_follow_design_without_recolouring_classic_or_cu
         }
     }
     for (token, value) in [
+        ("unit", compact::UNIT),
+        ("menu_width", compact::MENU_WIDTH),
+        ("menu_row", compact::MENU_ROW),
+        ("shortcut_pitch", compact::SHORTCUT_PITCH),
         ("title", compact::TITLE_HEIGHT),
         ("taskbar", compact::TASKBAR_HEIGHT),
         ("action", compact::ACTION_HEIGHT),
@@ -374,5 +378,30 @@ fn default_windows_clear_each_other_and_the_taskbar_at_600p_and_above() {
         assert!(system.y + system.h + compact::ACTION_GAP <= run.y);
         assert!(run.y + run.h <= work);
         assert_eq!((system.x, system.w), (run.x, run.w));
+    }
+}
+
+#[test]
+fn clipped_labels_reserve_the_suffix_and_restore_the_parent_clip() {
+    for (face, suffix) in [(TextFace::Compact, "…"), (TextFace::Bitmap, "..")] {
+        for bold in [false, true] {
+            let mut actual = fb();
+            let mut expected = fb();
+            let visible = format!("Wi{suffix}");
+            let width = face.measure(&visible, bold);
+            let parent = Rect::new(3, 5, 160, 42);
+            for canvas in [&mut actual, &mut expected] {
+                canvas.set_text_face(face);
+                canvas.set_clip(Some(parent));
+                canvas.back.fill(0xEDF3F2);
+            }
+            actual.draw_text_clipped(8, 8, width, "Width exceeds the field", 0x172F33, bold);
+            expected.draw_text(8, 8, &visible, 0x172F33, bold);
+            assert_eq!(actual.clip(), Some(parent));
+            assert!(actual.back == expected.back, "{face:?}, bold={bold}");
+            let before = actual.back.clone();
+            actual.draw_text_clipped(8, 26, 1, "too narrow", 0x172F33, bold);
+            assert!(actual.back == before);
+        }
     }
 }

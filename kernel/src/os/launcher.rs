@@ -114,10 +114,9 @@ impl MenuState {
         mouse: MouseState,
         down: bool,
     ) -> (Rect, Option<usize>) {
-        const WIDTH: i32 = 288;
-        const ROW: i32 = 28;
-        const PAD: i32 = 4;
-        const GAP: i32 = 8;
+        use crate::gfx::controls::compact::{
+            ACTION_GAP as GAP, MENU_ROW as ROW, MENU_WIDTH as WIDTH, UNIT as PAD,
+        };
 
         // Give up group spacing before hiding any commands in a short work area.
         let divider = |index: usize| match self.page {
