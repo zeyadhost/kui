@@ -242,7 +242,7 @@ Run `make check-power` to open the Power menu in disposable QEMU guests and veri
 
 ## Website and artwork
 
-The [kui website](https://github.com/zeyadhost/kernelui-site) has its own repository. Edit the download page, boot guide and site assets there.
+The [kui website](https://github.com/zeyadhost/kui-website) has its own repository. Edit the download page, boot guide and site assets there.
 
 This repository’s [assets directory](assets/) is the canonical source for the light and dark `kui-wordmark-*.svg` banners and their 2× PNGs. Update them here first, then copy all four files unchanged to the website.
 
