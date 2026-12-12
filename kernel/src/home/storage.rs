@@ -81,13 +81,17 @@ impl Node {
             let count = (end - pos).min(PAGE - offset);
             let page = if index == self.pages[slot].len() {
                 &self.data[..]
-            } else {
-                let p = self.pages[slot][index].ok_or(-5i64)?;
+            } else if let Some(bytes) = self.patches.get(&index) {
+                bytes.as_slice()
+            } else if let Some(p) = self.pages[slot][index] {
                 let lba = base - (p.index as u64 + 1) * (PAGE / 512) as u64;
                 if !block::read_many(lba, &mut buf) || crc(&[], &buf) != p.crc {
                     return Err(-5);
                 }
                 &buf[..]
+            } else {
+                // A newly extended hole has no disk location until sync.
+                &[0; PAGE]
             };
             bytes.extend_from_slice(&page[offset..offset + count]);
             pos += count;
@@ -119,10 +123,66 @@ impl Node {
         ))
     }
 
+    // Stage every fallible read before changing visible bytes. Retain the
+    // inline tail and dirty pages only, even when a write grows a large file.
+    pub(super) fn patch(
+        &mut self,
+        slot: usize,
+        end: usize,
+        pos: usize,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let old = self.len();
+        let full = end / PAGE;
+        let old_full = old / PAGE;
+        let stop = pos + bytes.len();
+        self.pages[slot]
+            .try_reserve(full.saturating_sub(old_full))
+            .map_err(|_| -12i64)?;
+        let stage = |index: usize, size: usize| -> Result<Vec<u8>> {
+            let start = index * PAGE;
+            let preserved = old.saturating_sub(start).min(size);
+            let mut page = Vec::new();
+            page.try_reserve_exact(size).map_err(|_| -12i64)?;
+            if preserved > 0 && (pos > start || stop < start + preserved) {
+                page.extend_from_slice(&self.range(start, preserved)?);
+            }
+            page.resize(size, 0);
+            let a = pos.max(start);
+            let b = stop.min(start + size);
+            if a < b {
+                page[a - start..b - start].copy_from_slice(&bytes[a - pos..b - pos]);
+            }
+            Ok(page)
+        };
+        let mut changes = Vec::new();
+        let first = pos / PAGE;
+        // An append or a sparse extension can promote the former inline tail.
+        if old_full < full && old % PAGE != 0 && old_full < first {
+            changes.push((old_full, stage(old_full, PAGE)?));
+        }
+        if !bytes.is_empty() {
+            for index in first..full.min(stop.div_ceil(PAGE)) {
+                changes.push((index, stage(index, PAGE)?));
+            }
+        }
+        let tail = stage(full, end % PAGE)?;
+        self.cache = None;
+        self.patches.retain(|&index, _| index < full);
+        self.patches.extend(changes);
+        self.pages[slot].resize(full, None);
+        self.data = tail;
+        if full == 0 {
+            self.backing = None;
+        }
+        Ok(())
+    }
+
     pub(super) fn materialize(&mut self) -> Result<()> {
         if self.backing.is_some() {
             self.data = self.range(0, self.len())?.into_owned();
             self.backing = None;
+            self.patches.clear();
             self.cache = None;
         }
         Ok(())
@@ -322,6 +382,7 @@ impl Tree {
                     n.data = n.data[n.pages[slot].len() * PAGE..].to_vec();
                 }
                 n.backing = Some((slot, end));
+                n.patches.clear();
             }
         }
         self.legacy_slot = None;
@@ -482,10 +543,56 @@ mod tests {
         h.offset.store(OLD_LIMIT as u64, Relaxed);
         assert_eq!(fs.read(&h, 1, |b| b == [0x5a]), Ok(1));
         h.offset.store(OLD_LIMIT as u64, Relaxed);
+        block::READ.set(0);
         fs.write(&h, b"z").unwrap();
+        assert_eq!(block::READ.get(), PAGE);
+        let node = &fs.nodes[fs.index(&h).unwrap()];
+        assert_eq!(node.patches.len(), 1);
+        assert_eq!(node.data.len(), 0);
         fs.sync().unwrap();
         h.offset.store(OLD_LIMIT as u64, Relaxed);
         assert_eq!(fs.read(&h, 1, |b| b == b"z"), Ok(1));
+    }
+
+    #[test]
+    fn partial_pages_sparse_growth_and_truncation_match_a_byte_vector() {
+        let mut fs = Tree::new(4096);
+        let h = fs.open("/home/sparse", 66, 0o600, 1000).unwrap();
+        let mut expected = vec![9; PAGE * 5 + 67];
+        fs.write(&h, &expected).unwrap();
+        fs.sync().unwrap();
+        let mut seed = 7u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed as usize
+        };
+        for round in 0..90 {
+            let pos = random() % (PAGE * 12);
+            if round % 5 == 0 {
+                fs.truncate(&h, pos).unwrap();
+                expected.resize(pos, 0);
+            } else {
+                let patch = vec![round as u8; 1 + random() % (PAGE * 2)];
+                h.offset.store(pos as u64, Relaxed);
+                fs.write(&h, &patch).unwrap();
+                expected.resize(expected.len().max(pos + patch.len()), 0);
+                expected[pos..pos + patch.len()].copy_from_slice(&patch);
+            }
+            assert!(
+                fs.bytes("/home/sparse", 1000, false).unwrap() == expected,
+                "edit {}",
+                round
+            );
+            if round % 3 == 2 {
+                fs.sync().unwrap();
+                let loaded = Tree::load(4096).unwrap();
+                assert!(
+                    loaded.bytes("/home/sparse", 1000, false).unwrap() == expected,
+                    "commit {}",
+                    round
+                );
+            }
+        }
     }
 
     #[test]

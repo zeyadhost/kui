@@ -62,6 +62,8 @@ struct Node {
     backing: Option<(usize, u64)>,
     // At most one clean read page per inode, shared by every link and fd.
     cache: Option<(usize, Vec<u8>)>,
+    // Full pages modified since the last successful commit.
+    patches: alloc::collections::BTreeMap<usize, Vec<u8>>,
     asset: Option<&'static [u8]>,
     lease: Arc<()>,
 }
@@ -191,6 +193,7 @@ impl Tree {
             pages: Default::default(),
             backing: None,
             cache: None,
+            patches: Default::default(),
             asset: None,
             lease: Arc::new(()),
         });
@@ -344,6 +347,7 @@ impl Tree {
         if !device && flags & 512 != 0 && access != 0 {
             n.backing = None;
             n.cache = None;
+            n.patches.clear();
             n.data.clear();
             n.pages = Default::default();
             n.changed(true);
@@ -447,23 +451,34 @@ impl Tree {
         h.offset.fetch_add(len as u64, Relaxed);
         Ok(len as i64)
     }
-    fn resize(&mut self, i: usize, end: usize) -> Result<()> {
+    fn edit(&mut self, i: usize, end: usize, pos: usize, bytes: &[u8]) -> Result<()> {
         if end > MAX_BYTES {
             return Err(-27);
         }
         let persistent = home(&self.nodes[i].path);
-        self.nodes[i].materialize()?;
-        if end > self.nodes[i].data.len() {
-            let extra = end - self.nodes[i].data.len();
-            let pages = end / PAGE - self.nodes[i].data.len() / PAGE;
-            self.space(persistent, extra + pages * 8)?;
-            self.nodes[i].data.try_reserve(extra).map_err(|_| -12i64)?;
+        let old = self.nodes[i].len();
+        if end > old {
+            self.space(persistent, end - old + (end / PAGE - old / PAGE) * 8)?;
         }
-        for pages in &mut self.nodes[i].pages {
+        let node = &mut self.nodes[i];
+        if let Some((slot, _)) = node.backing {
+            node.patch(slot, end, pos, bytes)?;
+        } else {
+            node.data
+                .try_reserve(end.saturating_sub(old))
+                .map_err(|_| -12i64)?;
+            node.data.resize(end, 0);
+            node.data[pos..pos + bytes.len()].copy_from_slice(bytes);
+        }
+        // Invalidate both copies of changed pages, even for same-size writes.
+        for pages in &mut node.pages {
             pages.truncate(end / PAGE);
+            let last = pages.len().min((pos + bytes.len()).div_ceil(PAGE));
+            if !bytes.is_empty() && pos / PAGE < last {
+                pages[pos / PAGE..last].fill(None);
+            }
         }
-        self.nodes[i].data.resize(end, 0);
-        self.nodes[i].changed(true);
+        node.changed(true);
         self.dirty |= persistent;
         Ok(())
     }
@@ -475,7 +490,7 @@ impl Tree {
         if self.nodes[i].mode & !0o777 != FILE {
             return Err(-22);
         }
-        self.resize(i, end)
+        self.edit(i, end, end, &[])
     }
     pub fn write(&mut self, h: &Handle, bytes: &[u8]) -> Result<i64> {
         if h.flags() & 3 == 0 {
@@ -495,14 +510,7 @@ impl Tree {
             h.offset.load(Relaxed) as usize
         };
         let end = pos.checked_add(bytes.len()).ok_or(-27i64)?;
-        self.resize(i, end.max(n.len()))?;
-        for pages in &mut self.nodes[i].pages {
-            let last = pages.len().min(end.div_ceil(PAGE));
-            if pos / PAGE < last {
-                pages[pos / PAGE..last].fill(None);
-            }
-        }
-        self.nodes[i].data[pos..end].copy_from_slice(bytes);
+        self.edit(i, end.max(n.len()), pos, bytes)?;
         h.offset.store(end as u64, Relaxed);
         Ok(bytes.len() as i64)
     }
