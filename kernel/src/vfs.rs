@@ -19,7 +19,7 @@ const ENOENT: i64 = -2;
 const EMFILE: i64 = -24;
 const EROFS: i64 = -30;
 const ESPIPE: i64 = -29;
-const MAX_FDS: usize = 16;
+pub const MAX_FDS: usize = 64;
 
 #[derive(Clone, Copy)]
 pub struct File {
@@ -51,9 +51,9 @@ pub struct Files {
     pub uid: u32,
     pub cwd: String,
     pub mask: u32,
-    cloexec: u16,
+    cloexec: u64,
     pub(crate) grant: Option<File>,
-    slots: [Option<Descriptor>; MAX_FDS],
+    slots: alloc::boxed::Box<[Option<Descriptor>]>,
 }
 
 impl Files {
@@ -162,7 +162,7 @@ impl Files {
         self.grant
     }
     pub fn new(grant: Option<File>) -> Self {
-        let mut slots = [const { None }; MAX_FDS];
+        let mut slots = alloc::vec![None; MAX_FDS].into_boxed_slice();
         slots[0] = Some(Descriptor::Stdin);
         slots[1] = Some(Descriptor::Output(1));
         slots[2] = Some(Descriptor::Output(2));
@@ -254,7 +254,7 @@ impl Files {
             self.cloexec &= !(1 << fd);
         }
     }
-    pub fn exec_mask(&self) -> u16 {
+    pub fn exec_mask(&self) -> u64 {
         self.cloexec
     }
     pub fn duplicate(&mut self, old: u64, new: Option<u64>, cloexec: bool) -> Result<usize, i64> {

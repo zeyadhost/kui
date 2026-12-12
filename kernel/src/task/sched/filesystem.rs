@@ -5,6 +5,58 @@ use crate::home::{self, Result};
 use core::sync::atomic::Ordering::Relaxed;
 use vfs::{EBADF, EFAULT, EINVAL};
 
+// A local file cannot sleep on another task. Process all its vectors under
+// one scheduler lock, retaining a partial count on a later error.
+pub(super) fn local_vectors(img: &UserImage, h: &home::Handle, f: &TrapFrame) -> Result<i64> {
+    if f.rdx > 1024 {
+        return Err(EINVAL);
+    }
+    let mut parts = Vec::new();
+    let mut total = 0usize;
+    for i in 0..f.rdx {
+        let mut raw = [0; 16];
+        if !img.copy_from_user(f.rsi.checked_add(i * 16).ok_or(EFAULT)?, &mut raw) {
+            return Err(EFAULT);
+        }
+        let ptr = u64::from_le_bytes(raw[..8].try_into().unwrap());
+        let len = usize::from_le_bytes(raw[8..].try_into().unwrap());
+        total = total
+            .checked_add(len)
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or(EINVAL)?;
+        if len > 0 {
+            parts.push((ptr, len));
+        }
+    }
+    home::with(|fs| {
+        let mut done = 0;
+        for (ptr, len) in parts {
+            let count = len.min(65536 - done);
+            let result = if f.rax == 19 {
+                fs.read(h, count, |s| img.copy_to_user(ptr, s).is_some())
+            } else {
+                let mut data = alloc::vec![0;count];
+                if !img.copy_from_user(ptr, &mut data) {
+                    Err(EFAULT)
+                } else {
+                    fs.write(h, &data)
+                }
+            };
+            match result {
+                Err(e) if done == 0 => return Err(e),
+                Err(_) => break,
+                Ok(n) => {
+                    done += n as usize;
+                    if n as usize != len || done == 65536 {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(done as i64)
+    })
+}
+
 pub(super) fn iovec(img: &UserImage, f: &mut TrapFrame) -> Result<bool> {
     if f.rdx > 1024 {
         return Err(EINVAL);
@@ -136,7 +188,7 @@ impl Scheduler {
                     .strip_prefix("/dev/pts/")
                     .and_then(|s| s.parse::<u32>().ok())
                 {
-                    let master = (0..16)
+                    let master = (0..vfs::MAX_FDS as u64)
                         .filter_map(|fd| files.pty(fd))
                         .find(|h| h.is_master() && h.number() == n)
                         .ok_or(-2i64)?;

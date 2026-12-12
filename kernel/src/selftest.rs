@@ -459,6 +459,7 @@ fn check_local(volume: &'static crate::drivers::data::Volume) {
     assert!(large.iter().enumerate().all(|(i, &b)| b == i as u8));
     let musl = crate::boot_asset(b"musl-probe.elf").unwrap();
     run_local(musl, &["musl-probe"], 0);
+    serial_println!("KUI_TEST nested_signals=ok local_vectors=ok fd63=ok");
     serial_println!("KUI_TEST tls=ok descriptors=ok pthreads=4 mutex=12000");
     let bb = crate::boot_asset(b"busybox.elf").unwrap();
     let app = |args: &[&str]| run_local(bb, args, 0);

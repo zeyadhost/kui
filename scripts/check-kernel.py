@@ -100,6 +100,7 @@ for ram, cpus in [(128, 1), (1024, 4)]:
     frames = re.search(r"KUI_TEST frames=(\d+)", log)
     if (run.returncode != 33 or "KUI_TEST PASS" not in log or
             f"KUI_TEST home=ok reboot={str(cpus > 1).lower()}" not in log or
+            "KUI_TEST nested_signals=ok local_vectors=ok fd63=ok" not in log or
             "KUI_TEST compiler=ok musl=ok pkg=ok" not in log or
             (os.getenv("KUI_NO_AVX") and "[fpu] FXSAVE + SSE" not in log) or
             "KUI_TEST tls=ok descriptors=ok pthreads=4 mutex=12000" not in log or

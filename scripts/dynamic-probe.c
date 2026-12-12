@@ -3,6 +3,9 @@
 extern long advance(void);
 static long (*volatile next)(void) = advance;
 
+static long initial;
+__attribute__((constructor)) static void start(void) { initial = next(); }
+
 static int equal(const char *a, const char *b) {
     if (!a) return 0;
     while (*a && *a == *b) { ++a; ++b; }
@@ -32,7 +35,7 @@ static int replace(void) {
 }
 
 int program(long argc, char **argv) {
-    if (!argc || !argv[0] || advance() != 42 || next() != 43)
+    if (!argc || !argv[0] || initial != 42 || advance() != 43 || next() != 44)
         return 1;
     if (argc == 2 && equal(argv[1], "--exec-selftest"))
         return replace();

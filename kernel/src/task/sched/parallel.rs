@@ -3,6 +3,7 @@
 //! No page table, task stack or descriptor can be reclaimed during a batch.
 use super::*;
 use crate::arch::{smp, worker};
+use core::sync::atomic::AtomicUsize;
 
 #[cfg(feature = "selftest")]
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
@@ -22,11 +23,12 @@ pub fn linux_worker_count() -> u32 {
 impl Scheduler {
     pub(super) fn dispatch_native(&mut self) {
         let cpus = smp::info();
-        let limit = (cpus.online_cpus - 1).min(8);
+        let lanes = (cpus.online_cpus - 1).min(8);
+        let limit = lanes * 4;
         if limit == 0 {
             return;
         }
-        let mut batch = [(0usize, 0u64, 0u64, 0usize, 0u64); 8];
+        let mut batch = [(0usize, 0u64, 0u64, 0usize, 0u64, 0u32, 0u32, 0u32); 32];
         let mut n = 0;
         let first = self.ap_cursor;
         for offset in 0..self.tasks.len() {
@@ -48,6 +50,9 @@ impl Scheduler {
                 t.cr3,
                 &mut *t.process.fp as *mut fpu::State as usize,
                 t.process.fs,
+                if t.linux { t.process.group } else { 0 },
+                t.pid,
+                t.process.parent,
             );
             self.ap_cursor = index + 1;
             n += 1;
@@ -59,32 +64,64 @@ impl Scheduler {
             return;
         }
         let complete = AtomicU64::new(0);
-        // One initial job per AP and an empty coordinator job on the BSP.
-        // The serial fallback (e.g. nested framebuffer work) simply skips.
-        smp::parallel_for(n + 1, |j, id| {
-            if j >= n || id == cpus.bsp_lapic_id {
+        let workers = n.min(lanes);
+        // Reserve the first round for fairness. After that each worker
+        // drains its strided queue and steals from other queues. Indices
+        // are allocated once, even if another CPU is still in ring 3.
+        let next = [const { AtomicUsize::new(1) }; 8];
+        let calls = [const { AtomicU64::new(0) }; 32];
+        smp::parallel_for(workers + 1, |lane, id| {
+            if lane >= workers || id == cpus.bsp_lapic_id {
                 return;
             }
             let Some(cpu) = smp::worker_index(id) else {
                 return;
             };
-            let (_, rsp, root, state, fs) = batch[j];
-            // Each callback owns exactly one frozen task until the join.
-            unsafe {
-                let fp = &mut *(state as *mut fpu::State);
-                fp.restore();
-                process::set_fs(fs);
-                worker::run(cpu, root, rsp as *mut TrapFrame);
-                fp.save();
-                process::set_fs(0);
-            }
-            complete.fetch_or(1 << j, Ordering::Release);
-            #[cfg(feature = "selftest")]
-            {
-                ACTIVE.fetch_or(1 << cpu, Ordering::Release);
-                if unsafe { (*(rsp as *const TrapFrame)).vector } == 256 {
-                    LINUX.fetch_or(1 << cpu, Ordering::Release);
+            let mut j = lane;
+            loop {
+                let (_, rsp, root, state, fs, group, pid, parent) = batch[j];
+                // SCHED pins every task and its mappings through the join.
+                // Only this worker can touch this frame and FPU state.
+                unsafe {
+                    let fp = &mut *(state as *mut fpu::State);
+                    fp.restore();
+                    process::set_fs(fs);
+                    let frame = rsp as *mut TrapFrame;
+                    for step in 0..=4 {
+                        worker::run(cpu, root, frame);
+                        if step == 4 || group == 0 || (*frame).vector != 256 {
+                            break;
+                        }
+                        // Only identity queries can use the frozen snapshot.
+                        (*frame).rax = match (*frame).rax {
+                            39 => group,
+                            186 => pid,
+                            110 => parent,
+                            _ => break,
+                        } as u64;
+                        calls[j].fetch_add(1, Ordering::Relaxed);
+                    }
+                    fp.save();
+                    process::set_fs(0);
                 }
+                complete.fetch_or(1 << j, Ordering::Release);
+                #[cfg(feature = "selftest")]
+                {
+                    ACTIVE.fetch_or(1 << cpu, Ordering::Release);
+                    if unsafe { (*(rsp as *const TrapFrame)).vector } == 256
+                        || calls[j].load(Ordering::Relaxed) > 0
+                    {
+                        LINUX.fetch_or(1 << cpu, Ordering::Release);
+                    }
+                }
+                let Some(job) = (0..workers)
+                    .map(|off| (lane + off) % workers)
+                    .map(|q| q + workers * next[q].fetch_add(1, Ordering::Relaxed))
+                    .find(|&k| k < n)
+                else {
+                    break;
+                };
+                j = job;
             }
         });
         let mask = complete.load(Ordering::Acquire);
@@ -93,13 +130,16 @@ impl Scheduler {
                 continue;
             }
             let t = &mut self.tasks[index];
+            let count = calls[j].load(Ordering::Relaxed);
+            t.syscalls += count;
+            SYSCALLS.fetch_add(count, Ordering::Relaxed);
             let f = unsafe { &mut *(rsp as *mut TrapFrame) };
             if f.vector == 64 {
                 t.ticks += 1;
                 continue;
             }
             if t.linux {
-                // No kernel operation has executed yet. Retry the trapping
+                // The final trap has not been serviced. Retry the trapping
                 // instruction exactly once on the BSP with its own CR3, stack
                 // and shared syscall implementation. CPU faults retain RIP.
                 if matches!(f.vector, 256 | 128) {

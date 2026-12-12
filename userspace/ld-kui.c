@@ -116,6 +116,38 @@ static void relocate(const struct object *objects, const struct object *o, Word 
     }
 }
 
+typedef void (*Init)(int, char **, char **);
+
+static void init_array(const struct object *o, Word addr, Word size, Word *stack) {
+    if (size % sizeof(Word) || size > 4096 || (size && !addr)) fail();
+    Init *fn = (Init *)(o->base + addr);
+    for (unsigned i = 0; i < size / sizeof(Word); ++i)
+        fn[i](*stack, (char **)(stack + 1), (char **)(stack + 2 + *stack));
+}
+
+// Objects are loaded breadth first. Follow dependency edges to initialize a
+// shared dependency once, before any of its users, even for a diamond graph.
+static void initialize(const struct object *objects, unsigned i, unsigned *seen, Word *stack) {
+    if (*seen & (1U << i)) return;
+    *seen |= 1U << i;
+    const struct object *o = objects+i;
+    const char *strings = (const char *)(o->base + tag(o, DT_STRTAB));
+    for (const Elf64_Dyn *d = o->dynamic; d->d_tag != DT_NULL; ++d) {
+        if (d->d_tag != DT_NEEDED) continue;
+        if (d->d_un.d_val >= tag(o, DT_STRSZ)) fail();
+        for (unsigned j = 1; objects[j].dynamic; ++j) {
+            const struct object *child = objects+j;
+            Word soname = tag(child, DT_SONAME);
+            if (soname && soname < tag(child, DT_STRSZ) &&
+                same(strings+d->d_un.d_val, (const char *)(child->base+tag(child, DT_STRTAB)+soname)))
+                initialize(objects, j, seen, stack);
+        }
+    }
+    Word init = tag(o, DT_INIT);
+    if (init) ((Init)(o->base+init))(*stack,(char **)(stack+1),(char **)(stack+2+*stack));
+    init_array(o,tag(o,DT_INIT_ARRAY),tag(o,DT_INIT_ARRAYSZ),stack);
+}
+
 Word link_program(Word *stack) {
     Word *aux = stack + *stack + 2;
     while (*aux++) {} // skip environment
@@ -128,8 +160,14 @@ Word link_program(Word *stack) {
     if (!objects || !entry) fail();
     for (unsigned i = 0; i <= MAX_OBJECTS; ++i) {
         const struct object *o = objects + i;
-        if (!o->dynamic) return entry;
-        if (tag(o, DT_REL) || tag(o, DT_RELR) || tag(o, DT_INIT) || tag(o, DT_INIT_ARRAY)
+        if (!o->dynamic) {
+            unsigned seen = 0;
+            init_array(objects, tag(objects,DT_PREINIT_ARRAY), tag(objects,DT_PREINIT_ARRAYSZ), stack);
+            for (unsigned j = i; j > 1; --j) initialize(objects, j-1, &seen, stack);
+            initialize(objects, 0, &seen, stack);
+            return entry;
+        }
+        if (tag(o, DT_REL) || tag(o, DT_RELR)
             || tag(o, DT_VERNEED) || (tag(o, DT_PLTRELSZ) && tag(o, DT_PLTREL) != DT_RELA))
             fail();
         relocate(objects, o, tag(o, DT_RELA), tag(o, DT_RELASZ));

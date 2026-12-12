@@ -25,7 +25,7 @@ fn namespace_and_descriptor_limits() {
     for flags in [1, 2, 64, 512, 1024] {
         assert_eq!(f.open(PATH, flags), Err(-30));
     }
-    for fd in 3..16 {
+    for fd in 3..64 {
         assert_eq!(f.open(PATH, 0), Ok(fd));
     }
     assert_eq!(f.open(PATH, 0), Err(-24));
@@ -76,13 +76,13 @@ fn pipe_fds_share_the_file_table_and_require_two_free_slots() {
     assert_eq!(table.pipe_end(3), Some(r));
     assert_eq!(table.ends().collect::<Vec<_>>(), vec![r, w]);
     assert_eq!(table.seek(3, 0, 0), Err(-29));
-    for i in 5..15 {
+    for i in 5..63 {
         assert_eq!(table.open(PATH, 0), Ok(i));
     }
     assert_eq!(table.free_pair(), Err(-24));
     table.close(3).unwrap();
     pool.close(r);
-    assert_eq!(table.free_pair(), Ok([3, 15]));
+    assert_eq!(table.free_pair(), Ok([3, 63]));
     assert_eq!(table.ends().count(), 1);
 }
 

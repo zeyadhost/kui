@@ -7,6 +7,14 @@
 #include <time.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/uio.h>
+static volatile sig_atomic_t order;
+static void nested(int n) {
+    if(n==SIGUSR2) { order=order*10+2; return; }
+    order=1;
+    kill(getpid(),SIGUSR2);
+    order=order*10+3;
+}
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int count, shared_fd;
 static _Thread_local long cookie=17;
@@ -29,6 +37,20 @@ static _Thread_local volatile unsigned initialized = 37;
 static _Thread_local volatile unsigned empty;
 int main(void) {
     CHECK(getauxval(AT_PHDR) && getauxval(AT_PHNUM) && getauxval(AT_PHENT) == 56);
+    struct sigaction act={.sa_handler=nested};
+    CHECK(sigaction(SIGUSR2,&act,NULL)==0 && sigaction(SIGUSR1,&act,NULL)==0);
+    CHECK(kill(getpid(),SIGUSR1)==0 && order==123);
+    sigaddset(&act.sa_mask,SIGUSR2);
+    CHECK(sigaction(SIGUSR1,&act,NULL)==0 && kill(getpid(),SIGUSR1)==0 && order==132);
+    int vf=open("/tmp/vector",O_RDWR|O_CREAT|O_TRUNC,0600);
+    CHECK(vf>=0);
+    int high=fcntl(vf,F_DUPFD_CLOEXEC,63);
+    CHECK(high==63 && fcntl(high,F_GETFD)==FD_CLOEXEC);
+    char pieces[6]={0};
+    struct iovec src[]={{"abc",3},{0,0},{"def",3}},dst[]={{pieces,2},{pieces+2,4}};
+    CHECK(writev(high,src,3)==6 && lseek(vf,0,SEEK_SET)==0);
+    CHECK(readv(vf,dst,2)==6 && !memcmp(pieces,"abcdef",6));
+    CHECK(close(high)==0 && close(vf)==0 && unlink("/tmp/vector")==0);
     CHECK(initialized == 37 && !empty);
     empty = 42;
     CHECK(empty == 42);

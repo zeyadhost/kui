@@ -7,7 +7,7 @@ const USER_END: u64 = 1 << 47;
 type Result64 = Result<i64, i64>;
 pub(super) struct Process {
     pub fp: Box<fpu::State>,
-    signal_fp: Option<Box<fpu::State>>,
+
     pub parent: u32,
     pub job: u32,
     pub group: u32,
@@ -21,7 +21,7 @@ pub(super) struct Process {
     policy: u8,
     pub signal: u8,
     handlers: Handlers,
-    interrupted: Option<TrapFrame>,
+    interrupted: Vec<(TrapFrame, Box<fpu::State>, u64)>,
     pub clear_tid: u64,
     pub files_id: u32,
     pub cwd_id: u32,
@@ -33,7 +33,7 @@ impl Process {
     pub fn new(pid: u32) -> Self {
         Self {
             fp: Box::new(fpu::State::reset()),
-            signal_fp: None,
+
             parent: 0,
             job: pid,
             group: pid,
@@ -47,7 +47,7 @@ impl Process {
             policy: 0,
             signal: 0,
             handlers: Arc::new(Mutex::new(Vec::new())),
-            interrupted: None,
+            interrupted: Vec::new(),
             clear_tid: 0,
             files_id: pid,
             cwd_id: pid,
@@ -59,10 +59,10 @@ impl Process {
     pub fn after_exec(&mut self) {
         *self.fp = fpu::State::reset();
         self.fp.restore();
-        self.signal_fp = None;
+
         self.fs = 0;
         self.handlers.lock().retain(|(_, a)| a[0] == 1);
-        self.interrupted = None;
+        self.interrupted.clear();
         self.clear_tid = 0;
     }
     pub fn quantum(&self) -> u8 {
@@ -170,8 +170,7 @@ impl Scheduler {
                 proc.clear_tid = f.r10;
             }
         } else {
-            proc.interrupted = p.process.interrupted;
-            proc.signal_fp = p.process.signal_fp.clone();
+            proc.interrupted = p.process.interrupted.clone();
         }
         let stdin = p.stdin[p.stdin_offset..].to_vec();
         let files = p.files.clone().unwrap();
@@ -224,8 +223,7 @@ impl Scheduler {
             });
             // Simple handlers use the Linux SA_RESTORER calling convention.
             if a[0] >= USER_END
-                || a[1] & !0x04000000 != 0
-                || a[3] != 0
+                || a[1] & !0xc4000000 != 0
                 || (a[0] > 1 && (a[2] == 0 || a[2] >= USER_END))
             {
                 return Err(EINVAL);
@@ -246,9 +244,9 @@ impl Scheduler {
         }
         Ok(0)
     }
-    fn signal(&mut self, f: &mut TrapFrame) -> Result<u64, i64> {
+    fn signal(&mut self, f: &mut TrapFrame, target: u64, sig: u64) -> Result<u64, i64> {
         let rsp = f as *mut _ as u64;
-        let sig = f.rsi;
+
         if sig > 64 {
             return Err(EINVAL);
         }
@@ -256,7 +254,7 @@ impl Scheduler {
         let sender = &self.tasks[me];
         // Group-directed job control is scoped to the caller's terminal job.
         // Preserve the underlying wait state (pipe, sleep, futex, etc).
-        let requested = f.rdi as i32;
+        let requested = target as i32;
         if (requested == 0 || requested < -1) && matches!(sig, 0 | 18..=22) {
             let pgid = if requested == 0 {
                 sender.process.pgid
@@ -298,7 +296,8 @@ impl Scheduler {
             .position(|t| {
                 t.linux
                     && t.state != TaskState::Exited
-                    && t.pid as u64 == f.rdi
+                    && t.pid as u64 == target
+                    && (f.rax != 234 || t.process.group as u64 == f.rdi)
                     && (t.process.group == sender.process.group
                         || t.process.parent == sender.process.group)
             })
@@ -353,7 +352,7 @@ impl Scheduler {
             }
             return Ok(rsp);
         }
-        if t.process.interrupted.is_some() {
+        if t.process.interrupted.len() >= 8 {
             return Err(-11);
         }
         let dst = if i == me {
@@ -373,13 +372,50 @@ impl Scheduler {
         if i == me {
             t.process.fp.save();
         }
-        t.process.signal_fp = Some(t.process.fp.clone());
-        t.process.interrupted = Some(*dst);
+        t.process
+            .interrupted
+            .push((*dst, t.process.fp.clone(), t.process.mask));
+        t.process.mask |= action[3] & !((1 << 8) | (1 << 18));
+        if action[1] & 0x40000000 == 0 {
+            t.process.mask |= 1 << (sig - 1);
+        }
+        if action[1] & 0x80000000 != 0 {
+            t.process.handlers.lock().retain(|x| x.0 != sig);
+        }
         dst.rip = action[0];
         dst.rsp = sp;
         dst.rdi = sig;
         Ok(rsp)
     }
+    // A mask change or handler return can unblock another signal. Preserve
+    // the interrupted syscall result even if delivery installs a new frame.
+    fn deliver_pending(&mut self, f: &mut TrapFrame) -> u64 {
+        let rsp = f as *mut _ as u64;
+        let i = self.current;
+        loop {
+            let t = &mut self.tasks[i];
+            let pending = t.process.pending & !t.process.mask;
+            let depth = t.process.interrupted.len();
+            if pending == 0 || depth >= 8 {
+                return rsp;
+            }
+            let bit = pending.trailing_zeros();
+            t.process.pending &= !(1u64 << bit);
+            let pid = t.pid;
+            let result = f.rax;
+            match self.signal(f, pid as u64, bit as u64 + 1) {
+                Err(e) => return set_error(f, rsp, e),
+                Ok(next) if next != rsp => return next,
+                _ => {}
+            }
+            if let Some(saved) = self.tasks[i].process.interrupted.get_mut(depth) {
+                saved.0.rax = result;
+                return rsp;
+            }
+            f.rax = result;
+        }
+    }
+
     pub(super) fn process_call(&mut self, f: &mut TrapFrame) -> Option<u64> {
         let rsp = f as *mut _ as u64;
         let i = self.current;
@@ -412,29 +448,17 @@ impl Scheduler {
                     Err(e) => Err(e),
                     Ok(mask) => {
                         p.mask = mask;
-                        let pending = p.pending & !mask;
-                        if pending != 0 && p.interrupted.is_none() {
-                            let sig = pending.trailing_zeros();
-                            p.pending &= !(1u64 << sig);
-                            let old = (f.rdi, f.rsi);
-                            f.rdi = t.pid as u64;
-                            f.rsi = sig as u64 + 1;
-                            let res = self.signal(f);
-                            let frame = self.tasks[i].process.interrupted.as_mut().unwrap_or(f);
-                            (frame.rdi, frame.rsi) = old;
-                            return Some(res.unwrap_or_else(|e| set_error(f, rsp, e)));
-                        }
-                        Ok(0)
+                        f.rax = 0;
+                        return Some(self.deliver_pending(f));
                     }
                 }
             }
             15 => {
-                if let Some(saved) = p.interrupted.take() {
-                    if let Some(fp) = p.signal_fp.take() {
-                        fp.restore();
-                    }
+                if let Some((saved, fp, mask)) = p.interrupted.pop() {
+                    fp.restore();
+                    p.mask = mask;
                     *f = saved;
-                    return Some(rsp);
+                    return Some(self.deliver_pending(f));
                 } else {
                     Err(EINVAL)
                 }
@@ -457,7 +481,15 @@ impl Scheduler {
                 Some(r) => r,
                 None => return Some(self.switch(rsp, TaskState::Waiting)),
             },
-            62 => match self.signal(f) {
+            127 if f.rsi == 8 => put(img, f.rdi, &p.pending.to_le_bytes()).map(|_| 0),
+            127 => Err(EINVAL),
+            200 if (f.rdi as i32) <= 0 => Err(EINVAL),
+            234 if (f.rdi as i32) <= 0 || (f.rsi as i32) <= 0 => Err(EINVAL),
+            62 | 200 | 234 => match self.signal(
+                f,
+                if f.rax == 234 { f.rsi } else { f.rdi },
+                if f.rax == 234 { f.rdx } else { f.rsi },
+            ) {
                 Ok(new) => return Some(new),
                 Err(e) => Err(e),
             },

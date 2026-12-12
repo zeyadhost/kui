@@ -134,7 +134,7 @@ impl Scheduler {
         )
         .ok_or(-8)?; // ENOEXEC
         let mask = files.exec_mask();
-        for fd in 0..u16::BITS {
+        for fd in 0..vfs::MAX_FDS {
             if mask & (1 << fd) != 0 {
                 let _ = self.close_fd(fd as u64);
             }

@@ -753,6 +753,18 @@ fn linux_dispatch(sched: &mut Scheduler, frame_rsp: u64) -> u64 {
         return compositor::exchange(sched, frame, frame_rsp);
     }
     if matches!(frame.rax, 19 | 20) {
+        if let Some(h) = task
+            .files
+            .as_ref()
+            .and_then(|files| files.local_handle(frame.rdi))
+        {
+            frame.rax = abi(filesystem::local_vectors(
+                task.image.as_ref().unwrap(),
+                &h,
+                frame,
+            ));
+            return frame_rsp;
+        }
         match filesystem::iovec(task.image.as_ref().unwrap(), frame) {
             Ok(true) => {}
             Ok(false) => {
