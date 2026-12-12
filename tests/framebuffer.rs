@@ -79,12 +79,17 @@ fn only_the_selected_tab_opens_the_panel_seam() {
 
 #[test]
 fn dialog_buttons_are_equal_and_fit_even_when_narrow() {
-    for width in 0..250 {
+    for width in std::iter::once(184).chain(0..250) {
         let row = Rect::new(23, 50, width, compact::ACTION_HEIGHT);
         let [primary, cancel] = dialog_actions(row);
         assert_eq!(primary.w, cancel.w);
         assert_eq!(primary.y, cancel.y);
-        assert_eq!(primary.h, cancel.h);
+        assert_eq!((primary.h, cancel.h), (28, 28));
+        assert_eq!(
+            cancel.x - (primary.x + primary.w),
+            width.min(8),
+            "row width {width}"
+        );
         assert!(primary.x >= row.x && primary.x + primary.w <= cancel.x);
         assert_eq!(cancel.x + cancel.w, row.x + width);
     }
@@ -269,6 +274,145 @@ fn focus_and_selection_are_independent_and_buttons_show_input_precedence() {
     }
 }
 
+fn compact_frame(active: bool) -> Framebuffer {
+    use gfx::win95::{draw_window_frame, CaptionInput, IconKind, WindowFooter};
+    let mut buf = fb();
+    buf.set_text_face(TextFace::Compact);
+    buf.back.fill(0xabcdef);
+    draw_window_frame(
+        &mut buf,
+        Rect::new(4, 4, 240, 120),
+        "",
+        IconKind::RunPrompt,
+        active,
+        false,
+        false,
+        WindowFooter::None,
+        ChromeStyle::Compact,
+        &Win95Palette::default(),
+        CaptionInput {
+            pointer: None,
+            press: None,
+            button_down: false,
+        },
+    );
+    buf
+}
+
+#[test]
+fn compact_window_has_one_pixel_perimeter() {
+    let base = Win95Palette::default();
+    let chrome = ChromeStyle::Compact.palette(base);
+    let surface = ControlStyle::new(ChromeStyle::Compact, base).palette.face;
+    for active in [false, true] {
+        let buf = compact_frame(active);
+        let title = if active {
+            chrome.title_active_l
+        } else {
+            chrome.title_inactive_l
+        };
+        // Derive the expected edges from the input rectangle, never the returned layout.
+        for y in 3..=124 {
+            for x in 3..=244 {
+                let edge = (x - 4).min(243 - x).min(y - 4).min(123 - y);
+                let expected = match edge {
+                    -1 => 0xabcdef,
+                    0 => chrome.dark_shadow,
+                    1 if y < 33 => title,
+                    1 => surface,
+                    _ if y < 33 && (33..159).contains(&x) => title,
+                    _ => continue,
+                };
+                assert_eq!(pixel(&buf, x, y), expected, "active={active} at {x},{y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_title_centres_the_run_mask_in_28_pixels() {
+    let p = ChromeStyle::Compact.palette(Win95Palette::default());
+    for active in [false, true] {
+        let buf = compact_frame(active);
+        let (fill, ink) = if active {
+            (p.title_active_l, p.title_text)
+        } else {
+            (p.title_inactive_l, p.title_inactive_text)
+        };
+        let mut reference = fb();
+        reference.back.fill(fill);
+        gfx::icons::symbol_16(&mut reference, 6, 6, gfx::icons::IconKind::RunPrompt, ink);
+        assert!(reference.back.contains(&ink));
+        for y in 0..28 {
+            for x in 0..28 {
+                assert_eq!(
+                    pixel(&buf, 5 + x, 5 + y),
+                    pixel(&reference, x, y),
+                    "mask at {x},{y}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn selected_file_uses_selection_instead_of_primary() {
+    use std::process::Command;
+    let style = ControlStyle::new(ChromeStyle::Compact, Win95Palette::default());
+    let mut buf = fb();
+    let r = Rect::new(4, 4, 100, 28);
+    style.button(
+        &mut buf,
+        r,
+        "",
+        gfx::controls::ButtonRole::Primary,
+        ControlState::default(),
+    );
+    let primary = pixel(&buf, 40, 15);
+    assert_eq!(primary, compact::ACCENT);
+    assert_ne!(compact::SELECTION, primary);
+    style.row(
+        &mut buf,
+        r,
+        style.palette.field_bg,
+        true,
+        ControlState::default(),
+    );
+    assert_eq!(pixel(&buf, 40, 15), compact::SELECTION);
+
+    let exe = std::env::current_exe()
+        .unwrap()
+        .with_file_name(format!("files-selection-{}", std::process::id()));
+    let built = Command::new("gcc")
+        .arg("../tests/files-selection.c")
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let run = Command::new(&exe).output().unwrap();
+    std::fs::remove_file(exe).unwrap();
+    assert!(run.status.success());
+    let output = String::from_utf8(run.stdout).unwrap();
+    let mut samples = output.lines().map(|s| s.parse::<u32>().unwrap());
+    for selected in 0..2 {
+        for keyboard in [false, true] {
+            for y in 0..40 {
+                let colour = samples.next().unwrap();
+                if y / 20 != selected {
+                    assert_eq!(colour, style.palette.field_bg);
+                } else if keyboard && !(2..18).contains(&(y % 20)) {
+                    assert_eq!(colour, compact::ACCENT);
+                } else {
+                    assert_ne!(colour, primary, "primary fill in Files at row {selected}");
+                    assert_eq!(colour, compact::SELECTION);
+                }
+            }
+        }
+    }
+    assert_eq!(samples.next(), None);
+}
+
 #[test]
 fn title_hits_resize_corner_and_run_actions_fit_the_frame() {
     use gfx::win95::{
@@ -313,7 +457,36 @@ fn title_hits_resize_corner_and_run_actions_fit_the_frame() {
                 (frame.btn_max, CaptionButton::Maximize),
                 (frame.btn_close, CaptionButton::Close),
             ] {
-                assert_eq!(rect.w, compact::TITLE_HEIGHT);
+                assert_eq!((rect.w, rect.h), (28, 28));
+                // Caption art is drawn with 10 px primitives, not font glyphs.
+                let (ink, bg) = if active {
+                    (p.title_text, p.title_active_l)
+                } else {
+                    (p.title_inactive_text, p.title_inactive_l)
+                };
+                for y in 0..28 {
+                    for x in 0..28 {
+                        let (i, j) = (x - 9, y - 9);
+                        let inside = (0..10).contains(&i) && (0..10).contains(&j);
+                        let mark = inside
+                            && match button {
+                                CaptionButton::Minimize => j == 7 || j == 8,
+                                CaptionButton::Close => i == j || i + j == 9,
+                                CaptionButton::Maximize if maximized => {
+                                    if i <= 6 && j >= 3 {
+                                        i == 0 || i == 6 || j == 3 || j == 9
+                                    } else {
+                                        i >= 3 && j <= 6 && (i == 3 || i == 9 || j == 0 || j == 6)
+                                    }
+                                }
+                                CaptionButton::Maximize => i == 0 || i == 9 || j == 0 || j == 9,
+                            };
+                        assert_eq!(
+                            pixel(&fb, rect.x + x, rect.y + y),
+                            if mark { ink } else { bg }
+                        );
+                    }
+                }
                 assert!(frame.caption_at(rect.x, rect.y) == Some(button));
                 assert!(frame.caption_at(rect.x + rect.w, rect.y) != Some(button));
             }

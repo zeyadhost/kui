@@ -310,10 +310,10 @@ impl KuiOs {
                     fb.draw_text_clipped(body.x + 54, body.y + 30, body.w - 66, "Keep these desktop colors?", p.text, false);
                     native.preview_dialog(fb, body, 36);
                 } else {
-                    fb.draw_text_clipped(body.x + 12, body.y + 12, body.w - 24, "Reading theme...", p.text, false);
+                    fb.draw_text_clipped(body.x + 12, body.y + 12, body.w - 24, pending_label!(controls.is_compact(), "Reading theme"), p.text, false);
                 }
                 fb.set_clip(None);
-                status_pane(fb, status, if win.streaming { "Streaming..." } else { "Enter to keep  |  Esc to revert" }, style, &chrome_p);
+                status_pane(fb, status, if win.streaming { pending_label!(controls.is_compact(), "Streaming") } else { "Enter to keep  |  Esc to revert" }, style, &chrome_p);
             }
             WindowKind::SetupPreview => {
                 let body = chrome.body;
@@ -330,10 +330,10 @@ impl KuiOs {
                     fb.draw_text_clipped(x, body.y + 85, width, &format!("Taskbar  {}", preview.widget_line), p.text, false);
                     native.preview_dialog(fb, body, 31);
                 } else {
-                    fb.draw_text_clipped(body.x + 12, body.y + 12, body.w - 24, "Reading setup...", p.text, false);
+                    fb.draw_text_clipped(body.x + 12, body.y + 12, body.w - 24, pending_label!(controls.is_compact(), "Reading setup"), p.text, false);
                 }
                 fb.set_clip(None);
-                let label = if win.streaming { "Streaming..." } else { "Enter to keep  |  Esc to revert" };
+                let label = if win.streaming { pending_label!(controls.is_compact(), "Streaming") } else { "Enter to keep  |  Esc to revert" };
                 status_pane(fb, status, label, style, &chrome_p);
             }
             WindowKind::ControlPreview => {
@@ -351,7 +351,7 @@ impl KuiOs {
                     native.preview_dialog(fb, body, 36);
                 }
                 fb.set_clip(None);
-                let label = if win.streaming { "Reading proposal..." } else { "Enter to keep  |  Esc to revert" };
+                let label = if win.streaming { pending_label!(controls.is_compact(), "Reading proposal") } else { "Enter to keep  |  Esc to revert" };
                 status_pane(fb, status, label, style, &chrome_p);
             }
             WindowKind::OpenUi if win.widget_preview.is_some() => {
@@ -372,9 +372,9 @@ impl KuiOs {
             }
             WindowKind::AppPreview if win.streaming => {
                 let body = chrome.body;
-                fb.draw_text_clipped(body.x + 12, body.y + 12, body.w - 24, "Reading app...", p.text, false);
+                fb.draw_text_clipped(body.x + 12, body.y + 12, body.w - 24, pending_label!(controls.is_compact(), "Reading app"), p.text, false);
                 fb.set_clip(None);
-                status_pane(fb, status, "Streaming...", style, &chrome_p);
+                status_pane(fb, status, pending_label!(controls.is_compact(), "Streaming"), style, &chrome_p);
             }
             WindowKind::OpenUi | WindowKind::AppPreview => {
                 let streaming = win.streaming;
@@ -433,7 +433,7 @@ impl KuiOs {
                         body.x,
                         body.y + 4,
                         body.w,
-                        "Building window...",
+                        pending_label!(controls.is_compact(), "Building window"),
                         p.muted,
                         false,
                     );
@@ -497,7 +497,7 @@ impl KuiOs {
                     };
                     let pane = Rect::new(status.x, status.y, text_width, status.h);
                     let label = if streaming {
-                        "Streaming..."
+                        pending_label!(controls.is_compact(), "Streaming")
                     } else if pinned {
                         "Saved to desktop"
                     } else {

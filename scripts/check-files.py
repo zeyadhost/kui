@@ -1,6 +1,7 @@
 """Check graphical file controls and verify their effects from the native shell."""
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import tempfile
 import time
@@ -13,7 +14,7 @@ out.mkdir(exist_ok=True)
 # Locate the unscaled client by its path divider. All samples below avoid
 # the cursor and glyphs and use the same local coordinates as Files.
 def capture(name):
-    return subprocess.check_output(["magick", str(snap(name)), "-depth", "8", "rgb:-"])
+    return subprocess.check_output([shutil.which("magick") or "convert", str(snap(name)), "-depth", "8", "rgb:-"])
 
 
 def pixel(frame, x, y, expected):

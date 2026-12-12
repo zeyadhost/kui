@@ -1,9 +1,12 @@
 """Run make iso && python3 scripts/check-start.py. Inspect captures in build/start."""
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import tempfile
 import time
+
+from compact_pixels import colour, symbol
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 out = Path("build/start").resolve()
@@ -17,7 +20,7 @@ power = bottom - (4 * 28 + 8 + 8)
 
 
 def capture(name):
-    data = subprocess.check_output(["magick", str(snap(name)), "-depth", "8", "rgb:-"])
+    data = subprocess.check_output([shutil.which("magick") or "convert", str(snap(name)), "-depth", "8", "rgb:-"])
     assert len(data) == width * height * 3
 
     def pixel(x, y):
@@ -34,17 +37,6 @@ def menu(pixel, top):
     assert all(pixel(x, top) == border for x in range(4, 292))
     assert all(pixel(x, y) == border for x in (4, 291) for y in range(top, bottom))
     assert pixel(292, top) != border and pixel(4, top - 1) != border
-
-
-def chevron(pixel, x, y, ink, *, left=False):
-    # Check the full 16x16 mask. A text arrow has different coverage.
-    for j in range(16):
-        offset = min(j, 15-j) - 3
-        expected = set()
-        if offset >= 0:
-            start = 9-offset if left else 5+offset
-            expected = {start, start+1}
-        assert {i for i in range(16) if pixel(x+i, y+j) == ink} == expected, (x, y, j)
 
 
 def move(x, y):
@@ -76,10 +68,13 @@ with tempfile.TemporaryDirectory() as folder:
             ink = [y for y in range(top, top+32)
                    if any(initial(x, y) == 0xF6FCFA for x in range(36, 68))]
             assert (min(ink), max(ink)) == (top+2, top+29), (i, ink)
-        # A flat unboxed tray, a single top rule, and no black label shadow.
+            # The first ink of all five Inter labels is 3 px below the 35 px origin.
+            label = [(y, initial(x, y)) for y in range(top+32, top+68) for x in range(4, 100)]
+            assert min(y for y, c in label if c >> 16 > 35) == top+35+3
+            assert all(c != 0 for _, c in label)
+        # A flat unboxed tray and a single top rule.
         assert all(initial(x, bottom) == 0x748A8C for x in range(width))
         assert all(initial(x, bottom + 4) == 0xDFE9E8 for x in range(1128, 1276))
-        assert all(initial(x, y) != 0 for x in range(4, 100) for y in range(45, 63))
         assert initial(117, 26) == 0x254B50 and initial(117, 465) == 0xD5E2E1
         assert initial(117, 456) == 0x126864
         # The final scanline of every Run action is inside its client clip.
@@ -92,7 +87,9 @@ with tempfile.TemporaryDirectory() as folder:
         opened = capture("02-start-open")
         menu(opened, root)
         for y in (root+38, root+66, bottom-26):
-            chevron(opened, 264, y, 0x475F62)
+            symbol(opened, 264, y, "ChevronRight", colour("muted"), padding=6)
+        for y, name in [(38, "Apps"), (66, "App"), (102, "Folder")]:
+            symbol(opened, 16, root+y, name, colour("ink"), padding=6)
         assert opened(10, 693) == selected and opened(8, root + 18) != focus
         keys("down", "down", "down")
         assert capture("03-open-file")(8, root + 110) == focus
@@ -129,12 +126,10 @@ with tempfile.TemporaryDirectory() as folder:
         keys("up", "up", "ret")
         actions = capture("12-power")
         menu(actions, power)
-        chevron(actions, 16, power+10, 0x172F33, left=True)
+        symbol(actions, 16, power+10, "ChevronLeft", colour("ink"), padding=6)
         assert actions(8, power + 54) == focus
-        # Compare glyph masks independently of row fill and focus.
-        icons = {tuple(actions(x, y) == 0x172F33 for x in range(16, 32)
-                       for y in range(c - 8, c + 8)) for c in range(power + 54, bottom, 28)}
-        assert len(icons) == 3 and all(any(mask) for mask in icons)
+        for i, name in enumerate(("Power", "Restart", "RestartDesktop")):
+            symbol(actions, 16, power+46+i*28, name, colour("ink"), padding=6)
         keys("up", "ret")
         assert capture("13-power-restored")(8, bottom - 18) == focus
         click(340, bottom - 18)
@@ -153,6 +148,6 @@ with tempfile.TemporaryDirectory() as folder:
         assert about(407, 250) == 0xEDF3F2
         keys("esc", "slash", "slash", *"linux", "spc", "slash", *"missing", "ret")
         feedback = capture("19-run-error")
-        assert any(feedback(x, y) == 0xA03535 for y in range(573, 589) for x in range(137, 153))
+        symbol(feedback, 137, 573, "Error", colour("error"))
         assert all(feedback(x, 622) == 0x006C65 for x in range(511, 599))
     print("Compact desktop, Start, input cancellation and Run feedback passed")

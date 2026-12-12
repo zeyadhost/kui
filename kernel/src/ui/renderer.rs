@@ -759,7 +759,8 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                     cx + 10,
                     cy + ch / 2 - 4,
                     cw - 20,
-                    &format!("Waiting for Ring-0 module '{}'...", mod_name),
+                    &format!("Waiting for Ring-0 module '{}'{}", mod_name,
+                        if style.is_compact() { "…" } else { "..." }),
                     p.muted,
                     false,
                 );

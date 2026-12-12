@@ -1,10 +1,13 @@
 """Exercise streamed OpenUI states in the default 1280x720 Compact guest."""
 from pathlib import Path
 import runpy
+import shutil
 import socket
 import subprocess
 import tempfile
 import time
+
+from compact_pixels import colour, contrast, symbol
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 out = Path("build/generated-tests").resolve()
@@ -18,7 +21,7 @@ error = Callout("error", "Connection lost", "Check the serial link.")'''
 
 
 def capture(name):
-    data = subprocess.check_output(["magick", str(snap(name)), "-depth", "8", "rgb:-"])
+    data = subprocess.check_output([shutil.which("magick") or "convert", str(snap(name)), "-depth", "8", "rgb:-"])
     assert len(data) == 1280 * 720 * 3
 
     def pixel(x, y):
@@ -48,6 +51,9 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as u
         send("KUI_BEGIN")
         waiting = capture("loading")
         assert ink(waiting, 174, 93, 112) and ink(waiting, 168, 152, 80)
+        # Inter U+2026 has three dots on a four-pixel pitch in each string.
+        for x, y in [(277, 93), (232, 158)]:
+            assert {i for i, j in ink(waiting, x, y, 12)} == {0, 4, 8}
         # No Save button in the right half of the loading window.
         assert all(waiting(x, y) == 0xEDF3F2 for x in range(430, 680)
                    for y in range(93, 147))
@@ -72,4 +78,22 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as u
         assert all(ready(x, 460) == 0xA03535 for x in range(738, 741))
         assert any(ready(x, y) == 0xA03535 for x in range(746, 762) for y in range(453, 469))
         assert all(ready(x, 503) == 0x748A8C for x in range(1040, 1128))
+        send("KUI_BEGIN")
+        send('OUI:root = Window("Status", 440, 280, [ok, warn])')
+        send('OUI:ok = Callout("success", "Saved", "Stored on disk.")')
+        send('OUI:warn = Callout("warning", "Low space", "Remove a saved tool.")')
+        send("KUI_END")
+        status = capture("status")
+        for name, mask, x, y in [("success", "Info", 176, 94),
+                                 ("warning", "Warning", 176, 146),
+                                 ("error", "Error", 738, 450)]:
+            fg, bg = status(x, y), status(x+3, y)
+            assert (fg, bg) == (colour(name), colour("chrome")), (name, hex(fg), hex(bg))
+            assert all(status(x+i, y+j) == fg for j in range(38) for i in range(3))
+            assert all(status(x+i, y+10) == bg for i in [-1, 3])
+            symbol(status, x+8, y+3, mask, fg)
+            assert ink(status, x+30, y+2, 88) and ink(status, x+30, y+20, 88)
+            ratio = contrast(fg, bg)
+            print(f"{name} {fg:06X} on {bg:06X} contrast {ratio:.2f}")
+            assert ratio >= 4.5, (name, ratio)
 print("Generated loading, empty tables, continuation, ellipsis, error and Save passed")

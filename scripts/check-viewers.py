@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 import socket
 import subprocess
@@ -104,7 +105,7 @@ def reopen(keys, index):
 
 
 def pixels(name, geometry):
-    return subprocess.check_output(["magick", str(out / (name+".png")), "-crop", geometry,
+    return subprocess.check_output([shutil.which("magick") or "convert", str(out / (name+".png")), "-crop", geometry,
                                     "-depth", "8", "gray:-"])
 
 
@@ -116,6 +117,16 @@ def row_count(name, csv=False):
 
 
 def verify():
+    from compact_pixels import colour
+    # Compare inside the file row and the primary Install viewer action.
+    def rgb(x, y):
+        data = subprocess.check_output([shutil.which("magick") or "convert", str(out/"02-grant.png"),
+                                        "-crop", f"1x1+{x}+{y}", "-depth", "8", "rgb:-"])
+        return int.from_bytes(data, "big")
+
+    selected, primary = rgb(700, 320), rgb(660, 450)
+    assert selected == colour("selection") and primary == colour("accent")
+    assert selected != primary
     for scene, expected in [("03-log", 8), ("04-search", 6), ("05-errors", 1),
                             ("11-log-offline", 1), ("07-csv", 8),
                             ("08-filter", 4), ("12-csv-offline", 4),
@@ -139,7 +150,8 @@ def run(temp):
     with (temp/"state").open("wb") as state:
         state.write(b"kui-widget-state-v1\n")
         state.truncate(256*1024)
-    image = Path("build/data.iso").resolve()
+    image = temp / "data.iso"
+    subprocess.run([sys.executable, "scripts/make-data.py", str(image)], check=True)
     def fingerprints():
         return [hashlib.sha256(path.read_bytes()).hexdigest() for path in (iso, image)]
     before = fingerprints()

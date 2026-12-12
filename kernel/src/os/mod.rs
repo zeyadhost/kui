@@ -1,5 +1,12 @@
 //! Desktop event loop, window lifecycle, and the line-framed /dev/ai0 connection.
 
+// The Inter atlas includes U+2026. The Classic bitmap font only has ASCII.
+macro_rules! pending_label {
+    ($compact:expr, $label:literal) => {
+        if $compact { concat!($label, "…") } else { concat!($label, "...") }
+    };
+}
+
 mod control;
 mod desktop;
 mod desktop_store;
@@ -697,10 +704,10 @@ impl KuiOs {
             }
             return;
         }
-        self.shell.hud_status = "Waiting...".into();
+        self.shell.hud_status = pending_label!(self.chrome_style == ChromeStyle::Compact, "Waiting").into();
         let mut win = self.create_window(
             WindowKind::OpenUi,
-            "Loading...",
+            pending_label!(self.chrome_style == ChromeStyle::Compact, "Loading"),
             Rect::new(160, 56, 540, 124),
         );
         win.streaming = true;
@@ -930,11 +937,11 @@ impl KuiOs {
                     }
                 }
                 self.shell.in_stream = true;
-                self.shell.hud_status = "Streaming...".into();
+                self.shell.hud_status = pending_label!(self.chrome_style == ChromeStyle::Compact, "Streaming").into();
                 if self.shell.stream_target.is_none() {
                     let mut win = self.create_window(
                         WindowKind::OpenUi,
-                        "Loading...",
+                        pending_label!(self.chrome_style == ChromeStyle::Compact, "Loading"),
                         Rect::new(160, 56, 540, 124),
                     );
                     win.streaming = true;
@@ -1068,7 +1075,7 @@ impl KuiOs {
                     }
                     if first_statement && starts_widget_command(raw) {
                         win.title = "Widget Preview".into();
-                        win.widget_preview = Some("Reading widget definition...".into());
+                        win.widget_preview = Some(pending_label!(self.chrome_style == ChromeStyle::Compact, "Reading widget definition").into());
                     } else if first_statement && starts_theme_command(raw) {
                         win.kind = WindowKind::ThemePreview;
                         win.title = "Theme Preview".into();

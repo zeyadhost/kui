@@ -607,7 +607,7 @@ impl Inspector {
                 "Recent samples (oldest to newest)",
             );
         } else {
-            line(fb, style, r, graph_y, "Collecting heap samples...");
+            line(fb, style, r, graph_y, pending_label!(style.is_compact(), "Collecting heap samples"));
         }
         actions(
             fb,
