@@ -81,3 +81,7 @@ check-package: iso
 .PHONY: check-gpu
 check-gpu: iso
 	python3 scripts/check-gpu.py
+
+.PHONY: check-power
+check-power: iso
+	python3 scripts/check-power.py

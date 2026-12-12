@@ -1,7 +1,9 @@
+mod s5;
+
 use spin::Once;
 
 use crate::arch::{
-    pic_pit,
+    gdt_idt, pic_pit,
     port::{inb, inw, outb, outw},
 };
 
@@ -17,8 +19,22 @@ pub fn take_blank() -> bool {
 }
 
 const SCI_ENABLE: u16 = 1;
-const SLEEP_ENABLE: u16 = 1 << 13;
-const SLEEP_TYPE: u16 = 7 << 10;
+
+struct Ports;
+impl s5::Registers for Ports {
+    fn read8(&mut self, port: u16) -> u8 {
+        unsafe { inb(port) }
+    }
+    fn write8(&mut self, port: u16, value: u8) {
+        unsafe { outb(port, value) }
+    }
+    fn read16(&mut self, port: u16) -> u16 {
+        unsafe { inw(port) }
+    }
+    fn write16(&mut self, port: u16, value: u16) {
+        unsafe { outw(port, value) }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -53,16 +69,12 @@ impl Action {
                         return Err("Firmware did not enter ACPI mode");
                     }
                 }
-                let a = (unsafe { inw(sleep.a) } & !(SLEEP_TYPE | SLEEP_ENABLE))
-                    | (u16::from(sleep.kind.0) << 10);
-                unsafe { outw(sleep.a, a) };
-                if let Some(b) = sleep.b {
-                    let control = (unsafe { inw(b) } & !(SLEEP_TYPE | SLEEP_ENABLE))
-                        | (u16::from(sleep.kind.1) << 10);
-                    unsafe { outw(b, control | SLEEP_ENABLE) };
-                }
-                unsafe { outw(sleep.a, a | SLEEP_ENABLE) };
+                let saved = gdt_idt::without_interrupts(|| {
+                    sleep.events.enter(&mut Ports, sleep.a, sleep.b, sleep.kind)
+                });
+                // PIT timeouts require interrupts. If S5 failed, restore runtime GPEs.
                 wait(1000, || false);
+                gdt_idt::without_interrupts(|| sleep.events.restore(&mut Ports, saved));
                 Err("Firmware did not power off")
             }
             Self::Restart => {
@@ -84,6 +96,7 @@ impl Action {
 }
 
 struct Sleep {
+    events: s5::WakeEvents,
     a: u16,
     b: Option<u16>,
     enable: Option<(u16, u8)>,
@@ -119,7 +132,17 @@ pub fn init(tables: &Tables) {
             .and_then(|port| u16::try_from(port).ok())
             .zip(fadt.get(52).copied())
             .filter(|&(port, value)| port != 0 && value != 0);
-        SLEEP.call_once(|| Sleep { a, b, enable, kind });
+        let reset = RESET.get().map(|&(port, _)| port);
+        let Some(events) = s5::WakeEvents::from_fadt(fadt, [Some(a), b], reset) else {
+            return;
+        };
+        SLEEP.call_once(|| Sleep {
+            a,
+            b,
+            enable,
+            kind,
+            events,
+        });
     }
 }
 

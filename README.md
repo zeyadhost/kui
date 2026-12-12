@@ -150,6 +150,8 @@ supervise /bin/dyncheck | uppercase
 
 For removable home storage, attach a tagged USB drive on an xHCI root port with an empty RAM home, then use `mount /home`. Run `umount /home` before unplugging it. Mount refuses to replace a populated RAM home. After `make iso`, `python3 scripts/check-hotplug.py` exercises two different drives in one boot.
 
+Run `make check-power` to open the Power menu in disposable QEMU guests and verify cancellation, ACPI shutdown and restart. The kernel uses the firmware's constant `_S5` package and legacy System I/O registers. It masks general-purpose events and clears pending wake status before power-off. It does not execute AML methods such as `_PTS`, so firmware-specific shutdown behavior still needs hardware testing.
+
 Run `make check-boot` with OVMF installed to present the production ISO as a read-only USB drive to BIOS and UEFI guests. The test requires the desktop, all four CPUs, a USB keyboard and the tablet. It uses a temporary copy of the firmware variables. The ISO build installs both the optical and removable-media boot paths.
 
 Run `make check-kernel` to boot the test ISO on one and four CPUs. Use `KUI_TCG=1 make check-kernel` for software emulation. After building the test ISO, `KUI_NO_ACPI=1 python3 scripts/check-kernel.py` exercises the single-CPU PIC fallback. The standard boots check that the timer uses the I/O APIC. The [Linux compatibility issue](https://github.com/zeyadhost/kui/issues/2) tracks remaining executable support.
