@@ -85,6 +85,7 @@ pub(super) enum WindowKind {
     Run,
     Monitor,
     Terminal,
+    Surface(u32),
     ThemePreview,
     SetupPreview,
     AppPreview,

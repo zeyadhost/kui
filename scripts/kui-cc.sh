@@ -4,4 +4,4 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 bash "$root/scripts/build-tools.sh"
 exec "$root/build/tools/sdk/bin/musl-gcc" -Os -static -fno-pie -no-pie \
-     -Wl,-z,separate-code "$@"
+     -I"$root/userspace" -Wl,-z,separate-code "$@"

@@ -24,6 +24,20 @@ def journal(disk, torn):
     disk.flush()
 
 
+def report_faults(log):
+    # Locate guest faults in the unstripped binaries from this exact build.
+    matches = re.findall(r"Ring-3 fault pid=\d+ vec=\d+ rip=(0x[0-9a-f]+)", log)
+    for address in matches[-1:]:
+        for binary in ("busybox-1.36.1/busybox_unstripped", "tcc-0.9.27/tcc"):
+            path = Path("build/tools") / binary
+            if path.is_file():
+                start = int(address, 16)
+                print(f"Candidate {binary} at {address}", flush=True)
+                subprocess.run(["addr2line", "-f", "-e", path, address], check=False)
+                subprocess.run(["objdump", "-d", f"--start-address={start}",
+                                f"--stop-address={start + 32}", path], check=False)
+
+
 home = tempfile.NamedTemporaryFile()
 home.write(b"kui-home-volume-v1\n")
 home.seek(64)
@@ -63,7 +77,9 @@ for ram, cpus in [(128, 1), (1024, 4)]:
         try:
             run = subprocess.run(command, stdout=subprocess.PIPE, timeout=60)
         except subprocess.TimeoutExpired as error:
-            raise SystemExit((error.stdout or b"").decode(errors="replace") + "\nKernel timeout")
+            log = (error.stdout or b"").decode(errors="replace")
+            report_faults(log)
+            raise SystemExit(log + "\nKernel timeout")
     log = run.stdout.decode(errors="replace")
     route = "PIC" if os.getenv("KUI_NO_ACPI") else "I/O APIC"
     if f"timer: 8254 PIT via {route} at " not in log:
@@ -72,7 +88,7 @@ for ram, cpus in [(128, 1), (1024, 4)]:
     frames = re.search(r"KUI_TEST frames=(\d+)", log)
     if (run.returncode != 33 or "KUI_TEST PASS" not in log or
             f"KUI_TEST home=ok reboot={str(cpus > 1).lower()}" not in log or
-            "KUI_TEST compiler=ok" not in log or
+            "KUI_TEST compiler=ok musl=ok pkg=ok" not in log or
             "KUI_TEST vfs=ok" not in log or
             (cpus > 1 and "KUI_TEST ap_fault=14" not in log) or
             f"KUI_TEST workers=256 native_ap_cores={cpus-1}" not in log or

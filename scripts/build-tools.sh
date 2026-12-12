@@ -6,9 +6,10 @@ mkdir -p build/tools
 cd build/tools
 exec 9>.build-lock
 flock 9
+trap 'echo "Userspace build failed" >&2; for f in musl.log bb.log tcc.log; do if [[ -f $f ]]; then tail -12 "$f" >&2; fi; done' ERR
 fetch(){
     local name=$1 sum=$2; shift 2
-    if ! echo "$sum  $name" | sha256sum -c --status; then
+    if ! test -f "$name" || ! echo "$sum  $name" | sha256sum -c --status; then
         for url; do
             if curl --connect-timeout 8 --max-time 75 -fsSL "$url" -o "$name.part" &&
                 echo "$sum  $name.part" | sha256sum -c --status; then
@@ -20,8 +21,8 @@ fetch(){
     fi
 }
 fetch musl.tar.gz a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4 https://distfiles.macports.org/musl/musl-1.2.5.tar.gz https://musl.libc.org/releases/musl-1.2.5.tar.gz
-fetch busybox.tar.bz2 b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314 https://busybox.net/downloads/busybox-1.36.1.tar.bz2
-fetch tcc.tar.bz2 de23af78fca90ce32dff2dd45b3432b2334740bb9bb7b05bf60fdbfc396ceb9c https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2
+fetch busybox.tar.bz2 b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314 https://sources.buildroot.net/busybox/busybox-1.36.1.tar.bz2 https://busybox.net/downloads/busybox-1.36.1.tar.bz2
+fetch tcc.tar.bz2 de23af78fca90ce32dff2dd45b3432b2334740bb9bb7b05bf60fdbfc396ceb9c https://download-mirror.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2 https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2
 sdk=$PWD/sdk
 if ! test -f sdk/.nonpic || ! test -x sdk/bin/musl-gcc || ! grep -qF "$PWD/" sdk/bin/musl-gcc; then
     tar xf musl.tar.gz
@@ -53,7 +54,9 @@ if ! test -x tcc || ! test -f tcc-0.9.27/.static-plt; then
     (cd tcc-0.9.27
      # Resolve PLT32 calls directly when statically linking GCC-built objects.
      sed -i '/if ((type == R_X86_64_PLT32 || type == R_X86_64_PC32) \&\&/,+1s/(ELFW(ST_VISIBILITY)/(s1->static_link || ELFW(ST_VISIBILITY)/' tccelf.c
-     ./configure --cc="$cc" --prefix=/usr --extra-cflags='-fno-pie -std=gnu11' --extra-ldflags='-static -no-pie -Wl,-z,separate-code'
+     # The configure probe must use the same static link as the final binary.
+     sed -i 's/if ! \$cc -o \$CONFTEST/if ! $cc -static -no-pie -o $CONFTEST/' configure
+     ./configure --cc="$cc" --prefix=/usr --crtprefix=/usr/lib64 --libpaths=/usr/lib64 --config-musl --extra-cflags='-fno-pie -std=gnu11' --extra-ldflags='-static -no-pie -Wl,-z,separate-code'
      make -j4 tcc
      make -j4 libtcc1.a BCHECK_O=
      strip -o ../tcc tcc

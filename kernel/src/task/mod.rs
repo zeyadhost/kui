@@ -81,6 +81,7 @@ pub(crate) const PROGRAMS: &[(&str, &[u8])] = &[
     ("tcc", b"tcc.elf"),
     ("pkg", b"pkg.elf"),
     ("files", b"files.elf"),
+    ("paint", b"paint.elf"),
     ("dyncheck", b"dynamic-probe.elf"),
     ("netcheck", b"linux-netcheck.elf"),
     ("edit", b"linux-edit.elf"),

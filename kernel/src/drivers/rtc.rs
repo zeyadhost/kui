@@ -89,8 +89,8 @@ pub fn read_time() -> RtcTime {
         month = bcd_to_bin(month);
         year = bcd_to_bin(year);
     }
-    if (reg_b & 0x02) == 0 && (hour & 0x80) != 0 {
-        hour = ((hour & 0x7F) + 12) % 24;
+    if (reg_b & 0x02) == 0 {
+        hour = (hour & 0x7F) % 12 + if hour & 0x80 != 0 { 12 } else { 0 };
     }
 
     RtcTime {
@@ -101,4 +101,38 @@ pub fn read_time() -> RtcTime {
         minute: min,
         second: sec,
     }
+}
+
+/// Firmware RTC in UTC, with a two-digit year interpreted as 2000..2099.
+pub fn unix_seconds() -> Option<u64> {
+    let t = read_time();
+    if !(2000..2100).contains(&t.year) || t.hour >= 24 || t.minute >= 60 || t.second >= 60 {
+        return None;
+    }
+    let leap = t.year % 4 == 0;
+    let months = [
+        31u8,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let m = usize::from(t.month.checked_sub(1)?);
+    if t.day == 0 || t.day > *months.get(m)? {
+        return None;
+    }
+    let years = u64::from(t.year - 2000);
+    let days = 10957
+        + 365 * years
+        + years.div_ceil(4)
+        + months[..m].iter().map(|n| u64::from(*n)).sum::<u64>()
+        + u64::from(t.day - 1);
+    Some(((days * 24 + u64::from(t.hour)) * 60 + u64::from(t.minute)) * 60 + u64::from(t.second))
 }

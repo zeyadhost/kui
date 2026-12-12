@@ -5,6 +5,7 @@ use vfs::pty::Termios;
 mod io;
 #[path = "../../../../userspace/sh/protocol.rs"]
 pub mod protocol;
+pub mod surface;
 
 #[derive(Clone, Copy)]
 pub struct Binding {
@@ -15,6 +16,7 @@ pub struct Binding {
 }
 pub struct Endpoint {
     pub binding: Binding,
+    surface: Option<surface::Surface>,
     settings: Termios,
     foreground: u32,
     pub bytes: Vec<(bool, u8)>,
@@ -24,6 +26,7 @@ impl Endpoint {
     pub fn new(binding: Binding) -> Self {
         Self {
             binding,
+            surface: None,
             settings: Termios::default(),
             foreground: 0,
             bytes: Vec::with_capacity(4096),
@@ -76,6 +79,10 @@ impl Scheduler {
             return Some(rsp);
         }
         let task = &mut self.tasks[self.current];
+        if f.rax == 0x4b02 {
+            f.rax = abi(task.surface_call(f));
+            return Some(rsp);
+        }
         task.process.tty_deadline = 0;
         if matches!(f.rax, 0 | 1 | 16) {
             if let Some(p) = task.files.as_ref().and_then(|files| files.pty(f.rdi)) {

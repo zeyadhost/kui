@@ -121,6 +121,9 @@ fn dispatch(
                 "cd [dir]   pwd   ls [dir]   history   clear   status   exit\n",
                 "ps   jobs   fg PID   bg PID   kill PID   sleep 5 &\n",
                 "cat /data/server.log | words    lines < /data/metrics.csv > /tmp/count\n",
+                "files [DIR]   mount   umount /home   sync   guest COMMAND\n",
+                "tcc -static -o /home/hello /usr/src/hello.c   pkg install FILE NAME\n",
+                "paint   left draw   right erase   s save   q quit\n",
                 "edit FILE   Ctrl+S save   Ctrl+Q quit   Ctrl+Z suspend a job\n",
                 "Tab complete   Ctrl+D EOF   Ctrl+C interrupt   PgUp/PgDn scroll\n"
             )

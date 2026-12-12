@@ -39,7 +39,7 @@ else
   build_program linux-demo
 fi
 bash scripts/build-tools.sh
-for app in pkg files; do
+for app in pkg files paint; do
   build/tools/sdk/bin/musl-gcc -Os -static -fno-pie -no-pie -Wl,-z,separate-code \
     -o "$ISO_ROOT/boot/$app.elf" "userspace/$app.c"
 done
@@ -47,7 +47,7 @@ cp build/tools/busybox "$ISO_ROOT/boot/busybox.elf"
 cp build/tools/tcc "$ISO_ROOT/boot/tcc.elf"
 python3 scripts/pack-sdk.py "$ISO_ROOT/boot/sdk.bin"
 mkdir -p "$ISO_ROOT/userspace-source"
-cp build/tools/{busybox.tar.bz2,musl.tar.gz,tcc.tar.bz2} scripts/build-tools.sh scripts/pack-sdk.py userspace/hello.c "$ISO_ROOT/userspace-source/"
+cp build/tools/{busybox.tar.bz2,musl.tar.gz,tcc.tar.bz2} scripts/build-tools.sh scripts/pack-sdk.py userspace/{hello.c,paint.c,kui.h} "$ISO_ROOT/userspace-source/"
 cp build/tools/musl-1.2.5/COPYRIGHT "$ISO_ROOT/userspace-source/musl-COPYRIGHT"
 cp build/tools/busybox-1.36.1/{LICENSE,.config} "$ISO_ROOT/userspace-source/"
 cp build/tools/tcc-0.9.27/COPYING "$ISO_ROOT/userspace-source/tcc-COPYING"

@@ -324,6 +324,31 @@ impl Scheduler {
                     Ok(old as i64)
                 }
                 102 | 104 | 107 | 108 => Ok(uid as i64),
+                115 if a == 0 => Ok(1),
+                115 => {
+                    put(img, b, &uid.to_le_bytes())?;
+                    Ok(1)
+                }
+                96 | 201 | 228 if nr != 228 || matches!(a, 0 | 5) => {
+                    let secs = crate::drivers::rtc::unix_seconds().ok_or(-5i64)?;
+                    let pair = [secs.to_le_bytes(), 0u64.to_le_bytes()];
+                    if nr == 201 {
+                        if a != 0 {
+                            put(img, a, &pair[0])?;
+                        }
+                        Ok(secs as i64)
+                    } else if nr == 96 {
+                        if b != 0 {
+                            put(img, b, &[0; 8])?;
+                        }
+                        if a != 0 {
+                            put(img, a, pair.as_flattened())?;
+                        }
+                        Ok(0)
+                    } else {
+                        put(img, b, pair.as_flattened())
+                    }
+                }
                 162 => {
                     home::with(|fs| fs.sync())?;
                     Ok(0)

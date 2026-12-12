@@ -47,3 +47,7 @@ check-home: iso
 .PHONY: check-fat
 check-fat: iso
 	python3 scripts/check-fat.py
+
+.PHONY: check-paint
+check-paint: iso
+	python3 scripts/check-paint.py

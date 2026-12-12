@@ -27,3 +27,5 @@ with Path(sys.argv[1]).open("wb") as out:
             emit(f"{dest}/{f.relative_to(root)}", data)
     emit("/usr/lib/tcc/libtcc1.a", (tcc / "libtcc1.a").read_bytes())
     emit("/usr/src/hello.c", Path("userspace/hello.c").read_bytes())
+    emit("/usr/src/paint.c", Path("userspace/paint.c").read_bytes())
+    emit("/usr/include/kui.h", Path("userspace/kui.h").read_bytes())

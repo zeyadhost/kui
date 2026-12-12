@@ -485,6 +485,17 @@ fn check_local(volume: &'static crate::drivers::data::Volume) {
     let hello = home::with(|fs| fs.bytes("/home/hello", 1000, true)).unwrap();
     assert_eq!(run_local(&hello, &["hello"], 0), b"Hello from kui\n");
     assert_eq!(app(&["whoami"]), b"kui\n");
+    assert_eq!(app(&["id", "-u"]), b"1000\n");
+    assert!(app(&["date", "+%Y"]).starts_with(b"20"));
+    assert_eq!(app(&["ls", "/data/nested/src"]), b"test\n");
+    run_local(
+        tcc,
+        &["tcc", "-static", "-o", "/tmp/paint", "/usr/src/paint.c"],
+        0,
+    );
+    let paint = home::with(|fs| fs.bytes("/tmp/paint", 1000, true)).unwrap();
+    // Batch jobs have no graphical terminal and must receive an error.
+    run_local(&paint, &["/tmp/paint"], 1);
     let pkg = crate::boot_asset(b"pkg.elf").unwrap();
     run_local(pkg, &["pkg", "install", "hello", "greet"], 0);
     assert_eq!(run_local(pkg, &["pkg", "list"], 0), b"greet\n");

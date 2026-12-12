@@ -11,7 +11,7 @@ Download the bootable ISO from [GitHub Releases](https://github.com/zeyadhost/ku
 
 ## Run from source
 
-Install Rust, QEMU, xorriso, Python 3, GNU binutils, and a C compiler. OVMF is optional for UEFI.
+Install Rust, QEMU, xorriso, Python 3, GNU make, binutils, GCC, curl, tar, bzip2, flock and Git. OVMF is optional for UEFI. The first ISO build downloads checksum-pinned musl, BusyBox and TinyCC sources. Later builds reuse `build/tools` until `make clean`.
 
 ```sh
 rustup target add x86_64-unknown-none
@@ -22,7 +22,38 @@ Press **F3** or choose **Start → Terminal** for the native shell. Try `ls /bin
 
 For file viewers, run `python3 scripts/make-data.py build/data.iso` once, then `KUI_DATA_DISK=build/data.iso make demo`. Choose **Start → Open file...**, select a file and approve the read-only grant. Reuse the same image with `KUI_DATA_DISK=build/data.iso ./scripts/run.sh --no-bridge` and reopen the viewer from **Start → Apps**. Regenerating the image changes its identity.
 
-In Terminal, try `cat /data/server.log | words`, `lines < /data/metrics.csv > /tmp/count`, then `cat /tmp/count`. Redirection writes only to the session’s RAM directory. Closing Terminal ends its jobs and clears that directory. To run a trusted static x86-64 ELF from the data image, use its path, such as `/data/say.elf hello`. Programs must use kui’s Linux syscall subset. Foreground programs can read edited lines from the terminal and stream output. Try `cat | uppercase`, type a line, press Enter, then press Ctrl+D on an empty line to send EOF. Background jobs get EOF on standard input unless redirected. The terminal supports canonical input and window size queries. Raw mode and full-screen terminal applications are unsupported.
+Try `cat /data/server.log | words` or `lines < /data/metrics.csv > /tmp/count`. Pipelines support up to 16 stages. Use `>` for replacement and `>>` for append. Ctrl+D sends EOF, Ctrl+Z suspends the foreground job and `bg PID` resumes it. A background reader waits for `fg PID`. Programs can use canonical and raw input, PTY pairs, window size queries and a subset of VT control sequences.
+
+## Files and local programs
+
+`make run` and `make demo` create a separate 4 MiB volume at `${XDG_DATA_HOME:-$HOME/.local/share}/kui/home.img`. Set `KUI_HOME_DISK` to another path or `off`. Only a drive marked by [make-home.py](scripts/make-home.py) can back `/home`. Without a marked drive, home lives in RAM. `mount` shows the active mode. `/tmp` lasts until reboot. Unmount and remount with `umount /home` and `mount /home`. Close open files first.
+
+Open `files` for the directory browser. Enter opens a directory or previews a file, Backspace goes up, and `m`, `c`, `r`, `d` and `q` create a directory, copy, rename, delete and quit. Use `edit /home/notes` to write a text file. Ctrl+S saves it and Ctrl+Q exits. The desktop session runs programs as kui (UID 1000). Prefix a pipeline with `guest` to run it as UID 1001. This is a local permissions boundary with two fixed identities. There is no login service.
+
+Compile and install a program **inside kui** with the following Terminal commands.
+
+```sh
+cd /home
+cp /usr/src/hello.c hello.c
+edit hello.c
+tcc -static -o hello hello.c
+./hello
+pkg install hello greet
+pkg list
+greet
+pkg remove greet
+```
+
+The SDK includes musl headers, startup objects and a static library. [scripts/kui-cc.sh](scripts/kui-cc.sh) builds the same ABI on the host. Local packages are single x86-64 ELF files stored in `/home/bin`. Only install programs you trust. They get the session's filesystem and network permissions. Built-in commands take precedence. A program launched directly from `/data` has restricted access. The interactive file browser can read the entire imported image. The viewer picker retains its separate file grants.
+
+Run `paint` for a userspace graphics example. Choose a color on the top strip, draw with the left button, erase with the right, press S to save `/home/sketch.ppm`, and Q to quit. The application submits a 256 × 144 XRGB8888 surface using [kui.h](userspace/kui.h). The kernel owns the window stack, clipping, input routing and scanout. The guest includes the source at `/usr/src/paint.c`.
+
+| Storage | Behavior and limits |
+| --- | --- |
+| Home | IDE, AHCI, NVMe, VirtIO block and xHCI USB mass storage with 512-byte sectors. Two alternating, checksummed snapshots with flush barriers. Up to 4 MiB per snapshot depending on volume size. |
+| Writable files | Up to 256 entries across home and scratch, 1 MiB per file and 2 MiB of scratch storage. Paths are limited to 255 bytes with 64-byte components. |
+| ISO9660 | `--include` accepts files or nested directories. The image supports 64 entries, 64 KiB per file and 512 KiB total. |
+| FAT32 | Set `KUI_IMPORT_DISK` to a whole-volume FAT32 image labeled `KUIIMPORT`. The launcher attaches it as read-only VirtIO at `/media`. Import uses lowercase short names, up to 64 entries and 512 KiB total. |
 
 With the data image attached, type `/linux /data/server.log` in Run. The bundled Linux ELF previews the beginning and end of that file offline. The path is a read-only grant for that launch. A program supplied via `KUI_LINUX_ELF` receives the same path in `argv[1]`. To include a local file, create a separate image with `python3 scripts/make-data.py build/extra.iso --include notes.txt` and set `KUI_DATA_DISK=build/extra.iso`.
 
@@ -44,21 +75,27 @@ supervise /bin/echo recovered
 supervise /bin/dyncheck | uppercase
 ```
 
-`dyncheck` runs a position-independent executable linked against `libkui-demo.so`. The userspace interpreter `/lib/ld-kui.so` resolves symbols and applies eager x86-64 RELA relocations. The kernel maps up to seven named boot libraries and a total of 256 ELF pages including the interpreter. This ABI supports freestanding programs. It lacks libc startup, symbol versions, library TLS, constructors and lazy binding.
+`dyncheck` runs a position-independent executable linked against `libkui-demo.so`. The userspace interpreter `/lib/ld-kui.so` resolves symbols and applies eager x86-64 RELA relocations. The kernel maps up to seven named boot libraries and a total of 256 ELF pages including the interpreter. The dynamic ABI supports freestanding programs. Static executables can use musl. The dynamic linker lacks symbol versions, library TLS, constructors and lazy binding.
 
 `supervise` runs a noninteractive command with up to three attempts. It forks, redirects the child's stdout and stderr through a pipe, calls `execve` and collects its status with `wait4`. A missing executable returns 127 immediately. The self-test ISO deliberately faults the first attempt and checks the replacement's output. The desktop ISO runs the command normally.
 
 | Facility | Implemented behavior |
 | --- | --- |
-| Processes | Copy-on-write fork, parent and thread IDs, wait for one or any child, nonblocking wait, exit status, group exit and orphan cleanup. Exec accepts a bundled program or the explicitly granted file, up to eight arguments and eight environment strings. |
+| Processes | Copy-on-write fork, parent and thread IDs, wait for one or any child, nonblocking wait, exit status, group exit and orphan cleanup. Exec accepts a bundled program, a permitted local executable or the explicitly granted file, up to eight arguments and eight environment strings. |
 | Scheduling | Timer preemption and bounded time slices weighted by nice value or batch/idle policy. Secondary CPUs share framebuffer comparisons and run bounded native Ring-3 counter and heartbeat tasks. Linux programs, threads and the desktop stay on the boot CPU. |
-| Memory | Up to 2 MiB of anonymous memory per address space. Private pages allocate on first write. Shared pages survive fork. Anonymous mappings support protection changes and private pages support MADV_DONTNEED. A frame reserve protects kernel allocations. There is no swap. |
+| Memory | Up to 16 MiB of anonymous memory per address space. Private pages allocate on first write. Shared pages survive fork. Anonymous mappings support protection changes and private pages support MADV_DONTNEED. A frame reserve protects kernel allocations. There is no swap. |
 | Threads | The supported clone flags share memory and signal dispositions. Threads have separate stacks, FS-based TLS, x87 and SSE state, private futex wait/wake and clear-on-exit TIDs. Descriptor tables are copied. AVX and a full pthread runtime are unsupported. |
 | IPC | Reference-counted pipes, dup/dup2/dup3, close-on-exec, local stream, datagram and sequenced-packet socket pairs. Private System V queues support typed send/receive and removal. Each process can hold eight queues of up to 16 messages of 1 KiB each. |
-| Signals | Simple handlers with a userspace restorer, interruptible waits, default termination and ignore. Delivery is limited to the same thread group and direct children. Nested delivery, masks, process-group job control and full POSIX signal frames are unsupported. |
+| Signals | Simple handlers with a userspace restorer, interruptible waits, default termination and ignore. Stop and continue work across process groups within a terminal job. Ordinary signals target the same thread group or direct children. Nested delivery, signal masks and full POSIX signal frames are unsupported. |
 
 Run `make check-kernel` to boot the test ISO on one and four CPUs. Use `KUI_TCG=1 make check-kernel` for software emulation. After building the test ISO, `KUI_NO_ACPI=1 python3 scripts/check-kernel.py` exercises the single-CPU PIC fallback. The standard boots check that the timer uses the I/O APIC. The [Linux compatibility issue](https://github.com/zeyadhost/kui/issues/2) tracks remaining executable support.
+
+## Device checks
+
+`make check-home` tests permissions, file browsing, compiling and reboot persistence. `make check-fat` uses dosfstools and mtools to test a read-only import. `make check-paint` sends pointer and keyboard events and checks the saved image. `make check-hardware` exercises Bochs display page flips, HDA playback, modern VirtIO networking, DHCP and outgoing IPv4 TCP and UDP. These desktop checks use QEMU and ImageMagick 7.
 
 ## Licenses
 
 The kernel and the kui logo use [MIT](LICENSE). Papirus artwork uses [GPL-3.0](assets/icons/papirus/LICENSE) and its [source catalog](assets/icons/catalog.tsv) lists the original icons. Inter glyph atlases use the [SIL Open Font License 1.1](assets/fonts/compact-ui/OFL.txt).
+
+The ISO includes sources and license notices for BusyBox, musl and TinyCC in `/userspace-source` alongside the build and SDK packaging scripts.
