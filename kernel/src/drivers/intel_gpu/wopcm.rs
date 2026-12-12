@@ -15,7 +15,6 @@ const GUC_RESERVED_BYTES: u32 = 24 << 10; // 16 KiB + 8 KiB stack.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     NotLocked,
-    NotPrivileged,
     InvalidLayout,
     FirmwareDoesNotFit,
 }
@@ -24,15 +23,14 @@ pub enum Error {
 pub struct Wopcm {
     pub guc_base: u32,
     pub guc_bytes: u32,
+    /// Diagnostic only. Firmware can lock a valid layout before deprivileging GuC.
+    pub guc_privileged: bool,
 }
 
 impl Wopcm {
     pub fn parse(size: u32, offset: u32, shim_control2: u32) -> Result<Self, Error> {
         if size & SIZE_LOCKED == 0 || offset & OFFSET_VALID == 0 {
             return Err(Error::NotLocked);
-        }
-        if shim_control2 & SHIM_PRIVILEGED == 0 {
-            return Err(Error::NotPrivileged);
         }
         let guc_base = offset & OFFSET_MASK;
         let guc_bytes = size & SIZE_MASK;
@@ -48,6 +46,7 @@ impl Wopcm {
         Ok(Self {
             guc_base,
             guc_bytes,
+            guc_privileged: shim_control2 & SHIM_PRIVILEGED != 0,
         })
     }
 

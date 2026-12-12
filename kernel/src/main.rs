@@ -213,14 +213,16 @@ pub extern "C" fn _start() -> ! {
         boot_asset(b"mtl_guc_70.bin"),
         intel_options,
     ) {
-        let message = match intel.ggtt_probe {
-            Some(Ok(_)) => "intel-gpu: GGTT probe passed; entry restored",
-            Some(Err(_)) => "intel-gpu: GGTT probe failed; open System Hardware",
-            None if intel.wopcm.is_some() => "intel-gpu: WOPCM read passed; GGTT writes off",
-            None if intel.wopcm_failure.is_some() => "intel-gpu: WOPCM read failed; GGTT writes off",
-            None => "intel-gpu: Meteor Lake detected; CPU rendering active",
-        };
-        boot_log(&mut fb, &mut row, message);
+        if intel.wopcm_requested {
+            let message = format!("intel-gpu: {}", intel.probe_summary());
+            boot_log(&mut fb, &mut row, &message);
+        } else {
+            boot_log(
+                &mut fb,
+                &mut row,
+                "intel-gpu: Meteor Lake detected; CPU rendering active",
+            );
+        }
     }
     let usb = xhci::init(&pci_devs);
     crate::drivers::block::init();

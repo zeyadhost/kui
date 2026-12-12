@@ -84,6 +84,8 @@ This is **host GPU acceleration for QEMU**, not bare-metal acceleration. The nat
 
 For controlled physical bring-up only, add `intel-wopcm=read` to the Limine kernel command line to acquire GT forcewake with a 50 ms timeout and read the locked WOPCM layout. `intel-ggtt=probe` implies that read and additionally tests one unused firmware-window GGTT entry, verifies readback and restores the original value. Occupied entries are refused. This is not a persistent mapping: it does not invalidate GPU TLBs, enable bus mastering or start DMA. Both hardware probes are disabled by default. Probe outcomes appear in the boot log and in System → Hardware after selecting the Intel GPU.
 
+Firmware may lock WOPCM with the GuC privilege bit clear. The probe accepts that layout after checking the lock, valid offset, bounds and firmware capacity. It never reprograms WOPCM. A successful read shows the GuC region size in KiB. `GGTT restored` means the probe verified the original entry after restoring it. If you see `RESTORE-FAIL`, reboot into your usual OS and report the result before trying the probe again.
+
 `make check-hardware` includes an xHCI absolute USB tablet and a test that wakes the display with pointer motion. Boot diagnostics report constant battery, AC adapter and I²C HID IDs found in ACPI tables. Method-based discovery and generic device initialization remain incomplete. Only the matching Latitude 5450 profile enables its embedded controller battery reader and clickpad driver.
 
 ### Audio and networking

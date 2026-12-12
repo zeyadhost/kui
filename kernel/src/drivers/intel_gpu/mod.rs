@@ -44,7 +44,9 @@ pub struct ProbeOptions {
 
 #[derive(Clone, Copy, Debug)]
 pub enum WopcmFailure {
-    Forcewake,
+    UnreadableAck,
+    ForcewakeBusy,
+    ForcewakeTimeout,
     Invalid(WopcmError),
 }
 
@@ -71,6 +73,39 @@ pub struct Inventory {
 
 static INVENTORY: Once<Inventory> = Once::new();
 static STAGED: Once<StagedBuffers> = Once::new();
+
+impl Inventory {
+    /// Keep the short boot and Hardware readouts consistent on machines without serial.
+    pub fn probe_summary(&self) -> alloc::string::String {
+        let wopcm = match self.wopcm_failure {
+            Some(WopcmFailure::UnreadableAck) => "no-ack",
+            Some(WopcmFailure::ForcewakeBusy) => "wake-busy",
+            Some(WopcmFailure::ForcewakeTimeout) => "wake-timeout",
+            Some(WopcmFailure::Invalid(WopcmError::NotLocked)) => "unlocked",
+            Some(WopcmFailure::Invalid(WopcmError::InvalidLayout)) => "bad-layout",
+            Some(WopcmFailure::Invalid(WopcmError::FirmwareDoesNotFit)) => "too-small",
+            None if self.wopcm.is_some() => "ok",
+            None if self.wopcm_requested => "not-run",
+            None => "off",
+        };
+        let ggtt = match self.ggtt_probe {
+            Some(Ok(_)) => "restored",
+            Some(Err(ProbeError::RestoreFailed)) => "RESTORE-FAIL",
+            Some(Err(ProbeError::Occupied)) => "occupied",
+            Some(Err(ProbeError::OutOfBounds)) => "bad-range",
+            Some(Err(ProbeError::WriteFailed)) => "write-fail",
+            Some(Err(ProbeError::ReadbackMismatch)) => "mismatch",
+            None if self.ggtt_requested => "not-run",
+            None => "off",
+        };
+        match (self.wopcm, self.wopcm_failure) {
+            (Some(locked), None) => {
+                alloc::format!("WOPCM {wopcm} {} KiB   GGTT {ggtt}", locked.guc_bytes >> 10)
+            }
+            _ => alloc::format!("WOPCM {wopcm}   GGTT {ggtt}"),
+        }
+    }
+}
 
 pub fn init(
     devices: &[PciDevice],
@@ -145,20 +180,22 @@ pub fn init(
             });
             status.media = IpVersion::from_gmd(media);
             if status.wopcm_requested {
-                if let Some(awake) = probe::Forcewake::acquire(mmio.base) {
-                    match probe::read_wopcm(mmio.base, &awake) {
-                        Ok(locked) => {
-                            if let (Some(layout), FirmwareStatus::Ready(info)) = (ggtt, firmware) {
-                                status.bootstrap = locked.bootstrap(layout, &info).ok();
+                let result = probe::Forcewake::acquire(mmio.base).and_then(|awake| {
+                    probe::read_wopcm(mmio.base, &awake).map_err(WopcmFailure::Invalid)
+                });
+                match result {
+                    Ok(locked) => {
+                        status.wopcm = Some(locked);
+                        if let (Some(layout), FirmwareStatus::Ready(info)) = (ggtt, firmware) {
+                            match locked.bootstrap(layout, &info) {
+                                Ok(plan) => status.bootstrap = Some(plan),
+                                Err(error) => {
+                                    status.wopcm_failure = Some(WopcmFailure::Invalid(error));
+                                }
                             }
-                            status.wopcm = Some(locked);
-                        }
-                        Err(error) => {
-                            status.wopcm_failure = Some(WopcmFailure::Invalid(error));
                         }
                     }
-                } else {
-                    status.wopcm_failure = Some(WopcmFailure::Forcewake);
+                    Err(error) => status.wopcm_failure = Some(error),
                 }
             }
         }
@@ -273,16 +310,17 @@ pub fn init(
         crate::serial_println!("[intel-gpu] firmware RAM staging unavailable");
     }
     if status.wopcm_requested {
-        match status.wopcm {
-            Some(locked) => crate::serial_println!(
-                "[intel-gpu] WOPCM base {:#x}, GuC {} KiB, pin bias {:#x}",
+        if let Some(locked) = status.wopcm {
+            crate::serial_println!(
+                "[intel-gpu] WOPCM base {:#x}, GuC {} KiB, pin bias {:#x}, GuC privileged {}",
                 locked.guc_base,
                 locked.guc_bytes >> 10,
-                locked.pin_bias()
-            ),
-            None => {
-                crate::serial_println!("[intel-gpu] WOPCM probe failed: {:?}", status.wopcm_failure)
-            }
+                locked.pin_bias(),
+                locked.guc_privileged
+            );
+        }
+        if let Some(error) = status.wopcm_failure {
+            crate::serial_println!("[intel-gpu] WOPCM probe failed: {:?}", error);
         }
         match status.bootstrap {
             Some(plan) => crate::serial_println!(

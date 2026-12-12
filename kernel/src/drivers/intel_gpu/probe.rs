@@ -4,7 +4,7 @@ use super::{
     ggtt::{self, EntryTable, FirmwareMapping, Layout, ProbeError},
     read_register,
     wopcm::{Error as WopcmError, Wopcm},
-    write_register,
+    write_register, WopcmFailure,
 };
 use crate::{arch::pic_pit, mm::paging};
 use core::sync::atomic::{fence, Ordering};
@@ -21,12 +21,15 @@ pub struct Forcewake {
 }
 
 impl Forcewake {
-    pub fn acquire(base: u64) -> Option<Self> {
+    pub fn acquire(base: u64) -> Result<Self, WopcmFailure> {
         let ack = read_register(base, FORCEWAKE_ACK_GT_MTL);
         // Never steal or release another owner's request. The simple probe
         // also declines the kernel-fallback sequence used by Linux.
-        if ack == u32::MAX || ack & 1 != 0 {
-            return None;
+        if ack == u32::MAX {
+            return Err(WopcmFailure::UnreadableAck);
+        }
+        if ack & 1 != 0 {
+            return Err(WopcmFailure::ForcewakeBusy);
         }
         // REG_MASKED_FIELD_ENABLE(FORCEWAKE_KERNEL), bit zero.
         write_register(base, FORCEWAKE_GT, 0x0001_0001);
@@ -35,11 +38,15 @@ impl Forcewake {
         loop {
             let ack = read_register(base, FORCEWAKE_ACK_GT_MTL);
             if ack != u32::MAX && ack & 1 != 0 {
-                return Some(Self { base });
+                return Ok(Self { base });
             }
             if ack == u32::MAX || pic_pit::uptime_ms().saturating_sub(start) > ACK_TIMEOUT_MS {
                 write_register(base, FORCEWAKE_GT, 0x0001_0000);
-                return None;
+                return Err(if ack == u32::MAX {
+                    WopcmFailure::UnreadableAck
+                } else {
+                    WopcmFailure::ForcewakeTimeout
+                });
             }
             core::hint::spin_loop();
         }

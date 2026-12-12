@@ -200,9 +200,40 @@ fn normal_allocator_respects_pin_bias_and_reserved_firmware_window() {
 }
 
 #[test]
+fn accepts_firmware_locked_meteor_lake_wopcm_without_guc_privilege() {
+    // GUC_WOPCM_SIZE, DMA_GUC_WOPCM_OFFSET and GUC_SHIM_CONTROL2 on 8086:7d45.
+    let locked = wopcm::Wopcm::parse(0x000d_0001, 0x0020_0003, 0x4000_0900).unwrap();
+    assert!(!locked.guc_privileged);
+    assert_eq!(locked.guc_base, 0x20_0000);
+    assert_eq!(locked.guc_bytes, 832 << 10);
+    let info = GuC::parse_meteor_lake(MTL_GUC).unwrap().info();
+    let layout = ggtt::Layout::from_gmch(3 << 6).unwrap();
+    let plan = locked.bootstrap(layout, &info).unwrap();
+    assert_eq!(plan.scratch.start, 0xd_0000);
+    assert_eq!(plan.rsa.start, 0xd_1000);
+    let mut table = ShadowTable::new(layout);
+    let index = (plan.firmware.image.start / ggtt::PAGE_BYTES) as usize;
+    assert!(ggtt::probe_firmware_entry(&mut table, layout, &plan.firmware, 0x1234_5000).is_ok());
+    assert_eq!(table.writes, 2);
+    assert_eq!(table.entries[index], 0);
+
+    for (size, offset) in [(0xd_0000, 0x20_0003), (0xd_0001, 0x20_0002)] {
+        assert_eq!(
+            wopcm::Wopcm::parse(size, offset, 0x4000_0900),
+            Err(wopcm::Error::NotLocked)
+        );
+    }
+    assert_eq!(
+        wopcm::Wopcm::parse(u32::MAX, u32::MAX, 0),
+        Err(wopcm::Error::InvalidLayout)
+    );
+}
+
+#[test]
 fn parses_locked_wopcm_and_enforces_firmware_capacity() {
     let info = GuC::parse_meteor_lake(MTL_GUC).unwrap().info();
     let parsed = wopcm::Wopcm::parse((1 << 20) | 1, 0x4_0000 | 1, 1 << 29).unwrap();
+    assert!(parsed.guc_privileged);
     assert_eq!(parsed.guc_base, 0x4_0000);
     assert_eq!(parsed.guc_bytes, 1 << 20);
     assert_eq!(parsed.pin_bias(), 1 << 20);
@@ -218,10 +249,6 @@ fn parses_locked_wopcm_and_enforces_firmware_capacity() {
         wopcm::Error::NotLocked
     );
     assert_eq!(
-        wopcm::Wopcm::parse((1 << 20) | 1, 0x4_0000 | 1, 0).unwrap_err(),
-        wopcm::Error::NotPrivileged
-    );
-    assert_eq!(
         wopcm::Wopcm::parse((1 << 20) | 1, 1, 1 << 29).unwrap_err(),
         wopcm::Error::InvalidLayout
     );
@@ -229,7 +256,7 @@ fn parses_locked_wopcm_and_enforces_firmware_capacity() {
         wopcm::Wopcm::parse((8 << 20) | 1, 0x4_0000 | 1, 1 << 29).unwrap_err(),
         wopcm::Error::InvalidLayout
     );
-    let small = wopcm::Wopcm::parse((256 << 10) | 1, 0x4000 | 1, 1 << 29).unwrap();
+    let small = wopcm::Wopcm::parse((256 << 10) | 1, 0x4000 | 1, 0).unwrap();
     assert_eq!(
         small.bootstrap(layout, &info).unwrap_err(),
         wopcm::Error::FirmwareDoesNotFit
