@@ -430,6 +430,18 @@ impl Tree {
         h.offset.store(end as u64, Relaxed);
         Ok(bytes.len() as i64)
     }
+    pub fn executable(&self, p: &str, uid: u32) -> Result<alloc::borrow::Cow<'static, [u8]>> {
+        self.traverse(p, uid)?;
+        let node = &self.nodes[self.lookup(p)?];
+        if node.dir() {
+            return Err(-13);
+        }
+        node.check(uid, 1)?;
+        Ok(match node.asset {
+            Some(bytes) => alloc::borrow::Cow::Borrowed(bytes),
+            None => alloc::borrow::Cow::Owned(node.data.clone()),
+        })
+    }
     pub fn bytes(&self, p: &str, uid: u32, exec: bool) -> Result<Vec<u8>> {
         self.traverse(p, uid)?;
         let n = &self.nodes[self.lookup(p)?];

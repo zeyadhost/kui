@@ -88,7 +88,7 @@ fn put(img: &UserImage, addr: u64, bytes: &[u8]) -> Result<(), i64> {
 }
 impl Scheduler {
     fn clone_task(&mut self, f: &TrapFrame) -> Result64 {
-        let flags = if f.rax == 57 { 17 } else { f.rdi };
+        let flags = if matches!(f.rax, 57 | 58) { 17 } else { f.rdi };
         let thread = flags & 0x10000 != 0;
         if thread {
             if flags & 0x10900 != 0x10900
@@ -103,7 +103,8 @@ impl Scheduler {
             return Err(EINVAL);
         }
         let p = &self.tasks[self.current];
-        if p.tty.as_ref().is_some_and(|t| t.binding.shell) {
+        let shell = p.tty.as_ref().is_some_and(|t| t.binding.shell);
+        if shell && thread {
             return Err(-1);
         }
         let src = p.image.as_ref().unwrap();
@@ -130,7 +131,7 @@ impl Scheduler {
         };
         proc.policy = p.process.policy;
         proc.nice = p.process.nice;
-        proc.job = p.process.job;
+        proc.job = if shell { pid } else { p.process.job };
         proc.pgid = p.process.pgid;
         proc.sid = p.process.sid;
         proc.handlers = if thread {
@@ -153,7 +154,16 @@ impl Scheduler {
         for end in files.ends() {
             self.pipes.retain(end)
         }
+        let tty = p.tty.as_ref().map(tty::Endpoint::fork);
+        if shell {
+            self.tasks[self.current].files.as_mut().unwrap().grant = None;
+            proc.pgid = pid;
+        }
         let child = self.tasks.iter_mut().find(|t| t.pid == pid).unwrap();
+        child.tty = tty;
+        if shell {
+            child.capture = Some(JobOutput::default());
+        }
         child.files = Some(files);
         child.stdin = stdin;
         child.process = proc;
@@ -368,7 +378,7 @@ impl Scheduler {
             292 if f.rdi == f.rsi || f.rdx & !0x80000 != 0 => Err(EINVAL),
             292 => self.duplicate(f.rdi, Some(f.rsi), f.rdx != 0),
             53 => self.socketpair(f),
-            56 | 57 => self.clone_task(f),
+            56..=58 => self.clone_task(f),
             59 => match self.exec(f) {
                 Ok(new) => return Some(new),
                 Err(e) => Err(e),

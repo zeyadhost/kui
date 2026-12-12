@@ -93,6 +93,7 @@ for ram, cpus in [(128, 1), (1024, 4)]:
             "KUI_TEST compiler=ok musl=ok pkg=ok" not in log or
             (os.getenv("KUI_NO_AVX") and "[fpu] FXSAVE + SSE" not in log) or
             "KUI_TEST tls=ok descriptors=ok" not in log or
+            "KUI_TEST ash=ok pipeline=ok redirect=ok" not in log or
             "KUI_TEST vfs=ok" not in log or
             (cpus > 1 and "KUI_TEST ap_fault=14" not in log) or
             f"KUI_TEST workers=256 native_ap_cores={cpus-1}" not in log or

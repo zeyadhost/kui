@@ -45,7 +45,7 @@ impl TaskSlot {
                     self.stdin_offset = 0;
                 }
                 if f.rdx != 0 {
-                    self.tty.as_mut().unwrap().bytes.clear();
+                    self.tty.as_mut().unwrap().bytes.lock().clear();
                 }
                 Ok(0)
             }
@@ -73,9 +73,13 @@ impl TaskSlot {
                 put(&(ready as i32).to_le_bytes())
             }
             0x540f => {
-                let group = pty
-                    .map(Handle::pgid)
-                    .unwrap_or_else(|| self.tty.as_ref().unwrap().foreground);
+                let group = pty.map(Handle::pgid).unwrap_or_else(|| {
+                    self.tty
+                        .as_ref()
+                        .unwrap()
+                        .foreground
+                        .load(Ordering::Relaxed)
+                });
                 put(&(if group == 0 { self.process.pgid } else { group }).to_le_bytes())
             }
             0x5410 => {
@@ -86,7 +90,11 @@ impl TaskSlot {
                 if let Some(p) = pty {
                     p.set_pgid(pgid)
                 } else {
-                    self.tty.as_mut().unwrap().foreground = pgid;
+                    self.tty
+                        .as_mut()
+                        .unwrap()
+                        .foreground
+                        .store(pgid, Ordering::Relaxed);
                 }
                 Ok(0)
             }

@@ -459,6 +459,9 @@ fn check_local(volume: &'static crate::drivers::data::Volume) {
     assert_eq!(app(&["grep", "beta", "docs/copy"]), b"beta\n");
     assert_eq!(app(&["ls", "docs"]), b"copy\nsource\n");
     assert_eq!(app(&["ash", "-c", "echo ash"]), b"ash\n");
+    app(&["ash","-c","PATH=/bin; export PATH; echo first | uppercase > /tmp/pipe; echo second >> /tmp/pipe"]);
+    assert_eq!(home::with(|fs|fs.bytes("/tmp/pipe",1000,false)).unwrap(),b"FIRST\nsecond\n");
+    serial_println!("KUI_TEST ash=ok pipeline=ok redirect=ok");
     assert_eq!(
         home::with(|fs| fs.bytes("/home/docs/copy", 1001, false)),
         Err(-13)

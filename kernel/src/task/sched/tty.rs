@@ -1,6 +1,7 @@
 //! Canonical and raw terminal endpoints. The editor submits input to the foreground
 //! reader. Blocked reads/writes resume through the task's saved syscall frame.
 use super::*;
+use alloc::sync::Arc;
 use vfs::pty::Termios;
 mod io;
 #[path = "../../../../userspace/sh/protocol.rs"]
@@ -18,18 +19,31 @@ pub struct Endpoint {
     pub binding: Binding,
     surface: Option<surface::Surface>,
     settings: Termios,
-    foreground: u32,
-    pub bytes: Vec<(bool, u8)>,
+    foreground: Arc<core::sync::atomic::AtomicU32>,
+    pub bytes: Arc<Mutex<Vec<(bool, u8)>>>,
     pub size: [u16; 4],
 }
 impl Endpoint {
+    pub(super) fn fork(&self) -> Self {
+        let mut tty = Self::new(Binding {
+            shell: false,
+            ..self.binding
+        });
+        tty.size = self.size;
+        if !self.binding.shell {
+            tty.bytes = self.bytes.clone();
+            tty.foreground = self.foreground.clone();
+            tty.settings = self.settings;
+        }
+        tty
+    }
     pub fn new(binding: Binding) -> Self {
         Self {
             binding,
             surface: None,
             settings: Termios::default(),
-            foreground: 0,
-            bytes: Vec::with_capacity(4096),
+            foreground: Arc::new(core::sync::atomic::AtomicU32::new(0)),
+            bytes: Arc::new(Mutex::new(Vec::with_capacity(4096))),
             size: binding.size,
         }
     }
@@ -52,14 +66,15 @@ impl TaskSlot {
         let stderr = self.terminal_fd(f.rdi) == Some(2);
         let tty = self.tty.as_mut().unwrap();
         let n = (f.rdx as usize).min(MAX_WRITE);
-        if tty.bytes.len() + n > tty.bytes.capacity() {
+        let mut bytes = tty.bytes.lock();
+        if bytes.len() + n > bytes.capacity() {
             return None;
         }
         let mut buf = [0; MAX_WRITE];
         if !self.image.as_ref()?.copy_from_user(f.rsi, &mut buf[..n]) {
             return Some(vfs::EFAULT as u64);
         }
-        tty.bytes.extend(buf[..n].iter().map(|&b| (stderr, b)));
+        bytes.extend(buf[..n].iter().map(|&b| (stderr, b)));
         Some(n as u64)
     }
     fn resume(&mut self, value: i64) {
@@ -137,20 +152,51 @@ fn with_task<R>(pid: u32, op: impl FnOnce(&mut TaskSlot) -> R) -> Option<R> {
         Some(op(task))
     })
 }
-pub fn drain(pid: u32, size: [u16; 4], out: &mut Vec<(bool, u8)>) -> bool {
-    with_task(pid, |task| {
-        let tty = task.tty.as_mut().unwrap();
-        tty.size = size;
-        out.append(&mut tty.bytes);
-        if task.state == TaskState::TtyWrite && task.waits_on_desktop() {
-            let frame = unsafe { &*(task.saved_rsp as *const TrapFrame) };
-            if let Some(n) = task.tty_write(frame) {
-                task.resume(n as i64)
+// Descendants of a terminal stage share the output queue. Route input
+// to the actual reader, including a process forked by an interactive shell.
+pub fn drain_job(pid: u32, size: [u16; 4], out: &mut Vec<(bool, u8)>) -> Option<u32> {
+    gdt_idt::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        let mut reader = None;
+        for task in sched
+            .tasks
+            .iter_mut()
+            .filter(|t| t.process.job == pid && t.tty.is_some())
+        {
+            let tty = task.tty.as_mut().unwrap();
+            tty.size = size;
+            if task.pid == pid {
+                out.append(&mut tty.bytes.lock());
+            }
+            let fg = tty.foreground.load(Ordering::Relaxed);
+            if task.state == TaskState::TtyWrite && task.waits_on_desktop() {
+                let frame = unsafe { &*(task.saved_rsp as *const TrapFrame) };
+                if let Some(n) = task.tty_write(frame) {
+                    task.resume(n as i64)
+                }
+            }
+            if task.state == TaskState::TtyRead
+                && task.waits_on_desktop()
+                && !task.stopped
+                && (fg == 0 || fg == task.process.pgid)
+            {
+                reader = Some(task.pid);
             }
         }
-        task.state == TaskState::TtyRead && task.waits_on_desktop() && !task.stopped
+        reader
     })
-    .unwrap_or(false)
+}
+pub fn drain(pid: u32, size: [u16; 4], out: &mut Vec<(bool, u8)>) -> bool {
+    drain_job(pid, size, out).is_some()
+}
+pub fn grant(pid: u32, file: Option<vfs::File>) {
+    with_task(pid, |task| {
+        if task.tty.as_ref().unwrap().binding.shell {
+            if let Some(files) = &mut task.files {
+                files.grant = file;
+            }
+        }
+    });
 }
 pub fn submit(pid: u32, line: Option<&[u8]>) -> bool {
     with_task(pid, |task| {
@@ -214,8 +260,9 @@ pub fn raw_key(pid: u32, bytes: &[u8]) -> bool {
             .extend(bytes.iter().filter_map(|&b| term.input(b)));
         if term.echo() {
             let tty = task.tty.as_mut().unwrap();
-            if tty.bytes.len() + bytes.len() <= tty.bytes.capacity() {
-                tty.bytes.extend(bytes.iter().map(|&b| (false, b)));
+            let mut queue = tty.bytes.lock();
+            if queue.len() + bytes.len() <= queue.capacity() {
+                queue.extend(bytes.iter().map(|&b| (false, b)));
             }
         }
         if task.state == TaskState::TtyRead && task.waits_on_desktop() {
@@ -250,5 +297,50 @@ pub fn stopped(pids: &[u32]) -> bool {
             .tasks
             .iter()
             .any(|task| task.stopped && task.state != TaskState::Exited && pids.contains(&task.pid))
+    })
+}
+
+// A job-controlling shell assigns the TTY to a separate process group.
+// Keep the outer Terminal session alive when a key targets that group.
+pub fn foreground_signal(pid: u32, signal: u8) -> bool {
+    gdt_idt::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        let Some(root) = sched.tasks.iter().find(|t| t.pid == pid) else {
+            return false;
+        };
+        let Some(tty) = &root.tty else { return false };
+        let fg = tty.foreground.load(Ordering::Relaxed);
+        if fg == 0 || fg == root.process.pgid {
+            return false;
+        }
+        let mut found = false;
+        for i in 1..sched.tasks.len() {
+            let t = &sched.tasks[i];
+            if t.process.job != pid || t.process.pgid != fg || t.state == TaskState::Exited {
+                continue;
+            }
+            found = true;
+            if signal == 20 {
+                let group = t.process.group;
+                sched.job_control(group, 20);
+            } else {
+                sched.tasks[i].process.signal = signal;
+                sched.finish(i);
+                sched.tasks[i].image = None;
+            }
+        }
+        found
+    })
+}
+
+pub fn children(shell: u32, pids: &[u32]) -> bool {
+    gdt_idt::without_interrupts(|| {
+        let sched = SCHED.lock();
+        pids.iter().all(|&pid| {
+            sched
+                .tasks
+                .iter()
+                .any(|t| t.pid == pid && t.process.parent == shell && t.capture.is_some())
+        })
     })
 }

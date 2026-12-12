@@ -1,5 +1,5 @@
-//! Desktop end of the raw and canonical TTY. The trusted boot shell is the only
-//! client allowed to submit launch requests. VT escapes only change the display.
+//! Desktop end of the raw and canonical TTY. The userspace shell supplies
+//! running PIDs for display and input routing.
 mod raw;
 mod vt;
 use crate::task::sched::tty::{self, protocol::*};
@@ -19,8 +19,8 @@ use alloc::{
 
 type Disk = Result<&'static Volume, &'static str>;
 const BUILTINS: &[&str] = &[
-    "guest", "mount", "umount", "sync", "help", "clear", "pwd", "cd", "ls", "ps", "jobs", "fg",
-    "bg", "kill", "status", "history", "exit",
+    "login", "guest", "mount", "umount", "sync", "help", "clear", "pwd", "cd", "ls", "ps", "jobs",
+    "fg", "bg", "kill", "status", "history", "exit",
 ];
 use crate::task::PROGRAMS;
 const NORMAL: u32 = 0xe1e7ea;
@@ -211,7 +211,7 @@ impl Terminal {
                 self.print(ERROR, e);
                 self.status = 1;
             }
-            if self.foreground().is_none() {
+            if op == WATCH || self.foreground().is_none() {
                 tty::reply(shell, self.status)
             }
         }
@@ -220,8 +220,7 @@ impl Terminal {
             for j in 0..self.jobs[i].pids.len() {
                 let pid = self.jobs[i].pids[j];
                 bytes.clear();
-                let reading = tty::drain(pid, self.size, &mut bytes);
-                if reading {
+                if let Some(reader) = tty::drain_job(pid, self.size, &mut bytes) {
                     if self.jobs[i].background {
                         // A background reader waits for fg while the shell
                         // keeps exclusive access to interactive keystrokes.
@@ -231,7 +230,7 @@ impl Terminal {
                             &format!("[{}] stopped  {}", self.jobs[i].id(), self.jobs[i].line),
                         );
                     } else {
-                        self.reader = Some(pid)
+                        self.reader = Some(reader)
                     }
                 }
                 self.stream(&bytes, Some(i));
@@ -264,7 +263,9 @@ impl Terminal {
             }
             if !job.background {
                 self.status = status;
-                self.reader = None;
+                if self.reader != self.shell {
+                    self.reader = None;
+                }
                 tty::reply(shell, status);
             }
             if job.background || status != 0 {
@@ -297,12 +298,52 @@ impl Terminal {
         })
     }
     fn service(&mut self, op: u64, b: &[u8], disk: Disk) -> Result<(), &'static str> {
-        if op == SPAWN {
-            let cmd = Command::decode(b).ok_or("Invalid launch request")?;
-            return self.launch(&self.last_line.clone(), cmd, disk);
+        if op == WATCH {
+            let (background, pids) = job(b).ok_or("Invalid job")?;
+            if !tty::children(self.shell.unwrap(), &pids) {
+                return Err("Invalid child PID");
+            }
+            if background {
+                self.print(DIM, &format!("[{}] started", pids[0]));
+            }
+            self.jobs.push(Job {
+                partial: String::new(),
+                results: (0..pids.len()).map(|_| None).collect(),
+                pids,
+                background,
+                line: self.last_line.clone(),
+            });
+            return Ok(());
         }
         let arg = core::str::from_utf8(b).map_err(|_| "Invalid argument")?;
         match op {
+            PREPARE => {
+                if self.jobs.len() >= 8 {
+                    return Err("Eight jobs already active");
+                }
+                tty::grant(
+                    self.shell.unwrap(),
+                    if arg.is_empty() {
+                        None
+                    } else {
+                        disk.and_then(|d| d.grant(arg)).ok()
+                    },
+                );
+            }
+            VOLUME => {
+                let label = crate::home::with(|fs| {
+                    match arg {
+                        "sync" => fs.sync()?,
+                        "mount" => {}
+                        "mount /home" => fs.mount(true)?,
+                        "umount /home" => fs.mount(false)?,
+                        _ => return Err(-22),
+                    }
+                    Ok(fs.status())
+                })
+                .map_err(|_| "Check /home disk, open files and mount state")?;
+                self.print(NORMAL, &format!("/home  {label}    /tmp  RAM"));
+            }
             CLEAR => self.lines.clear(),
             LIST | CD => {
                 let items = self.list(arg, disk)?;
@@ -366,145 +407,6 @@ impl Terminal {
         Ok(())
     }
 
-    fn launch(&mut self, line: &str, mut cmd: Command, disk: Disk) -> Result<(), &'static str> {
-        if self.jobs.len() >= 8 {
-            return Err("Eight jobs already active");
-        }
-        let guest = cmd.stages[0][0] == "guest";
-        if guest {
-            cmd.stages[0].remove(0);
-            if cmd.stages[0].is_empty() {
-                return Err("Use guest COMMAND [ARG...]");
-            }
-        }
-        let uid = if guest { 1001 } else { 1000 };
-        let resolve_file =
-            |p: String| crate::home::resolve(&self.cwd, &p).map_err(|_| "Invalid file path");
-        let output = cmd.output.map(resolve_file).transpose()?;
-        if let Some(path) = &output {
-            if !crate::home::writable(path) {
-                return Err("Output must be in /home or /tmp");
-            }
-        }
-        let input = cmd.input.map(resolve_file).transpose()?;
-        if cmd.stages.len() == 1 && matches!(cmd.stages[0][0].as_str(), "mount" | "umount" | "sync")
-        {
-            let argv = &cmd.stages[0];
-            if guest || output.is_some() || input.is_some() || cmd.background {
-                return Err("Use as a standalone command");
-            }
-            let label = crate::home::with(|fs| {
-                match argv[0].as_str() {
-                    "sync" if argv.len() == 1 => fs.sync()?,
-                    "mount" if argv.len() == 1 => {}
-                    "mount" | "umount" if argv.len() == 2 && argv[1] == "/home" => {
-                        fs.mount(argv[0] == "mount")?
-                    }
-                    _ => return Err(-22),
-                }
-                Ok(fs.status())
-            })
-            .map_err(|_| "Check /home disk, open files and mount state")?;
-            self.print(NORMAL, &format!("/home  {label}    /tmp  RAM"));
-            return Ok(());
-        }
-        let mut programs = Vec::new();
-        let mut grant = None;
-        let mut stages = Vec::new();
-        for (n, argv) in cmd.stages.iter_mut().enumerate() {
-            let path = if argv[0].contains('/') {
-                resolve(&self.cwd, &argv[0])
-            } else {
-                format!("/bin/{}", argv[0])
-            };
-            let image = if let Some(name) = path.strip_prefix("/bin/") {
-                if let Some((_, asset)) = PROGRAMS.iter().find(|(program, _)| *program == name) {
-                    if n == 0 {
-                        for arg in argv.iter().skip(1) {
-                            let file = resolve(&self.cwd, arg);
-                            if file.starts_with("/data/") && !arg.starts_with('-') {
-                                if let Ok(file) = disk.and_then(|d| d.grant(&file)) {
-                                    if grant.is_some() {
-                                        return Err("Use one data grant per launch");
-                                    }
-                                    grant = Some(file);
-                                }
-                            }
-                        }
-                    }
-                    alloc::borrow::Cow::Borrowed(crate::boot_asset(asset).ok_or("Missing program")?)
-                } else {
-                    let installed = format!("/home/bin/{name}");
-                    alloc::borrow::Cow::Owned(
-                        crate::home::with(|fs| fs.bytes(&installed, uid, true))
-                            .map_err(|_| "Command not found. Try ls /bin.")?,
-                    )
-                }
-            } else if crate::home::writable(&path) {
-                alloc::borrow::Cow::Owned(
-                    crate::home::with(|fs| fs.bytes(&path, uid, true))
-                        .map_err(|_| "Program not found or not executable")?,
-                )
-            } else {
-                alloc::borrow::Cow::Borrowed(disk?.grant(&path)?.bytes)
-            };
-            argv[0] = path;
-            programs.push(image);
-        }
-        for (argv, image) in cmd.stages.iter().zip(programs.iter()) {
-            stages.push(task::Stage {
-                image: image.as_ref(),
-                argv: argv.iter().map(String::as_str).collect(),
-            });
-        }
-        let binding = tty::Binding {
-            shell: false,
-            size: self.size,
-            input: input.is_none(),
-            output: output.is_none(),
-        };
-        let mut stdin = Vec::new();
-        let read = match input {
-            Some(p) if p.starts_with("/data/") => {
-                stdin = disk?.grant(&p)?.bytes.to_vec();
-                None
-            }
-            Some(p) => Some(
-                crate::home::with(|fs| fs.open(&p, 0, 0, uid)).map_err(|_| "Cannot open input")?,
-            ),
-            None => None,
-        };
-        let write = match output {
-            Some(p) => Some(
-                crate::home::with(|fs| {
-                    fs.open(&p, 65 | if cmd.append { 1024 } else { 512 }, 0o644, uid)
-                })
-                .map_err(|_| "Cannot open output")?,
-            ),
-            None => None,
-        };
-        let session = task::sched::Session {
-            cwd: &self.cwd,
-            uid,
-            input: read,
-            output: write,
-        };
-        let pids = task::sched::launch_local(&stages, stdin, grant, binding, session)
-            .ok_or("Launch failed. Expected a supported x86-64 ELF and available task slots.")?;
-        if cmd.background {
-            self.print(DIM, &format!("[{}] started", pids[0]));
-            self.status = 0;
-        }
-        self.jobs.push(Job {
-            partial: String::new(),
-            results: (0..pids.len()).map(|_| None).collect(),
-            pids,
-            background: cmd.background,
-            line: line.into(),
-        });
-        Ok(())
-    }
-
     fn replace(&mut self, s: String) {
         self.input = s;
         self.edit.reset(self.input.len());
@@ -554,13 +456,27 @@ impl Terminal {
     pub fn key(&mut self, key: KeyEvent, disk: Disk) -> bool {
         use KeyEvent::*;
         if let Some(pid) = self.foreground().map(Job::id) {
-            if let Some(settings) = tty::settings(pid) {
+            let reader = self
+                .reader
+                .filter(|&p| Some(p) != self.shell)
+                .unwrap_or(pid);
+            if let Some(settings) = tty::settings(reader) {
                 if !settings.canonical()
                     && (!settings.isig() || !matches!(key, Interrupt | Char('\x1a')))
                 {
-                    if self.raw(pid, key) {
+                    if self.raw(reader, key) {
                         return false;
                     }
+                }
+                if settings.isig()
+                    && matches!(key, Interrupt | Char('\x1a'))
+                    && tty::foreground_signal(pid, if key == Interrupt { 2 } else { 20 })
+                {
+                    self.reader = None;
+                    self.pending.clear();
+                    self.replace(String::new());
+                    self.print(DIM, if key == Interrupt { "^C" } else { "^Z" });
+                    return false;
                 }
                 if key == Char('\x1a') && settings.isig() {
                     self.suspend_job();

@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+mod launch;
 mod parse;
 mod protocol;
 use core::{
@@ -75,7 +76,11 @@ fn dispatch(
     len: &mut usize,
     status: i64,
 ) -> Result<i64, &'static str> {
-    let cmd = parse::parse(line)?;
+    launch::reap();
+    let mut cmd = parse::parse(line)?;
+    if cmd.stages[0][0] == "login" && cmd.stages[0].len() == 1 {
+        cmd.stages[0] = alloc::vec!["ash".into(), "-il".into()];
+    }
     let args = &cmd.stages[0];
     let name = args[0].as_str();
     let op = match name {
@@ -99,7 +104,7 @@ fn dispatch(
         "clear" => CLEAR,
         "history" => HISTORY,
         "help" | "pwd" | "status" | "exit" => 0,
-        _ => return Ok(request(SPAWN, &cmd.encode())),
+        _ => return launch::launch(cmd, core::str::from_utf8(&cwd[..*len]).unwrap()),
     };
     if cmd.stages.len() != 1 || cmd.background || cmd.input.is_some() || cmd.output.is_some() {
         return Err("Pipes, redirection and & require external programs");
@@ -121,7 +126,7 @@ fn dispatch(
                 "cd [dir]   pwd   ls [dir]   history   clear   status   exit\n",
                 "ps   jobs   fg PID   bg PID   kill PID   sleep 5 &\n",
                 "cat /data/server.log | words    lines < /data/metrics.csv > /tmp/count\n",
-                "files [DIR]   mount   umount /home   sync   guest COMMAND\n",
+                "login   files [DIR]   mount   umount /home   sync   guest COMMAND\n",
                 "tcc -static -o /home/hello /usr/src/hello.c   pkg install FILE NAME\n",
                 "paint   left draw   right erase   s save   q quit\n",
                 "edit FILE   Ctrl+S save   Ctrl+Q quit   Ctrl+Z suspend a job\n",
@@ -134,6 +139,12 @@ fn dispatch(
             let path = resolve(here, arg.unwrap_or(if op == CD { "/" } else { "." }));
             if path.len() > cwd.len() {
                 return Err("Path too long");
+            }
+            if op == CD {
+                let name = alloc::ffi::CString::new(path.as_str()).map_err(|_| "Invalid path")?;
+                if call(80, name.as_ptr() as u64, core::ptr::null(), 0) < 0 {
+                    return Err("No such directory or permission denied");
+                }
             }
             let result = request(op, path.as_bytes());
             if result == 0 && op == CD {

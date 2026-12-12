@@ -3,7 +3,7 @@
 use super::user::{AddressSpace, PAGE_SIZE, STACK};
 use crate::mm::phys_to_virt;
 
-pub(super) const MAX_ARGS: usize = 8;
+pub(super) const MAX_ARGS: usize = 32;
 const MAX_HEADERS: usize = 32;
 const MAX_PAGES: u64 = 256;
 

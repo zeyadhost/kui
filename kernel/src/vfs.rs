@@ -52,7 +52,7 @@ pub struct Files {
     pub cwd: String,
     pub mask: u32,
     cloexec: u16,
-    grant: Option<File>,
+    pub(crate) grant: Option<File>,
     slots: [Option<Descriptor>; MAX_FDS],
 }
 

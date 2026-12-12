@@ -116,7 +116,7 @@ pub fn take_job(pid: u32) -> Option<JobOutput> {
             .find(|t| t.pid == pid && t.state == TaskState::Exited)?;
         let mut output = task.capture.take()?;
         if let Some(tty) = task.tty.take() {
-            output.tail = tty.bytes;
+            output.tail = core::mem::take(&mut *tty.bytes.lock());
         }
         task.stdin = Vec::new();
         task.stdin_offset = 0;
@@ -176,6 +176,7 @@ pub struct Session<'a> {
     pub input: Option<crate::home::Handle>,
     pub output: Option<crate::home::Handle>,
 }
+#[cfg(feature = "selftest")]
 pub fn launch_local(
     stages: &[Stage<'_>],
     input: Vec<u8>,
@@ -262,6 +263,9 @@ fn launch(
                     if let Some(mut b) = terminal {
                         b.input &= n == 0;
                         b.output &= n + 1 == stages.len();
+                        if b.shell {
+                            task.files.as_mut()?.local = true;
+                        }
                         task.tty = Some(tty::Endpoint::new(b));
                         task.process.pgid = pids[0];
                     }

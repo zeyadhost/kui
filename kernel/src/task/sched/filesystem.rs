@@ -80,6 +80,24 @@ impl Scheduler {
         let img = t.image.as_ref()?;
         let (nr, a, b, c, d, e) = (f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8);
         let uid = files.uid;
+        if nr == 105 {
+            // The trusted shell child may drop to the guest identity before
+            // opening redirections. Never allow the reverse transition.
+            return Some(if uid as u64 == a {
+                Ok(0)
+            } else if uid == 1000
+                && a == 1001
+                && files.local
+                && t.capture.is_some()
+                && t.tty.as_ref().is_some_and(|tty| !tty.binding.shell)
+                && t.process.parent != 0
+            {
+                files.uid = 1001;
+                Ok(0)
+            } else {
+                Err(-1)
+            });
+        }
         if nr == 72 {
             if !files.valid(a) {
                 return Some(Err(EBADF));

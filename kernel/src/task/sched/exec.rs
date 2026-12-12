@@ -1,7 +1,7 @@
 //! Replace the current image atomically. No descriptors or scheduler state
 //! change until the replacement image, arguments, and initial frame are ready.
 use super::*;
-use crate::task::{elf::MAX_ARGS, PROGRAMS};
+use crate::task::elf::MAX_ARGS;
 
 fn string<'a>(image: &UserImage, address: u64, buf: &'a mut [u8]) -> Result<&'a str, i64> {
     for i in 0..buf.len() {
@@ -19,7 +19,7 @@ fn string<'a>(image: &UserImage, address: u64, buf: &'a mut [u8]) -> Result<&'a 
 fn vector<'a>(
     image: &UserImage,
     address: u64,
-    storage: &'a mut [[u8; 256]; MAX_ARGS],
+    storage: &'a mut [[u8; 256]],
     out: &mut [&'a str; MAX_ARGS],
 ) -> Result<usize, i64> {
     if address == 0 {
@@ -67,25 +67,24 @@ impl Scheduler {
             String::from(path)
         };
         let path = resolved.as_str();
-        let executable;
-        let bytes = if files.local && crate::home::writable(path) {
-            executable = crate::home::with(|fs| fs.bytes(path, files.uid, true))?;
-            executable.as_slice()
-        } else if let Some(name) = path.strip_prefix("/bin/") {
-            let (_, module) = PROGRAMS
-                .iter()
-                .find(|(program, _)| *program == name)
-                .ok_or(-2)?;
-            crate::boot_asset(module).ok_or(-2)?
+        let imported = path.starts_with(vfs::DATA_ROOT);
+        let executable = if imported {
+            let file = files
+                .granted()
+                .filter(|f| path.strip_prefix(vfs::DATA_ROOT) == Some(f.name))
+                .ok_or(-2i64)?;
+            alloc::borrow::Cow::Borrowed(file.bytes)
+        } else if files.local || path.starts_with("/bin/") {
+            crate::home::with(|fs| fs.executable(path, files.uid))?
         } else {
-            let file = files.granted().ok_or(-2)?;
-            if path.strip_prefix(vfs::DATA_ROOT) != Some(file.name) {
-                return Err(-2);
-            }
-            file.bytes
+            return Err(-2);
         };
-        let mut args = [[0; 256]; MAX_ARGS];
-        let mut vars = [[0; 256]; MAX_ARGS];
+        let bytes = executable.as_ref();
+        let browser = path == "/bin/files"
+            && files.local
+            && crate::boot_asset(b"files.elf").is_some_and(|b| core::ptr::eq(b, bytes));
+        let mut args = alloc::vec![[0; 256]; MAX_ARGS];
+        let mut vars = alloc::vec![[0; 256]; MAX_ARGS];
         let mut argv = [""; MAX_ARGS];
         let mut env = [""; MAX_ARGS];
         let argc = vector(image, f.rsi, &mut args, &mut argv)?;
@@ -102,7 +101,15 @@ impl Scheduler {
             }
         }
         let t = &mut self.tasks[self.current];
-        t.files.as_mut().unwrap().browser = false;
+        if t.tty.is_some() {
+            t.name = String::from(path);
+        }
+        let files = t.files.as_mut().unwrap();
+        files.browser = browser;
+        if imported {
+            files.local = false;
+            files.grant = None;
+        }
         t.process.after_exec();
         t.saved_rsp = next.initial_frame();
         t.kernel_stack_top = next.kernel_stack_top();

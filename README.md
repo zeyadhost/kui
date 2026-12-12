@@ -18,7 +18,9 @@ rustup target add x86_64-unknown-none
 make demo
 ```
 
-Press **F3** or choose **Start → Terminal** for the native shell. Try `ls /bin`, `echo "hello kui" | uppercase`, or `sleep 30 &` followed by `jobs` and `fg PID`. Ctrl+C stops the foreground job. Type `help` for more commands. The shell runs as a separate Ring-3 executable, `/bin/sh`. It works without the bridge.
+Press **F3** or choose **Start → Terminal** for the native shell. Try `ls /bin`, `echo "hello kui" | uppercase`, or `sleep 30 &` followed by `jobs` and `fg PID`. Ctrl+C stops the foreground job. Type `help` for more commands. The native shell runs in Ring 3 and builds its own pipelines using `pipe`, `fork`, `dup2`, `execve` and `wait4`. The desktop receives PIDs for job display and input routing. File grants, volume controls and terminal UI commands use the desktop interface.
+
+Type `login` to enter an interactive BusyBox ash login shell in the current local account. It inherits `PATH=/bin:/home/bin`, supports shell scripts, pipelines, redirection and job control, and returns to the native prompt on `exit`. Try `sleep 30 &`, `jobs`, `fg`, Ctrl+Z, `fg` and Ctrl+C. The ash login mode does not authenticate users.
 
 For file viewers, run `python3 scripts/make-data.py build/data.iso` once, then `KUI_DATA_DISK=build/data.iso make demo`. Choose **Start → Open file...**, select a file and approve the read-only grant. Reuse the same image with `KUI_DATA_DISK=build/data.iso ./scripts/run.sh --no-bridge` and reopen the viewer from **Start → Apps**. Regenerating the image changes its identity.
 
@@ -83,7 +85,7 @@ supervise /bin/dyncheck | uppercase
 
 | Facility | Implemented behavior |
 | --- | --- |
-| Processes | Copy-on-write fork, parent and thread IDs, wait for one or any child, nonblocking wait, exit status, group exit and orphan cleanup. Exec accepts a bundled program, a permitted local executable or the explicitly granted file, up to eight arguments and eight environment strings. |
+| Processes | Copy-on-write fork, parent and thread IDs, wait for one or any child, nonblocking wait, exit status, group exit and orphan cleanup. Exec accepts a bundled program, a permitted local executable or the explicitly granted file, up to 32 arguments and 32 environment strings of 255 bytes each, subject to a shared 4 KiB initial stack frame. |
 | Scheduling | Timer preemption and bounded time slices weighted by nice value or batch/idle policy. Secondary CPUs share framebuffer comparisons and run bounded native Ring-3 counter and heartbeat tasks. Linux programs, threads and the desktop stay on the boot CPU. |
 | Memory | Up to 16 MiB of anonymous memory per address space. Private pages allocate on first write. Shared pages survive fork. Anonymous mappings support protection changes and private pages support MADV_DONTNEED. A frame reserve protects kernel allocations. There is no swap. |
 | Threads | The supported clone flags share memory and signal dispositions. Threads have separate stacks, FS-based TLS (including static ELF TLS initialization), x87 and SSE state, private futex wait/wake and clear-on-exit TIDs. Descriptor tables are copied. On AVX-capable CPUs with standard XSAVE layout, context switches and signal returns also preserve the upper halves of YMM registers. AVX-512 and a full pthread runtime are unsupported. |

@@ -21,6 +21,7 @@ mod descriptors;
 mod filesystem;
 #[cfg(feature = "selftest")]
 pub use ipc::test_local;
+#[cfg(feature="selftest")]
 pub use ipc::{launch_local, Session};
 mod inet;
 mod ipc;
@@ -563,6 +564,7 @@ pub fn kill_user(pid: u32) -> bool {
             if (i == index || t.process.job == pid)
                 && !matches!(t.state, TaskState::Exited | TaskState::Running)
             {
+                sched.tasks[i].process.signal = 2;
                 sched.finish(i);
                 sched.tasks[i].image = None;
             }

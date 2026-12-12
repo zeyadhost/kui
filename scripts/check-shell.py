@@ -10,7 +10,7 @@ import time
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 out = Path("build/shell").resolve()
 out.mkdir(exist_ok=True)
-codes = {" ": "spc", "/": "slash", ".": "dot", "|": "shift+backslash",
+codes = {"$":"shift+4", "?":"shift+slash", "-":"minus", " ": "spc", "/": "slash", ".": "dot", "|": "shift+backslash",
          ">": "shift+dot", "<": "shift+comma", "&": "shift+7", "'": "apostrophe"}
 
 rows = runpy.run_path("scripts/terminal-cells.py")["rows"]
@@ -37,6 +37,26 @@ with tempfile.TemporaryDirectory() as tmp:
         keys("f3")
         time.sleep(.4)
         snap("prompt")
+        command("clear")
+        command("login")
+        command("echo hello | uppercase > /tmp/out")
+        command("cat /tmp/out")
+        check("login", "HELLO")
+        command("sleep 30 &")
+        command("fg")
+        time.sleep(.4)
+        keys("ctrl+z")
+        time.sleep(.55)
+        command("jobs")
+        text = rows(snap("ash-stopped"))
+        assert any("Stopped" in line for line in text), text
+        command("fg")
+        time.sleep(.4)
+        keys("ctrl+c")
+        time.sleep(.45)
+        command("echo $?")
+        check("ash-interrupted", "130")
+        command("exit")
         command("clear")
         command("edit /tmp/draft")
         keys("a", "b", "c", "left", "x", "ctrl+e", "ret", "ctrl+s")
