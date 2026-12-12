@@ -33,7 +33,11 @@ with Path(sys.argv[1]).open("wb") as out:
     assert 100 < len(roots) < 256
     emit("/usr/share/roots.der", b"".join(struct.pack("<H", len(der)) + der for der in roots))
     emit("/usr/lib/tcc/libtcc1.a", (tcc / "libtcc1.a").read_bytes())
-    for name in ("audio.c", "files.c", "copy.h", "resolve.c", "esp_at.h"):
+    font = Path("kernel/src/gfx/font.rs").read_text().split("const FONT_8X16:", 1)[1].split("\n];", 1)[0]
+    glyphs = bytes(int(n, 16) for n in re.findall(r"0x([0-9a-fA-F]{2})", font))
+    assert len(glyphs) == 95*16
+    emit("/usr/share/font.bin", glyphs)
+    for name in ("files-window.h", "audio.c", "files.c", "copy.h", "resolve.c", "esp_at.h"):
         emit("/usr/src/" + name, Path("userspace", name).read_bytes())
     emit("/usr/src/hello.c", Path("userspace/hello.c").read_bytes())
     emit("/usr/src/paint.c", Path("userspace/paint.c").read_bytes())

@@ -71,12 +71,67 @@ static unsigned symbol_count(const struct object *lib) {
     fail();
 }
 
+// Version indices are private to an object. Match the names in its
+// VERNEED records against definitions in the candidate library.
+static unsigned version(const struct object *o, Word i) {
+    Word table=tag(o,DT_VERSYM);
+    if (i>=65536) fail();
+    return table ? ((const Elf64_Half *)(o->base+table))[i] : 1;
+}
+
+static const char *version_name(const struct object *o, Word offset) {
+    if (offset>=tag(o,DT_STRSZ)) fail();
+    return (const char *)(o->base+tag(o,DT_STRTAB)+offset);
+}
+
+static const char *requirement(const struct object *o, Word index) {
+    unsigned id=version(o,index)&0x7fff;
+    if (id<2) return 0;
+    Word count=tag(o,DT_VERNEEDNUM), off=tag(o,DT_VERNEED);
+    if (!off || count>256) fail();
+    for (Word i=0;i<count;i++) {
+        const Elf64_Verneed *need=(const Elf64_Verneed *)(o->base+off);
+        if (need->vn_version!=1 || need->vn_cnt>256) fail();
+        Word aux=off+need->vn_aux;
+        for (unsigned j=0;j<need->vn_cnt;j++) {
+            const Elf64_Vernaux *a=(const Elf64_Vernaux *)(o->base+aux);
+            if ((a->vna_other&0x7fff)==id) return version_name(o,a->vna_name);
+            if (!a->vna_next) break;
+            aux+=a->vna_next;
+        }
+        if (!need->vn_next) break;
+        off+=need->vn_next;
+    }
+    fail();
+}
+
+static int compatible(const struct object *lib, Word index, const char *required) {
+    unsigned id=version(lib,index);
+    if (!required) return id && !(id&0x8000);
+    id &= 0x7fff;
+    if (id<2) return 0;
+    Word count=tag(lib,DT_VERDEFNUM), off=tag(lib,DT_VERDEF);
+    if (!off || count>256) fail();
+    for (Word i=0;i<count;i++) {
+        const Elf64_Verdef *def=(const Elf64_Verdef *)(lib->base+off);
+        if (def->vd_version!=1 || !def->vd_cnt) fail();
+        if (def->vd_ndx==id) {
+            const Elf64_Verdaux *aux=(const Elf64_Verdaux *)(lib->base+off+def->vd_aux);
+            return same(required,version_name(lib,aux->vda_name));
+        }
+        if (!def->vd_next) break;
+        off+=def->vd_next;
+    }
+    return 0;
+}
+
 static Word resolve(const struct object *objects, const struct object *o, Word index) {
     if (!index) return 0;
     const Elf64_Sym *sym = symbols(o) + index;
     if (sym->st_shndx != SHN_UNDEF)
         return sym->st_value + (sym->st_shndx == SHN_ABS ? 0 : o->base);
     const char *wanted = name(o, sym);
+    const char *required = requirement(o,index);
     for (const struct object *lib = objects; lib->dynamic; ++lib) {
         unsigned count = symbol_count(lib);
         if (!count) continue;
@@ -88,7 +143,7 @@ static Word resolve(const struct object *objects, const struct object *o, Word i
             if (def->st_shndx == SHN_UNDEF || (bind != STB_GLOBAL && bind != STB_WEAK)
                 || visibility == STV_INTERNAL || visibility == STV_HIDDEN)
                 continue;
-            if (same(wanted, name(lib, def)))
+            if (same(wanted, name(lib, def)) && compatible(lib,i,required))
                 return def->st_value + (def->st_shndx == SHN_ABS ? 0 : lib->base);
         }
     }
@@ -168,7 +223,7 @@ Word link_program(Word *stack) {
             return entry;
         }
         if (tag(o, DT_REL) || tag(o, DT_RELR)
-            || tag(o, DT_VERNEED) || (tag(o, DT_PLTRELSZ) && tag(o, DT_PLTREL) != DT_RELA))
+            || (tag(o, DT_PLTRELSZ) && tag(o, DT_PLTREL) != DT_RELA))
             fail();
         relocate(objects, o, tag(o, DT_RELA), tag(o, DT_RELASZ));
         relocate(objects, o, tag(o, DT_JMPREL), tag(o, DT_PLTRELSZ));

@@ -38,7 +38,10 @@ static int scan(void) {
     return getcwd(cwd, sizeof cwd) ? 0 : -1;
 }
 
+#include "files-window.h"
+
 static int key(void) {
+    if (graphical) return event(1);
     unsigned char c;
     return read(0, &c, 1) == 1 ? c : -1;
 }
@@ -48,6 +51,7 @@ static void at(int line) {
 }
 
 static void render(void) {
+    if (graphical) {browser();return;}
     struct winsize ws;
     if (!ioctl(1, TIOCGWINSZ, &ws) && ws.ws_row >= 6 && ws.ws_col >= 22) {
         rows = ws.ws_row;
@@ -78,14 +82,24 @@ static void render(void) {
     fflush(stdout);
 }
 
-static int prompt(const char *label, char *buf) {
+static int prompt(const char *title, char *buf) {
     int n = 0;
     for (;;) {
-        at(rows);
         buf[n] = 0;
-        printf("%s %s_", label, buf);
-        fflush(stdout);
-        int c = key();
+        int c;
+        if (graphical) {
+            box(0,244,W,24,0x172c42);
+            char line[320];
+            snprintf(line,sizeof line,"%s  %s_",title,buf);
+            label(10,248,W-20,line+(strlen(line)>57?strlen(line)-57:0),0xffffff);
+            if (!publish()) return 0;
+            c=event(0);
+        } else {
+            at(rows);
+            printf("%s %s_", title, buf);
+            fflush(stdout);
+            c=key();
+        }
         if (c == 27 || c == 3 || c < 0) return 0;
         if (c == '\r' || c == '\n') return n > 0;
         if ((c == 127 || c == 8) && n) n--;
@@ -100,6 +114,7 @@ static int preview(const char *file) {
     long n = read(fd, text, sizeof text);
     close(fd);
     if (n < 0) return -1;
+    if (graphical) {show_preview(file,text,n);return 0;}
     fputs("\033[2J\033[H", stdout);
     int line = 1, col = 0;
     for (int j = 0; j < n && line < rows; j++) {
@@ -119,24 +134,35 @@ static int preview(const char *file) {
 }
 
 int main(int argc, char **argv) {
+    graphical=argc>1 && !strcmp(argv[1],"-g");
+    if (graphical) {
+        if (load_font()) return 1;
+        argv++;
+        argc--;
+    }
     if (chdir(argc > 1 ? argv[1] : "/home") || scan()) {
         perror("files");
         return 1;
     }
     struct termios orig, raw;
-    if (tcgetattr(0, &orig)) {
+    if (!graphical && tcgetattr(0, &orig)) {
         for (int i = 0; i < count; i++)
             printf("%s%s\n", entries[i].name, entries[i].folder ? "/" : "");
         return 0;
     }
+    if (!graphical) {
     raw = orig;
     cfmakeraw(&raw);
     if (tcsetattr(0, TCSANOW, &raw)) return 1;
     fputs("\033[?1049h\033[?7l\033[?25l\033[2J", stdout);
+    }
     for (;;) {
         render();
         int k = key(), error = 0;
         message[0] = 0;
+        if (k==0x101) k='k';
+        if (k==0x102) k='j';
+        if (graphical && k==27) break;
         if (k == 27 && key() == '[') {
             int c = key();
             k = c == 'A' ? 'k' : c == 'B' ? 'j' : c == 'C' ? 13 : c == 'D' ? 127 : 0;
@@ -183,6 +209,7 @@ int main(int argc, char **argv) {
         if (error) snprintf(message, sizeof message, "%s", strerror(errno));
         if (scan()) break;
     }
+    if (graphical) {kui_close(0);return closed;}
     fputs("\033[0m\033[?7h\033[?25h\033[?1049l", stdout);
     fflush(stdout);
     return tcsetattr(0, TCSANOW, &orig) != 0;

@@ -1,6 +1,8 @@
 #include "linux-entry.h"
 
 extern long advance(void);
+extern long original(void);
+__asm__(".symver original,advance@KUI_1");
 static long (*volatile next)(void) = advance;
 
 static long initial;
@@ -35,7 +37,7 @@ static int replace(void) {
 }
 
 int program(long argc, char **argv) {
-    if (!argc || !argv[0] || initial != 42 || advance() != 43 || next() != 44)
+    if (!argc || !argv[0] || original()!=17 || initial != 42 || advance() != 43 || next() != 44)
         return 1;
     if (argc == 2 && equal(argv[1], "--exec-selftest"))
         return replace();

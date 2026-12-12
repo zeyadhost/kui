@@ -9,7 +9,7 @@ const BYTES: usize = WIDTH * HEIGHT * 4;
 pub(super) struct Surface {
     pixels: Arc<Vec<u8>>,
     pointer: [i32; 3],
-    key: i32,
+    keys: alloc::collections::VecDeque<i32>,
     size: [usize; 2],
     viewport: [i32; 2],
 }
@@ -53,7 +53,7 @@ impl TaskSlot {
                         viewport: [0, 0],
                         pixels,
                         pointer: [-1, -1, 0],
-                        key: 0,
+                        keys: alloc::collections::VecDeque::new(),
                     });
                 }
             }
@@ -69,11 +69,12 @@ impl TaskSlot {
             1 | 3 => {
                 let surface = slot.as_mut().ok_or(-19i64)?;
                 let [x, y, buttons] = surface.pointer;
-                let bytes = [x, y, buttons, surface.key].map(i32::to_le_bytes);
+                let bytes = [x, y, buttons, surface.keys.front().copied().unwrap_or(0)]
+                    .map(i32::to_le_bytes);
                 image
                     .copy_to_user(f.rsi, bytes.as_flattened())
                     .ok_or(vfs::EFAULT)?;
-                surface.key = 0;
+                surface.keys.pop_front();
             }
             _ => return Err(vfs::EINVAL),
         }
@@ -116,7 +117,9 @@ pub fn key((pid, id): Id, code: i32) {
             .as_mut()
             .and_then(|tty| tty.surfaces[id as usize].as_mut())
         {
-            s.key = code;
+            if s.keys.len() < 32 {
+                s.keys.push_back(code);
+            }
         }
     });
 }

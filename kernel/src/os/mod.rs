@@ -1221,6 +1221,8 @@ impl KuiOs {
         if let Some(WindowKind::Surface(pid))=self.active_id().and_then(|id|self.shell.windows.iter().find(|w|w.id==id).map(|w|w.kind)) {
             let code=match key {
                 KeyEvent::Escape=>Some(27),KeyEvent::Enter=>Some(13),
+                KeyEvent::Up=>Some(0x101),KeyEvent::Down=>Some(0x102),
+                KeyEvent::Backspace=>Some(8),
                 KeyEvent::Char(c)=>Some(c as i32),
                 KeyEvent::Interrupt=>{crate::task::kill_user(pid.0);return},
                 _=>None,

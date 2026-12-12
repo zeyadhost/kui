@@ -44,7 +44,31 @@ static int visit(const char *name) {
     return 0;
 }
 
-static int bundle(const char *path, const char *digest, const char *root) {
+// The caller supplies a separately trusted uncompressed P-256 point.
+static int signed_index(br_sha256_context *hash, const char *key, const char *signature) {
+    unsigned char point[66], sig[73], digest[32];
+    FILE *f=fopen(key,"rb");
+    if (!f) return -1;
+    size_t n=fread(point,1,sizeof point,f);
+    int bad=ferror(f) || n!=65 || point[0]!=4;
+    fclose(f);
+    if (bad) {errno=EINVAL; return -1;}
+    f=fopen(signature,"rb");
+    if (!f) return -1;
+    n=fread(sig,1,sizeof sig,f);
+    bad=ferror(f) || n<8 || n>72;
+    fclose(f);
+    br_sha256_out(hash,digest);
+    br_ec_public_key pk={BR_EC_secp256r1,point,65};
+    if (bad || !br_ecdsa_i31_vrfy_asn1(br_ec_get_default(),digest,32,&pk,sig,n)) {
+        errno=EBADMSG;
+        return -1;
+    }
+    return 0;
+}
+
+static int bundle(const char *path, const char *digest, const char *root,
+                  const char *key, const char *signature) {
     static char data[16385];
     FILE *file=fopen(path,"rb");
     if (!file) return -1;
@@ -55,7 +79,9 @@ static int bundle(const char *path, const char *digest, const char *root) {
     br_sha256_context hash;
     br_sha256_init(&hash);
     br_sha256_update(&hash,data,n);
-    if (!verified(&hash,digest)) return -1;
+    if (key) {
+        if (signed_index(&hash,key,signature)) return -1;
+    } else if (!verified(&hash,digest)) return -1;
     char *outer, *inner;
     errno=EINVAL;
     for (char *line=strtok_r(data,"\n",&outer);line;line=strtok_r(NULL,"\n",&outer)) {
@@ -85,7 +111,11 @@ static int bundle(const char *path, const char *digest, const char *root) {
 
 int main(int argc, char **argv) {
     if (argc==5 && !strcmp(argv[1],"bundle")) {
-        if (bundle(argv[2],argv[3],argv[4])) goto error;
+        if (bundle(argv[2],argv[3],argv[4],NULL,NULL)) goto error;
+        return 0;
+    }
+    if (argc==6 && !strcmp(argv[1],"signed")) {
+        if (bundle(argv[2],NULL,argv[5],argv[4],argv[3])) goto error;
         return 0;
     }
     if (argc==5 && !strcmp(argv[1],"install")) expected=argv[--argc];
@@ -106,7 +136,7 @@ int main(int argc, char **argv) {
     }
     int install = argc == 4 && !strcmp(argv[1], "install");
     if ((!install && !(argc == 3 && !strcmp(argv[1], "remove"))) || !valid(argv[argc-1])) {
-        fputs("pkg install FILE NAME [SHA256] | pkg bundle FILE SHA256 NAME | pkg list | pkg remove NAME\n", stderr);
+        fputs("pkg install FILE NAME [SHA256] | pkg bundle FILE SHA256 NAME | pkg signed INDEX SIG PUB NAME | pkg list | pkg remove NAME\n", stderr);
         return 2;
     }
     char path[72];

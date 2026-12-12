@@ -6,12 +6,12 @@ common=(-Os -march=x86-64 -mno-avx -mgeneral-regs-only -fno-builtin -fno-stack-p
         -fno-asynchronous-unwind-tables -nostdlib -Wl,-z,separate-code)
 cc "${common[@]}" -static -no-pie -fno-pie -Wl,-Ttext-segment=0x60000000 \
    -o "$boot/ld-kui.so" userspace/ld-kui.c
-cc "${common[@]}" -fPIC -shared -Wl,-soname,libkui-demo.so -Wl,--hash-style=sysv \
+cc "${common[@]}" -fPIC -shared -Wl,--version-script=scripts/dynamic.map -Wl,-soname,libkui-demo.so -Wl,--hash-style=sysv \
    -o "$boot/libkui-demo.so" scripts/dynamic-library.c
 cc "${common[@]}" -fPIE -pie -Wl,--dynamic-linker=/lib/ld-kui.so \
    -o "$boot/dynamic-probe.elf" scripts/dynamic-probe.c -L"$boot" -lkui-demo
 if [[ ${KUI_SELFTEST:-0} == 1 ]]; then
-    cc "${common[@]}" -fPIC -shared -Wl,-soname,libtest.so.1 -Wl,--hash-style=sysv \
+    cc "${common[@]}" -fPIC -shared -Wl,--version-script=scripts/dynamic.map -Wl,-soname,libtest.so.1 -Wl,--hash-style=sysv \
        -o "$boot/test-library.bin" scripts/dynamic-library.c
     cc "${common[@]}" -fPIE -pie -Wl,--dynamic-linker=/lib/ld-kui.so \
        -o "$boot/test-client.bin" scripts/dynamic-probe.c "$boot/test-library.bin"

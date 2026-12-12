@@ -1,0 +1,2 @@
+KUI_1 { global: advance; };
+KUI_2 { global: advance; counter; local: *; } KUI_1;

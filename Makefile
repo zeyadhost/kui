@@ -68,3 +68,8 @@ check-fat: iso
 .PHONY: check-paint
 check-paint: iso
 	python3 scripts/check-paint.py
+	python3 scripts/check-files.py
+
+.PHONY: check-package
+check-package: iso
+	python3 scripts/check-package.py
