@@ -25,6 +25,11 @@ with tempfile.TemporaryDirectory() as tmp:
     for name in ("first", "second"):
         prepare(temp / name, 32 * 1024**2)
         devices.extend(["-drive", f"file={temp/name},format=raw,if=none,id={name}"])
+    prepare(temp / "lost", 4 * 1024**2)
+    untouched = b"unrelated media".ljust(2 * 1024**2,b"\0")
+    (temp / "other").write_bytes(untouched)
+    for name in ("lost","other"):
+        devices.extend(["-drive", f"file={temp/name},format=raw,if=none,id={name}"])
     with boot(temp, "usb", devices=devices, delay=.10, captures=out, controls=True) as (keys, snap, rpc):
         keys("f3")
         time.sleep(.5)
@@ -41,6 +46,26 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert any(label in line for line in lines)
             rpc("device_del", id=name+"usb")
             time.sleep(1)
+        # The replacement occupies the same root port but has a distinct
+        # identity. The old mount must never send pending writes to it.
+        rpc("device_add", driver="usb-storage", id="lostusb", bus="xhci.0", drive="lost")
+        time.sleep(1.5)
+        command("clear")
+        command("mount /home")
+        command("echo before > /home/safe")
+        command("sync")
+        rpc("device_del", id="lostusb")
+        time.sleep(1)
+        rpc("device_add", driver="usb-storage", id="otherusb", bus="xhci.0", drive="other")
+        time.sleep(1.5)
+        command("echo after > /home/safe")
+        command("sync")
+        lines = rows(snap("loss"))
+        print([s for s in lines if s], flush=True)
+        assert any("Check /home disk" in line for line in lines)
+    assert (temp / "other").read_bytes() == untouched
+    versions = recover(temp / "lost")
+    assert versions[max(versions)] == {"/home/safe": b"before\n"}
     for name in ("first", "second"):
         versions = recover(temp / name)
         assert versions[max(versions)] == {"/home/tag": (name+"\n").encode()}

@@ -95,10 +95,35 @@ impl Node {
         Ok(Cow::Owned(bytes))
     }
 
+    pub(super) fn cached_range(
+        &mut self,
+        start: usize,
+        len: usize,
+    ) -> Result<alloc::borrow::Cow<'_, [u8]>> {
+        // Stream multi-page transfers directly. Small sequential reads should
+        // pay for a single disk transfer and one checksum per file page.
+        let index = start / PAGE;
+        let offset = start % PAGE;
+        if len > PAGE - offset
+            || !self
+                .backing
+                .is_some_and(|(s, _)| index < self.pages[s].len())
+        {
+            return self.range(start, len);
+        }
+        if self.cache.as_ref().is_none_or(|(i, _)| *i != index) {
+            self.cache = Some((index, self.range(index * PAGE, PAGE)?.into_owned()));
+        }
+        Ok(alloc::borrow::Cow::Borrowed(
+            &self.cache.as_ref().unwrap().1[offset..offset + len],
+        ))
+    }
+
     pub(super) fn materialize(&mut self) -> Result<()> {
         if self.backing.is_some() {
             self.data = self.range(0, self.len())?.into_owned();
             self.backing = None;
+            self.cache = None;
         }
         Ok(())
     }
@@ -395,6 +420,10 @@ mod tests {
             Ok(3)
         );
         assert_eq!(block::READ.get(), 2 * PAGE);
+        for _ in 0..50 {
+            assert_eq!(fs.read(&h, 1, |_| true), Ok(1));
+        }
+        assert_eq!(block::READ.get(), 3 * PAGE);
         fs.remove("/home/blob", false, 1000).unwrap();
         let new = fs.open("/home/next", 66, 0o600, 1000).unwrap();
         for value in [1, 2] {
@@ -407,6 +436,56 @@ mod tests {
             fs.read(&h, bytes.len(), |b| b == bytes),
             Ok(bytes.len() as i64)
         );
+    }
+
+    #[test]
+    fn expanded_arena_migrates_an_edited_v2_file_across_both_slots() {
+        let sectors = 65536;
+        block::resize(sectors);
+        let start = sectors as u64 / 2;
+        let path = "/home/old";
+        let mut catalog = Vec::new();
+        for n in [FILE | 0o600, 1000, 1000, path.len() as u32, PAGE as u32] {
+            catalog.extend(n.to_le_bytes());
+        }
+        catalog.resize(RECORD, 0);
+        catalog.extend(path.as_bytes());
+        catalog.extend(0u32.to_le_bytes());
+        let data = [3; PAGE];
+        catalog.extend(crc(&[], &data).to_le_bytes());
+        let mut header = [0; 512];
+        header[..8].copy_from_slice(b"KUIHOME2");
+        header[8..16].copy_from_slice(&1u64.to_le_bytes());
+        header[16..20].copy_from_slice(&(catalog.len() as u32).to_le_bytes());
+        let sum = crc(&header[..20], &catalog);
+        header[20..24].copy_from_slice(&sum.to_le_bytes());
+        assert!(block::write(start, &header));
+        assert!(block::write_many(start + 1, &catalog));
+        assert!(block::write_many(
+            start + 1 + ((OLD_LIMIT - PAGE) / 512) as u64,
+            &data
+        ));
+        let mut fs = Tree::load(sectors as u64).unwrap();
+        let h = fs.open(path, 1026, 0, 1000).unwrap();
+        fs.write(&h, b"!").unwrap();
+        fs.sync().unwrap();
+        let large = fs.open("/home/large", 66, 0o600, 1000).unwrap();
+        fs.write(&large, &vec![0x5a; OLD_LIMIT + PAGE]).unwrap();
+        fs.sync().unwrap();
+        let mut fs = Tree::load(sectors as u64).unwrap();
+        assert_eq!(fs.generation, 3);
+        assert_eq!(
+            &fs.bytes(path, 1000, false).unwrap()[PAGE - 1..],
+            &[3, b'!']
+        );
+        let h = fs.open("/home/large", 2, 0, 1000).unwrap();
+        h.offset.store(OLD_LIMIT as u64, Relaxed);
+        assert_eq!(fs.read(&h, 1, |b| b == [0x5a]), Ok(1));
+        h.offset.store(OLD_LIMIT as u64, Relaxed);
+        fs.write(&h, b"z").unwrap();
+        fs.sync().unwrap();
+        h.offset.store(OLD_LIMIT as u64, Relaxed);
+        assert_eq!(fs.read(&h, 1, |b| b == b"z"), Ok(1));
     }
 
     #[test]

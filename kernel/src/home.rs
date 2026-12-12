@@ -60,6 +60,8 @@ struct Node {
     pages: [Vec<Option<Page>>; 2],
     // While backed by a committed slot, data holds just the inline tail.
     backing: Option<(usize, u64)>,
+    // At most one clean read page per inode, shared by every link and fd.
+    cache: Option<(usize, Vec<u8>)>,
     asset: Option<&'static [u8]>,
     lease: Arc<()>,
 }
@@ -188,6 +190,7 @@ impl Tree {
             data: Vec::new(),
             pages: Default::default(),
             backing: None,
+            cache: None,
             asset: None,
             lease: Arc::new(()),
         });
@@ -340,6 +343,7 @@ impl Tree {
         let n = &mut self.nodes[idx];
         if !device && flags & 512 != 0 && access != 0 {
             n.backing = None;
+            n.cache = None;
             n.data.clear();
             n.pages = Default::default();
             n.changed(true);
@@ -411,7 +415,8 @@ impl Tree {
         count: usize,
         copy: impl FnOnce(&[u8]) -> bool,
     ) -> Result<i64> {
-        let n = &self.nodes[self.index(h)?];
+        let index = self.index(h)?;
+        let n = &mut self.nodes[index];
         if h.flags() & 3 == 1 {
             return Err(-9);
         }
@@ -429,13 +434,11 @@ impl Tree {
         }
         let pos = h.offset.load(Relaxed) as usize;
         let len = count.min(n.len().saturating_sub(pos));
-        if len > 0 && !copy(&n.range(pos, len)?) {
+        if len > 0 && !copy(&n.cached_range(pos, len)?) {
             return Err(-14);
         }
         if len > 0 && writable(&n.path) {
-            let i = self.index(h)?;
             let now = now();
-            let n = &mut self.nodes[i];
             if n.times[0] <= n.times[1].max(n.times[2]) || now.saturating_sub(n.times[0]) >= 86400 {
                 n.times[0] = now;
                 self.dirty |= home(&n.path);
@@ -771,6 +774,9 @@ mod block {
         pub static READ: Cell<usize> = const { Cell::new(0) };
         pub static WRITTEN: Cell<usize> = const { Cell::new(0) };
         static FAIL_AT: Cell<usize> = const { Cell::new(0) };
+    }
+    pub fn resize(sectors: usize) {
+        IMAGE.with(|d| d.borrow_mut().resize(sectors * 512, 0));
     }
     pub fn fail_at(step: usize) {
         FAIL_AT.set(step);
