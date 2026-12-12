@@ -40,6 +40,7 @@ check-shell: iso
 .PHONY: check-hardware
 check-hardware: iso
 	python3 scripts/check-hardware.py
+	python3 scripts/check-display.py
 
 .PHONY: check-dns
 check-dns: iso

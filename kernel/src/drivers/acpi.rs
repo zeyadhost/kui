@@ -2,6 +2,8 @@ use limine::{memory_map::EntryType, response::MemoryMapResponse};
 
 use crate::mm::{paging, phys_to_virt};
 
+#[path = "aml_inventory.rs"]
+mod aml_inventory;
 const ACPI_HEADER: usize = 36;
 
 pub(crate) struct Tables {
@@ -47,6 +49,26 @@ pub(crate) fn discover(rsdp: u64, memory: &MemoryMapResponse) -> Option<Tables> 
     let fadt = find(b"FACP")?;
     let madt = find(b"APIC");
     let dsdt = fadt_pointer(fadt, 140, 40).and_then(|address| table(memory, address, b"DSDT"));
+    let mut inventory = aml_inventory::Inventory::default();
+    if let Some(table) = dsdt {
+        inventory.scan(table);
+    }
+    for entry in root[ACPI_HEADER..].chunks_exact(entry_size).take(128) {
+        let address = if entry_size == 8 {
+            u64_at(entry, 0)?
+        } else {
+            u64::from(u32_at(entry, 0)?)
+        };
+        if let Some(ssdt) = table(memory, address, b"SSDT") {
+            inventory.scan(ssdt);
+        }
+    }
+    crate::serial_println!(
+        "[ACPI] static IDs battery={} adapter={} i2c-hid={}",
+        inventory.batteries,
+        inventory.ac_adapters,
+        inventory.i2c_hid
+    );
     Some(Tables { fadt, dsdt, madt })
 }
 

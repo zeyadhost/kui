@@ -387,6 +387,15 @@ pub fn mouse_state() -> MouseState {
     })
 }
 
+pub(super) fn usb_absolute(x:u16,y:u16){
+    without_interrupts(||{
+        let mut input=INPUT.lock();
+        input.mouse.x=(i32::from(x.min(32767))*input.max_x+16383)/32767;
+        input.mouse.y=(i32::from(y.min(32767))*input.max_y+16383)/32767;
+        input.mouse_fraction=(0,0);
+    });
+}
+
 pub(super) fn usb_mouse_motion(dx: i8, dy: i8) {
     without_interrupts(|| {
         let mut input = INPUT.lock();

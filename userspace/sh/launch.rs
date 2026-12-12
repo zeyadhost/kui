@@ -133,7 +133,7 @@ pub fn launch(mut cmd: Command, cwd: &str) -> Result<i64, &'static str> {
     let args = &cmd.stages[0];
     if matches!(
         args[0].as_str(),
-        "mount" | "umount" | "sync" | "recover" | "give"
+        "mount" | "umount" | "sync" | "recover" | "give" | "standby"
     ) {
         if guest
             || cmd.stages.len() != 1

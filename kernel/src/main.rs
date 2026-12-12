@@ -270,16 +270,33 @@ pub extern "C" fn _start() -> ! {
     selftest::run(desktop.data.unwrap());
     let mut last_frame_tick = pic_pit::ticks();
     let mut last_left = false;
+    let mut blank=None;
     loop {
         ps2::poll();
         xhci::poll();
         touchpad::poll();
         let mouse = ps2::mouse_state();
-        fb.move_cursor(mouse.x, mouse.y);
         net::poll();
         task::sched::poll_inet();
         battery::poll();
         ac97::poll();
+        let position=(mouse.x,mouse.y,mouse.left,mouse.right);
+        if power::take_blank() {
+            blank=Some(position);
+            fb.clear(0);
+            fb.present();
+            serial_println!("[power] display asleep");
+        }
+        if let Some(idle)=blank{
+            if ps2::pop_key().is_none() && position==idle{
+                unsafe {asm!("hlt",options(nomem,nostack));}
+                continue;
+            }
+            blank=None;
+            last_frame_tick=0;
+            serial_println!("[power] display awake");
+        }
+        fb.move_cursor(mouse.x,mouse.y);
         desktop.tick();
         let now = pic_pit::ticks();
         if now.saturating_sub(last_frame_tick) >= 2 || mouse.left != last_left {

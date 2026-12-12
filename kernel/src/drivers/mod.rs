@@ -9,6 +9,7 @@ pub mod pcspeaker;
 pub mod power;
 pub mod ps2;
 pub mod rtc;
+pub mod svga;
 pub mod rtl8139;
 pub mod serial;
 pub mod touchpad;

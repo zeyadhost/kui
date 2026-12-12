@@ -19,7 +19,7 @@ use alloc::{
 
 type Disk = Result<&'static Volume, &'static str>;
 const BUILTINS: &[&str] = &[
-    "login", "guest", "runas", "recover", "give", "mount", "umount", "sync", "help", "clear", "pwd", "cd", "ls", "ps", "jobs",
+    "login", "guest", "runas", "standby", "recover", "give", "mount", "umount", "sync", "help", "clear", "pwd", "cd", "ls", "ps", "jobs",
     "fg", "bg", "kill", "status", "history", "exit",
 ];
 const NORMAL: u32 = 0xe1e7ea;
@@ -327,6 +327,7 @@ impl Terminal {
             VOLUME => {
                 let label = crate::home::with(|fs| {
                     match arg {
+                        "standby"=>{fs.sync()?;crate::drivers::power::request_blank();}
                         "sync" => fs.sync()?,
                         "mount" => {}
                         "mount /home" => fs.mount(true)?,

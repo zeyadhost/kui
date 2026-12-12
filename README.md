@@ -68,6 +68,12 @@ For a local package catalog use `pkg bundle INDEX SHA256 NAME` from the director
 
 The SDK includes musl headers, startup objects and a static library. [scripts/kui-cc.sh](scripts/kui-cc.sh) builds the same ABI on the host. Local packages are single x86-64 ELF files stored in `/home/bin`. Only install programs you trust. They get the session's filesystem and network permissions. Built-in commands take precedence. A program launched directly from `/data` has restricted access. The interactive file browser can read the entire imported image. The viewer picker retains its separate file grants.
 
+### Display and input
+
+The desktop uses the firmware framebuffer, Bochs page flips or the VMware SVGA II FIFO for solid spans. The SVGA driver checks the changed pixel in video memory before using accelerated drawing. Use `standby` in the native shell to sync home and blank the screen. A key or pointer motion restores the display. Tasks continue running. This command does not suspend the machine.
+
+`make check-hardware` includes an xHCI absolute USB tablet and a test that wakes the display with pointer motion. Boot diagnostics report constant battery, AC adapter and I²C HID IDs found in ACPI tables. Method-based discovery and generic device initialization remain incomplete. Only the matching Latitude 5450 profile enables its embedded controller battery reader and clickpad driver.
+
 ### Audio and networking
 
 Use `audio test` to play a stereo test signal on Intel HD Audio. `audio FILE` accepts up to one second of 48 kHz interleaved signed 16-bit little-endian stereo samples. Playback replaces the previous clip. The C source is at `/usr/src/audio.c`.

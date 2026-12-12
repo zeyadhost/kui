@@ -548,6 +548,8 @@ impl Framebuffer {
             }
         }
         self.cursor = Some((mx, my));
+        #[cfg(target_os = "none")]
+        crate::drivers::svga::update();
     }
 
     fn erase_cursor(&mut self) {
@@ -576,6 +578,8 @@ impl Framebuffer {
     pub fn enable_page_flips(&mut self, devices:&[crate::drivers::pci::PciDevice]){
         if let Some(pixels)=crate::drivers::bochs::init(devices,self.mmio,self.width as usize,self.height as usize,self.pitch_pixels) {
             self.alternate=Some(Scanout{pixels,saved:None,y:self.height as u16});
+        } else {
+            crate::drivers::svga::init(devices,self.mmio,self.width as usize,self.height as usize,self.pitch_pixels);
         }
     }
 
@@ -641,6 +645,11 @@ impl Framebuffer {
                     .count();
                 (left, right)
             };
+            #[cfg(target_os = "none")]
+            if crate::drivers::svga::fill(left,y,&row[left..right]){
+                old[left..right].copy_from_slice(&row[left..right]);
+                continue;
+            }
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     row[left..right].as_ptr(),
@@ -654,6 +663,8 @@ impl Framebuffer {
         if let Some(next)=self.alternate.as_mut(){
             crate::drivers::bochs::select(next.y);
             next.y=self.height as u16-next.y;
+        } else {
+            crate::drivers::svga::update();
         }
     }
 }

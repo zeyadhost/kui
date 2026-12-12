@@ -96,6 +96,7 @@ fn write_trb(phys: u64, index: usize, param: u64, status: u32, control: u32) {
 enum DeviceKind {
     Keyboard,
     Mouse,
+    Tablet,
 }
 
 #[derive(Clone, Copy)]
@@ -126,6 +127,7 @@ fn boot_interfaces(config: &[u8], speed: u8) -> Option<Vec<Endpoint>> {
                 interface = match descriptor.get(2..8) {
                     Some([id, 0, _, 3, 1, 1]) => Some((*id, DeviceKind::Keyboard)),
                     Some([id, 0, _, 3, 1, 2]) => Some((*id, DeviceKind::Mouse)),
+                    Some([id, 0, _, 3, 0, 0]) => Some((*id, DeviceKind::Tablet)),
                     _ => None,
                 };
             }
@@ -138,6 +140,7 @@ fn boot_interfaces(config: &[u8], speed: u8) -> Option<Vec<Endpoint>> {
                 let minimum = match kind {
                     DeviceKind::Keyboard => 8,
                     DeviceKind::Mouse => 3,
+                    DeviceKind::Tablet => 5,
                 };
                 if address == 0
                     || !(minimum..=64).contains(&packet)
@@ -199,6 +202,13 @@ impl InputEndpoint {
         }
         let data = phys_to_virt(self.ring.buffer());
         match self.spec.kind {
+            DeviceKind::Tablet if length >= 5 => unsafe {
+                self.buttons = read_volatile(data) & 7;
+                let axis = |i| {
+                    u16::from_le_bytes([read_volatile(data.add(i)), read_volatile(data.add(i + 1))])
+                };
+                ps2::usb_absolute(axis(1), axis(3));
+            },
             DeviceKind::Mouse if length >= 3 => unsafe {
                 self.buttons = read_volatile(data) & 7;
                 ps2::usb_mouse_motion(
@@ -463,7 +473,22 @@ impl XhciState {
         let mut last_index = 1;
         for spec in endpoints {
             let ring = Ring::new()?;
-            if self
+            if matches!(spec.kind, DeviceKind::Tablet) {
+                // Only accept this absolute-pointer report layout. Avoid
+                // putting non-boot HID interfaces into keyboard mode.
+                let Some(report) =
+                    self.control(device, [0x81, 6, 0, 0x22, spec.interface, 0, 0, 1])
+                else {
+                    continue;
+                };
+                let axes=b"\x09\x30\x09\x31\x15\x00\x26\xff\x7f\x35\x00\x46\xff\x7f\x75\x10\x95\x02\x81\x02";
+                if !report.starts_with(b"\x05\x01\x09\x02\xa1\x01")
+                    || !report.windows(axes.len()).any(|s| s == axes)
+                    || report.contains(&0x85)
+                {
+                    continue;
+                }
+            } else if self
                 .control(device, [0x21, 0x0B, 0, 0, spec.interface, 0, 0, 0])
                 .is_none()
             {
@@ -510,6 +535,7 @@ impl XhciState {
             endpoint.schedule(self.doorbells + u64::from(slot) * 4);
             let label = match endpoint.spec.kind {
                 DeviceKind::Mouse => "mouse",
+                DeviceKind::Tablet => "absolute tablet",
                 DeviceKind::Keyboard => "keyboard",
             };
             crate::serial_println!("[USB] Boot {label} on root port {}", device.port);

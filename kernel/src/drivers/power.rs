@@ -7,6 +7,15 @@ use crate::arch::{
 
 use super::acpi::{u32_at, u64_at, Tables};
 
+use core::sync::atomic::{AtomicBool, Ordering};
+static BLANK: AtomicBool = AtomicBool::new(false);
+pub fn request_blank() {
+    BLANK.store(true, Ordering::Release);
+}
+pub fn take_blank() -> bool {
+    BLANK.swap(false, Ordering::AcqRel)
+}
+
 const SCI_ENABLE: u16 = 1;
 const SLEEP_ENABLE: u16 = 1 << 13;
 const SLEEP_TYPE: u16 = 7 << 10;
@@ -33,7 +42,7 @@ impl Action {
     }
 
     pub fn execute(self) -> Result<(), &'static str> {
-        crate::home::with(|fs|fs.sync()).map_err(|_|"Cannot flush home volume")?;
+        crate::home::with(|fs| fs.sync()).map_err(|_| "Cannot flush home volume")?;
         match self {
             Self::Shutdown => {
                 let sleep = SLEEP.get().ok_or("No supported ACPI shutdown registers")?;
