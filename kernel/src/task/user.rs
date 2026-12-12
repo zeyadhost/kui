@@ -18,7 +18,10 @@ pub(super) enum Program<'a> {
     Counter,
     Heartbeat,
     Stopwatch,
-    Linux { bytes: &'a [u8], argv: &'a [&'a str] },
+    Linux {
+        bytes: &'a [u8],
+        argv: &'a [&'a str],
+    },
 }
 
 // All branches and calls stay inside the copied image. Each decimal routine
@@ -183,16 +186,20 @@ pub(super) struct UserImage {
 
 impl UserImage {
     pub(super) fn new(program: Program<'_>) -> Option<Self> {
-        Self::new_with_env(program, &[])
+        Self::new_with_env(program, &[], None)
     }
 
-    pub(super) fn new_with_env(program: Program<'_>, env: &[&str]) -> Option<Self> {
+    pub(super) fn new_with_env(
+        program: Program<'_>,
+        env: &[&str],
+        local_uid: Option<u32>,
+    ) -> Option<Self> {
         if !enable_nx() {
             return None;
         }
         let space = Arc::new(AddressSpace(paging::create_user_address_space()?));
         let (rip, rsp) = if let Program::Linux { bytes, argv } = program {
-            super::elf::load_elf(&space, bytes, argv, env)?
+            super::elf::load_elf(&space, bytes, argv, env, local_uid)?
         } else {
             Self::load_builtin(&space, program)?;
             (CODE, STACK + PAGE_SIZE - 32)
@@ -203,7 +210,14 @@ impl UserImage {
         };
         let frame = image.initial_frame() as *mut TrapFrame;
         unsafe {
-            frame.write(TrapFrame { rip, cs: USER_CS, rflags: 0x202, rsp, ss: USER_SS, ..TrapFrame::default() });
+            frame.write(TrapFrame {
+                rip,
+                cs: USER_CS,
+                rflags: 0x202,
+                rsp,
+                ss: USER_SS,
+                ..TrapFrame::default()
+            });
         }
         Some(image)
     }
@@ -294,7 +308,9 @@ impl UserImage {
         let mut rest = src;
         while !rest.is_empty() {
             let pa = self.space.translate(va, true)?;
-            let len = rest.len().min((PAGE_SIZE - (va & (PAGE_SIZE - 1))) as usize);
+            let len = rest
+                .len()
+                .min((PAGE_SIZE - (va & (PAGE_SIZE - 1))) as usize);
             unsafe { copy_nonoverlapping(rest.as_ptr(), phys_to_virt(pa), len) };
             rest = &rest[len..];
             va += len as u64;

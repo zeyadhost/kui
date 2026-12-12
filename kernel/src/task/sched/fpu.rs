@@ -1,4 +1,4 @@
-//! Linux processes currently run on the BSP. Save x87/MMX/SSE on every
+//! Save x87/MMX/SSE on every
 //! switch, plus YMM upper halves on CPUs with standard-format XSAVE and AVX.
 use core::arch::{
     asm,
@@ -43,6 +43,9 @@ impl State {
     }
 }
 pub(super) fn init() {
+    configure(true);
+}
+pub(crate) fn configure(bsp: bool) {
     unsafe {
         let (mut cr0, mut cr4): (u64, u64);
         asm!("mov {}, cr0","mov {}, cr4",out(reg) cr0,out(reg) cr4,options(nostack));
@@ -62,6 +65,9 @@ pub(super) fn init() {
         asm!("mov cr0, {}","mov cr4, {}",in(reg) cr0,in(reg) cr4,options(nostack));
         if avx {
             asm!("xsetbv",in("ecx")0u32,in("eax") MASK,in("edx")0u32,options(nostack));
+        }
+        if !bsp {
+            return;
         }
         AVX.store(avx, Relaxed);
         crate::serial_println!("[fpu] {}", if avx { "XSAVE + AVX" } else { "FXSAVE + SSE" });

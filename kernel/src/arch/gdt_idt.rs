@@ -100,6 +100,9 @@ pub fn set_tss_rsp0(rsp0: u64) {
 }
 
 pub fn init_syscall() -> bool {
+    setup_syscall(linux_syscall_entry as *const () as u64)
+}
+fn setup_syscall(entry: u64) -> bool {
     use core::arch::x86_64::__cpuid;
     if __cpuid(0x8000_0000).eax < 0x8000_0001 || __cpuid(0x8000_0001).edx & (1 << 11) == 0 {
         return false;
@@ -109,7 +112,7 @@ pub fn init_syscall() -> bool {
     }
     unsafe {
         write_msr(0xc000_0081, 0x08 << 32); // STAR: enter kernel CS 0x08, SS 0x10.
-        write_msr(0xc000_0082, linux_syscall_entry as *const () as u64);
+        write_msr(0xc000_0082, entry);
         write_msr(
             0xc000_0084,
             (1 << 8) | (1 << 9) | (1 << 10) | (1 << 14) | (1 << 18),
@@ -212,7 +215,7 @@ global_asm!(
 
     .global linux_syscall_entry
     linux_syscall_entry:
-        // Userspace is scheduled on the BSP. Do not touch its stack after SYSCALL.
+        // BSP fast path. Do not touch the user stack after SYSCALL.
         mov [rip + {user_rsp}], rsp
         mov rsp, [rip + {stack_top}]
         push {user_ss}
@@ -240,21 +243,28 @@ global_asm!(
         push r14
         push r15
         cld
-        // A borrowed native context must return a fault to its coordinator.
-        // Entering the normal fault handler here would deadlock on SCHED.
+        // Only the coordinator can service syscalls and resolve faults.
+        cmp qword ptr [rsp + 120], 64
+        je .Lcheck_worker
         cmp qword ptr [rsp + 120], 32
         jae .Lnormal_trap
         cmp qword ptr [rsp + 120], 2
         je .Lnormal_trap
-        test byte ptr [rsp + 144], 3
-        jz .Lnormal_trap
+    .Lcheck_worker:
         sub rsp, 16
         sidt [rsp]
         mov rax, [rsp + 2]
         add rsp, 16
         lea rdx, [rip + {worker_idt}]
         cmp rax, rdx
-        je kui_worker_save
+        jne .Lnormal_trap
+        test byte ptr [rsp + 144], 3
+        jnz kui_worker_save
+        // A deadline pending when a syscall left the slice can arrive
+        // after the worker has returned to its idle loop.
+        cmp qword ptr [rsp + 120], 64
+        jne .Lnormal_trap
+        mov qword ptr [rsp + 120], 65
     .Lnormal_trap:
         mov rdi, rsp
         and rsp, -16
@@ -422,6 +432,7 @@ pub fn init() {
             IdtEntry::new(isr_stub_255 as *const () as u64, 0x8E, 0);
         WORKER_IDT[usize::from(super::lapic::WORK_VECTOR)] =
             IdtEntry::new(isr_stub_65 as *const () as u64, 0x8E, 0);
+        WORKER_IDT[64] = IDT[64];
         WORKER_IDT[255] = IDT[255];
         WORKER_IDT[128] = IdtEntry::new(
             super::worker::kui_worker_return as *const () as u64,
@@ -498,6 +509,12 @@ pub(super) unsafe fn init_worker(index: usize) {
         idt = in(reg) &idt,
         out("rax") _,
     );
+    // SWAPGS points at this core's TSS transition stack and spare RSP1
+    // word, allowing SYSCALL to save user RSP without a shared scratch slot.
+    let slot = WorkerTables::rsp0(index) as u64;
+    asm!("wrmsr",in("ecx")0xc0000102u32,in("eax")slot as u32,in("edx")(slot>>32) as u32,options(nostack));
+    setup_syscall(super::worker::kui_worker_syscall as *const () as u64);
+    crate::task::sched::init_worker_fp();
     // User mappings include NX, independently enabled on each logical CPU.
     let (lo, hi): (u32, u32);
     asm!("rdmsr",in("ecx")0xc0000080u32,out("eax")lo,out("edx")hi,options(nostack));

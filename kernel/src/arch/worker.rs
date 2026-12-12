@@ -1,6 +1,4 @@
-//! A secondary CPU can borrow an immutable native process for one bounded
-//! interval ending at INT 80h. Only the counter and heartbeat images qualify.
-//! General ELF images still require the BSP's preemptible syscall path.
+//! Return to a worker's own stack on a syscall, fault or one-shot timer.
 use super::gdt_idt::{TrapFrame, WorkerTables};
 use crate::mm::paging;
 use core::arch::global_asm;
@@ -23,10 +21,25 @@ global_asm!(
         mov rsp, rdi
         jmp kui_restore_frame
 
+    .global kui_worker_syscall
+    kui_worker_syscall:
+        swapgs
+        mov gs:[8], rsp
+        mov rsp, gs:[0]
+        push 0x1b
+        push qword ptr gs:[8]
+        swapgs
+        push r11
+        push 0x23
+        push rcx
+        push 0
+        push 256
+        jmp .Lworker_regs
     .global kui_worker_return
     kui_worker_return:
         push 0
         push 128
+    .Lworker_regs:
         push rax
         push rbx
         push rcx
@@ -63,15 +76,21 @@ global_asm!(
 extern "C" {
     fn kui_worker_enter(frame: *mut TrapFrame, rsp0: *mut u64);
     pub(super) fn kui_worker_return();
+    pub(super) fn kui_worker_syscall();
 }
 
 /// The caller holds SCHED and grants this CPU exclusive access to the
-/// suspended task. Its code is immutable, never supplied by a user or ELF.
+/// suspended task. The AP never takes the scheduler lock.
 pub(crate) unsafe fn run(index: usize, root: u64, frame: *mut TrapFrame) {
     let previous = paging::current_cr3();
-    (*frame).rflags &= !0x200;
+    (*frame).rflags |= 0x200;
+    super::lapic::worker_slice(true);
     paging::switch_cr3(root);
     kui_worker_enter(frame, WorkerTables::rsp0(index));
     paging::switch_cr3(previous);
+    super::lapic::worker_slice(false);
+    if (*frame).vector == 64 {
+        super::lapic::eoi();
+    }
     (*frame).rflags |= 0x200;
 }

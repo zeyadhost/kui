@@ -102,7 +102,8 @@ for ram, cpus in [(128, 1), (1024, 4)]:
             f"KUI_TEST home=ok reboot={str(cpus > 1).lower()}" not in log or
             "KUI_TEST compiler=ok musl=ok pkg=ok" not in log or
             (os.getenv("KUI_NO_AVX") and "[fpu] FXSAVE + SSE" not in log) or
-            "KUI_TEST tls=ok descriptors=ok" not in log or
+            "KUI_TEST tls=ok descriptors=ok pthreads=4 mutex=12000" not in log or
+            (cpus>1 and "KUI_TEST linux_ap_preemption=ok" not in log) or
             "KUI_TEST ash=ok pipeline=ok redirect=ok" not in log or
             "KUI_TEST vfs=ok" not in log or
             (cpus > 1 and "KUI_TEST ap_fault=14" not in log) or
@@ -110,6 +111,8 @@ for ram, cpus in [(128, 1), (1024, 4)]:
             "KUI_TEST supervisor=ok queues=ok" not in log or
             "KUI_TEST lazy=512 cow=ok heap=3072 pressure=ok" not in log or
             "KUI_TEST lifecycle=ok rounds=8 x87=ok sse2=ok" not in log or
+            f"KUI_TEST elf=320 linux_ap_cores={cpus-1}" not in log or
+            "KUI_TEST local_dso=ok" not in log or
             "KUI_TEST dynamic=ok" not in log or
             f"KUI_TEST smp_workers={cpus-1}" not in log or
             "KUI_TEST ipc=ok" not in log or

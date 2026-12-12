@@ -23,6 +23,10 @@ pub(super) struct Process {
     handlers: Handlers,
     interrupted: Option<TrapFrame>,
     pub clear_tid: u64,
+    pub files_id: u32,
+    pub cwd_id: u32,
+    mask: u64,
+    pending: u64,
     pub queues: Vec<messages::Handle>,
 }
 impl Process {
@@ -45,6 +49,10 @@ impl Process {
             handlers: Arc::new(Mutex::new(Vec::new())),
             interrupted: None,
             clear_tid: 0,
+            files_id: pid,
+            cwd_id: pid,
+            mask: 0,
+            pending: 0,
             queues: Vec::new(),
         }
     }
@@ -92,7 +100,8 @@ impl Scheduler {
         let thread = flags & 0x10000 != 0;
         if thread {
             if flags & 0x10900 != 0x10900
-                || flags & !(0x10900 | 0x80000 | 0x200000) != 0
+                || flags & !(0x10900 | 0x600 | 0x40000 | 0x80000 | 0x100000 | 0x200000 | 0x400000)
+                    != 0
                 || f.rsi == 0
                 || f.rsi >= USER_END
                 || (flags & 0x80000 != 0 && f.r8 >= USER_END)
@@ -108,6 +117,11 @@ impl Scheduler {
             return Err(-1);
         }
         let src = p.image.as_ref().unwrap();
+        if flags & 0x100000 != 0 {
+            // Check and fault in CLONE_PARENT_SETTID before allocating a child.
+            let old = read::<4>(src, f.rdx)?;
+            put(src, f.rdx, &old)?;
+        }
         let image = if thread {
             src.thread(f, f.rsi)
         } else {
@@ -123,6 +137,16 @@ impl Scheduler {
         let p = &self.tasks[self.current];
         let mut proc = Process::new(pid);
         proc.fp.save();
+        proc.mask = p.process.mask;
+        if flags & 0x100000 != 0 {
+            put(p.image.as_ref().unwrap(), f.rdx, &pid.to_le_bytes())?;
+        }
+        if flags & 0x400 != 0 {
+            proc.files_id = p.process.files_id;
+        }
+        if flags & 0x200 != 0 {
+            proc.cwd_id = p.process.cwd_id;
+        }
         proc.parent = if thread { 0 } else { p.process.group };
         proc.fs = if thread && flags & 0x80000 != 0 {
             f.r8
@@ -288,6 +312,12 @@ impl Scheduler {
             .find(|x| x.0 == sig)
             .map_or([0; 4], |x| x.1);
         f.rax = 0;
+        if sig != 0 && t.process.mask & (1 << (sig - 1)) != 0 {
+            if action[0] != 1 {
+                t.process.pending |= 1 << (sig - 1);
+            }
+            return Ok(rsp);
+        }
         if sig == 18 || ((19..=22).contains(&sig) && action[0] == 0) {
             let group = t.process.group;
             self.job_control(group, sig as u8);
@@ -358,6 +388,46 @@ impl Scheduler {
         let p = &mut t.process;
         let result = match f.rax {
             13 => self.sigaction(f),
+            14 if f.r10 != 8 => Err(EINVAL),
+            14 => {
+                let old = p.mask;
+                let apply = || -> Result<u64, i64> {
+                    let next = if f.rsi == 0 {
+                        old
+                    } else {
+                        let bits = u64::from_le_bytes(read(img, f.rsi)?);
+                        match f.rdi {
+                            0 => old | bits,
+                            1 => old & !bits,
+                            2 => bits,
+                            _ => return Err(EINVAL),
+                        }
+                    };
+                    if f.rdx != 0 {
+                        put(img, f.rdx, &old.to_le_bytes())?;
+                    }
+                    Ok(next & !((1 << 8) | (1 << 18)))
+                };
+                match apply() {
+                    Err(e) => Err(e),
+                    Ok(mask) => {
+                        p.mask = mask;
+                        let pending = p.pending & !mask;
+                        if pending != 0 && p.interrupted.is_none() {
+                            let sig = pending.trailing_zeros();
+                            p.pending &= !(1u64 << sig);
+                            let old = (f.rdi, f.rsi);
+                            f.rdi = t.pid as u64;
+                            f.rsi = sig as u64 + 1;
+                            let res = self.signal(f);
+                            let frame = self.tasks[i].process.interrupted.as_mut().unwrap_or(f);
+                            (frame.rdi, frame.rsi) = old;
+                            return Some(res.unwrap_or_else(|e| set_error(f, rsp, e)));
+                        }
+                        Ok(0)
+                    }
+                }
+            }
             15 => {
                 if let Some(saved) = p.interrupted.take() {
                     if let Some(fp) = p.signal_fp.take() {

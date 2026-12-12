@@ -5,6 +5,22 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
+#include <pthread.h>
+#include <signal.h>
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static int count, shared_fd;
+static _Thread_local long cookie=17;
+static void *worker(void *arg) {
+    if(cookie!=17) return NULL;
+    cookie=(long)arg;
+    for(int i=0;i<3000;i++){
+        pthread_mutex_lock(&lock);
+        count++;
+        pthread_mutex_unlock(&lock);
+    }
+    if(cookie==1) shared_fd=open("/tmp/shared",O_RDWR|O_CREAT|O_TRUNC,0600);
+    return (void *)cookie;
+}
 #include <sys/wait.h>
 #include <string.h>
 
@@ -72,6 +88,16 @@ int main(void) {
     fd = open("/dev/zero", O_RDONLY);
     CHECK(fd >= 0 && read(fd, buf, 3) == 3 && !memcmp(buf, "\0\0\0", 3));
     CHECK(close(fd) == 0);
+    pthread_t threads[4];
+    for(long i=0;i<4;i++) CHECK(!pthread_create(&threads[i],NULL,worker,(void *)(i+1)));
+    for(long i=0;i<4;i++) {
+        void *value=NULL;
+        CHECK(!pthread_join(threads[i],&value));
+        CHECK(value==(void *)(i+1));
+    }
+    CHECK(cookie==17 && count==12000);
+    CHECK(shared_fd>=3 && write(shared_fd,"ok",2)==2 && close(shared_fd)==0);
+    CHECK(unlink("/tmp/shared")==0);
     int ends[2];
     CHECK(pipe(ends) == 0);
     int copy = dup(ends[0]);

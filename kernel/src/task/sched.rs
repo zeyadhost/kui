@@ -21,7 +21,7 @@ mod descriptors;
 mod filesystem;
 #[cfg(feature = "selftest")]
 pub use ipc::test_local;
-#[cfg(feature="selftest")]
+#[cfg(feature = "selftest")]
 pub use ipc::{launch_local, Session};
 mod inet;
 mod ipc;
@@ -29,9 +29,12 @@ pub use inet::poll_inet;
 mod parallel;
 mod process;
 #[cfg(feature = "selftest")]
-pub use parallel::{check_ap_fault, worker_count};
+pub use parallel::{check_ap_fault, linux_worker_count, probe_batch, worker_count};
 mod exec;
 mod fpu;
+pub(crate) fn init_worker_fp() {
+    fpu::configure(false)
+}
 mod messages;
 mod wait;
 use process::Process;
@@ -113,6 +116,7 @@ struct TaskSlot {
     stopwatch: Option<Stopwatch>,
     linux: bool,
     parallel_native: bool,
+    needs_bsp: bool,
     files: Option<Files>,
     private_output: bool,
     tty: Option<tty::Endpoint>,
@@ -190,6 +194,7 @@ struct Scheduler {
     tasks: Vec<TaskSlot>,
     current: usize,
     elapsed: u8,
+    ap_cursor: usize,
     next_pid: Option<u32>,
     pending_reap: Option<usize>,
     old_image: Option<UserImage>,
@@ -201,6 +206,7 @@ static SCHED: Mutex<Scheduler> = Mutex::new(Scheduler {
     tasks: Vec::new(),
     current: 0,
     elapsed: 0,
+    ap_cursor: 0,
     next_pid: Some(1),
     pending_reap: None,
     old_image: None,
@@ -278,6 +284,7 @@ impl Scheduler {
             stopwatch,
             linux,
             parallel_native: false,
+            needs_bsp: false,
             files: None,
             private_output: false,
             tty: None,
@@ -324,6 +331,7 @@ impl Scheduler {
         self.current = next;
         let task = &mut self.tasks[next];
         task.state = TaskState::Running;
+        task.needs_bsp = false;
         if next != current {
             SWITCHES.fetch_add(1, Ordering::Relaxed);
             gdt_idt::set_tss_rsp0(task.kernel_stack_top);
@@ -367,6 +375,7 @@ pub fn init() {
             stopwatch: None,
             linux: false,
             parallel_native: false,
+            needs_bsp: false,
             files: None,
             private_output: false,
             tty: None,
@@ -703,9 +712,22 @@ pub(crate) fn on_syscall(frame_rsp: u64) -> u64 {
 }
 
 pub(crate) fn on_linux_syscall(frame_rsp: u64) -> u64 {
-    let frame = unsafe { &mut *(frame_rsp as *mut TrapFrame) };
     let mut sched = SCHED.lock();
     sched.reap();
+    let current = sched.current;
+    let nr = unsafe { (*(frame_rsp as *const TrapFrame)).rax };
+    let rsp = linux_dispatch(&mut sched, frame_rsp);
+    if matches!(
+        nr,
+        2 | 3 | 22 | 32 | 33 | 41 | 43 | 53 | 72 | 80 | 81 | 85 | 95 | 257 | 288 | 292 | 293
+    ) {
+        sched.share_files(current, nr);
+    }
+    rsp
+}
+
+fn linux_dispatch(sched: &mut Scheduler, frame_rsp: u64) -> u64 {
+    let frame = unsafe { &mut *(frame_rsp as *mut TrapFrame) };
     let current = sched.current;
     let task = &mut sched.tasks[current];
     if !task.linux {

@@ -1,4 +1,4 @@
-//! Scoped kernel work scheduler. Ring-3 transitions remain BSP-only.
+//! Scoped dispatch for kernel work and preemptible user slices.
 use core::hint::spin_loop;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};

@@ -100,3 +100,48 @@ impl Scheduler {
         Ok(0)
     }
 }
+
+// SCHED serializes table mutations. Distribute new bindings to threads
+// before returning to user mode. Open descriptions retain shared offsets.
+impl Scheduler {
+    pub(super) fn share_files(&mut self, index: usize, nr: u64) {
+        let cwd = matches!(nr, 80 | 81 | 95);
+        let id = |t: &TaskSlot| {
+            if cwd {
+                t.process.cwd_id
+            } else {
+                t.process.files_id
+            }
+        };
+        let key = id(&self.tasks[index]);
+        for other in 0..self.tasks.len() {
+            if index == other
+                || self.tasks[other].state == TaskState::Exited
+                || id(&self.tasks[other]) != key
+            {
+                continue;
+            }
+            let Some(src) = self.tasks[index].files.as_ref() else {
+                continue;
+            };
+            let mut new = src.clone();
+            let Some(dst) = self.tasks[other].files.as_mut() else {
+                continue;
+            };
+            if cwd {
+                dst.cwd = new.cwd;
+                dst.mask = new.mask;
+                continue;
+            }
+            new.cwd = core::mem::take(&mut dst.cwd);
+            new.mask = dst.mask;
+            for end in new.ends() {
+                self.pipes.retain(end);
+            }
+            let old = core::mem::replace(dst, new);
+            for end in old.ends() {
+                self.disconnect(end);
+            }
+        }
+    }
+}

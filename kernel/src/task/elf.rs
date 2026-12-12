@@ -33,10 +33,11 @@ pub(super) fn load_elf(
     input: &[u8],
     argv: &[&str],
     env: &[&str],
+    local_uid: Option<u32>,
 ) -> Option<(u64, u64)> {
-    // Breadth-first DT_NEEDED order, with one mapping per library. Only named
-    // boot modules are eligible, independent of the caller's file grants.
-    let mut names: [&[u8]; MAX_OBJECTS] = [&[]; MAX_OBJECTS];
+    // Boot modules take precedence. Only local exec may load additional
+    // dependencies, and only from the caller-readable home library tree.
+    let mut names = alloc::vec![alloc::vec::Vec::<u8>::new()];
     let mut objects = [[0u64; 2]; MAX_OBJECTS + 1];
     let mut count = 1;
     let mut pages = 0;
@@ -44,10 +45,23 @@ pub(super) fn load_elf(
     let mut phdr = None;
     let mut i = 0;
     while i < count {
+        let local;
         let file = if i == 0 {
             input
+        } else if let Some(asset) = crate::boot_asset(&names[i]) {
+            asset
         } else {
-            crate::boot_asset(names[i])?
+            let uid = local_uid?;
+            let name = core::str::from_utf8(&names[i]).ok()?;
+            local = crate::home::with(|fs| {
+                let path = fs.walk("/home/lib", name, uid, true)?;
+                if !path.starts_with("/home/lib/") {
+                    return Err(-13);
+                }
+                fs.bytes(&path, uid, false)
+            })
+            .ok()?;
+            &local
         };
         let bias = match (i, u16_at(file, 16)?) {
             (0, 2) => 0,
@@ -110,15 +124,25 @@ pub(super) fn load_elf(
             let strtab = strings.get(u64_at(d, 8)? as usize..)?;
             let len = strtab.iter().take(128).position(|&b| b == 0)?;
             let name = &strtab[..len];
-            if !name.ends_with(b".so")
+            let soname = core::str::from_utf8(name).ok()?;
+            let (stem, suffix) = soname.rsplit_once(".so")?;
+            if stem.is_empty()
+                || (!suffix.is_empty()
+                    && !suffix
+                        .strip_prefix('.')?
+                        .split('.')
+                        .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
                 || !name
                     .iter()
                     .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(c))
             {
                 return None;
             }
-            if !names[..count].contains(&name) {
-                *names.get_mut(count)? = name;
+            if !names.iter().any(|s| s == name) {
+                if count >= MAX_OBJECTS {
+                    return None;
+                }
+                names.push(name.to_vec());
                 count += 1;
             }
         }

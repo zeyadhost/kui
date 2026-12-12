@@ -136,6 +136,20 @@ pub fn eoi() {
     }
 }
 
+// One-shot local deadline for a user slice. The count is in APIC
+// ticks rather than wall time and does not advance the BSP system clock.
+pub fn worker_slice(enable: bool) {
+    let a = LOCAL.get().unwrap();
+    if enable {
+        a.write(DIVIDE_CONFIG, 0b1011);
+        a.write(LVT_TIMER, TIMER_VECTOR as u32);
+        a.write(INITIAL_COUNT, 500_000);
+    } else {
+        a.write(LVT_TIMER, MASKED | TIMER_VECTOR as u32);
+        a.write(INITIAL_COUNT, 0);
+    }
+}
+
 pub fn wake(id: u32) {
     let access = *LOCAL.get().unwrap();
     // Fixed delivery, physical destination, edge triggered, assert.

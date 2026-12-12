@@ -57,11 +57,15 @@ pub fn run(volume: &'static crate::drivers::data::Volume) {
     assert_eq!(baseline, pmm::stats());
     for wave in 0..10 {
         let mut jobs = Vec::new();
-        for i in 0..32 {
-            let name = format!("probe-{}", wave * 32 + i);
-            let pid = task::run_linux(elf, &[&name, "words"], b"one two three").unwrap();
-            jobs.push((name, pid));
-        }
+        // Dispatch a full batch before short-lived probes can finish on the BSP.
+        crate::arch::gdt_idt::without_interrupts(|| {
+            for i in 0..32 {
+                let name = format!("probe-{}", wave * 32 + i);
+                let pid = task::run_linux(elf, &[&name, "words"], b"one two three").unwrap();
+                jobs.push((name, pid));
+            }
+            task::sched::probe_batch();
+        });
         for (name, pid) in jobs {
             wait(|| {
                 let result = task::linux_snapshot(&name).unwrap();
@@ -77,7 +81,8 @@ pub fn run(volume: &'static crate::drivers::data::Volume) {
         }
         wait(|| pmm::stats() == baseline);
     }
-    serial_println!("KUI_TEST elf=320");
+    assert_eq!(task::sched::linux_worker_count(), cores);
+    serial_println!("KUI_TEST elf=320 linux_ap_cores={}", cores);
     crate::task::elf::check_dynamic();
     let probe = crate::boot_asset(b"lifecycle-probe.elf").unwrap();
     for _ in 0..8 {
@@ -146,7 +151,17 @@ pub fn run(volume: &'static crate::drivers::data::Volume) {
     check_local(volume);
     let probe = crate::boot_asset(b"memory-probe.elf").unwrap();
     // No syscalls or yields. Only timer preemption can return control here.
-    let spinner = task::run_linux(probe, &["spin", "until", "killed"], &[]).unwrap();
+    let spinner = crate::arch::gdt_idt::without_interrupts(|| {
+        let pid = task::run_linux(probe, &["spin", "until", "killed"], &[]).unwrap();
+        if cores > 0 {
+            task::sched::probe_batch();
+            assert!(task::snapshot()
+                .iter()
+                .any(|t| t.pid == pid && t.ticks > 0 && t.syscalls == 0));
+            serial_println!("KUI_TEST linux_ap_preemption=ok");
+        }
+        pid
+    });
     wait(|| {
         task::snapshot()
             .iter()
@@ -443,7 +458,7 @@ fn check_local(volume: &'static crate::drivers::data::Volume) {
     assert!(large.iter().enumerate().all(|(i, &b)| b == i as u8));
     let musl = crate::boot_asset(b"musl-probe.elf").unwrap();
     run_local(musl, &["musl-probe"], 0);
-    serial_println!("KUI_TEST tls=ok descriptors=ok");
+    serial_println!("KUI_TEST tls=ok descriptors=ok pthreads=4 mutex=12000");
     let bb = crate::boot_asset(b"busybox.elf").unwrap();
     let app = |args: &[&str]| run_local(bb, args, 0);
     assert_eq!(
@@ -466,6 +481,22 @@ fn check_local(volume: &'static crate::drivers::data::Volume) {
     assert_eq!(app(&["grep", "beta", "docs/copy"]), b"beta\n");
     assert_eq!(app(&["ls", "docs"]), b"copy\nsource\n");
     assert_eq!(app(&["ash", "-c", "echo ash"]), b"ash\n");
+    if !reboot {
+        home::with(|fs| {
+            fs.mkdir("/home/lib", 0o755, 1000)?;
+            for (name, asset) in [
+                ("/home/lib/libtest.so.1", "test-library.bin"),
+                ("/home/client", "test-client.bin"),
+            ] {
+                let h = fs.open(name, 65, 0o755, 1000)?;
+                fs.write(&h, crate::boot_asset(asset.as_bytes()).unwrap())?;
+            }
+            fs.sync()
+        })
+        .unwrap();
+    }
+    assert_eq!(app(&["ash", "-c", "/home/client"]), b"dynamic linking ok\n");
+    serial_println!("KUI_TEST local_dso=ok");
     app(&[
         "ash",
         "-c",

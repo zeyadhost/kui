@@ -127,7 +127,12 @@ impl Scheduler {
                 argv: &argv[..argc.max(1)],
             }
         };
-        let next = UserImage::new_with_env(program, &env[..envc]).ok_or(-8)?; // ENOEXEC
+        let next = UserImage::new_with_env(
+            program,
+            &env[..envc],
+            (files.local && !imported).then_some(files.uid),
+        )
+        .ok_or(-8)?; // ENOEXEC
         let mask = files.exec_mask();
         for fd in 0..u16::BITS {
             if mask & (1 << fd) != 0 {
