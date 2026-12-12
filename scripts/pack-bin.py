@@ -6,7 +6,7 @@ import sys
 import tarfile
 
 boot = Path(sys.argv[1])
-programs = {name: boot / (name + ".elf") for name in ("busybox", "files", "pkg", "paint", "tcc")}
+programs = {name: boot / (name + ".elf") for name in ("busybox", "files", "pkg", "paint", "tcc", "fetch")}
 for name in ("cat", "echo", "edit", "sleep", "supervise", "netcheck"):
     programs[name] = boot / f"linux-{name}.elf"
 programs["demo"] = boot / "linux-demo.elf"

@@ -38,6 +38,13 @@ if ! test -f sdk/.x86-64-v1 || ! test -x sdk/bin/musl-gcc || ! grep -qF "$PWD/" 
     touch sdk/.x86-64-v1
 fi
 cc=$sdk/bin/musl-gcc
+fetch bearssl.tar.gz 6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14 https://distfiles.macports.org/bearssl/bearssl-0.6.tar.gz https://sources.buildroot.net/bearssl/bearssl-0.6.tar.gz https://bearssl.org/bearssl-0.6.tar.gz
+fetch cacert-2026-12-03.pem e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12 https://curl.se/ca/cacert-2026-12-03.pem https://curl.se/ca/cacert.pem
+if ! test -f bearssl-0.6/build/libbearssl.a; then
+    tar xf bearssl.tar.gz
+    (cd bearssl-0.6
+     make -j6 CC="$cc" CFLAGS="-Os $isa -fno-pie -fno-stack-protector -DBR_USE_URANDOM=0 -DBR_USE_RDRAND=0" lib) >bear.log 2>&1
+fi
 if ! test -x busybox || ! test -f busybox-1.36.1/.x86-64-fetch; then
     tar xf busybox.tar.bz2
     (

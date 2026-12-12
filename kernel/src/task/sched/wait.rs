@@ -94,6 +94,7 @@ impl Scheduler {
 
     pub(super) fn finish(&mut self, index: usize) {
         let task = &mut self.tasks[index];
+        crate::drivers::serial::release_radio(task.pid);
         task.state = TaskState::Exited;
         task.stopped = false;
         task.process.queues.clear();

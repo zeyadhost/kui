@@ -1,5 +1,7 @@
 """Pack read-only musl and TCC development files as one boot module."""
 from pathlib import Path
+import base64
+import re
 import struct
 import sys
 
@@ -25,6 +27,11 @@ with Path(sys.argv[1]).open("wb") as out:
                         b"defined(__NEED___isoc_va_list))\n#include <stdarg.h>\n"
                         b"#define __DEFINED_va_list\n#define __builtin_va_list va_list\n#endif\n" + data)
             emit(f"{dest}/{f.relative_to(root)}", data)
+    pem = (tools / "cacert-2026-12-03.pem").read_bytes()
+    certs = re.findall(rb"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", pem, re.S)
+    roots = [base64.b64decode(cert) for cert in certs]
+    assert 100 < len(roots) < 256
+    emit("/usr/share/roots.der", b"".join(struct.pack("<H", len(der)) + der for der in roots))
     emit("/usr/lib/tcc/libtcc1.a", (tcc / "libtcc1.a").read_bytes())
     emit("/usr/src/hello.c", Path("userspace/hello.c").read_bytes())
     emit("/usr/src/paint.c", Path("userspace/paint.c").read_bytes())

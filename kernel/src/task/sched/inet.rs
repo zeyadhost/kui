@@ -58,6 +58,41 @@ fn put_addr(img: &UserImage, ptr: u64, len: u64, addr: Address) -> Result<(), i6
     put(img, ptr, len, &bytes)?;
     img.copy_to_user(len, &16u32.to_le_bytes()).ok_or(EFAULT)
 }
+// Linux pollfd is eight bytes. Negative descriptors are ignored, as in
+// musl's parallel DNS query loop. Sleep via the normal network pump.
+fn poll_fds(img: &UserImage, files: &Files, f: &TrapFrame) -> Result<i64, i64> {
+    if f.rsi > 256 {
+        return Err(EINVAL);
+    }
+    let mut ready = 0;
+    for i in 0..f.rsi {
+        let p = f.rdi.checked_add(i * 8).ok_or(EFAULT)?;
+        let mut b = [0; 8];
+        if !img.copy_from_user(p, &mut b) {
+            return Err(EFAULT);
+        }
+        let fd = i32::from_le_bytes(b[..4].try_into().unwrap());
+        let events = i16::from_le_bytes([b[4], b[5]]);
+        let status = if fd < 0 {
+            0
+        } else if let Some(h) = files.inet(fd as u64) {
+            h.lock().poll(events)
+        } else if files.local_handle(fd as u64).is_some() {
+            events & 5
+        } else if !files.valid(fd as u64) {
+            32
+        } else {
+            return Err(-95);
+        };
+        img.copy_to_user(p + 6, &status.to_le_bytes())
+            .ok_or(EFAULT)?;
+        if status != 0 {
+            ready += 1;
+        }
+    }
+    Ok(ready)
+}
+
 fn transfer(
     img: &UserImage,
     files: &mut Files,
@@ -117,6 +152,30 @@ fn transfer(
                 img.copy_to_user(f.rsi, data).ok_or(EFAULT)
             })
         }
+        47 => {
+            // One scatter element and an optional sockaddr_in.
+            let mut msg = [0; 56];
+            if !img.copy_from_user(f.rsi, &mut msg) {
+                return Err(EFAULT);
+            }
+            let at = |i: usize| u64::from_le_bytes(msg[i..i + 8].try_into().unwrap());
+            if at(24) != 1 || f.rdx & !DONTWAIT != 0 {
+                return Err(-95);
+            }
+            let mut io = [0; 16];
+            if !img.copy_from_user(at(16), &mut io) {
+                return Err(EFAULT);
+            }
+            let dst = u64::from_le_bytes(io[..8].try_into().unwrap());
+            let len = u64::from_le_bytes(io[8..].try_into().unwrap());
+            sock.read(len as usize, |from, data| {
+                if at(0) != 0 {
+                    put_addr(img, at(0), f.rsi + 8, from)?;
+                }
+                img.copy_to_user(f.rsi + 40, &[0; 12]).ok_or(EFAULT)?;
+                img.copy_to_user(dst, data).ok_or(EFAULT)
+            })
+        }
         48 if f.rsi == 1 => sock.shutdown(),
         51 | 52 => {
             let value = if f.rax == 52 {
@@ -152,6 +211,20 @@ impl Scheduler {
     pub(super) fn inet_call(&mut self, f: &mut TrapFrame) -> Option<u64> {
         let rsp = f as *mut _ as u64;
         let task = &mut self.tasks[self.current];
+        if f.rax == 7 {
+            let result = poll_fds(task.image.as_ref()?, task.files.as_ref()?, f);
+            let timeout = f.rdx as i32;
+            if result == Ok(0) && timeout != 0 {
+                let until = if timeout < 0 {
+                    u64::MAX
+                } else {
+                    pic_pit::uptime_ms() + timeout as u64
+                };
+                return Some(self.switch(rsp, TaskState::Inet(until)));
+            }
+            f.rax = abi(result);
+            return Some(rsp);
+        }
         if f.rax == 41 {
             f.rax = abi(open(task.files.as_mut()?, f));
             return Some(rsp);
@@ -163,6 +236,7 @@ impl Scheduler {
         let result = transfer(task.image.as_ref()?, task.files.as_mut()?, &h, f, false);
         if result == Err(AGAIN)
             && !h.lock().nonblock
+            && !(f.rax == 47 && f.rdx & DONTWAIT != 0)
             && !(matches!(f.rax, 44 | 45) && f.r10 & DONTWAIT != 0)
         {
             return Some(self.switch(rsp, TaskState::Inet(pic_pit::uptime_ms() + 4000)));
@@ -181,6 +255,19 @@ pub fn poll_inet() {
                 continue;
             };
             let f = unsafe { &mut *(task.saved_rsp as *mut TrapFrame) };
+            if f.rax == 7 {
+                let result = poll_fds(
+                    task.image.as_ref().unwrap(),
+                    task.files.as_ref().unwrap(),
+                    f,
+                );
+                if result == Ok(0) && now < deadline {
+                    continue;
+                }
+                f.rax = abi(result);
+                task.state = TaskState::Ready;
+                continue;
+            }
             let result = if let (Some(img), Some(h)) = (
                 task.image.as_ref(),
                 task.files.as_ref().and_then(|files| files.inet(f.rdi)),

@@ -5,7 +5,7 @@ use crate::mm::paging;
 use core::ptr::{read_volatile, write_volatile};
 
 const MASKED: u32 = 1 << 16;
-const IRQS: [u8; 4] = [0, 1, 4, 12];
+const IRQS: [u8; 5] = [0, 1, 3, 4, 12];
 
 #[derive(Clone, Copy)]
 struct Pin {
@@ -15,7 +15,7 @@ struct Pin {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Routes([Pin; 4]);
+pub(super) struct Routes([Pin; IRQS.len()]);
 
 fn read(base: u64, reg: u8) -> u32 {
     unsafe {
@@ -67,7 +67,7 @@ impl Routes {
             base: 0,
             reg: 0,
             config: 0,
-        }; 4];
+        }; IRQS.len()];
         let mut entries = madt.get(44..)?;
         while !entries.is_empty() {
             // First pass validated the variable-length entry boundaries.

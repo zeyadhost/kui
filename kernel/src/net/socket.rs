@@ -66,7 +66,13 @@ pub fn open(stream: bool, nonblock: bool) -> Result<Handle, i64> {
         return Err(-23);
     }
     // Keep the existing kernel DNS/TCP ephemeral range disjoint.
-    let port = (62000..=65535)
+    // Rotate the starting port so a fresh connection does not immediately
+    // reuse a tuple that is still closing on the other end.
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    const RANGE: u32 = 65536 - 62000;
+    let first = NEXT.fetch_add(1, Ordering::Relaxed) % RANGE;
+    let port = (0..RANGE)
+        .map(|offset| (62000 + (first + offset) % RANGE) as u16)
         .find(|&p| available(&list, p, stream, None))
         .ok_or(-98i64)?;
     let h = Arc::new(Mutex::new(Socket::new(stream, nonblock, port)));
@@ -300,6 +306,15 @@ impl Socket {
         }
         Ok(n as i64)
     }
+    pub fn poll(&self, events: i16) -> i16 {
+        let readable = !self.datagrams.is_empty() || !self.recv.is_empty()
+            || self.pending.iter().any(|child| child.phase == Phase::Open)
+            || self.phase == Phase::Done;
+        let writable = !self.stream || (self.phase == Phase::Open && self.send.is_none());
+        (if readable {events & 1} else {0}) | (if writable {events & 4} else {0})
+            | (if self.error.is_some() {8} else {0}) | (if self.phase == Phase::Done {16} else {0})
+    }
+
     pub fn read(
         &mut self,
         n: usize,

@@ -132,3 +132,83 @@ macro_rules! serial_println {
         let _ = writeln!($crate::drivers::serial::SerialWriter, $($arg)*);
     }};
 }
+
+// COM2 is opt-in and exclusive. Only the owner may read or transmit, and
+// exit tears down the lease even when the client dies during a transfer.
+const COM2: u16 = 0x2f8;
+static RADIO: Mutex<(u32, RingBuf)> = Mutex::new((0, RingBuf::new()));
+
+pub fn radio_irq() {
+    let mut radio = RADIO.lock();
+    if radio.0 == 0 {
+        return;
+    }
+    for _ in 0..256 {
+        let status = unsafe { inb(COM2 + 5) };
+        if status == 0xff || status & 1 == 0 {
+            break;
+        }
+        radio.1.push(unsafe { inb(COM2) });
+    }
+}
+
+pub fn release_radio(pid: u32) {
+    let mut r = RADIO.lock();
+    if r.0 == pid && pid != 0 {
+        unsafe {
+            outb(COM2 + 1, 0);
+        }
+        r.0 = 0;
+    }
+}
+
+pub fn radio_io(pid: u32, op: u64, data: &mut [u8]) -> Result<usize, i64> {
+    if op == 0 {
+        let mut r = RADIO.lock();
+        if r.0 != 0 {
+            return Err(-16);
+        }
+        unsafe {
+            if inb(COM2 + 5) == 0xff {
+                return Err(-19);
+            }
+            outb(COM2 + 1, 0);
+            outb(COM2 + 3, 0x80);
+            outb(COM2, 1);
+            outb(COM2 + 1, 0);
+            outb(COM2 + 3, 3);
+            outb(COM2 + 2, 7);
+            outb(COM2 + 4, 0xb);
+            r.0 = pid;
+            r.1.head = 0;
+            r.1.tail = 0;
+            outb(COM2 + 1, 1);
+        }
+        return Ok(0);
+    }
+    if RADIO.lock().0 != pid {
+        return Err(-1);
+    }
+    if op == 1 {
+        radio_irq();
+        let mut r = RADIO.lock();
+        for (i, b) in data.iter_mut().enumerate() {
+            let Some(byte) = r.1.pop() else { return Ok(i) };
+            *b = byte;
+        }
+    } else if op == 2 {
+        for (i, &b) in data.iter().enumerate() {
+            let status = unsafe { inb(COM2 + 5) };
+            if status == 0xff {
+                return Err(-19);
+            }
+            if status & 0x20 == 0 {
+                return Ok(i);
+            }
+            unsafe { outb(COM2, b) };
+        }
+    } else {
+        return Err(-22);
+    }
+    Ok(data.len())
+}

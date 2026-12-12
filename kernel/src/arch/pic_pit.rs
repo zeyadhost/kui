@@ -65,8 +65,8 @@ fn init_pic() {
         outb(PIC2_DATA, 0x01);
         io_wait();
 
-        // Unmask IRQ0 (timer), IRQ1 (keyboard), IRQ2 (cascade), IRQ4 (COM1) on master
-        outb(PIC1_DATA, !(0x01 | 0x02 | 0x04 | 0x10));
+        // Unmask IRQ0 (timer), IRQ1 (keyboard), IRQ2 (cascade), IRQ3/4 (COM2/1) on master
+        outb(PIC1_DATA, !(0x01 | 0x02 | 0x04 | 0x08 | 0x10));
         // Unmask IRQ12 (PS/2 mouse = bit 4 on slave)
         outb(PIC2_DATA, !(0x10));
     }

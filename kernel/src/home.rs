@@ -698,6 +698,17 @@ pub(crate) fn crc(h: &[u8], payload: &[u8]) -> u32 {
     !c
 }
 #[cfg(not(test))]
+pub fn set_resolver(ip: [u8; 4]) {
+    if ip == [0; 4] {
+        return;
+    }
+    let _ = with(|fs| {
+        let i = fs.insert("/etc/resolv.conf", FILE | 0o444, 0);
+        fs.nodes[i].data = format!("nameserver {}\n", crate::net::format_ipv4(ip)).into_bytes();
+        Ok(())
+    });
+}
+#[cfg(not(test))]
 pub fn init() {
     let mut tree = match block::capacity() {
         None => Tree::new(0),

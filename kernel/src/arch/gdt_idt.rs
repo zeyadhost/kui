@@ -353,6 +353,10 @@ extern "C" fn rust_isr_dispatch(frame_rsp: u64) -> u64 {
             crate::drivers::ps2::poll();
             crate::arch::pic_pit::send_eoi(1);
         }
+        35 => {
+            crate::drivers::serial::radio_irq();
+            crate::arch::pic_pit::send_eoi(3);
+        }
         36 => {
             crate::drivers::serial::poll_rx_into_buf_irq();
             crate::arch::pic_pit::send_eoi(4);

@@ -790,6 +790,8 @@ fn linux_dispatch(sched: &mut Scheduler, frame_rsp: u64) -> u64 {
     }
     let task = &mut sched.tasks[current];
     frame.rax = match frame.rax {
+        0x4b04 => abi(radio(task, frame)),
+        318 => abi(random_bytes(task.image.as_ref().unwrap(), frame)),
         16 => (-25i64) as u64,
         0 => abi(task.read_fd(frame.rdi, frame.rsi, frame.rdx)),
         1 if task.files.as_ref().is_some_and(|f| f.can_write(frame.rdi)) => task.write(
@@ -857,6 +859,45 @@ fn linux_dispatch(sched: &mut Scheduler, frame_rsp: u64) -> u64 {
         _ => (-38i64) as u64,
     };
     frame_rsp
+}
+
+fn radio(task: &TaskSlot, f: &TrapFrame) -> Result<i64, i64> {
+    let files = task.files.as_ref().ok_or(-1i64)?;
+    if !files.local || files.uid != 1000 || files.granted().is_some() {
+        return Err(-1);
+    }
+    let img = task.image.as_ref().unwrap();
+    let mut bytes = [0; 512];
+    let data = &mut bytes[..f.rdx.min(512) as usize];
+    if f.rdi == 2 && !img.copy_from_user(f.rsi, data) {
+        return Err(vfs::EFAULT);
+    }
+    let n = crate::drivers::serial::radio_io(task.pid, f.rdi, data)?;
+    if f.rdi == 1 {
+        img.copy_to_user(f.rsi, &data[..n]).ok_or(vfs::EFAULT)?;
+    }
+    Ok(n as i64)
+}
+
+// Refuse to mint entropy from clocks, process IDs or deterministic PRNGs.
+fn random_bytes(img: &UserImage, f: &TrapFrame) -> Result<i64, i64> {
+    if f.rdx & !3 != 0 {
+        return Err(vfs::EINVAL);
+    }
+    if core::arch::x86_64::__cpuid(1).ecx & (1 << 30) == 0 {
+        return Err(-19);
+    }
+    let mut bytes = [0; 256];
+    let n = bytes.len().min(f.rsi as usize);
+    for chunk in bytes[..n].chunks_mut(8) {
+        let mut word = 0;
+        if !(0..10).any(|_| unsafe { core::arch::x86_64::_rdrand64_step(&mut word) } == 1) {
+            return Err(-11);
+        }
+        chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
+    }
+    img.copy_to_user(f.rdi, &bytes[..n]).ok_or(vfs::EFAULT)?;
+    Ok(n as i64)
 }
 
 fn abi(result: Result<i64, i64>) -> u64 {
