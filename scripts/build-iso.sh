@@ -16,6 +16,21 @@ KERNEL_ELF="kernel/target/x86_64-unknown-none/release/kui-kernel"
 ISO_ROOT="build/iso_root"
 OUT_ISO="build/kui.iso"
 features=()
+if [[ ${KUI_WIFI_PROBE:-0} == 1 ]]; then
+  [[ ${KUI_SELFTEST:-0} == 0 && ${KUI_GPU_PROFILE:-0} == 0 ]] || exit 2
+  ISO_ROOT=build/wifi-root
+  OUT_ISO=build/kui-wifi.iso
+  features=(--features wifi-probe --target-dir ../build/wifi-target)
+  KERNEL_ELF=build/wifi-target/x86_64-unknown-none/release/kui-kernel
+  python3 - <<'VERIFY'
+import hashlib, json, pathlib
+root = pathlib.Path('assets/firmware/iwl8260')
+pin = json.loads((root/'source.json').read_text())
+blob = (root/pin['file']).read_bytes()
+if len(blob) != pin['bytes'] or hashlib.sha256(blob).hexdigest() != pin['sha256']:
+    raise SystemExit('Intel 8260 firmware does not match source.json')
+VERIFY
+fi
 if [[ ${KUI_SELFTEST:-0} == 1 ]]; then
   ISO_ROOT=build/check-root
   OUT_ISO=build/kui-check.iso
@@ -91,6 +106,18 @@ mkdir -p "$ISO_ROOT/font-source/assets/fonts/terminal"
 cp assets/fonts/terminal/OFL.txt "$ISO_ROOT/font-source/assets/fonts/terminal/"
 cp scripts/pack-terminal-font.py scripts/pack-ui-font.py "$ISO_ROOT/font-source/scripts/"
 cp kernel/limine.conf "$ISO_ROOT/boot/limine/limine.conf"
+if [[ ${KUI_WIFI_PROBE:-0} == 1 ]]; then
+  mkdir -p "$ISO_ROOT/firmware-source/iwl8260"
+  cp assets/firmware/iwl8260/{LICENCE.iwlwifi_firmware,source.json} "$ISO_ROOT/firmware-source/iwl8260/"
+  # Keep the two original entries inert. Only the third selects the probe.
+  cat >> "$ISO_ROOT/boot/limine/limine.conf" <<'ENTRY'
+
+/kui (8260 probe)
+    cmdline: intel-wifi=probe
+ENTRY
+  sed -n '0,/^\/kui /d; /^$/q; p' kernel/limine.conf >> "$ISO_ROOT/boot/limine/limine.conf"
+  sed -i 's/^timeout: .*/timeout: 15/' "$ISO_ROOT/boot/limine/limine.conf"
+fi
 bash scripts/build-dynamic.sh "$ISO_ROOT"
 if [[ ${KUI_SELFTEST:-0} == 1 ]]; then
   build_program linux-supervise -DKUI_SELFTEST

@@ -1,0 +1,12 @@
+{
+  "name": "Intel Wireless 8260",
+  "file": "iwlwifi-8000C-36.ucode",
+  "version": "36.c8e8e144.0",
+  "api": 36,
+  "source": "https://gitlab.com/kernel-firmware/linux-firmware/-/blob/20261019/intel/iwlwifi/iwlwifi-8000C-36.ucode",
+  "package": "Arch linux-firmware-intel 1:20261019-1, decompressed without changes",
+  "sha256": "479931721f5e168d69d67c297c11738acd75da390adb94f96030a1055f4cf57a",
+  "bytes": 2425084,
+  "license": "LICENCE.iwlwifi_firmware",
+  "purpose": "Opt-in 8086:24f3 lab image only"
+}

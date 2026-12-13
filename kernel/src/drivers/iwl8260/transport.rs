@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: MIT
+//! Single-owner, polling 8000-series FH transport. Hardware constants and
+//! command IDs are taken as interface facts, not imported driver code.
+use super::{
+    firmware::{Firmware, Image, Result},
+    wire::{self, Events},
+    Log, Timer,
+};
+use crate::{drivers::pci::PciDevice, mm::phys_to_virt};
+use alloc::{format, vec::Vec};
+use core::{
+    ptr,
+    sync::atomic::{fence, Ordering},
+};
+
+// One page-aligned DMA32 arena. RX is 256 x 4K, RBDs are u32 addresses
+// shifted by 8, status starts with a u16 closed index. Each TX queue has
+// 256 x 128-byte TFDs. Only Q0 carries commands; Q1 is the auxiliary queue.
+const PAGE: usize = 4096;
+const RBD: usize = 256 * PAGE;
+const STATUS: usize = RBD + PAGE;
+const TX: usize = STATUS + PAGE;
+const SCHED: usize = TX + 16 * PAGE;
+const KEEP: usize = SCHED + 8 * PAGE;
+const CMD: usize = KEEP + PAGE;
+const STAGE: usize = CMD + PAGE;
+const CHUNK: usize = 128 * 1024;
+const CSS: usize = STAGE + CHUNK;
+pub const PAGES: usize = CSS / PAGE + 1 + 5 * 8;
+
+// Linux v6.12 iwl-csr.h CSR_INT*, CSR_GP_CNTRL and CSR_RESET;
+// iwl-fh.h FH_UCODE_LOAD_STATUS, FH_RSCSR_CHNL0_WPTR.
+const INT: u32 = 8;
+const MASK: u32 = 12;
+const FH: u32 = 16;
+const RESET: u32 = 0x20;
+const GP: u32 = 0x24;
+const LOAD: u32 = 0x1af0;
+const RX_WRITE: u32 = 0x1bc8;
+const FH_TX: u32 = 1 << 27;
+
+pub struct Radio<'a> {
+    dev: &'a PciDevice,
+    timer: Timer,
+    base: u64,
+    dma: u32,
+    rx: u8,
+    tx: u8,
+    events: Events,
+    stage: &'static str,
+    stop_failed: bool,
+    dest: u32,
+    size: usize,
+}
+impl<'a> Radio<'a> {
+    pub fn new(dev: &'a PciDevice, timer: Timer, base: u64, dma: u32) -> Self {
+        Self {
+            dev,
+            timer,
+            base,
+            dma,
+            rx: 0,
+            tx: 0,
+            events: Events::default(),
+            stage: "prepare",
+            stop_failed: false,
+            dest: 0,
+            size: 0,
+        }
+    }
+    fn read(&self, r: u32) -> u32 {
+        unsafe { ptr::read_volatile((self.base + u64::from(r)) as *const u32) }
+    }
+    fn write(&self, r: u32, v: u32) {
+        unsafe { ptr::write_volatile((self.base + u64::from(r)) as *mut u32, v) }
+    }
+    fn set(&self, r: u32, bits: u32) {
+        self.write(r, self.read(r) | bits)
+    }
+    // OpenBSD if_iwm.c iwm_read_prph/iwm_write_prph: indirect 32-bit
+    // access while MAC_ACCESS_REQ is held.
+    fn peripheral(&self, reg: u32) -> u32 {
+        self.write(0x448, (reg & 0xfffff) | 0x03000000);
+        self.read(0x450)
+    }
+    fn program(&self, reg: u32, v: u32) {
+        self.write(0x444, (reg & 0xfffff) | 0x03000000);
+        self.write(0x44c, v)
+    }
+    fn address(&self, off: usize) -> u32 {
+        self.dma + off as u32
+    }
+    fn mem(&self, off: usize) -> *mut u8 {
+        phys_to_virt(self.address(off) as u64)
+    }
+    // Only copy into buffers owned by the host. The doorbells follow
+    // a full fence; the target is coherent x86 with identity DMA.
+    fn store(&self, off: usize, bytes: &[u8]) {
+        debug_assert!(off + bytes.len() <= PAGES * PAGE);
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.mem(off), bytes.len()) }
+    }
+    fn closed(&self) -> u16 {
+        unsafe { ptr::read_volatile(self.mem(STATUS).cast()) }
+    }
+    fn wait(&self, reg: u32, mask: u32, value: u32, us: u64, why: &'static str) -> Result<()> {
+        self.timer.poll(us, why, || {
+            let r = self.read(reg);
+            if r == u32::MAX {
+                return Err("MMIO unavailable");
+            }
+            Ok(r & mask == value)
+        })
+    }
+    pub fn report(&self, why: &str, log: &mut Log) {
+        log(&format!(
+            "wifi: {} {why} dst={:08x} len={} cmd={:?}",
+            self.stage, self.dest, self.size, self.events.pending
+        ));
+        log(&format!(
+            "wifi: IF={:08x} GP={:08x} RESET={:08x} INT={:08x} FH={:08x} LOAD={:08x}",
+            self.read(0),
+            self.read(GP),
+            self.read(RESET),
+            self.read(INT),
+            self.read(FH),
+            self.read(LOAD)
+        ));
+        log(&format!(
+            "wifi: rx={}/{} wp={:x} idle={:08x} service={:08x} last={:04x}/{:08x} PCI={:08x}",
+            self.rx,
+            self.closed(),
+            self.read(RX_WRITE),
+            self.read(0x1c44),
+            self.read(0x1e20),
+            self.events.last,
+            self.events.status,
+            self.dev.read32(4)
+        ));
+    }
+    // OpenBSD if_iwm.c iwm_apm_stop. Always revoke PCI mastering even
+    // on a timeout. The caller quarantines DMA pages if stop fails.
+    pub fn stop(&mut self) -> Result<()> {
+        if self.stop_failed {
+            return Err("previous stop failed");
+        }
+        self.stop_failed = true;
+        self.write(MASK, 0);
+        self.set(RESET, 1 << 9);
+        let idle = self.wait(RESET, 1 << 8, 1 << 8, 100_000, "STOP_MASTER timeout");
+        self.dev.write32(4, 0x402);
+        idle?;
+        if self.dev.read32(4) & 4 != 0 {
+            return Err("master still enabled");
+        }
+        self.write(RESET, 0x80);
+        self.timer.delay(5000)?;
+        fence(Ordering::SeqCst);
+        self.stop_failed = false;
+        Ok(())
+    }
+
+    // OpenBSD if_iwm.c iwm_prepare_card_hw, iwm_start_hw, iwm_apm_init,
+    // iwm_nic_config and 8000 step handling in iwm_attach.
+    fn prepare(&mut self, rev: u32, l1: bool, phy: u32) -> Result<()> {
+        self.stage = "prepare";
+        self.set(0, 1 << 22);
+        self.wait(0, 1 << 22, 1 << 22, 50_000, "NIC_READY timeout")?;
+        self.set(0x88, 0x20);
+        self.write(RESET, 0x80);
+        self.timer.delay(5000)?;
+        self.write(MASK, 0);
+        self.write(INT, u32::MAX);
+        self.write(FH, u32::MAX);
+        self.set(0x100, 1 << 23);
+        self.set(0x240, 0xffff0000);
+        self.set(0, 1 << 19);
+        self.write(0x3c, (self.read(0x3c) & !2) | if l1 { 2 } else { 0 });
+        self.set(GP, 4);
+        self.wait(GP, 1, 1, 25_000, "MAC_CLOCK_READY timeout")?;
+        self.set(GP, 8);
+        self.timer.delay(2)?;
+        self.wait(GP, 0x11, 1, 150_000, "MAC access timeout")?;
+        if self.read(GP) & (1 << 27) == 0 {
+            return Err("hardware RF kill");
+        }
+        self.program(0xa03030, self.peripheral(0xa03030) | 0x80000000);
+        let step = if (self.peripheral(0xa200b0) >> 24) & 15 == 3 {
+            2
+        } else {
+            rev & 3
+        };
+        let cfg =
+            (step << 2) | ((phy & 3) << 10) | (((phy >> 2) & 3) << 14) | (((phy >> 4) & 3) << 12);
+        self.write(0, (self.read(0) & !0xff0f) | cfg);
+        self.rings()
+    }
+    // OpenBSD iwm_nic_rx_legacy_init, iwm_nic_tx_init; NetBSD
+    // if_iwm.c iwm_nic_rx_init. This part uses FH, not the newer RFH.
+    fn rings(&mut self) -> Result<()> {
+        self.stage = "rings";
+        self.write(0x1c00, 0);
+        self.wait(0x1c44, 1 << 24, 1 << 24, 100_000, "RX idle timeout")?;
+        for r in [0x1c08, 0x1c10, 0x1bcc, RX_WRITE] {
+            self.write(r, 0)
+        }
+        for i in 0..256 {
+            self.store(RBD + i * 4, &(self.address(i * PAGE) >> 8).to_le_bytes());
+        }
+        fence(Ordering::SeqCst);
+        self.write(0x1bc4, self.address(RBD) >> 8);
+        self.write(0x1bc0, self.address(STATUS) >> 4);
+        self.write(0x1c00, 0x80801114);
+        unsafe { ptr::write_volatile((self.base + 4) as *mut u8, 0x40) }
+        self.write(RX_WRITE, 8);
+        self.program(0xa02c10, 0);
+        self.write(0x197c, self.address(KEEP) >> 4);
+        self.write(0x19d0, self.address(TX) >> 8);
+        self.write(0x19d4, self.address(TX + 8 * PAGE) >> 8);
+        self.program(0xa02da8, self.peripheral(0xa02da8) | 0x40001);
+        self.set(0xa8, 0x800fffff);
+        self.write(0x5c, 2);
+        self.write(0x5c, 4);
+        self.write(INT, u32::MAX);
+        self.write(MASK, FH_TX);
+        self.write(0x5c, 2);
+        self.write(0x5c, 2);
+        self.dev.write32(4, 0x406);
+        if self.dev.read32(4) & 0xffff != 0x406 {
+            return Err("PCI command");
+        }
+        Ok(())
+    }
+    fn healthy(&self) -> Result<()> {
+        if self.read(INT) & 0x22000000 != 0 || self.read(FH) & 0x80000000 != 0 {
+            return Err("firmware/DMA fault");
+        }
+        if self.read(GP) & (1 << 27) == 0 {
+            return Err("RF kill");
+        }
+        Ok(())
+    }
+
+    // Linux v6.12 pcie/trans.c iwl_pcie_load_firmware_chunk_fh,
+    // iwl_pcie_load_cpu_sections_8000; OpenBSD iwm_firmware_load_chunk.
+    // Channel 9 copies to device SRAM. Never retry with a different address.
+    fn chunk(&mut self, dst: u32, buf: &[u8]) -> Result<()> {
+        self.dest = dst;
+        self.size = buf.len();
+        self.healthy()?;
+        self.store(STAGE, buf);
+        let extended = (0x40000..=0x57fff).contains(&dst);
+        if extended {
+            self.program(0xa01ff8, self.peripheral(0xa01ff8) | 1)
+        }
+        self.write(0x1e20, 0);
+        self.write(0x19c8, dst);
+        self.write(0x1948, self.address(STAGE));
+        self.write(0x194c, buf.len() as u32);
+        self.write(0x1e28, 0x101003);
+        fence(Ordering::SeqCst);
+        self.write(0x1e20, 0x80100000);
+        self.timer.poll(1_000_000, "FH_TX timeout", || {
+            self.healthy()?;
+            Ok(self.read(INT) & FH_TX != 0)
+        })?;
+        self.write(FH, 3);
+        self.write(INT, FH_TX);
+        if extended {
+            self.program(0xa01ff8, self.peripheral(0xa01ff8) & !1)
+        }
+        Ok(())
+    }
+    fn upload(&mut self, image: &Image) -> Result<()> {
+        self.program(0x300c, 1 << 24);
+        for (cpu, sections) in image.cpu.iter().enumerate() {
+            self.stage = if cpu == 0 {
+                "upload CPU1"
+            } else {
+                "upload CPU2"
+            };
+            for (index, (dst, data)) in sections.iter().enumerate() {
+                for (part, buf) in data.chunks(CHUNK).enumerate() {
+                    self.chunk(*dst + (part * CHUNK) as u32, buf)?;
+                }
+                self.set(LOAD, 1 << (index + 16 * cpu));
+            }
+            if cpu == 1 {
+                self.write(MASK, 0xba00008b);
+            }
+            self.write(LOAD, if cpu == 0 { 0xffff } else { u32::MAX });
+        }
+        Ok(())
+    }
+    // OpenBSD if_iwm.c iwm_post_alive, iwm_enable_ac_txq and
+    // if_iwmreg.h IWM_SCD_CONTEXT_MEM_LOWER_BOUND, IWM_SCD_QUEUE_*.
+    fn scheduler(&self, base: u32) -> Result<()> {
+        if base == 0
+            || base & 3 != 0
+            || base.checked_add(0x808).is_none()
+            || base != self.peripheral(0xa02c00)
+        {
+            return Err("SCD address mismatch");
+        }
+        self.write(0x410, base + 0x600);
+        for _ in (0x600..0x808).step_by(4) {
+            self.write(0x418, 0)
+        }
+        self.program(0xa02c08, self.address(SCHED) >> 10);
+        self.program(0xa02e44, 0);
+        self.write(0x460, 0);
+        self.program(0xa02d0c, 0x80000);
+        self.program(0xa02e48, self.peripheral(0xa02e48) & !1);
+        self.program(0xa02c68, 0);
+        self.write(0x410, base + 0x604);
+        self.write(0x418, 0x00400040);
+        self.program(0xa02d0c, 0x017f001f);
+        self.program(0xa02e54, self.peripheral(0xa02e54) | 1);
+        self.program(0xa02c10, 0xff);
+        for n in 0..8 {
+            self.write(0x1d00 + n * 32, 0x80000008)
+        }
+        self.set(0x1e98, 2);
+        Ok(())
+    }
+
+    // Bound the wait even when notifications arrive continuously. Consume
+    // one completed page per poll, snapshot it before returning ownership.
+    fn receive(
+        &mut self,
+        us: u64,
+        why: &'static str,
+        ready: impl Fn(&Events) -> bool,
+    ) -> Result<()> {
+        let timer = self.timer;
+        let mut data = [0; PAGE];
+        timer.poll(us, why, || {
+            self.healthy()?;
+            if ready(&self.events) {
+                return Ok(true);
+            }
+            let closed = self.closed() & 0xfff;
+            if closed >= 256 {
+                return Err("invalid RX closed index");
+            }
+            if self.rx != closed as u8 {
+                fence(Ordering::Acquire);
+                let page = self.mem(usize::from(self.rx) * PAGE);
+                unsafe {
+                    ptr::copy_nonoverlapping(page, data.as_mut_ptr(), PAGE);
+                    ptr::write_bytes(page, 0, PAGE);
+                }
+                self.events.page(&data)?;
+                self.rx = self.rx.wrapping_add(1);
+                fence(Ordering::SeqCst);
+                self.write(RX_WRITE, wire::replenish(self.rx));
+                self.write(FH, 0x40030000);
+                self.write(INT, 0x90000009);
+            }
+            Ok(ready(&self.events))
+        })
+    }
+    fn command(&mut self, id: u16, data: &[u8]) -> Result<()> {
+        let (bytes, tfd) = wire::command(id, self.tx, self.address(CMD), data)?;
+        self.store(CMD, &bytes);
+        self.store(TX + 128 * usize::from(self.tx), &tfd);
+        self.events.pending = Some((id, self.tx));
+        self.tx = self.tx.wrapping_add(1);
+        fence(Ordering::SeqCst);
+        self.write(0x460, u32::from(self.tx));
+        self.receive(1_000_000, "command timeout", |e| e.pending.is_none())
+    }
+    fn boot(
+        &mut self,
+        image: &Image,
+        rev: u32,
+        l1: bool,
+        phy: u32,
+        label: &str,
+        log: &mut Log,
+    ) -> Result<()> {
+        self.prepare(rev, l1, phy)?;
+        log(&format!(
+            "wifi: {label} GP={:08x} DMA={:08x} sections={}/{}",
+            self.read(GP),
+            self.dma,
+            image.cpu[0].len(),
+            image.cpu[1].len()
+        ));
+        self.upload(image)?;
+        self.dest = 0;
+        self.size = 0;
+        self.stage = "ALIVE";
+        log(&format!(
+            "wifi: {label} uploaded LOAD={:08x}",
+            self.read(LOAD)
+        ));
+        self.receive(2_000_000, "ALIVE timeout", |e| e.boot.is_some())?;
+        let alive = self.events.boot.take().ok_or("missing ALIVE")?;
+        log(&format!(
+            "wifi: {label} ALIVE cafe LMAC={}.{:08x} SCD={:08x}",
+            alive.major, alive.minor, alive.scd
+        ));
+        self.stage = "scheduler";
+        self.scheduler(alive.scd)
+    }
+    fn phy(&mut self, fw: &Firmware, image: &Image) -> Result<()> {
+        let mut payload = [0; 12];
+        payload[..4].copy_from_slice(&fw.phy.to_le_bytes());
+        payload[4..].copy_from_slice(image.calibration);
+        self.command(0x6a, &payload)
+    }
+
+    // OpenBSD if_iwm.c iwm_run_init_mvm_ucode, iwm_init_hw,
+    // iwm_send_phy_db_data, iwm_send_bt_init_conf and iwm_send_dqa_cmd.
+    // INIT calibration and REGULAR are separate images, never retries.
+    pub fn run(&mut self, fw: &Firmware, rev: u32, l1: bool, log: &mut Log) -> Result<()> {
+        self.boot(&fw.init, rev, l1, fw.phy, "INIT", log)?;
+        self.stage = "calibrate";
+        self.command(0x98, &3u32.to_le_bytes())?;
+        self.phy(fw, &fw.init)?;
+        self.receive(3_000_000, "INIT_COMPLETE timeout", |e| e.init_done)?;
+        let mut db: Vec<_> = core::mem::take(&mut self.events.calibration);
+        if db.is_empty() {
+            return Err("no PHY calibration");
+        }
+        db.sort_by_key(|row| {
+            (
+                row[0],
+                if row[0] >= 4 {
+                    row.get(4).copied().unwrap_or(0)
+                } else {
+                    0
+                },
+            )
+        });
+        log(&format!("wifi: INIT_COMPLETE {} PHY records", db.len()));
+        self.stage = "stop INIT";
+        self.stop()?;
+        unsafe { ptr::write_bytes(self.mem(0), 0, PAGES * PAGE) }
+        self.rx = 0;
+        self.tx = 0;
+        self.events = Events::default();
+        self.boot(&fw.runtime, rev, l1, fw.phy, "REGULAR", log)?;
+        self.stage = "paging";
+        self.store(CSS, fw.runtime.pages[0]);
+        self.store(CSS + PAGE, fw.runtime.pages[1]);
+        self.command(0x14f, &wire::paging(self.address(CSS)))?;
+        self.stage = "runtime PHY";
+        self.command(0x98, &3u32.to_le_bytes())?;
+        for row in db {
+            self.command(0x6c, &row)?
+        }
+        self.phy(fw, &fw.runtime)?;
+        self.command(0x9b, &[3, 0, 0, 0, 16, 0, 0, 0])?;
+        self.stage = "DQA";
+        self.command(0x500, &[0; 4])?;
+        self.write(0x460, 0x100);
+        self.command(0x1d, &wire::AUX_QUEUE)?;
+        self.command(0x18, &wire::aux())?;
+        self.scan(log)
+    }
+    fn scan(&mut self, log: &mut Log) -> Result<()> {
+        self.stage = "scan config";
+        // OpenBSD if_iwm.c IWM_WFMP_MAC_ADDR_0/1 fallback byte order.
+        let [a, b, c, d] = self.peripheral(0xa03080).to_be_bytes();
+        let [e, f] = (self.peripheral(0xa03084) as u16).to_be_bytes();
+        let mac = [a, b, c, d, e, f];
+        if a & 1 != 0 || mac == [0; 6] {
+            return Err("no valid WFMP address");
+        }
+        self.command(0x10c, &wire::config(mac))?;
+        self.stage = "passive scan";
+        log("wifi: one passive scan, channels 1-11");
+        self.events.scanning = true;
+        self.command(0x10d, &wire::scan())?;
+        self.receive(5_000_000, "scan timeout", |e| {
+            e.complete || e.result.is_some()
+        })?;
+        let first = self
+            .events
+            .result
+            .as_ref()
+            .ok_or("scan ended without a valid beacon")?;
+        let [a, b, c, d, e, f] = first.bssid;
+        log(&format!("wifi: SSID={} BSSID={a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x} channel={} RSSI={} dBm",first.ssid,first.channel,first.dbm));
+        Ok(())
+    }
+}
