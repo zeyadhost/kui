@@ -103,10 +103,25 @@ impl Scheduler {
             if !crate::drivers::gpu::active() {
                 return Some(set_error(f, rsp, -19));
             }
+            gpu_trace!("request", task.pid);
             return Some(self.switch(rsp, TaskState::Gpu));
         }
         if f.rax == 0x4b02 {
+            #[cfg(feature = "gpu-profile")]
+            if f.rdi == 2 {
+                gpu_trace!("surface");
+            }
             f.rax = abi(task.surface_call(f));
+            #[cfg(feature = "gpu-profile")]
+            match f.rdi {
+                2 => {
+                    gpu_trace!("updated", task.pid);
+                }
+                3 => {
+                    gpu_trace!("input", task.pid);
+                }
+                _ => {}
+            }
             return Some(rsp);
         }
         task.process.tty_deadline = 0;

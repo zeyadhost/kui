@@ -19,3 +19,4 @@ lto = false
 
 [features]
 selftest = []
+gpu-profile = []

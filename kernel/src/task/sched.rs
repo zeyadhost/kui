@@ -339,6 +339,7 @@ impl Scheduler {
         if next != current {
             self.tasks[current].process.fp.save();
         }
+        gpu_trace!("switch", self.tasks[next].pid);
         self.current = next;
         let task = &mut self.tasks[next];
         task.state = TaskState::Running;

@@ -3,6 +3,18 @@
 
 extern crate alloc;
 
+#[cfg(feature = "gpu-profile")]
+mod gpu_profile;
+
+// Arguments and probes compile out of normal kernels.
+macro_rules! gpu_trace {
+    ($event:literal) => { gpu_trace!($event, 0) };
+    ($event:literal, $value:expr) => {
+        #[cfg(feature = "gpu-profile")]
+        crate::gpu_profile::record($event, ($value) as u64);
+    };
+}
+
 mod arch;
 mod drivers;
 mod gfx;
@@ -297,6 +309,8 @@ pub extern "C" fn _start() -> ! {
     }
     desktop.render_and_interact(&mut fb);
     fb.present();
+    #[cfg(feature = "gpu-profile")]
+    gpu_profile::init();
     task::init();
     #[cfg(feature = "selftest")]
     selftest::run(desktop.data.unwrap());
@@ -335,13 +349,18 @@ pub extern "C" fn _start() -> ! {
         if now.saturating_sub(last_frame_tick) >= 2 || mouse.left != last_left {
             last_frame_tick = now;
             last_left = mouse.left;
+            gpu_trace!("desktop");
             desktop.render_and_interact(&mut fb);
+            gpu_trace!("present");
             fb.present();
+            gpu_trace!("visible");
             fb.move_cursor(mouse.x, mouse.y);
         }
+        gpu_trace!("halt");
         unsafe {
             asm!("hlt", options(nomem, nostack));
         }
+        gpu_trace!("wake");
     }
 }
 

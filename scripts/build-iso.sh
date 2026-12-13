@@ -22,6 +22,9 @@ if [[ ${KUI_SELFTEST:-0} == 1 ]]; then
   features=(--features selftest --target-dir ../build/check-target)
   KERNEL_ELF=build/check-target/x86_64-unknown-none/release/kui-kernel
 fi
+if [[ ${KUI_GPU_PROFILE:-0} == 1 ]]; then
+  features+=(--features gpu-profile)
+fi
 (cd kernel && cargo build --release --locked "${features[@]}")
 
 rm -rf "$ISO_ROOT"

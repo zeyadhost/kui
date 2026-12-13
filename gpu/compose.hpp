@@ -1,6 +1,7 @@
 // Vulkan compute compositor. Only a checked snapshot of each guest frame
 // is visible to the shader. No guest-provided handles or executable code.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 
 #include "compose.spv.h"
@@ -15,7 +16,26 @@ static void check(VkResult result) {
         throw std::runtime_error("Vulkan error " + std::to_string(result));
 }
 
+#ifdef KUI_GPU_PROFILE
+#include <chrono>
+using Ns = uint64_t;
+inline Ns stamp() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+struct Probe {
+    Ns start, ready, finish, end, gpu;
+};
+inline Probe trace;
+#endif
+
 class Compositor {
+#ifdef KUI_GPU_PROFILE
+    VkQueryPool stamps{};
+    double nsPerTick = 0;
+    uint64_t timestampMask = 0;
+#endif
     VkInstance instance{};
     VkPhysicalDevice gpu{};
     VkDevice device{};
@@ -33,6 +53,37 @@ class Compositor {
         VkDeviceMemory memory{};
         void *data{};
     } input, output;
+
+    // A GLES request can overwrite the shared result between desktop frames.
+    // Keep the last complete scanout private, and read only changed rectangles
+    // from the mapped Vulkan buffer. Each 16x16 workgroup appends one flag.
+    std::vector<uint32_t> scanout, dirty;
+
+    void readback(uint32_t w, uint32_t h, uint32_t *result) {
+        auto pixels = static_cast<const uint32_t *>(output.data);
+        const unsigned cols = (w + 15) / 16, rows = (h + 15) / 16;
+        dirty.resize(cols * rows);
+        memcpy(dirty.data(), pixels + w * h, dirty.size() * sizeof(uint32_t));
+        scanout.resize(w * h);
+        for (unsigned y = 0; y < rows; ++y) {
+            const auto *flags = dirty.data() + y * cols;
+            for (unsigned x = 0; x < cols;) {
+                if (!flags[x]) {
+                    ++x;
+                    continue;
+                }
+                const unsigned left = x * 16;
+                while (x < cols && flags[x])
+                    ++x;
+                const unsigned width = std::min(w, x * 16) - left;
+                for (unsigned row = y * 16; row < std::min(h, y * 16 + 16); ++row) {
+                    const unsigned i = row * w + left;
+                    memcpy(scanout.data() + i, pixels + i, width * sizeof(uint32_t));
+                }
+            }
+        }
+        memcpy(result, scanout.data(), scanout.size() * sizeof(uint32_t));
+    }
 
     void allocate(Storage &s, size_t bytes, unsigned binding) {
         VkBufferCreateInfo b{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -91,6 +142,12 @@ class Compositor {
             if (family == count)
                 continue;
             gpu = candidate;
+#ifdef KUI_GPU_PROFILE
+            nsPerTick = p.limits.timestampPeriod;
+            if (!families[family].timestampValidBits)
+                throw std::runtime_error("Vulkan timestamp unsupported");
+            timestampMask = UINT64_MAX >> (64 - families[family].timestampValidBits);
+#endif
             fprintf(stderr, "Vulkan compositor %s [%04x:%04x]\n", p.deviceName, p.vendorID,
                     p.deviceID);
             break;
@@ -107,6 +164,12 @@ class Compositor {
         d.pQueueCreateInfos = &q;
         check(vkCreateDevice(gpu, &d, nullptr, &device));
         vkGetDeviceQueue(device, family, 0, &queue);
+#ifdef KUI_GPU_PROFILE
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qi.queryCount = 2;
+        check(vkCreateQueryPool(device, &qi, nullptr, &stamps));
+#endif
         VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         cp.queueFamilyIndex = family;
         cp.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -135,7 +198,8 @@ class Compositor {
         da.pSetLayouts = &layout;
         check(vkAllocateDescriptorSets(device, &da, &set));
         allocate(input, maxWords * 4, 0);
-        allocate(output, maxPixels * 4, 1);
+        // At most 256 workgroups per axis for the 4096-pixel dimension cap.
+        allocate(output, (maxPixels + 256 * 256) * sizeof(uint32_t), 1);
         VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         pl.setLayoutCount = 1;
         pl.pSetLayouts = &layout;
@@ -159,7 +223,7 @@ class Compositor {
         if (length < 512 || length > maxWords)
             return false;
         memcpy(input.data, scene, length * 4);
-        auto s = static_cast<const uint32_t *>(input.data);
+        auto s = static_cast<uint32_t *>(input.data);
         uint32_t w = s[0], h = s[1];
         if (!w || !h || w > 4096 || h > 4096 || w * h > maxPixels || s[2] > 64 ||
             512 + w * h > length)
@@ -170,27 +234,54 @@ class Compositor {
                 r[2] * r[3] > length - r[4])
                 return false;
         }
+#ifdef KUI_GPU_PROFILE
+        trace.ready = stamp();
+#endif
+        // The previous linear pixel array is valid only at the same length.
+        // Override the reserved header word in our snapshot, never trust the guest.
+        s[3] = scanout.size() != w * h;
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         check(vkBeginCommandBuffer(cmd, &begin));
+#ifdef KUI_GPU_PROFILE
+        vkCmdResetQueryPool(cmd, stamps, 0, 2);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stamps, 0);
+#endif
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0,
                                 nullptr);
         vkCmdDispatch(cmd, (w + 15) / 16, (h + 15) / 16, 1);
         VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                             0, 1, &barrier, 0, nullptr, 0, nullptr);
+        barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                             1, &barrier, 0, nullptr, 0, nullptr);
+#ifdef KUI_GPU_PROFILE
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stamps, 1);
+#endif
         check(vkEndCommandBuffer(cmd));
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &cmd;
         check(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
         check(vkQueueWaitIdle(queue));
-        memcpy(result, output.data, w * h * 4);
+#ifdef KUI_GPU_PROFILE
+        trace.finish = stamp();
+#endif
+        readback(w, h, result);
+#ifdef KUI_GPU_PROFILE
+        trace.end = stamp();
+        uint64_t t[2]{};
+        check(vkGetQueryPoolResults(device, stamps, 0, 2, sizeof t, t, 8,
+                                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+        trace.gpu = ((t[1] - t[0]) & timestampMask) * nsPerTick;
+#endif
         return true;
     }
     ~Compositor() {
+#ifdef KUI_GPU_PROFILE
+        vkDestroyQueryPool(device, stamps, nullptr);
+#endif
         vkDestroyPipeline(device, pipeline, nullptr);
         vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
         vkDestroyDescriptorPool(device, descriptors, nullptr);
