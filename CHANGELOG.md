@@ -4,6 +4,10 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 ## [Unreleased]
 
+### Added
+
+- [Hardware evidence from a Dell Latitude 5450](assets/probe/meteor-lake-7d45-hardware.png) on 2026-12-13 (`a3a7937`). Intel `8086:7d45` reported IP 12.70, `GuC staged`, `WOPCM ok 832 KiB` and `GGTT busy 254P/0Z`. The scan found no zero entry, so the probe skipped the GGTT write, readback and restore. The CPU rendered the desktop.
+
 ### Fixed
 
 - Compact spaces desktop shortcuts 76 px apart. Generated windows show empty tables, count omitted rows and mark truncated text. Pending status labels and clipped Inter text use the same ellipsis.
@@ -16,7 +20,7 @@ The boot ISO grew from 5.35 MB to 28.30 MB. The sources, licenses and build inpu
 
 - Compact now uses a teal desktop, adapted Carbon icons and shared focus, selection and error styles. Start has a single column, keyboard navigation and separate icons for each power action. Classic remains available in Limine.
 - Graphical Files shows hover, press, focus and selection states. The guest SDK includes its icon masks.
-- System → Hardware shows the results of the Meteor Lake probe. The driver parses GuC firmware, plans GGTT/DMA ranges and stages the image in pinned RAM. The optional diagnostics read WOPCM and test readback and restoration of one GGTT entry. Default boot skips forcewake and GGTT writes. DMA and native GPU execution remain disabled.
+- System → Hardware shows the Meteor Lake probe results. The optional diagnostics read WOPCM and scan the root GuC slot. The probe tests a single GGTT entry only if it finds enough consecutive zero entries for the entire GuC upload.
 - The optional QEMU helper uses Vulkan for desktop composition and OpenGL ES 2 for triangles over a private shared-memory device. Rendering falls back to the CPU. The kui demo draws glmark2 2023.01 models using client arrays and vertex buffers. Its FPS measures the kui demo alone.
 - The Ring 3 window manager handles hit testing, resizing and visible regions. If it exits, the desktop keeps its windows and starts another instance.
 - Use the interactive BusyBox shell and TinyCC in the guest. Install programs from signed package catalogs and run them offline.

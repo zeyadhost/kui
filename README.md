@@ -154,23 +154,21 @@ Reported frame rates include shared-memory transfers, GPU readback and window up
 
 ### Intel graphics on hardware
 
-**Host GPU acceleration for QEMU** is limited to the VM. On the Intel laptop, kui still draws into the firmware framebuffer on the CPU.
+On a Dell Latitude 5450 running [`a3a7937`](https://github.com/zeyadhost/kui/commit/a3a793705c6d6f10caf3cc487fae7e6f8f8f5b41), System → Hardware identified the Intel Meteor Lake GPU as `8086:7d45` at `00:02.0` and reported graphics IP 12.70. kui staged the GuC firmware in RAM and rendered the desktop on the CPU.
 
-The Meteor Lake driver recognizes the five Intel MTL display IDs, reads the always-on graphics and media IP registers without enabling bus mastering, and validates the pinned GuC 70.53.0 image and its submission ABI. It derives the PCI-reported GGTT layout, bounds the firmware DMA and normal buffer ranges, encodes uncached MTL PTEs, and stages GuC, RSA and scratch pages in pinned system RAM.
+[System → Hardware on the Dell Latitude 5450, 13 December 2026 (photograph)](assets/probe/meteor-lake-7d45-hardware.png)
 
-By default it does not acquire forcewake, read WOPCM, write the GGTT, clean caches for DMA, load GuC or submit native commands.
+The Intel line transcribed from the boot recording matches the panel.
 
-**Observed on hardware.** An earlier opt-in probe on Intel `8086:7d45` reported graphics IP 12.70, GuC staged in RAM, an 832 KiB WOPCM region and `GGTT occupied`. The desktop continued rendering on the CPU. The newer search for a free run and successful GGTT restoration remain unverified on that laptop. The [test introduced in 0071916](openui-core/tests/intel_gpu.rs) uses WOPCM register values and a RAM-backed shadow table for GGTT writes and readback.
+```text
+intel-gpu: WOPCM ok 832 KiB  GGTT busy 254P/0Z
+```
 
-**Optional hardware diagnostics.** For controlled testing only, add `intel-wopcm=read` to the Limine kernel command line to acquire GT forcewake with a 50 ms timeout and read the locked WOPCM layout. `intel-ggtt=probe` implies that read and additionally tests one unused firmware-window GGTT entry, checks readback and attempts to restore the original value.
+`WOPCM ok 832 KiB` means the [driver validated](kernel/src/drivers/intel_gpu/wopcm.rs) a locked 832 KiB GuC region. The [GGTT scan](kernel/src/drivers/intel_gpu/ggtt.rs) checked all 512 entries in the root GuC slot. `254P` counts entries with the present bit set. `0Z` gives the length of the longest run of all-zero entries. All 258 entries with the present bit clear still held nonzero values.
 
-It searches only the 512 pages reserved for the root GuC image and requires a consecutive run of zero entries large enough for the whole upload. Every nonzero entry is treated as occupied. The probe does not invalidate GPU TLBs, enable bus mastering or start DMA.
+With no free entry on this boot, the probe stopped before writing to the GGTT. It had no test page to read back or restore. The [write and restore tests](openui-core/tests/intel_gpu.rs) use a RAM-backed table.
 
-Both hardware probes are disabled by default. Probe outcomes appear in the boot log and in System → Hardware after selecting the Intel GPU.
-
-**Possible results.** Firmware may lock WOPCM with the GuC privilege bit clear. The probe accepts that layout after checking the lock, valid offset, bounds and firmware capacity. It never reprograms WOPCM. A successful read shows the GuC region size in KiB. `GGTT restored +N` means the probe restored and verified page N relative to the start of the GuC slot.
-
-If no run fits, `uniform-present` or `uniform-invalid` identifies a repeated entry. For mixed entries, `busy 500P/12Z` means 500 present entries and a longest run of 12 zeros.
+Both diagnostics are off by default. For a one-time check, edit the Limine kernel command line with `intel-wopcm=read intel-ggtt=probe`. The GGTT probe requires a run of zero entries large enough for the entire GuC upload before it can test a single entry.
 
 If you see `RESTORE-FAIL`, reboot into your usual OS and report the result before trying the probe again.
 
