@@ -310,6 +310,12 @@ Run `make check-power` to open the Power menu in disposable QEMU guests and veri
 
 `make check-hardware` exercises Bochs display page flips, HDA playback, modern VirtIO networking, DHCP and IPv4 TCP client and server connections and UDP datagrams. These desktop checks use QEMU and ImageMagick 7.
 
+## Prepare a release
+
+From a clean checkout of the release tag, run `make release-assets` with Python 3.11+, QEMU and the ISO build tools installed. This builds the standard ISO, boots it to capture Compact, and stages the ISO, desktop PNG, captures ZIP and `SHA256SUMS` together in `build/release/<tag>/`. Move any previous bundle aside before rebuilding.
+
+Run `make verify-release-assets` and inspect the screenshots. Upload all four files to a GitHub draft for that tag. Before publishing, run `make verify-release-upload` with the GitHub CLI signed in. It downloads the assets into an empty directory and fails if the file list or checksums differ from the staged bundle. Keep the draft unpublished if either check fails.
+
 ## Website and artwork
 
 The [kui website](https://github.com/zeyadhost/kui-website) has its own repository. Edit the download page, boot guide and site assets there.
