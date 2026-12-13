@@ -46,6 +46,10 @@ struct InputState {
     keys: [Option<KeyEvent>; 128],
     k_head: usize,
     k_tail: usize,
+    // Some only during the lab prompt. Preserve the physical key state
+    // across fields even when queued characters are scrubbed.
+    #[cfg(feature = "wifi-probe")]
+    boot_keys_down: Option<[bool; 2]>,
     shift: u8,
     ctrl: u8,
     extended: bool,
@@ -68,6 +72,8 @@ impl InputState {
             keys: [None; 128],
             k_head: 0,
             k_tail: 0,
+            #[cfg(feature = "wifi-probe")]
+            boot_keys_down: None,
             shift: 0,
             ctrl: 0,
             extended: false,
@@ -312,6 +318,22 @@ fn keyboard_byte(scancode: u8) {
         _ => {}
     }
 
+    #[cfg(feature = "wifi-probe")]
+    if let Some(held) = &mut st.boot_keys_down {
+        // Suppress typematic makes before queueing, including repeats after
+        // F2 opens the SSID field or Enter advances to the passphrase.
+        let key = match scancode & 0x7f {
+            0x1c => Some(&mut held[0]), // Enter
+            0x3c => Some(&mut held[1]), // F2
+            _ => None,
+        };
+        if let Some(down) = key {
+            if core::mem::replace(down, scancode & 0x80 == 0) {
+                return;
+            }
+        }
+    }
+
     // Ignore key release
     if (scancode & 0x80) != 0 || st.super_held != 0 {
         return;
@@ -369,6 +391,31 @@ fn mouse_byte(byte: u8) {
             }
         }
     }
+}
+
+#[cfg(feature = "wifi-probe")]
+pub fn with_boot_keys<T>(read: impl FnOnce() -> T) -> T {
+    without_interrupts(|| INPUT.lock().boot_keys_down = Some([false; 2]));
+    clear_boot_keys();
+    let result = read();
+    clear_boot_keys();
+    without_interrupts(|| INPUT.lock().boot_keys_down = None);
+    result
+}
+
+// Clear consumed character storage as well as unread input at the lab prompt.
+#[cfg(feature = "wifi-probe")]
+pub fn clear_boot_keys() {
+    without_interrupts(|| {
+        let mut input = INPUT.lock();
+        for slot in &mut input.keys {
+            unsafe {
+                core::ptr::write_volatile(slot, Some(KeyEvent::Char('\0')));
+                core::ptr::write_volatile(slot, None);
+            }
+        }
+        input.k_tail = input.k_head;
+    });
 }
 
 pub fn pop_key() -> Option<KeyEvent> {

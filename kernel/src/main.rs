@@ -462,7 +462,14 @@ fn wifi_lab() -> bool {
 fn wifi_probe(devices: &[pci::PciDevice], fb: &mut Framebuffer, row: &mut i32) {
     if wifi_lab() {
         boot_log(fb, row, "wifi: lab boot uses RAM home only. Saved files and vault stay offline.");
-        if let Err(fault) = iwl8260::probe(devices, &mut |line| boot_log(fb, row, line)) {
+        if let Err(fault) = iwl8260::probe(devices, &mut |line| {
+            // Leave room for the handshake diagnostics on a 720p panel.
+            if *row + 16 > fb.height || (line.starts_with("wifi: EAPOL M1") && *row + 12 * 16 > fb.height) {
+                fb.clear(0);
+                *row = 8;
+            }
+            boot_log(fb, row, line);
+        }) {
             // Preserve the diagnostic even if the earlier boot log filled the display.
             if *row + 5 * 16 > fb.height {
                 fb.clear(0);

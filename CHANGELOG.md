@@ -8,12 +8,13 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 - Pair an OpenUI Gateway key from a phone in **Start → Gateway setup**. Run and `gateway ask` can stream OpenUI directly over guest HTTPS. The sealed vault persists with a writable home disk. Unpaired guests can use local examples or the QEMU serial bridge.
 - Record the [Latitude 5450 probe](assets/probe/latitude-5450-8260.png) on `1065dd0`. The Intel 8260 (`8086:24f3`) loaded both firmware images, reported ALIVE twice, saw one beacon and stopped with DMA off. Label the firmware section mask explicitly.
-- Extend the opt-in `make wifi-probe` image. With `intel-wifi=probe`, the lab now attempts Open System authentication and association with the strongest eligible AP after one passive scan. Management TX and association remain unverified on hardware. No WPA, key exchange, data traffic or DHCP.
+- Extend the opt-in `make wifi-probe` image. With `intel-wifi=probe`, the lab now attempts Open System authentication and association with the strongest eligible AP after one passive scan.
 - **System → Clock** shows the raw RTC, desktop time and UTC. Set a session offset there or use Limine’s `utc-offset=` and `rtc=` arguments.
 
 ### Fixed
 
-- The opt-in Intel 8260 probe now waits for the matching START notification after a zero-status time-event reply. It logs the request fields and both firmware responses separately. The new path still needs a hardware boot.
+- The opt-in Intel 8260 probe now waits for the matching START notification after a zero-status time-event reply. It logs the request fields and both firmware responses separately. The Latitude on `ae6e3f7` reported successful management TX, Open System status zero, association status zero with AID 1 and DMA off.
+- Add `wifi-wpa2=prompt` to the 8260 lab entry for an optional WPA2-PSK/CCMP four-way exchange. The local keyboard prompt hides both fields. The probe checks message 3 and stops after sending message 4 or on failure. Hardware verification is pending. No key installation, encrypted data or DHCP.
 - Gateway pairing reports adapter, link, DHCP, DNS, TLS and date errors separately. A desktop offset leaves HTTPS time unchanged on UTC firmware.
 
 ## [0.2.1] - 2026-12-13

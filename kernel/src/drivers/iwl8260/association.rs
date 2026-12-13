@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
-//! One station, one exchange per step. No data frames, keys or network device.
+//! One station, one exchange per step. Only the lab handshake can send EAPOL.
 //! IEEE 802.11 management frame bodies, with API 36 command field offsets
 //! checked against OpenBSD if_iwmreg.h. All multibyte fields are little endian.
 use super::firmware::{word, Result};
+use super::wpa;
 use alloc::{format, vec::Vec};
+use zeroize::Zeroizing;
 
 pub const QUEUE: u8 = 5; // IWM_DQA_MIN_MGMT_QUEUE
 pub const QUEUE_CFG: [u8; 12] = [0, 0, 0, QUEUE, 1, 0, 1, 64, 0, 0, 0, 0];
@@ -31,16 +33,26 @@ pub struct Beacon {
     caps: u16,
     basic: u16,
     rate_index: usize,
+    pub rsne: Vec<u8>,
+    pub gp2: u32,
+    interval: u16,
+    tsf: u64,
+    dtim: Option<(u8, u8)>,
+    secured: bool,
 }
 
 // if_iwmreg.h iwm_rx_mpdu_res_start and IWM_RX_MPDU_RES_STATUS_*.
 // Require both CRC and overrun checks before interpreting the MAC header.
-fn mpdu(data: &[u8]) -> Option<&[u8]> {
+pub fn checked_frame(data: &[u8]) -> Option<&[u8]> {
     let end = 4 + usize::from(half(data, 0)?);
     if word(data, end).ok()? & 3 != 3 {
         return None;
     }
-    let frame = data.get(4..end)?;
+    data.get(4..end)
+}
+
+fn mpdu(data: &[u8]) -> Option<&[u8]> {
+    let frame = checked_frame(data)?;
     // Management response or beacon, no DS, fragmentation, protection or HT control.
     if frame.get(1)? & 0xc7 != 0 || frame.get(22)? & 15 != 0 {
         return None;
@@ -108,6 +120,8 @@ pub fn beacon(data: &[u8], (channel, dbm): (u16, i16)) -> Option<Beacon> {
     let mut ssid = None;
     let mut ht = false;
     let mut primary = None;
+    let mut rsne = Vec::new();
+    let mut dtim = None;
     let (supported, basic) = parse_rates(&f[36..], |id, bytes| {
         match id {
             0 => {
@@ -125,6 +139,12 @@ pub fn beacon(data: &[u8], (channel, dbm): (u16, i16)) -> Option<Beacon> {
                 if primary.replace(ch).is_some_and(|p| p != ch) {
                     return None;
                 }
+            }
+            5 if bytes.len() >= 4 && bytes[0] < bytes[1] => dtim = Some((bytes[0], bytes[1])),
+            48 => {
+                // Duplicate IEs cannot match a single valid RSNE.
+                rsne.extend([48, bytes.len() as u8]);
+                rsne.extend(bytes);
             }
             45 if bytes.len() == 26 => ht = bytes[3] & 1 != 0,
             _ => {}
@@ -153,6 +173,12 @@ pub fn beacon(data: &[u8], (channel, dbm): (u16, i16)) -> Option<Beacon> {
         caps,
         basic,
         rate_index,
+        rsne,
+        gp2: 0,
+        interval: half(f, 32)?,
+        tsf: u64::from_le_bytes(f[24..32].try_into().ok()?),
+        dtim,
+        secured: false,
     })
 }
 
@@ -189,6 +215,53 @@ impl Beacon {
         }
         b
     }
+    pub fn enable_wpa(&mut self, ssid: &[u8]) -> Result<()> {
+        if self.ssid != ssid {
+            return Err("strongest AP differs from requested SSID");
+        }
+        if self.caps & 16 == 0 || !wpa::compatible(&self.rsne) {
+            return Err("need WPA2-PSK/CCMP");
+        }
+        if self.interval == 0 || self.dtim.is_none() {
+            return Err("missing beacon timing");
+        }
+        self.secured = true;
+        Ok(())
+    }
+
+    // if_iwmreg.h iwm_mac_data_sta, if_iwm.c iwm_mac_ctxt_cmd_fill_sta.
+    // Anchor the next DTIM to the same received beacon in both clock domains.
+    pub fn associated_mac(&self, local: [u8; 6], aid: u16) -> Result<[u8; 148]> {
+        let (count, period) = self.dtim.ok_or("missing TIM")?;
+        let bi = u32::from(self.interval);
+        let dtim = bi * u32::from(period);
+        if !self.secured || dtim == 0 || !(1..=2007).contains(&aid) {
+            return Err("invalid associated MAC");
+        }
+        let delay = u64::from(bi) * u64::from(count) * 1024;
+        let mut b = self.mac(local);
+        b[4] = 2; // MODIFY
+        b[52] = 4;
+        put(&mut b, 100, 1);
+        put(&mut b, 104, self.gp2.wrapping_add(delay as u32));
+        b[108..116].copy_from_slice(&self.tsf.wrapping_add(delay).to_le_bytes());
+        for (i, value) in [
+            bi,
+            u32::MAX / bi,
+            dtim,
+            u32::MAX / dtim,
+            10,
+            u32::from(aid),
+            self.gp2,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put(&mut b, 116 + i * 4, value);
+        }
+        Ok(b)
+    }
+
     pub fn station(&self) -> [u8; 48] {
         let mut b = [0; 48];
         b[2..4].fill(255);
@@ -209,13 +282,16 @@ impl Beacon {
             f.extend([0, 0, 1, 0, 0, 0]); // Open System, transaction 1, status 0
             return f;
         }
-        f.extend((1 | (self.caps & 0x420)).to_le_bytes());
+        f.extend((1 | (self.caps & 0x420) | if self.secured { 16 } else { 0 }).to_le_bytes());
         f.extend(10u16.to_le_bytes()); // listen interval in beacons
         f.extend([0, self.ssid.len() as u8]);
         f.extend(&self.ssid);
         for (i, rates) in self.rates.chunks(8).enumerate() {
             f.extend([if i == 0 { 1 } else { 50 }, rates.len() as u8]);
             f.extend(rates);
+        }
+        if self.secured {
+            f.extend(wpa::RSNE);
         }
         if self.ht {
             // HT20, static SM power save, MCS 0..7, no SGI or aggregation requests.
@@ -235,20 +311,44 @@ impl Beacon {
     // advertises DW_BC_TABLE. The scheduler includes CRC and delimiter.
     pub fn tx(&self, local: [u8; 6], step: Step, addr: u32) -> Result<Tx> {
         let frame = self.request(local, step);
+        self.descriptor(
+            &frame,
+            step.slot(),
+            if step == Step::Auth { 2 } else { 3 },
+            addr,
+        )
+    }
+
+    pub fn key_tx(&self, local: [u8; 6], slot: u8, body: &[u8], addr: u32) -> Result<Tx> {
+        if !self.secured || !matches!(slot, 2 | 3) || body.len() > 164 {
+            return Err("EAPOL TX bounds");
+        }
+        let mut frame = Zeroizing::new(Vec::with_capacity(32 + body.len()));
+        frame.extend([8, 1, 0, 0]); // plain non-QoS ToDS
+        frame.extend(self.bssid);
+        frame.extend(local);
+        frame.extend(self.bssid);
+        frame.extend([0, 0]);
+        frame.extend(wpa::LLC);
+        frame.extend(body);
+        self.descriptor(&frame, slot, 0, addr)
+    }
+
+    fn descriptor(&self, frame: &[u8], slot: u8, timeout: u8, addr: u32) -> Result<Tx> {
         addr.checked_add(59 + frame.len() as u32)
             .ok_or("TX beyond DMA32")?;
         let mut cmd = [0; 256];
-        cmd[..4].copy_from_slice(&[0x1c, 0, step.slot(), QUEUE]);
+        cmd[..4].copy_from_slice(&[0x1c, 0, slot, QUEUE]);
         cmd[4..6].copy_from_slice(&(frame.len() as u16).to_le_bytes());
         put(&mut cmd, 8, 0x3008); // ACK, BT disable, firmware sequence
         let flags = (1 << 14) | if self.rate_index < 4 { 1 << 9 } else { 0 };
         put(&mut cmd, 16, flags | u32::from(PLCP[self.rate_index]));
         put(&mut cmd, 44, u32::MAX);
         put(&mut cmd, 48, addr + 12);
-        cmd[53..57].copy_from_slice(&[3, 3, 8, if step == Step::Auth { 2 } else { 3 }]);
+        cmd[53..57].copy_from_slice(&[3, 3, 8, timeout]);
         cmd.get_mut(60..60 + frame.len())
             .ok_or("management frame length")?
-            .copy_from_slice(&frame);
+            .copy_from_slice(frame);
         let mut tfd = [0; 128];
         tfd[3] = 3;
         for (i, (off, len)) in [(0, 16), (16, 68), (84, frame.len() - 24)]
@@ -267,6 +367,11 @@ impl Beacon {
     }
 }
 
+impl Drop for Tx {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.cmd);
+    }
+}
 pub struct Tx {
     pub cmd: [u8; 256],
     pub tfd: [u8; 128],

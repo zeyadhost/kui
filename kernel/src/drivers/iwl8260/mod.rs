@@ -2,10 +2,12 @@
 //! Disposable 8086:24f3 experiment. No driver registration or NIC handle.
 mod association;
 mod firmware;
+mod prompt;
 mod shutdown;
 mod timing;
 mod transport;
 mod wire;
+mod wpa;
 
 use crate::{
     drivers::pci::PciDevice,
