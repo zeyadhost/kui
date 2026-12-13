@@ -227,7 +227,9 @@ After a single passive scan of channels 1–11 completes, the probe selects the 
 
 Open System replies are unauthenticated. A matching response with status zero does not prove who sent it or whether it belongs to this exchange. Check the AP log independently before claiming that the AP accepted the station.
 
-Record the `wifi:` lines including TX status, authentication transaction, rates, HT capabilities, association status, AID and any failure registers. Redact network names and addresses before sharing boot photos.
+On `0f72f5a` the Latitude found a channel 7 beacon at −52 dBm. The driver stopped while checking the time-event ADD reply, before authentication TX. The probe now waits for a successful START notification with the same event UID and MAC context before transmitting.
+
+Record the `wifi:` lines including the TE ADD reply, notification, TX status, authentication transaction, rates, HT capabilities, association status, AID and any failure registers. Redact network names and addresses before sharing boot photos.
 
 The probe runs before storage initialization. With `intel-wifi=probe` the lab kernel uses a RAM-only `/home` for the entire session, even if the radio is absent. It skips the saved Gateway vault and refuses later USB home mounts. Reboot into plain **kui** to use your saved files. The probe has no IOMMU isolation.
 

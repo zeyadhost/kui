@@ -117,11 +117,15 @@ impl<'a> Radio<'a> {
             Ok(r & mask == value)
         })
     }
-    pub fn report(&self, why: &str, log: &mut Log) {
-        log(&format!(
-            "wifi: {} {why} dst={:08x} len={} cmd={:?}",
-            self.stage, self.dest, self.size, self.events.pending
-        ));
+    pub fn report(&mut self, why: &str, log: &mut Log) {
+        self.events.log_time_event(log);
+        log(&format!("wifi: {}: {why}", self.stage));
+        if self.size != 0 {
+            log(&format!("wifi: firmware dst={:08x} len={}", self.dest, self.size));
+        }
+        if let Some((id, slot)) = self.events.pending {
+            log(&format!("wifi: pending cmd={id:#06x} Q0 slot={slot}"));
+        }
         log(&format!(
             "wifi: IF={:08x} GP={:08x} RESET={:08x} INT={:08x} FH={:08x} FH_UCODE_LOAD_STATUS={:08x}",
             self.read(0),
@@ -132,7 +136,7 @@ impl<'a> Radio<'a> {
             self.read(LOAD)
         ));
         log(&format!(
-            "wifi: rx={}/{} wp={:x} idle={:08x} service={:08x} last={:04x}/{:08x} PCI={:08x}",
+            "wifi: rx={}/{} wp={:x} idle={:08x} service={:08x} last={:04x}/{:08x} rx_len={} PCI={:08x}",
             self.rx,
             self.closed(),
             self.read(RX_WRITE),
@@ -140,6 +144,7 @@ impl<'a> Radio<'a> {
             self.read(0x1e20),
             self.events.last,
             self.events.status,
+            self.events.last_len,
             self.dev.read32(4)
         ));
     }
@@ -502,28 +507,39 @@ impl<'a> Radio<'a> {
         self.associate(mac, &ap, log)
     }
 
+    fn setup(&mut self, id: u16, data: &[u8], log: &mut Log) -> Result<()> {
+        let slot = self.tx;
+        let result = self.command(id, data);
+        if result.is_err() || id == 0x29 {
+            association::log_setup(id, slot, data, log);
+        }
+        result
+    }
+
     // OpenBSD iwm_auth, iwm_enable_txq and FreeBSD iwm_auth. One
     // non-aggregating management queue, no data queues or key material.
     fn associate(&mut self, mac: [u8; 6], ap: &Beacon, log: &mut Log) -> Result<()> {
         let q = u32::from(association::QUEUE);
         self.stage = "PHY context";
         log("wifi: adding PHY and MAC contexts, binding and station");
-        self.command(0x08, &ap.phy())?;
+        self.setup(0x08, &ap.phy(), log)?;
         self.stage = "MAC context";
-        self.command(0x28, &ap.mac(mac))?;
+        self.setup(0x28, &ap.mac(mac), log)?;
         self.stage = "binding";
-        self.command(0x2b, &association::binding())?;
+        self.setup(0x2b, &association::binding(), log)?;
         self.stage = "management queue";
         self.write(0x19d0 + 4 * q, self.address(MGMT) >> 8);
         self.write(0x460, q << 8);
-        self.command(0x1d, &association::QUEUE_CFG)?;
+        self.setup(0x1d, &association::QUEUE_CFG, log)?;
         self.stage = "add AP station";
-        self.command(0x18, &ap.station())?;
+        self.setup(0x18, &ap.station(), log)?;
         self.stage = "association time event";
-        self.command(0x29, &association::session())?;
-        self.receive(500_000, "start timeout", |e| e.session_active)?;
+        self.setup(0x29, &association::session(), log)?;
+        self.events.log_time_event(log);
+        self.receive(500_000, "START notification timeout", |e| e.session_active)?;
+        self.events.log_time_event(log);
         log(&format!(
-            "wifi: Q{q} ready, management rate={} x 500 kb/s",
+            "wifi: TE START confirmed, Q{q} ready, management rate={} x 500 kb/s",
             ap.rate()
         ));
         self.exchange(mac, ap, Step::Auth, log)?;

@@ -366,49 +366,132 @@ fn association_needs_complete_rates_only_for_status_zero() {
     assert_eq!(assoc.response.unwrap().status, 17);
 }
 
+fn event_packet(id: u8, words: &[u32]) -> Vec<u8> {
+    let data: Vec<_> = words.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let mut frame = packet(id, &data);
+    if id == 0x29 {
+        frame[6] = 29;
+        frame[7] = 0;
+    }
+    frame
+}
+
 #[test]
-fn rejected_time_event_cannot_arm_a_later_start() {
-    for status in [0, 2] {
+fn immediate_association_command_matches_api36() {
+    let body = association::session();
+    let (cmd, _) = wire::command(0x29, 29, 0x10000, &body).unwrap();
+    assert_eq!(&cmd[..4], &[0x29, 0, 29, 0]);
+    assert_eq!(cmd.len(), 40);
+    for (i, expected) in [0, 1, 0, 0, 50, 0, 1, 2000].into_iter().enumerate() {
+        assert_eq!(word(&body, i * 4), Ok(expected));
+    }
+    assert_eq!(&body[32..], &[1, 0, 3, 8]);
+}
+
+#[test]
+fn zero_add_status_waits_for_matching_start() {
+    let mut rx = wire::Events::default();
+    rx.pending = Some((0x29, 29));
+    let start = event_packet(0x2a, &[123, 7, 42, 0, 1, 1]);
+    rx.page(&start).unwrap();
+    let mut add = event_packet(0x29, &[0, 0, 42, 0]);
+    add[6] = 28;
+    rx.page(&add).unwrap();
+    assert_eq!(rx.pending, Some((0x29, 29)));
+    add[6] = 29;
+    rx.page(&add).unwrap();
+    assert!(rx.pending.is_none());
+    assert!(!rx.session_active);
+    rx.page(&event_packet(0x2a, &[123, 7, 43, 0, 1, 1]))
+        .unwrap();
+    assert!(!rx.session_active);
+    rx.page(&start).unwrap();
+    assert!(rx.session_active);
+    assert!(rx
+        .page(&event_packet(0x2a, &[124, 7, 42, 0, 2, 1]))
+        .is_err());
+    assert!(!rx.session_active);
+}
+
+#[test]
+fn event_reply_and_start_can_share_one_page() {
+    for status in [0, 1] {
         let mut rx = wire::Events::default();
-        rx.pending = Some((0x29, 7));
-        let mut reply = [0; 16];
-        reply[0] = status;
-        reply[8] = 42;
-        let mut cmd = packet(0x29, &reply);
-        cmd[6] = 7;
-        cmd[7] = 0;
-        assert_eq!(rx.page(&cmd), Err("association time event rejected"));
-        assert_eq!(rx.pending, Some((0x29, 7)));
-        let mut event = [0; 24];
-        event[8] = 42;
-        event[16] = 1;
-        event[20] = 1;
-        rx.page(&packet(0x2a, &event)).unwrap();
+        rx.pending = Some((0x29, 29));
+        let mut page = event_packet(0x29, &[status, 0, 42, 0]);
+        page.extend(event_packet(0x2a, &[123, 7, 42, 0, 1, 1]));
+        rx.page(&page).unwrap();
+        assert!(rx.pending.is_none() && rx.session_active);
+    }
+}
+
+#[test]
+fn invalid_add_cannot_arm_a_later_start() {
+    let mut failed = event_packet(0x29, &[0, 0, 42, 0]);
+    failed[5] = 0x40;
+    for reply in [
+        failed,
+        event_packet(0x29, &[2, 0, 42, 0]),
+        event_packet(0x29, &[3, 0, 42, 0]),
+        event_packet(0x29, &[0, 1, 42, 0]),
+        event_packet(0x29, &[1, 0, 42, 1]),
+        event_packet(0x29, &[0, 0, 42]),
+        event_packet(0x29, &[1, 0, 42, 0, 0]),
+    ] {
+        let mut rx = wire::Events::default();
+        rx.pending = Some((0x29, 29));
+        assert!(rx.page(&reply).is_err());
+        assert!(rx.pending.is_some());
+        rx.page(&event_packet(0x2a, &[123, 7, 42, 0, 1, 1]))
+            .unwrap();
         assert!(!rx.session_active);
     }
 }
 
 #[test]
-fn association_event_must_match_the_requested_slot() {
+fn failed_or_malformed_start_is_terminal() {
+    for words in [
+        &[123, 7, 42, 0, 1, 0][..],
+        &[123, 7, 42, 1, 1, 1],
+        &[123, 7, 42, 0, 1],
+        &[123, 7, 42, 0, 1, 1, 0],
+        &[123, 7, 42, 0, 3, 1],
+    ] {
+        let mut rx = wire::Events::default();
+        rx.pending = Some((0x29, 29));
+        rx.page(&event_packet(0x29, &[1, 0, 42, 0])).unwrap();
+        assert!(rx.page(&event_packet(0x2a, words)).is_err());
+        assert!(!rx.session_active);
+    }
+}
+
+#[test]
+fn setup_diagnostics_show_wire_values_and_hide_addresses() {
+    let mut lines = Vec::new();
+    let mut body = association::session();
+    body[16] = 37; // Verify diagnostics read the submitted payload.
+    association::log_setup(0x29, 29, &body, &mut |line| lines.push(line.to_owned()));
+    assert!(lines[0].contains("group=0x00 id=0x29 Q0 slot=29 payload=36 B"));
+    assert!(lines[1].contains("mac_ctx=0 action=1 type=0 apply_gp2=0 max_delay=37 TU depends_on=0"));
+    assert!(lines[2].contains("interval=1 TU duration=2000 TU repeat=1 max_frags=0 policy=0x0803"));
     let mut rx = wire::Events::default();
-    rx.pending = Some((0x29, 7));
-    let mut reply = [0; 16];
-    reply[0] = 1;
-    reply[8] = 42;
-    let mut cmd = packet(0x29, &reply);
-    cmd[6] = 7;
-    cmd[7] = 0;
-    rx.page(&cmd).unwrap();
-    let mut event = [0; 24];
-    event[16] = 1;
-    event[20] = 1;
-    rx.page(&packet(0x2a, &event)).unwrap();
-    assert!(!rx.session_active);
-    event[8] = 42;
-    rx.page(&packet(0x2a, &event)).unwrap();
-    assert!(rx.session_active);
-    event[16] = 2;
-    assert!(rx.page(&packet(0x2a, &event)).is_err());
+    rx.pending = Some((0x29, 29));
+    let mut page = event_packet(0x29, &[0, 0, 42, 0]);
+    page.extend(event_packet(0x2a, &[123, 7, 42, 0, 1, 0]));
+    assert_eq!(rx.page(&page), Err("time event not executed"));
+    rx.log_time_event(&mut |line| lines.push(line.to_owned()));
+    assert!(lines[3].contains("reply status=00000000 type=0 uid=42 mac_ctx=0"));
+    assert!(lines[4].contains("gp2=123 session=7 uid=42 mac_ctx=0 action=0x1 status=0"));
+
+    let ap = beacon(&wrap(&advertisement([0xaa; 6])), (6, -50)).unwrap();
+    lines.clear();
+    association::log_setup(0x28, 1, &ap.mac([0xbb; 6]), &mut |s| {
+        lines.push(s.to_owned())
+    });
+    association::log_setup(0x18, 2, &ap.station(), &mut |s| lines.push(s.to_owned()));
+    let output = lines.join("\n");
+    assert_eq!(output.matches("**").count(), 24);
+    assert!(!output.contains(" aa") && !output.contains(" bb"));
 }
 
 #[test]
