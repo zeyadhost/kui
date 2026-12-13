@@ -237,7 +237,7 @@ Ordinary probe failures return to the desktop. If two attempts to disable PCI bu
 
 On `ae6e3f7` the Latitude reported a matching START, TX status `0x01` for both management frames, Open System transaction 2 with status zero, association status zero with AID 1 and a clean DMA stop.
 
-**Optional WPA2 lab exchange.** We recommend an isolated access point you control and a disposable passphrase for each test. The probe sends message 2 before it can verify the AP in message 3. A matching SSID alone cannot establish the AP's identity.
+**Optional WPA2 lab exchange.** We recommend an isolated access point you control and a disposable passphrase for each test. If you use a disposable passphrase, remove or rotate it on the access point after every attempt, including failed or interrupted tests. The probe sends message 2 before it can verify the AP in message 3. A matching SSID alone cannot establish the AP's identity.
 
 On the probe entry, press **E**, append `wifi-wpa2=prompt` to the existing `cmdline: intel-wifi=probe` line and boot with **F10**. If both flags are already set, just boot the entry. Press **F2** to confirm the test. On the built-in US-layout keyboard, enter the SSID (1–32 printable ASCII characters) and press **Enter**. Enter the passphrase (8–63 printable ASCII characters) and press **Enter** again. Spaces count, including leading and trailing spaces. The probe uses the characters literally. Both fields are hidden and each times out after 120 seconds. Press **Esc** to cancel. Never put either value on the command line. USB keyboards start later.
 
