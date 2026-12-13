@@ -686,18 +686,31 @@ fn associated_unicast_eapol_can_share_the_reply_page() {
     f.truncate(24);
     f[1] = 2;
     f.extend(wpa::LLC);
-    f.extend([2, 3, 0, 0]);
+    let mut m1 = [0u8; 99];
+    m1[..9].copy_from_slice(&[2, 3, 0, 95, 2, 0, 0x8a, 0, 16]);
+    m1[16] = 1;
+    m1[17..49].fill(7);
+    let header = f.len();
+    f.extend(m1);
+    for n in 0..m1.len() {
+        assert!(wpa::key_body(&f[..header + n], &AP, &LOCAL).is_none());
+    }
     rx.page(&over_air(&f, 44)).unwrap();
     assert!(rx.keys.as_ref().unwrap().body.is_none());
     let mut assoc = response(0x10, [0, 0, 0, 0, 42, 192]);
     assoc.extend([1, 1, 0x82]);
     let mut page = over_air(&assoc, 44);
+    // A truncated descriptor and inconsistent length fields must not
+    // displace the valid M1 even on the association response page.
+    page.extend(over_air(&f[..header + 4], 44));
+    for off in [3, 98] {
+        let mut incomplete = f.clone();
+        incomplete[header + off] += 1;
+        page.extend(over_air(&incomplete, 44));
+    }
     page.extend(over_air(&f, 44));
     rx.page(&page).unwrap();
-    assert_eq!(
-        **rx.keys.as_ref().unwrap().body.as_ref().unwrap(),
-        [2, 3, 0, 0]
-    );
+    assert_eq!(**rx.keys.as_ref().unwrap().body.as_ref().unwrap(), m1);
     assert!(rx.page(&over_air(&f, 44)).is_err());
     for off in [0, 1, 4, 10, 16, 22, 24, 31, 33] {
         let mut bad = f.clone();

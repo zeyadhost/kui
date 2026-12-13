@@ -133,7 +133,19 @@ pub fn key_body<'a>(frame: &'a [u8], ap: &[u8; 6], sta: &[u8; 6]) -> Option<&'a 
         _ => return None,
     };
     let body = frame.get(offset..)?.strip_prefix(LLC)?;
-    (body.get(1) == Some(&3) && body.len() <= MAX_KEY).then_some(body)
+    valid_framing(body).then_some(body)
+}
+
+// Only complete descriptors may claim the one pending RX slot. The state
+// machine still rejects unexpected messages and invalid MICs terminally.
+fn valid_framing(b: &[u8]) -> bool {
+    (FIXED..=MAX_KEY).contains(&b.len())
+        && matches!(b[0], 1 | 2)
+        && b[1] == 3
+        && b[4] == 2
+        && b[7..9] == [0, 16]
+        && usize::from(u16::from_be_bytes([b[2], b[3]])) + 4 == b.len()
+        && usize::from(u16::from_be_bytes([b[97], b[98]])) + FIXED == b.len()
 }
 
 fn inspect_data(mut bytes: &[u8], beacon: &[u8]) -> Result<&'static str> {
@@ -198,14 +210,7 @@ impl<'a> Handshake<'a> {
             return Err("handshake stopped");
         }
         self.finished = true;
-        if !(FIXED..=MAX_KEY).contains(&b.len())
-            || !matches!(b[0], 1 | 2)
-            || b[1] != 3
-            || b[4] != 2
-            || b[7..9] != [0, 16]
-            || usize::from(u16::from_be_bytes([b[2], b[3]])) + 4 != b.len()
-            || usize::from(u16::from_be_bytes([b[97], b[98]])) + FIXED != b.len()
-        {
+        if !valid_framing(b) {
             return Err("invalid EAPOL-Key framing");
         }
         let count = u64::from_be_bytes(b[9..17].try_into().unwrap());
@@ -326,7 +331,7 @@ mod tests {
         let mut input = [b'a'; 32];
         let keys = Credentials::new(Zeroizing::new(vec![b'Z'; 32]), &mut input).unwrap();
         assert_eq!(input, [0; 32]);
-        assert_eq!(keys.ssid.len(),32);
+        assert_eq!(keys.ssid.len(), 32);
         assert_eq!(
             *keys.pmk,
             hex("becb93866bb8c3832cb777c2f559807c8c59afcb6eae734885001300a981cc62")

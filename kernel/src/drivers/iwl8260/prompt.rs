@@ -38,7 +38,11 @@ pub fn read(timer: Timer, log: &mut Log) -> Result<Credentials> {
     if __cpuid(1).ecx & (1 << 30) == 0 {
         return Err("no hardware random source");
     }
-    ps2::clear_boot_keys();
+    ps2::with_boot_keys(|| read_fields(timer, log))
+}
+
+fn read_fields(timer: Timer, log: &mut Log) -> Result<Credentials> {
+    log("wifi: use a strong, disposable test passphrase only. Never reuse a real one.");
     log("wifi: WPA2 lab, US keyboard, input hidden. Enter accepts, Esc cancels (120s).");
     log("wifi: type the SSID of your access point");
     let ssid = hidden(timer, 32)?;

@@ -237,7 +237,9 @@ Ordinary probe failures return to the desktop. If two attempts to disable PCI bu
 
 On `ae6e3f7` the Latitude reported a matching START, TX status `0x01` for both management frames, Open System transaction 2 with status zero, association status zero with AID 1 and a clean DMA stop.
 
-**Optional WPA2 lab exchange.** On the probe entry, press **E**, append `wifi-wpa2=prompt` to the existing `cmdline: intel-wifi=probe` line and boot with **F10**. Enter your test AP's SSID and passphrase on the built-in US-layout keyboard when prompted. Both inputs are hidden. Each has a 120-second timeout. Use printable ASCII, 1–32 bytes for the SSID and 8–63 for the passphrase. Press **Esc** to cancel. Never put either value on the command line. USB keyboards start later.
+**Optional WPA2 lab exchange.** Use an isolated AP you control with a strong, randomly generated passphrase used only for this test. Discard it afterwards. The probe sends message 2 before it can verify the AP in message 3. A matching SSID alone cannot establish the AP's identity. Never use a home, work or reused passphrase.
+
+On the probe entry, press **E**, append `wifi-wpa2=prompt` to the existing `cmdline: intel-wifi=probe` line and boot with **F10**. Enter your test AP's SSID and passphrase on the built-in US-layout keyboard when prompted. Both inputs are hidden. Each has a 120-second timeout. Use printable ASCII, 1–32 bytes for the SSID and 8–63 for the passphrase. Press **Esc** to cancel. Never put either value on the command line. USB keyboards start later.
 
 The strongest eligible beacon must match the entered SSID and offer WPA2-PSK with CCMP and no mandatory management frame protection. Otherwise the probe stops before authentication. It uses RDRAND for a fresh station nonce. After association it accepts only EAPOL-Key traffic from that AP to this station. It checks the replay counter, nonce and message 3 MIC, verifies the wrapped RSN element and group key field, and stops after the message 4 TX result. It installs no keys. The prompt and handshake use temporary buffers that are wiped on drop.
 

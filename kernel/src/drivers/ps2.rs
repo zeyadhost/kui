@@ -46,6 +46,10 @@ struct InputState {
     keys: [Option<KeyEvent>; 128],
     k_head: usize,
     k_tail: usize,
+    // Some only during the lab prompt. Preserve the physical key state
+    // across fields even when queued characters are scrubbed.
+    #[cfg(feature = "wifi-probe")]
+    boot_enter_down: Option<bool>,
     shift: u8,
     ctrl: u8,
     extended: bool,
@@ -68,6 +72,8 @@ impl InputState {
             keys: [None; 128],
             k_head: 0,
             k_tail: 0,
+            #[cfg(feature = "wifi-probe")]
+            boot_enter_down: None,
             shift: 0,
             ctrl: 0,
             extended: false,
@@ -312,6 +318,15 @@ fn keyboard_byte(scancode: u8) {
         _ => {}
     }
 
+    #[cfg(feature = "wifi-probe")]
+    if scancode & 0x7f == 0x1c {
+        if let Some(held) = &mut st.boot_enter_down {
+            if core::mem::replace(held, scancode == 0x1c) {
+                return;
+            }
+        }
+    }
+
     // Ignore key release
     if (scancode & 0x80) != 0 || st.super_held != 0 {
         return;
@@ -369,6 +384,16 @@ fn mouse_byte(byte: u8) {
             }
         }
     }
+}
+
+#[cfg(feature = "wifi-probe")]
+pub fn with_boot_keys<T>(read: impl FnOnce() -> T) -> T {
+    without_interrupts(|| INPUT.lock().boot_enter_down = Some(false));
+    clear_boot_keys();
+    let result = read();
+    clear_boot_keys();
+    without_interrupts(|| INPUT.lock().boot_enter_down = None);
+    result
 }
 
 // Clear consumed character storage as well as unread input at the lab prompt.
