@@ -2,6 +2,7 @@
 //! Single-owner, polling 8000-series FH transport. Hardware constants and
 //! command IDs are taken as interface facts, not imported driver code.
 use super::{
+    association::{self, Beacon, Exchange, Step},
     firmware::{Firmware, Image, Result},
     shutdown::{Readback, Shutdown, StopError},
     wire::{self, Events},
@@ -16,7 +17,7 @@ use core::{
 
 // One page-aligned DMA32 arena. RX is 256 x 4K, RBDs are u32 addresses
 // shifted by 8, status starts with a u16 closed index. Each TX queue has
-// 256 x 128-byte TFDs. Only Q0 carries commands; Q1 is the auxiliary queue.
+// 256 x 128-byte TFDs. Q0 carries commands, Q1 auxiliary traffic, Q5 management.
 const PAGE: usize = 4096;
 const RBD: usize = 256 * PAGE;
 const STATUS: usize = RBD + PAGE;
@@ -27,10 +28,14 @@ const CMD: usize = KEEP + PAGE;
 const STAGE: usize = CMD + PAGE;
 const CHUNK: usize = 128 * 1024;
 const CSS: usize = STAGE + CHUNK;
-pub const PAGES: usize = CSS / PAGE + 1 + 5 * 8;
+// The management queue follows the paging blocks. Neither frame shares
+// storage with commands, firmware staging or the other outstanding slot.
+const MGMT: usize = CSS + (1 + 5 * 8) * PAGE;
+const FRAMES: usize = MGMT + 8 * PAGE;
+pub const PAGES: usize = FRAMES / PAGE + 1;
 
 // Linux v6.12 iwl-csr.h CSR_INT*, CSR_GP_CNTRL and CSR_RESET;
-// iwl-fh.h FH_UCODE_LOAD_STATUS, FH_RSCSR_CHNL0_WPTR.
+// iwl-prph.h FH_UCODE_LOAD_STATUS, iwl-fh.h FH_RSCSR_CHNL0_WPTR.
 const INT: u32 = 8;
 const MASK: u32 = 12;
 const FH: u32 = 16;
@@ -118,7 +123,7 @@ impl<'a> Radio<'a> {
             self.stage, self.dest, self.size, self.events.pending
         ));
         log(&format!(
-            "wifi: IF={:08x} GP={:08x} RESET={:08x} INT={:08x} FH={:08x} LOAD={:08x}",
+            "wifi: IF={:08x} GP={:08x} RESET={:08x} INT={:08x} FH={:08x} FH_UCODE_LOAD_STATUS={:08x}",
             self.read(0),
             self.read(GP),
             self.read(RESET),
@@ -399,8 +404,10 @@ impl<'a> Radio<'a> {
         self.dest = 0;
         self.size = 0;
         self.stage = "ALIVE";
+        // iwl_pcie_load_cpu_sections_8000 writes the section bits, then
+        // 0x0000ffff for CPU1 and 0xffffffff for both. ALIVE is separate.
         log(&format!(
-            "wifi: {label} uploaded LOAD={:08x}",
+            "wifi: {label} FH_UCODE_LOAD_STATUS={:08x} (section mask, expected ffffffff)",
             self.read(LOAD)
         ));
         self.receive(2_000_000, "ALIVE timeout", |e| e.boot.is_some())?;
@@ -482,16 +489,101 @@ impl<'a> Radio<'a> {
         log("wifi: one passive scan, channels 1-11");
         self.events.scanning = true;
         self.command(0x10d, &wire::scan())?;
-        self.receive(5_000_000, "scan timeout", |e| {
-            e.complete || e.result.is_some()
-        })?;
-        let first = self
+        self.receive(5_000_000, "scan completion timeout", |e| e.complete)?;
+        let ap = self
             .events
             .result
-            .as_ref()
-            .ok_or("scan ended without a valid beacon")?;
-        let [a, b, c, d, e, f] = first.bssid;
-        log(&format!("wifi: SSID={} BSSID={a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x} channel={} RSSI={} dBm",first.ssid,first.channel,first.dbm));
+            .take()
+            .ok_or("no eligible infrastructure beacon")?;
+        log(&format!(
+            "wifi: scan complete, strongest channel={} RSSI={} dBm",
+            ap.channel, ap.dbm
+        ));
+        self.associate(mac, &ap, log)
+    }
+
+    // OpenBSD iwm_auth, iwm_enable_txq and FreeBSD iwm_auth. One
+    // non-aggregating management queue, no data queues or key material.
+    fn associate(&mut self, mac: [u8; 6], ap: &Beacon, log: &mut Log) -> Result<()> {
+        let q = u32::from(association::QUEUE);
+        self.stage = "PHY context";
+        log("wifi: adding PHY and MAC contexts, binding and station");
+        self.command(0x08, &ap.phy())?;
+        self.stage = "MAC context";
+        self.command(0x28, &ap.mac(mac))?;
+        self.stage = "binding";
+        self.command(0x2b, &association::binding())?;
+        self.stage = "management queue";
+        self.write(0x19d0 + 4 * q, self.address(MGMT) >> 8);
+        self.write(0x460, q << 8);
+        self.command(0x1d, &association::QUEUE_CFG)?;
+        self.stage = "add AP station";
+        self.command(0x18, &ap.station())?;
+        self.stage = "association time event";
+        self.command(0x29, &association::session())?;
+        self.receive(500_000, "start timeout", |e| e.session_active)?;
+        log(&format!(
+            "wifi: Q{q} ready, management rate={} x 500 kb/s",
+            ap.rate()
+        ));
+        self.exchange(mac, ap, Step::Auth, log)?;
+        self.exchange(mac, ap, Step::Assoc, log)?;
+        log("wifi: association accepted, stopping before data or key exchange");
         Ok(())
+    }
+
+    fn exchange(&mut self, mac: [u8; 6], ap: &Beacon, step: Step, log: &mut Log) -> Result<()> {
+        self.stage = step.label();
+        let slot = usize::from(step.slot());
+        let offset = FRAMES + slot * 256;
+        let tx = ap.tx(mac, step, self.address(offset))?;
+        self.store(offset, &tx.cmd);
+        self.store(MGMT + slot * 128, &tx.tfd);
+        // iwlagn_scd_bc_tbl: 256 LE16 entries plus the first 64 mirrored.
+        let count = SCHED + 2 * (320 * usize::from(association::QUEUE) + slot);
+        self.store(count, &tx.count);
+        self.store(count + 512, &tx.count);
+        self.events.begin_exchange(Exchange::new(step, mac, ap));
+        match step {
+            Step::Auth => log("wifi: auth TX Open System algorithm=0 transaction=1 status=0"),
+            Step::Assoc => log(&format!(
+                "wifi: assoc TX rates={:02x?} (500 kb/s, high bit basic) HT={}",
+                ap.rates,
+                if ap.ht {
+                    "20 MHz caps=0000 MCS0-7"
+                } else {
+                    "none"
+                }
+            )),
+        }
+        fence(Ordering::SeqCst);
+        self.write(
+            0x460,
+            (u32::from(association::QUEUE) << 8) | (slot as u32 + 1),
+        );
+        // The AP reply can precede the firmware TX completion on the RX ring.
+        self.receive(400_000, "TX completion timeout", |e| {
+            e.exchange.as_ref().is_some_and(|x| x.tx.is_some())
+        })?;
+        let code = self.events.exchange.as_ref().and_then(|x| x.tx).ok_or("missing TX status")?;
+        log(&format!("wifi: {} TX status={code:#04x}", step.label()));
+        if !matches!(code, 1 | 2) {
+            return Err("management TX failed");
+        }
+        self.receive(500_000, "AP response timeout", |e| {
+            e.exchange.as_ref().is_some_and(|x| x.response.is_some())
+        })?;
+        let reply = self.events.exchange.take().and_then(|x| x.response).ok_or("missing AP reply")?;
+        match step {
+            Step::Auth => log(&format!(
+                "wifi: auth RX Open System transaction=2 status={}",
+                reply.status
+            )),
+            Step::Assoc => log(&format!(
+                "wifi: assoc RX status={} AID={}",
+                reply.status, reply.aid
+            )),
+        }
+        reply.accepted(step)
     }
 }

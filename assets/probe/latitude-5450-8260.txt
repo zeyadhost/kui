@@ -1,0 +1,16 @@
+Dell Latitude 5450, Intel Wireless 8260, 2026-12-13
+Booted kui (8260 probe) at 1065dd0. Selected lines from the photograph.
+The black boxes cover the network identifiers, Ethernet address and LMAC
+version fields. LMAC here means firmware version, not a station address.
+
+wifi: lab boot uses RAM home only. Saved files and vault stay offline.
+wifi: FLR done HW_REV=00000201 L1=true
+wifi: image API 36.c8e8e144.0 SHA256 ok PHY=00330018
+wifi: INIT uploaded LOAD=ffffffff
+wifi: INIT ALIVE cafe LMAC=<redacted> SCD=00817b00
+wifi: INIT_COMPLETE 15 PHY records
+wifi: REGULAR uploaded LOAD=ffffffff
+wifi: REGULAR ALIVE cafe LMAC=<redacted> SCD=00817b00
+wifi: one passive scan, channels 1-11
+wifi: SSID=<redacted> BSSID=<redacted> channel=1 RSSI=-79 dBm
+wifi: probe stopped, DMA off

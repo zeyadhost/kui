@@ -219,13 +219,17 @@ An optional ESP32 with [ESP-AT](https://docs.espressif.com/projects/esp-at/en/la
 
 ### Intel 8260 probe only
 
-`make wifi-probe` builds `build/kui-wifi.iso`. Select **kui (8260 probe)** to pass `intel-wifi=probe`. Only this opt-in kernel includes the [8260 experiment](kernel/src/drivers/iwl8260/mod.rs). It targets `8086:24f3`, attempts firmware upload and waits for ALIVE before requesting one passive scan on channels 1–11. Record the `wifi:` boot lines, including any failure registers. A successful scan would print the first beacon’s SSID, BSSID, channel and RSSI.
+On a Dell Latitude 5450 (`8086:24f3`, build `1065dd0`), the Intel 8260 completed FLR, loaded INIT and REGULAR firmware, reported ALIVE twice and returned 15 PHY records. One passive scan received a channel 1 beacon at −79 dBm. The driver then verified DMA shutdown. See the [redacted photograph](assets/probe/latitude-5450-8260.png) and [boot excerpt](assets/probe/latitude-5450-8260.txt). The old `LOAD=ffffffff` line shows the final firmware section mask for both CPUs. ALIVE confirms startup.
+
+**The lab entry now transmits.** Use a controlled radio environment where you have permission to test the strongest AP. `make wifi-probe` builds `build/kui-wifi.iso`. Select **kui (8260 probe)** to pass `intel-wifi=probe`. Only the opt-in kernel includes the [experiment](kernel/src/drivers/iwl8260/mod.rs).
+
+After a single passive scan of channels 1–11 completes, the probe selects the strongest eligible infrastructure beacon with a visible SSID and compatible basic rates. It uses the lowest basic rate for Open System authentication, then sends an association request only if authentication succeeds. It stops after the response or a bounded failure. There is no second AP attempt. Record the `wifi:` lines including TX status, authentication transaction, rates, HT capabilities, association status, AID and any failure registers. Redact network names and addresses before sharing boot photos.
 
 The probe runs before storage initialization. With `intel-wifi=probe` the lab kernel uses a RAM-only `/home` for the entire session, even if the radio is absent. It skips the saved Gateway vault and refuses later USB home mounts. Reboot into plain **kui** to use your saved files. The probe has no IOMMU isolation.
 
 Ordinary probe failures return to the desktop. If two attempts to disable PCI bus mastering cannot confirm that DMA is off, the lab kernel keeps the ring and firmware pages reserved and halts before networking starts. Photograph the `wifi:` register lines, power off and select plain **kui** on the next boot to skip the probe.
 
-No upload, ALIVE or beacon has been verified on hardware in kui. The [host tests](openui-core/tests/iwl8260.rs) exercise image parsing, command bytes, ring arithmetic and synthetic notifications. This probe cannot associate, authenticate, use WPA or obtain a DHCP lease.
+Management TX, authentication and association still need a physical boot. The [host tests](openui-core/tests/iwl8260.rs) use synthetic notifications. An AP that requires security may reject the request. There is no WPA, four-way handshake, data path or DHCP on this radio.
 
 ## Processes and memory
 

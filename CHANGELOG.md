@@ -7,7 +7,8 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 ### Added
 
 - Pair an OpenUI Gateway key from a phone in **Start → Gateway setup**. Run and `gateway ask` can stream OpenUI directly over guest HTTPS. The sealed vault persists with a writable home disk. Unpaired guests can use local examples or the QEMU serial bridge.
-- Add a separate `make wifi-probe` image for Intel 8260 (`8086:24f3`). The opt-in `intel-wifi=probe` path attempts firmware upload, ALIVE and one passive scan. None of these stages has been verified on hardware in kui. The probe implements no association, authentication, WPA or DHCP.
+- Record the [Latitude 5450 probe](assets/probe/latitude-5450-8260.png) on `1065dd0`. The Intel 8260 (`8086:24f3`) loaded both firmware images, reported ALIVE twice, saw one beacon and stopped with DMA off. Label the firmware section mask explicitly.
+- Extend the opt-in `make wifi-probe` image. With `intel-wifi=probe`, the lab now attempts Open System authentication and association with the strongest eligible AP after one passive scan. Management TX and association remain unverified on hardware. No WPA, key exchange, data traffic or DHCP.
 - **System → Clock** shows the raw RTC, desktop time and UTC. Set a session offset there or use Limine’s `utc-offset=` and `rtc=` arguments.
 
 ### Fixed

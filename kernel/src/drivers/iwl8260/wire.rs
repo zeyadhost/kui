@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Original byte encoders for the pinned 8000C firmware. No native Rust
 //! layout crosses the device boundary. Numbers below are wire offsets.
+use super::association::{self, Beacon, Exchange};
 use super::firmware::{word, Result};
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 fn put(buf: &mut [u8], off: usize, value: u32) {
     buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
 }
@@ -130,54 +131,6 @@ pub fn signal(data: &[u8]) -> Option<(u16, i16)> {
         .contains(&channel)
         .then_some((channel, -i16::from(energy)))
 }
-#[derive(Debug)]
-pub struct Beacon {
-    pub ssid: String,
-    pub bssid: [u8; 6],
-    pub channel: u16,
-    pub dbm: i16,
-}
-pub fn beacon(data: &[u8], (channel, dbm): (u16, i16)) -> Option<Beacon> {
-    let n = word(data, 0).ok()? as u16 as usize;
-    let frame = data.get(4..4 + n)?;
-    if word(data, 4 + n).ok()? & 3 != 3 || frame.first() != Some(&0x80) {
-        return None;
-    }
-    let bssid = frame.get(16..22)?.try_into().ok()?;
-    let mut ies = frame.get(36..)?;
-    while ies.len() >= 2 {
-        let len = usize::from(ies[1]);
-        let payload = ies.get(2..2 + len)?;
-        if ies[0] == 0 {
-            if len > 32 {
-                return None;
-            }
-            let ssid = if len == 0 {
-                "<hidden>".into()
-            } else {
-                payload
-                    .iter()
-                    .map(|b| {
-                        if b.is_ascii_graphic() || *b == b' ' {
-                            char::from(*b)
-                        } else {
-                            '?'
-                        }
-                    })
-                    .collect()
-            };
-            return Some(Beacon {
-                ssid,
-                bssid,
-                channel,
-                dbm,
-            });
-        }
-        ies = &ies[2 + len..];
-    }
-    None
-}
-
 // FreeBSD if_iwm.c iwm_handle_rxb, OpenBSD if_iwmreg.h iwm_rx_packet.
 // A completed page may contain several 64-byte-aligned notifications.
 // Keep asynchronous events even if they arrive beside a command response.
@@ -189,12 +142,35 @@ pub struct Events {
     pub scanning: bool,
     pub complete: bool,
     pub result: Option<Beacon>,
+    pub exchange: Option<Exchange>,
+    pub session_active: bool,
+    session_uid: Option<u32>,
     pub pending: Option<(u16, u8)>,
     pub last: u16,
     pub status: u32,
     phy: Option<(u16, i16)>,
 }
 impl Events {
+    pub fn begin_exchange(&mut self, exchange: Exchange) {
+        self.phy = None;
+        self.exchange = Some(exchange);
+    }
+
+    fn mpdu(&mut self, data: &[u8]) {
+        let Some((channel, dbm)) = self.phy.take() else {
+            return;
+        };
+        if self.scanning {
+            if self.result.as_ref().is_none_or(|old| dbm > old.dbm) {
+                if let Some(ap) = association::beacon(data, (channel, dbm)) {
+                    self.result = Some(ap);
+                }
+            }
+        } else if let Some(exchange) = &mut self.exchange {
+            exchange.reply(data, channel);
+        }
+    }
+
     pub fn page(&mut self, mut page: &[u8]) -> Result<()> {
         while page.len() >= 8 {
             let raw = word(page, 0)?;
@@ -211,9 +187,23 @@ impl Events {
             }
             if page[7] == 0 && self.pending == Some((id, page[6])) {
                 if id == 0x18 && (data.len() < 4 || self.status & 0xff != 1) {
-                    return Err("aux status");
+                    return Err("station status");
+                }
+                if id == 0x2b && word(data, 0)? != 0 {
+                    return Err("binding rejected");
+                }
+                if id == 0x29 {
+                    // iwm_time_event_resp precedes the matching START notification.
+                    if data.len() < 16 || word(data, 4)? != 0 || word(data, 12)? != 0 {
+                        return Err("unexpected association time event");
+                    }
+                    self.session_uid = Some(word(data, 8)?);
                 }
                 self.pending = None;
+            } else if id == 0x1c && page[7] == association::QUEUE {
+                if let Some(exchange) = &mut self.exchange {
+                    exchange.completion(page[6], data)?;
+                }
             } else if page[7] & 0x80 != 0 {
                 match id {
                     1 => self.boot = Some(alive(data)?),
@@ -230,13 +220,31 @@ impl Events {
                         self.calibration
                             .push(data.get(..size).ok_or("calibration length")?.to_vec());
                     }
-                    0xc0 if self.scanning => self.phy = signal(data),
-                    0xc1 if self.scanning && self.result.is_none() => {
-                        if let Some(phy) = self.phy {
-                            self.result = beacon(data, phy);
+                    0xc0 if self.scanning || self.exchange.is_some() => self.phy = signal(data),
+                    0xc1 => self.mpdu(data),
+                    // iwl_umac_scan_complete, UID zero. An iteration or a beacon
+                    // cannot release the channel for association.
+                    0x10f | 0xf if self.scanning && word(data, 0)? == 0 => {
+                        if data.len() < 16 || data[6] != 1 {
+                            return Err("scan aborted or malformed");
+                        }
+                        self.complete = true;
+                        self.scanning = false;
+                        self.phy = None;
+                    }
+                    0x2a if self.session_uid == Some(word(data, 8)?) => {
+                        // iwm_time_event_notif, association slot only.
+                        if word(data, 12)? != 0 || word(data, 20)? == 0 {
+                            return Err("association time event failed");
+                        }
+                        let action = word(data, 16)?;
+                        if action & 2 != 0 {
+                            return Err("association time event ended");
+                        }
+                        if action & 1 != 0 {
+                            self.session_active = true;
                         }
                     }
-                    0x10f | 0xf if self.scanning => self.complete = true,
                     _ => {}
                 }
             } else if page[5] & 0x40 != 0 && self.pending.is_some_and(|(_, slot)| slot == page[6]) {
