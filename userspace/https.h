@@ -245,11 +245,9 @@ static const char *connect_tls(const char *host, int port, char *server, char *r
     struct sockaddr_in dest = {.sin_family = AF_INET, .sin_port = htons(port)};
     fd = -1;
     if (wifi) {
-        const char *error = station_error(0);
+        const char *error = wifi_open_error(host, port);
         if (error)
             return error;
-        if (!wifi_open(host, port))
-            return "Radio connection failed. Check ESP-AT with fetch -w.";
     } else {
         if (!resolve(host, server, &dest.sin_addr))
             return dns_failure;
