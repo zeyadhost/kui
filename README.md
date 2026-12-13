@@ -154,11 +154,15 @@ Reported frame rates include shared-memory transfers, GPU readback and window up
 
 ### Intel graphics on hardware
 
+**Host GPU acceleration for QEMU is limited to the VM.** On bare metal, kui renders on the CPU. DMA and native GPU execution remain disabled.
+
+The [Meteor Lake driver](kernel/src/drivers/intel_gpu/mod.rs) recognizes five Intel display IDs and reads the always-on graphics and media IP registers without enabling bus mastering. It checks the pinned GuC 70.53.0 image and its submission ABI, then stages the firmware, RSA signature and scratch page in pinned RAM. It derives the GGTT layout from PCI, checks the bounds of firmware DMA and runtime buffer ranges, and encodes uncached Meteor Lake page table entries.
+
 On a Dell Latitude 5450 running [`a3a7937`](https://github.com/zeyadhost/kui/commit/a3a793705c6d6f10caf3cc487fae7e6f8f8f5b41), System → Hardware identified the Intel Meteor Lake GPU as `8086:7d45` at `00:02.0` and reported graphics IP 12.70. kui staged the GuC firmware in RAM and rendered the desktop on the CPU.
 
 [System → Hardware on the Dell Latitude 5450, 13 December 2026 (photograph)](assets/probe/meteor-lake-7d45-hardware.png)
 
-The Intel line transcribed from the boot recording matches the panel.
+Zeyad transcribed the following line from his boot recording. The photograph shows the same WOPCM and GGTT values in System → Hardware.
 
 ```text
 intel-gpu: WOPCM ok 832 KiB  GGTT busy 254P/0Z
@@ -168,7 +172,7 @@ intel-gpu: WOPCM ok 832 KiB  GGTT busy 254P/0Z
 
 With no free entry on this boot, the probe stopped before writing to the GGTT. It had no test page to read back or restore. The [write and restore tests](openui-core/tests/intel_gpu.rs) use a RAM-backed table.
 
-Both diagnostics are off by default. For a one-time check, edit the Limine kernel command line with `intel-wopcm=read intel-ggtt=probe`. The GGTT probe requires a run of zero entries large enough for the entire GuC upload before it can test a single entry.
+Both diagnostics are off by default. For a one-time check, edit the Limine kernel command line with `intel-wopcm=read intel-ggtt=probe`. The GGTT probe requires a run of zero entries large enough for the entire GuC upload before it can test a single entry. For an occupied slot with identical entries, the probe reports `uniform-present` when the present bit is set and `uniform-invalid` when it is clear.
 
 If you see `RESTORE-FAIL`, reboot into your usual OS and report the result before trying the probe again.
 

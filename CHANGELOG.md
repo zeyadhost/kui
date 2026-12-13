@@ -20,8 +20,8 @@ The boot ISO grew from 5.35 MB to 28.30 MB. The sources, licenses and build inpu
 
 - Compact now uses a teal desktop, adapted Carbon icons and shared focus, selection and error styles. Start has a single column, keyboard navigation and separate icons for each power action. Classic remains available in Limine.
 - Graphical Files shows hover, press, focus and selection states. The guest SDK includes its icon masks.
-- System → Hardware shows the Meteor Lake probe results. The optional diagnostics read WOPCM and scan the root GuC slot. The probe tests a single GGTT entry only if it finds enough consecutive zero entries for the entire GuC upload.
-- The optional QEMU helper uses Vulkan for desktop composition and OpenGL ES 2 for triangles over a private shared-memory device. Rendering falls back to the CPU. The kui demo draws glmark2 2023.01 models using client arrays and vertex buffers. Its FPS measures the kui demo alone.
+- System → Hardware shows the Meteor Lake probe results. The optional diagnostics read WOPCM and scan the root GuC slot. The probe tests a single GGTT entry only if it finds enough consecutive zero entries for the entire GuC upload. DMA and native GPU execution remain disabled.
+- Host GPU acceleration for QEMU is limited to the VM. The optional helper uses Vulkan for desktop composition and OpenGL ES 2 for triangles over a private shared-memory device. Rendering falls back to the CPU. The kui demo draws glmark2 2023.01 models using client arrays and vertex buffers. Its FPS measures the kui demo alone.
 - The Ring 3 window manager handles hit testing, resizing and visible regions. If it exits, the desktop keeps its windows and starts another instance.
 - Use the interactive BusyBox shell and TinyCC in the guest. Install programs from signed package catalogs and run them offline.
 - Run a dynamically linked PIE with `dyncheck` or restart a failed program with `supervise /bin/PROGRAM`.
