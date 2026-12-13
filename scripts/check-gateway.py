@@ -127,6 +127,26 @@ def setup_menu():
 def guest_pair():
     if not live:
         setup_menu()
+        # The fixture holds each fetch until its preceding state is on screen.
+        # Sample the code and retry rows of the Compact dialog at 1280x720.
+        for state in ("pending", "retry", "recovered"):
+            assert polling.wait(35), "Missing fetch during " + state
+            polling.clear()
+            try:
+                path = snap("setup-" + state)
+                def row(y, width):
+                    return subprocess.check_output([shutil.which("magick") or "convert", path,
+                        "-crop", f"{width}x18+389+{y}", "-depth", "8", "gray:-"])
+                # The tip of the software pointer reaches y=378 at x=640.
+                code, diagnostic = row(294, 490), row(378, 220)
+                if state == "pending":
+                    original = code
+                    assert min(original) < 100
+                assert code == original, "Pairing code changed during " + state
+                assert (min(diagnostic) < 100) == (state == "retry"), state
+            finally:
+                resume.set()
+        print("Pairing code stayed visible through a failed fetch and recovery")
         assert sent.wait(35), "Start did not pair"
         time.sleep(1)
         snap("setup-paired")
@@ -215,7 +235,8 @@ def provision_tls():
 
     def serve():
         token = encode(os.urandom(32))
-        for action in ["date", "dns", "tls", "skew", "publish", "fetch", "fetch", "ask", "desktop"]:
+        for action in ["date", "dns", "tls", "skew", "publish", "fetch", "fetch", "fetch",
+                       "dns", "ask", "desktop"]:
             query, address = udp.recvfrom(1024)
             assert query[12:] == b"\x02ok\x04test\x00\x00\x01\x00\x01"
             if action == "dns":
@@ -281,12 +302,19 @@ def provision_tls():
                     code = data["code"]
                     blob = phone(code, data["pub"])
                     result = {"token":token}
-                    waiting = True
+                    fetches = 0
                 else:
                     assert data == {"token":token, "code":code}
-                    if waiting:
-                        channel.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
-                        waiting = False
+                    polling.set()
+                    assert resume.wait(10), "Gateway setup capture stalled"
+                    resume.clear()
+                    fetches += 1
+                    if fetches < 3:
+                        if fetches == 1:
+                            # Truncated HTTPS response. Keep the session alive.
+                            channel.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{")
+                        else:
+                            channel.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
                         req.close()
                         continue
                     result = blob
@@ -303,11 +331,15 @@ def provision_tls():
     threading.Thread(target=serve, daemon=True).start()
 
 
+polling = threading.Event()
+resume = threading.Event()
 sent = threading.Event()
 served = threading.Event()
 
 
 def test_ask():
+    type_line('gateway ask "test window"')
+    wait_for("gateway: DNS failed", "ask-dns", timeout=20)
     for cmd in ("terminal", "desktop"):
         if cmd == "terminal":
             type_line('gateway ask "test window"')

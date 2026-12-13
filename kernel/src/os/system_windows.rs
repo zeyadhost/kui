@@ -188,6 +188,10 @@ impl KuiOs {
         };
         fb.draw_text_clipped(x, y, width, &hint, p.text, false);
         fb.draw_text_clipped(x, y + 32, width, &self.gateway_status, p.text, true);
+        if !self.gateway_retry.is_empty() {
+            let retry = format!("Retrying… {}", self.gateway_retry);
+            fb.draw_text_clipped(x, y + 116, width, &retry, p.text, false);
+        }
         fb.draw_text_clipped(x, y + 68, width, warning, p.muted, false);
         fb.draw_text_clipped(x, y + 92, width, "Check the fingerprint after pairing. Never type a key into Run.", p.muted, false);
         let [action,close] = dialog_actions(Rect::new(x, body.y + body.h - compact::ACTION_HEIGHT - 4, width, compact::ACTION_HEIGHT));

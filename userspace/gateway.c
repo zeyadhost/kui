@@ -44,7 +44,7 @@ enum { NO_DEVICE = 1, NO_LINK, NO_LEASE, INIT_FAILED, NO_DNS };
 static const char *network_error(long state, const char *fallback) {
     // Static networking can work without a lease. Preserve local setup
     // failures (clock, entropy, trust store) even when DHCP failed.
-    if (fallback && fallback != no_station && fallback != dns_failure && fallback != tcp_failure)
+    if (fallback != no_station && fallback != dns_failure && fallback != tcp_failure)
         return fallback;
     switch (state) {
     case NO_DEVICE: return "No supported network device. Check the adapter.";
@@ -104,15 +104,12 @@ static int post(const char *path, const char *json, const char *key) {
     // With no LAN resolver, use the already associated ESP-AT station.
     int radio = !server && access("/etc/resolv.conf", R_OK) != 0;
     failure = NULL;
-    long state = syscall(SYS_ioctl, ai, NET_STATE, 0);
-    const char *err;
-    if (!radio && state != NO_LEASE && (err = network_error(state, NULL))) {
-        failure = err;
-        goto end;
-    }
-    err = connect_tls(host, port, server, root, radio);
+    // Try the selected transport first. Link state can change during DNS,
+    // and an explicit resolver does not need the DHCP nameserver.
+    const char *err = connect_tls(host, port, server, root, radio);
     if (err) {
-        failure = network_error(state, err);
+        long state = syscall(SYS_ioctl, ai, NET_STATE, 0);
+        failure = state == NO_DNS && (server || err == tcp_failure) ? err : network_error(state, err);
         goto end;
     }
     int n = snprintf(headers, sizeof headers,
@@ -219,7 +216,7 @@ static int pair(void) {
     notice(msg);
     problem = "Code expired. Request a new code.";
     waiting = 1;
-    int interrupted = 0;
+    const char *retry = NULL;
     for (int i = 0; i < 100 && time(NULL) < exp; i++) {
         sleep(3);
         if (syscall(SYS_ioctl, ai, CANCELLED, 0) != 0) {
@@ -230,12 +227,19 @@ static int pair(void) {
         if (status == 204 || status == 503 || !status) {
             problem = failure ? failure : status == 204 ? "Code expired. Request a new code."
                                                        : "Relay busy. Retry pairing later.";
-            if (failure && !interrupted) {
-                notice(failure);
-                interrupted = 1;
-            } else if (status == 204 && interrupted) {
-                notice(msg);
-                interrupted = 0;
+            // The same code and token remain valid during a transient failure.
+            const char *next = status == 204 ? NULL : problem;
+            if (next != retry) {
+                char line[144];
+                // Reserve manual recovery instructions for the final failure.
+                const char *reason = next ? next : "";
+                const char *end = strstr(reason, ". ");
+                int len = end ? (int)(end - reason + 1) : (int)strlen(reason);
+                snprintf(line, sizeof line, "RETRY:%.*s", len, reason);
+                frame(line);
+                if (next)
+                    fprintf(stderr, "gateway: %.*s Retrying.\n", len, reason);
+                retry = next;
             }
             continue;
         }
