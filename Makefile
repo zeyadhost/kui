@@ -19,9 +19,12 @@ icons:
 iso:
 	./scripts/build-iso.sh
 
-.PHONY: wifi-probe
+.PHONY: wifi-probe check-wifi-boot
 wifi-probe:
 	KUI_WIFI_PROBE=1 ./scripts/build-iso.sh
+
+check-wifi-boot: wifi-probe
+	python3 scripts/check-wifi-boot.py
 
 run:
 	./scripts/run.sh

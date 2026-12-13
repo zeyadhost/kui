@@ -163,6 +163,12 @@ impl Dma {
 }
 
 pub fn init() {
+    // Revoking PCI mastering after the probe cannot undo earlier DMA.
+    // Do not bind the persistent home or import files during a lab boot.
+    #[cfg(feature = "wifi-probe")]
+    if crate::wifi_lab() {
+        return;
+    }
     let devices = pci::scan_all();
     let mut paravirtual = None;
     for dev in &devices {
@@ -195,6 +201,10 @@ pub fn init() {
 // Only bind a new USB identity on an explicit mount. A stale or
 // disconnected handle is never silently redirected to replacement media.
 pub fn mount_capacity() -> Option<u64> {
+    #[cfg(feature = "wifi-probe")]
+    if crate::wifi_lab() {
+        return None;
+    }
     without_interrupts(|| {
         let mut home = HOME.lock();
         if home.is_none() {
