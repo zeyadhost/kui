@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Disposable 8086:24f3 experiment. No driver registration or NIC handle.
 mod firmware;
+mod shutdown;
+mod timing;
 mod transport;
 mod wire;
 
@@ -11,6 +13,7 @@ use crate::{
 use alloc::format;
 use core::arch::x86_64::{__cpuid, _rdtsc};
 use firmware::Result;
+use shutdown::{DmaFault, StopError};
 
 type Log<'a> = dyn FnMut(&str) + 'a;
 
@@ -18,16 +21,17 @@ type Log<'a> = dyn FnMut(&str) + 'a;
 struct Timer(u64);
 impl Timer {
     fn new() -> Result<Self> {
-        if __cpuid(0).eax < 0x15 {
-            return Err("missing TSC leaf");
-        }
-        let c = __cpuid(0x15);
-        let hz = (u64::from(c.ecx) * u64::from(c.ebx))
-            .checked_div(u64::from(c.eax))
-            .ok_or("no TSC ratio")?;
-        if !(100_000_000..=10_000_000_000).contains(&hz) {
-            return Err("no TSC frequency");
-        }
+        let (crystal, num, den) = if __cpuid(0).eax >= 0x15 {
+            let c = __cpuid(0x15);
+            (c.ecx, c.ebx, c.eax)
+        } else {
+            (0, 0, 0)
+        };
+        let hz = timing::tsc_hz(crystal, num, den, || {
+            crate::arch::gdt_idt::without_interrupts(|| {
+                crate::drivers::rtc::measure_periodic(|| unsafe { _rdtsc() as u32 })
+            })
+        })?;
         Ok(Self(hz.div_ceil(1_000_000)))
     }
     fn now(self) -> u64 {
@@ -106,7 +110,7 @@ fn reset(dev: &PciDevice, t: Timer, log: &mut Log) -> Result<bool> {
     Err("missing PCIe capability")
 }
 
-fn run(dev: &PciDevice, t: Timer, log: &mut Log) -> Result<()> {
+fn run(dev: &PciDevice, t: Timer, log: &mut Log) -> core::result::Result<(), StopError> {
     let bar = dev.read_bar(0);
     log(&format!(
         "wifi: 8086:24f3 {:02x}:{:02x}.{} rev={:02x} BAR0={:#x}",
@@ -122,14 +126,14 @@ fn run(dev: &PciDevice, t: Timer, log: &mut Log) -> Result<()> {
         || dev.read32(0x10) & 15 != 4
         || bar.base.checked_add(8192).is_none()
     {
-        return Err("invalid BAR0");
+        return Err("invalid BAR0".into());
     }
     let mmio = paging::try_map_mmio(bar.base, 8192).ok_or("BAR0 mapping")?;
     let l1 = reset(dev, t, log)?;
     let rev = unsafe { core::ptr::read_volatile((mmio + 0x28) as *const u32) };
     log(&format!("wifi: FLR done HW_REV={rev:08x} L1={l1}"));
     if rev == 0 || rev == u32::MAX {
-        return Err("no hardware revision");
+        return Err("no hardware revision".into());
     }
     let fw = firmware::verified()?;
     log(&format!(
@@ -145,28 +149,34 @@ fn run(dev: &PciDevice, t: Timer, log: &mut Log) -> Result<()> {
     // Do not recycle any DMA memory unless the device confirmed stop.
     match radio.stop() {
         Ok(()) => pmm::free_contiguous(dma, transport::PAGES),
-        Err(e) => {
-            radio.report(e, log);
-            return Err("DMA arena retained");
+        Err(StopError::Contained(why)) => {
+            radio.report(why, log);
+            return Err("PCI master off, DMA arena retained".into());
         }
+        Err(fault) => return Err(fault),
     }
-    result
+    result.map_err(StopError::from)
 }
 
-pub fn probe(devices: &[PciDevice], log: &mut Log) {
+pub fn probe(devices: &[PciDevice], log: &mut Log) -> core::result::Result<(), DmaFault> {
     let Some(dev) = devices.iter().find(|p| {
         (p.vendor_id, p.device_id, p.class_code, p.subclass) == (0x8086, 0x24f3, 2, 0x80)
     }) else {
         log("wifi: 8086:24f3 absent, skipped");
-        return;
+        return Ok(());
     };
     let timer = Timer::new();
-    match timer.and_then(|t| run(dev, t, log)) {
+    match timer
+        .map_err(StopError::from)
+        .and_then(|t| run(dev, t, log))
+    {
         Ok(()) => log("wifi: probe stopped, DMA off"),
-        Err(why) => log(&format!("wifi: stopped: {why}")),
+        Err(StopError::Contained(why)) => log(&format!("wifi: stopped: {why}")),
+        Err(StopError::Unconfirmed(fault)) => return Err(fault),
     }
     // Give the operator time to photograph the transient boot log.
     if let Ok(t) = timer {
         let _ = t.delay(6_000_000);
     }
+    Ok(())
 }

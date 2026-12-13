@@ -236,6 +236,8 @@ pub extern "C" fn _start() -> ! {
             );
         }
     }
+    #[cfg(feature = "wifi-probe")]
+    wifi_probe(&pci_devs, &mut fb, &mut row);
     let usb = xhci::init(&pci_devs);
     crate::drivers::block::init();
     crate::home::init();
@@ -284,8 +286,6 @@ pub extern "C" fn _start() -> ! {
             "com1: unavailable"
         },
     );
-    #[cfg(feature = "wifi-probe")]
-    wifi_probe(&pci_devs, &mut fb, &mut row);
     net::init(&pci_devs, &mut |msg| boot_log(&mut fb, &mut row, msg));
     home::set_resolver(net::stats().dns);
     boot_log(&mut fb, &mut row, "desktop: initializing");
@@ -441,8 +441,24 @@ fn panic(info: &PanicInfo) -> ! {
 mod iwl8260;
 
 #[cfg(feature = "wifi-probe")]
+fn wifi_lab() -> bool {
+    // Decide once before any radio DMA, including for later USB mount requests.
+    static LAB: spin::Once<bool> = spin::Once::new();
+    *LAB.call_once(|| boot_argument(b"intel-wifi=probe"))
+}
+
+#[cfg(feature = "wifi-probe")]
 fn wifi_probe(devices: &[pci::PciDevice], fb: &mut Framebuffer, row: &mut i32) {
-    if boot_argument(b"intel-wifi=probe") {
-        iwl8260::probe(devices, &mut |line| boot_log(fb, row, line));
+    if wifi_lab() {
+        boot_log(fb, row, "wifi: lab boot uses RAM home only. Saved files and vault stay offline.");
+        if let Err(fault) = iwl8260::probe(devices, &mut |line| boot_log(fb, row, line)) {
+            // Preserve the diagnostic even if the earlier boot log filled the display.
+            if *row + 5 * 16 > fb.height {
+                fb.clear(0);
+                *row = 8;
+            }
+            fault.report(|line| boot_log(fb, row, line));
+            halt_forever();
+        }
     }
 }

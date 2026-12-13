@@ -3,6 +3,7 @@
 //! command IDs are taken as interface facts, not imported driver code.
 use super::{
     firmware::{Firmware, Image, Result},
+    shutdown::{Readback, Shutdown, StopError},
     wire::{self, Events},
     Log, Timer,
 };
@@ -48,7 +49,7 @@ pub struct Radio<'a> {
     tx: u8,
     events: Events,
     stage: &'static str,
-    stop_failed: bool,
+    shutdown: Shutdown,
     dest: u32,
     size: usize,
 }
@@ -63,7 +64,7 @@ impl<'a> Radio<'a> {
             tx: 0,
             events: Events::default(),
             stage: "prepare",
-            stop_failed: false,
+            shutdown: Shutdown::default(),
             dest: 0,
             size: 0,
         }
@@ -139,24 +140,32 @@ impl<'a> Radio<'a> {
     }
     // OpenBSD if_iwm.c iwm_apm_stop. Always revoke PCI mastering even
     // on a timeout. The caller quarantines DMA pages if stop fails.
-    pub fn stop(&mut self) -> Result<()> {
-        if self.stop_failed {
-            return Err("previous stop failed");
-        }
-        self.stop_failed = true;
-        self.write(MASK, 0);
-        self.set(RESET, 1 << 9);
-        let idle = self.wait(RESET, 1 << 8, 1 << 8, 100_000, "STOP_MASTER timeout");
-        self.dev.write32(4, 0x402);
-        idle?;
-        if self.dev.read32(4) & 4 != 0 {
-            return Err("master still enabled");
-        }
-        self.write(RESET, 0x80);
-        self.timer.delay(5000)?;
-        fence(Ordering::SeqCst);
-        self.stop_failed = false;
-        Ok(())
+    pub fn stop(&mut self) -> core::result::Result<(), StopError> {
+        let mut shutdown = core::mem::take(&mut self.shutdown);
+        let result = shutdown.stop(
+            || {
+                self.write(MASK, 0);
+                self.set(RESET, 1 << 9);
+                let idle = self.wait(RESET, 1 << 8, 1 << 8, 100_000, "STOP_MASTER timeout");
+                (idle, self.read(RESET))
+            },
+            || {
+                // Write command only, leaving W1C status bits untouched.
+                self.dev.write32(4, 0x402);
+                Readback {
+                    command_status: self.dev.read32(4),
+                    id: self.dev.read32(0),
+                }
+            },
+            || {
+                self.write(RESET, 0x80);
+                self.timer.delay(5000)?;
+                fence(Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        self.shutdown = shutdown;
+        result
     }
 
     // OpenBSD if_iwm.c iwm_prepare_card_hw, iwm_start_hw, iwm_apm_init,
@@ -435,7 +444,7 @@ impl<'a> Radio<'a> {
         });
         log(&format!("wifi: INIT_COMPLETE {} PHY records", db.len()));
         self.stage = "stop INIT";
-        self.stop()?;
+        self.stop().map_err(StopError::reason)?;
         unsafe { ptr::write_bytes(self.mem(0), 0, PAGES * PAGE) }
         self.rx = 0;
         self.tx = 0;
