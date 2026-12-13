@@ -4,15 +4,36 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 ## [Unreleased]
 
-### Added
+## [0.2.1] - 2026-12-13
 
-- Experimental wired Intel I219-LM driver for `8086:550a` with boot diagnostics for the MAC, link and DHCP result. Hardware verification is pending.
-- `make check-dns` now checks Intel e1000 alongside VirtIO and RTL8139 in QEMU.
-- [Hardware evidence from a Dell Latitude 5450](assets/probe/meteor-lake-7d45-hardware.png) on 2026-12-13 (`a3a7937`). Intel `8086:7d45` reported IP 12.70, `GuC staged`, `WOPCM ok 832 KiB` and `GGTT busy 254P/0Z`. The scan found no zero entry, so the probe skipped the GGTT write, readback and restore. The CPU rendered the desktop.
+### Performance
 
-### Fixed
+The QEMU host renderer now reads back only the rectangles that changed on the Vulkan desktop. On one Intel Core Ultra 5 135U machine, the horse scene went from about 19.6 FPS to 24.5 FPS with client arrays and 25.0 FPS with vertex buffers. These rates include transfers, GPU readback and window updates. They measure kui's own scene loop in QEMU. The test produced no native GPU result or upstream glmark2 score. (`a3a7937`, [#12](https://github.com/zeyadhost/kui/pull/12))
 
-- Compact spaces desktop shortcuts 76 px apart. Generated windows show empty tables, count omitted rows and mark truncated text. Pending status labels and clipped Inter text use the same ellipsis.
+| Measurement | Full readback | Dirty rectangles | Change |
+|---|---:|---:|---:|
+| Scene frame time | 50.98 ms | 40.41 ms | −20.7% |
+| Horse, client arrays | 19.55 FPS | 24.5 FPS | +25% |
+| Horse, vertex buffers | 19.65 FPS | 25.0 FPS | +27% |
+| Vulkan readback and publication | 18.38 ms | 1.60 ms | −91.3% |
+| Transfers as a share of frame time | 45.9% | 17.0% | ≈29 percentage points lower |
+| Renderer CPU use (one logical core = 100%) | 41.15% | 11.00% | −30.15 percentage points |
+
+### Hardware evidence
+
+On 2026-12-13, a Dell Latitude 5450 running `a3a7937` reported graphics IP 12.70, `GuC staged`, `WOPCM ok 832 KiB` and `GGTT busy 254P/0Z` for its Meteor Lake GPU (`8086:7d45`). The scan counted 254 present entries (`254P`) and a longest free run of zero entries (`0Z`), so the probe skipped the GGTT write, readback and restore. The CPU rendered the desktop. [System → Hardware photograph](https://github.com/zeyadhost/kui/blob/23b2b51fef622d43b6cedbcc0cafc6dce74ff927/assets/probe/meteor-lake-7d45-hardware.png) (`23b2b51`, [#13](https://github.com/zeyadhost/kui/pull/13))
+
+### Networking
+
+The experimental Intel I219-LM driver targets only `8086:550a` and skips neighbouring I219 IDs. It recovers the MAC address from firmware, bounds reset time, and uses MDIC to initialise the PHY and start autonegotiation. Separate 64-entry receive and transmit rings let the driver move packets without allocating memory. Boot diagnostics report the MAC, link and DHCP result. (`5108e10`, [#15](https://github.com/zeyadhost/kui/pull/15))
+
+The driver passed host tests. Physical wired verification on the Latitude 5450 remains open in [#5](https://github.com/zeyadhost/kui/issues/5). Separately, `make check-dns` now covers e1000 alongside VirtIO and RTL8139 in QEMU.
+
+### Desktop and docs
+
+- Compact spaces desktop shortcuts 76 px apart. Generated windows show empty tables, count omitted rows and mark truncated text. Pending status labels and clipped Inter text use the same ellipsis. Rendering tests enforce the frame and spacing rules. (`121ff7e`, `e557578`)
+- The rewritten guide ties design rules to measured behaviour. GitHub Actions runs desktop regression checks in software-only QEMU. (`6353d29`, `27101fe`)
+- The README and social preview use the kui wordmark. The website moved to [zeyadhost/kui-website](https://github.com/zeyadhost/kui-website). (`58c8340`, [#9](https://github.com/zeyadhost/kui/pull/9), `4ffd34c`, [#10](https://github.com/zeyadhost/kui/pull/10), `6a06db4`, [#11](https://github.com/zeyadhost/kui/pull/11))
 
 ## [0.2.0] - 2026-12-12
 
@@ -67,6 +88,7 @@ The boot ISO grew from 5.35 MB to 28.30 MB. The sources, licenses and build inpu
 - Compact tables keep descenders visible. Text fields align the caret, selection, and horizontal scrolling with the displayed glyphs.
 - In Compact Run, Enter submits and Esc cancels. Keyboard focus is distinct from the default action, and the resize grip and separate action targets remain usable in narrow windows.
 
-[Unreleased]: https://github.com/zeyadhost/kui/compare/v0.2.0...main
+[Unreleased]: https://github.com/zeyadhost/kui/compare/v0.2.1...main
+[0.2.1]: https://github.com/zeyadhost/kui/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/zeyadhost/kui/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/zeyadhost/kui/releases/tag/v0.1.0
