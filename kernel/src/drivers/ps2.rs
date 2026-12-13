@@ -371,6 +371,21 @@ fn mouse_byte(byte: u8) {
     }
 }
 
+// Clear consumed character storage as well as unread input at the lab prompt.
+#[cfg(feature = "wifi-probe")]
+pub fn clear_boot_keys() {
+    without_interrupts(|| {
+        let mut input = INPUT.lock();
+        for slot in &mut input.keys {
+            unsafe {
+                core::ptr::write_volatile(slot, Some(KeyEvent::Char('\0')));
+                core::ptr::write_volatile(slot, None);
+            }
+        }
+        input.k_tail = input.k_head;
+    });
+}
+
 pub fn pop_key() -> Option<KeyEvent> {
     without_interrupts(|| INPUT.lock().pop_key())
 }

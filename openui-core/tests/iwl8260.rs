@@ -5,6 +5,8 @@ mod association;
 mod firmware;
 #[path = "../../kernel/src/drivers/iwl8260/wire.rs"]
 mod wire;
+#[path = "../../kernel/src/drivers/iwl8260/wpa.rs"]
+mod wpa;
 use firmware::word;
 
 #[test]
@@ -637,4 +639,74 @@ fn missing_crystal_or_ratio_uses_bounded_rtc_sample_with_same_limits() {
     for sample in [None, Some((0, 1_562_499)), Some((0, 156_250_001))] {
         assert!(tsc_hz(0, 0, 0, || sample).is_err());
     }
+}
+
+#[test]
+fn wpa_requires_matching_network_and_emits_only_the_station_rsne() {
+    let mut f = advertisement(AP);
+    f[32] = 100;
+    f[34] |= 16;
+    f.extend([5, 4, 1, 2, 0, 0]);
+    f.extend(wpa::RSNE);
+    let mut ap = beacon(&wrap(&f), (6, -46)).unwrap();
+    let plain = ap.request(LOCAL, Step::Assoc);
+    assert!(ap.enable_wpa(b"other").is_err());
+    assert_eq!(plain, ap.request(LOCAL, Step::Assoc));
+    ap.enable_wpa(&[b'x', 255]).unwrap();
+    let req = ap.request(LOCAL, Step::Assoc);
+    assert_eq!(req[24], plain[24] | 16);
+    assert_eq!(&req[plain.len()..], wpa::RSNE);
+    ap.gp2 = 123;
+    let b = ap.associated_mac(LOCAL, 42).unwrap();
+    assert_eq!((b[4], b[52], b[100]), (2, 4, 1));
+    assert_eq!(word(&b, 104), Ok(102523));
+    assert_eq!(word(&b, 124), Ok(200));
+    assert_eq!(word(&b, 136), Ok(42));
+    let tx = ap.key_tx(LOCAL, 2, &[0; 121], 0x20000).unwrap();
+    assert_eq!(&tx.cmd[..4], &[0x1c, 0, 2, 5]);
+    assert_eq!(&tx.cmd[60..62], &[8, 1]);
+    assert_eq!(&tx.cmd[64..70], &AP);
+    assert_eq!(&tx.cmd[70..76], &LOCAL);
+    assert_eq!(&tx.cmd[84..92], wpa::LLC);
+    assert!(ap.key_tx(LOCAL, 3, &[0; 165], 0x20000).is_err());
+    for off in [7, 13, 19, 20] {
+        let mut ie = wpa::RSNE.to_vec();
+        ie[off] ^= 64;
+        assert!(!wpa::compatible(&ie));
+    }
+}
+
+#[test]
+fn associated_unicast_eapol_can_share_the_reply_page() {
+    let ap = beacon(&wrap(&advertisement(AP)), (6, -50)).unwrap();
+    let mut rx = wire::Events::default();
+    rx.keys = Some(wire::KeyEvents::new(&ap, LOCAL));
+    rx.begin_exchange(Exchange::new(Step::Assoc, LOCAL, &ap));
+    let mut f = response(8, [0; 6]);
+    f.truncate(24);
+    f[1] = 2;
+    f.extend(wpa::LLC);
+    f.extend([2, 3, 0, 0]);
+    rx.page(&over_air(&f, 44)).unwrap();
+    assert!(rx.keys.as_ref().unwrap().body.is_none());
+    let mut assoc = response(0x10, [0, 0, 0, 0, 42, 192]);
+    assoc.extend([1, 1, 0x82]);
+    let mut page = over_air(&assoc, 44);
+    page.extend(over_air(&f, 44));
+    rx.page(&page).unwrap();
+    assert_eq!(
+        **rx.keys.as_ref().unwrap().body.as_ref().unwrap(),
+        [2, 3, 0, 0]
+    );
+    assert!(rx.page(&over_air(&f, 44)).is_err());
+    for off in [0, 1, 4, 10, 16, 22, 24, 31, 33] {
+        let mut bad = f.clone();
+        bad[off] ^= 1;
+        assert!(wpa::key_body(&bad, &AP, &LOCAL).is_none());
+    }
+    f[0] = 0x88;
+    f.splice(24..24, [0, 0]);
+    assert!(wpa::key_body(&f, &AP, &LOCAL).is_some());
+    f[24] = 128;
+    assert!(wpa::key_body(&f, &AP, &LOCAL).is_none());
 }

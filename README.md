@@ -223,7 +223,7 @@ On a Dell Latitude 5450 (`8086:24f3`, build `1065dd0`), the Intel 8260 completed
 
 **The lab entry now transmits.** Use a controlled radio environment where you have permission to test the strongest AP. `make wifi-probe` builds `build/kui-wifi.iso`. Select **kui (8260 probe)** to pass `intel-wifi=probe`. Only the opt-in kernel includes the [experiment](kernel/src/drivers/iwl8260/mod.rs).
 
-After a single passive scan of channels 1–11 completes, the probe selects the strongest eligible infrastructure beacon with a visible SSID and compatible basic rates. It uses the lowest basic rate for Open System authentication, then sends an association request only after a successful local TX completion and a matching transaction 2 response with status zero. It stops after the response or a bounded failure. There is no second AP attempt.
+After a single passive scan of channels 1–11 completes, the probe selects the strongest eligible infrastructure beacon with a visible SSID and compatible basic rates. It uses the lowest basic rate for Open System authentication, then sends an association request only after a successful local TX completion and a matching transaction 2 response with status zero. With only `intel-wifi=probe`, it stops after the response or a bounded failure. There is no second AP attempt.
 
 Open System replies are unauthenticated. A matching response with status zero does not prove who sent it or whether it belongs to this exchange. Check the AP log independently before claiming that the AP accepted the station.
 
@@ -235,7 +235,13 @@ The probe runs before storage initialization. With `intel-wifi=probe` the lab ke
 
 Ordinary probe failures return to the desktop. If two attempts to disable PCI bus mastering cannot confirm that DMA is off, the lab kernel keeps the ring and firmware pages reserved and halts before networking starts. Photograph the `wifi:` register lines, power off and select plain **kui** on the next boot to skip the probe.
 
-Management TX, authentication and association still need a physical boot. The [host tests](openui-core/tests/iwl8260.rs) use synthetic notifications. An AP that requires security may reject the request. There is no WPA, four-way handshake, data path or DHCP on this radio.
+On `ae6e3f7` the Latitude reported a matching START, TX status `0x01` for both management frames, Open System transaction 2 with status zero, association status zero with AID 1 and a clean DMA stop.
+
+**Optional WPA2 lab exchange.** On the probe entry, press **E**, append `wifi-wpa2=prompt` to the existing `cmdline: intel-wifi=probe` line and boot with **F10**. Enter your test AP's SSID and passphrase on the built-in US-layout keyboard when prompted. Both inputs are hidden. Each has a 120-second timeout. Use printable ASCII, 1–32 bytes for the SSID and 8–63 for the passphrase. Press **Esc** to cancel. Never put either value on the command line. USB keyboards start later.
+
+The strongest eligible beacon must match the entered SSID and offer WPA2-PSK with CCMP and no mandatory management frame protection. Otherwise the probe stops before authentication. It uses RDRAND for a fresh station nonce. After association it accepts only EAPOL-Key traffic from that AP to this station. It checks the replay counter, nonce and message 3 MIC, verifies the wrapped RSN element and group key field, and stops after the message 4 TX result. It installs no keys. The prompt and handshake use temporary buffers that are wiped on drop.
+
+The [host tests](openui-core/tests/iwl8260.rs) use synthetic frames. The 8260 has yet to complete this exchange on hardware. A message 4 TX completion cannot confirm that the AP accepted it. Check the AP log separately. This probe has no encrypted data path, DHCP or IP networking.
 
 ## Processes and memory
 

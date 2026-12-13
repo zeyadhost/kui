@@ -3,7 +3,9 @@
 //! layout crosses the device boundary. Numbers below are wire offsets.
 use super::association::{self, Beacon, Exchange};
 use super::firmware::{word, Result};
+use super::wpa;
 use alloc::{format, vec::Vec};
+use zeroize::Zeroizing;
 fn put(buf: &mut [u8], off: usize, value: u32) {
     buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
 }
@@ -131,6 +133,45 @@ pub fn signal(data: &[u8]) -> Option<(u16, i16)> {
         .contains(&channel)
         .then_some((channel, -i16::from(energy)))
 }
+// At most one incoming EAPOL-Key. M1 can share the association RX page,
+// and M3 can precede the Q5 completion of M2. No general data queue.
+pub struct KeyEvents {
+    ap: [u8; 6],
+    local: [u8; 6],
+    channel: u16,
+    associated: bool,
+    pub body: Option<Zeroizing<Vec<u8>>>,
+    pub slot: Option<u8>,
+    pub status: Option<u8>,
+}
+impl KeyEvents {
+    pub fn new(ap: &Beacon, local: [u8; 6]) -> Self {
+        Self {
+            ap: ap.bssid,
+            local,
+            channel: ap.channel,
+            associated: false,
+            body: None,
+            slot: None,
+            status: None,
+        }
+    }
+    fn receive(&mut self, data: &[u8], channel: u16) -> Result<()> {
+        if !self.associated || self.channel != channel {
+            return Ok(());
+        }
+        if let Some(body) =
+            association::checked_frame(data).and_then(|f| wpa::key_body(f, &self.ap, &self.local))
+        {
+            if self.body.is_some() {
+                return Err("duplicate EAPOL-Key");
+            }
+            self.body = Some(Zeroizing::new(body.to_vec()));
+        }
+        Ok(())
+    }
+}
+
 // FreeBSD if_iwm.c iwm_handle_rxb, OpenBSD if_iwmreg.h iwm_rx_packet.
 // A completed page may contain several 64-byte-aligned notifications.
 // Keep asynchronous events even if they arrive beside a command response.
@@ -143,6 +184,8 @@ pub struct Events {
     pub complete: bool,
     pub result: Option<Beacon>,
     pub exchange: Option<Exchange>,
+    pub keys: Option<KeyEvents>,
+    phy_gp2: u32,
     pub session_active: bool,
     session_uid: Option<u32>,
     // Preserve the two replies independently of later packets on the same page.
@@ -229,19 +272,29 @@ impl Events {
         self.exchange = Some(exchange);
     }
 
-    fn mpdu(&mut self, data: &[u8]) {
+    fn mpdu(&mut self, data: &[u8]) -> Result<()> {
         let Some((channel, dbm)) = self.phy.take() else {
-            return;
+            return Ok(());
         };
         if self.scanning {
             if self.result.as_ref().is_none_or(|old| dbm > old.dbm) {
-                if let Some(ap) = association::beacon(data, (channel, dbm)) {
+                if let Some(mut ap) = association::beacon(data, (channel, dbm)) {
+                    ap.gp2 = self.phy_gp2;
                     self.result = Some(ap);
                 }
             }
         } else if let Some(exchange) = &mut self.exchange {
             exchange.reply(data, channel);
+            if let Some(keys) = &mut self.keys {
+                keys.associated = exchange
+                    .response
+                    .is_some_and(|r| r.validate(association::Step::Assoc).is_ok());
+            }
         }
+        if let Some(keys) = &mut self.keys {
+            keys.receive(data, channel)?;
+        }
+        Ok(())
     }
 
     pub fn page(&mut self, mut page: &[u8]) -> Result<()> {
@@ -273,6 +326,13 @@ impl Events {
             } else if id == 0x1c && page[7] == association::QUEUE {
                 if let Some(exchange) = &mut self.exchange {
                     exchange.completion(page[6], data)?;
+                } else if let Some(keys) = &mut self.keys {
+                    if keys.slot == Some(page[6]) && keys.status.is_none() {
+                        if data.len() < 44 || data[0] != 1 {
+                            return Err("invalid EAPOL TX status");
+                        }
+                        keys.status = Some(data[36]);
+                    }
                 }
             } else if page[7] & 0x80 != 0 {
                 match id {
@@ -290,8 +350,11 @@ impl Events {
                         self.calibration
                             .push(data.get(..size).ok_or("calibration length")?.to_vec());
                     }
-                    0xc0 if self.scanning || self.exchange.is_some() => self.phy = signal(data),
-                    0xc1 => self.mpdu(data),
+                    0xc0 if self.scanning || self.exchange.is_some() || self.keys.is_some() => {
+                        self.phy = signal(data);
+                        self.phy_gp2 = word(data, 4).unwrap_or(0);
+                    }
+                    0xc1 => self.mpdu(data)?,
                     // iwl_umac_scan_complete, UID zero. An iteration or a beacon
                     // cannot release the channel for association.
                     0x10f | 0xf if self.scanning && word(data, 0)? == 0 => {

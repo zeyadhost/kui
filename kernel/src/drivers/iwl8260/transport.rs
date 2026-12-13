@@ -4,8 +4,10 @@
 use super::{
     association::{self, Beacon, Exchange, Step},
     firmware::{Firmware, Image, Result},
+    prompt,
     shutdown::{Readback, Shutdown, StopError},
     wire::{self, Events},
+    wpa::{Credentials, Handshake},
     Log, Timer,
 };
 use crate::{drivers::pci::PciDevice, mm::phys_to_virt};
@@ -14,6 +16,7 @@ use core::{
     ptr,
     sync::atomic::{fence, Ordering},
 };
+use zeroize::{Zeroize, Zeroizing};
 
 // One page-aligned DMA32 arena. RX is 256 x 4K, RBDs are u32 addresses
 // shifted by 8, status starts with a u16 closed index. Each TX queue has
@@ -28,8 +31,8 @@ const CMD: usize = KEEP + PAGE;
 const STAGE: usize = CMD + PAGE;
 const CHUNK: usize = 128 * 1024;
 const CSS: usize = STAGE + CHUNK;
-// The management queue follows the paging blocks. Neither frame shares
-// storage with commands, firmware staging or the other outstanding slot.
+// Q5 follows the paging blocks. Four 256-byte slots hold auth, association,
+// M2 and M4 independently of commands and firmware staging.
 const MGMT: usize = CSS + (1 + 5 * 8) * PAGE;
 const FRAMES: usize = MGMT + 8 * PAGE;
 pub const PAGES: usize = FRAMES / PAGE + 1;
@@ -121,7 +124,10 @@ impl<'a> Radio<'a> {
         self.events.log_time_event(log);
         log(&format!("wifi: {}: {why}", self.stage));
         if self.size != 0 {
-            log(&format!("wifi: firmware dst={:08x} len={}", self.dest, self.size));
+            log(&format!(
+                "wifi: firmware dst={:08x} len={}",
+                self.dest, self.size
+            ));
         }
         if let Some((id, slot)) = self.events.pending {
             log(&format!("wifi: pending cmd={id:#06x} Q0 slot={slot}"));
@@ -175,6 +181,11 @@ impl<'a> Radio<'a> {
             },
         );
         self.shutdown = shutdown;
+        if result.is_ok() {
+            // Only after STOP_MASTER and PCI readback. Failed containment
+            // must leave the DMA pages reserved and untouched.
+            unsafe { core::slice::from_raw_parts_mut(self.mem(0), PAGES * PAGE) }.zeroize();
+        }
         result
     }
 
@@ -351,7 +362,7 @@ impl<'a> Radio<'a> {
         ready: impl Fn(&Events) -> bool,
     ) -> Result<()> {
         let timer = self.timer;
-        let mut data = [0; PAGE];
+        let mut data = Zeroizing::new([0; PAGE]);
         timer.poll(us, why, || {
             self.healthy()?;
             if ready(&self.events) {
@@ -368,7 +379,7 @@ impl<'a> Radio<'a> {
                     ptr::copy_nonoverlapping(page, data.as_mut_ptr(), PAGE);
                     ptr::write_bytes(page, 0, PAGE);
                 }
-                self.events.page(&data)?;
+                self.events.page(&data[..])?;
                 self.rx = self.rx.wrapping_add(1);
                 fence(Ordering::SeqCst);
                 self.write(RX_WRITE, wire::replenish(self.rx));
@@ -435,6 +446,12 @@ impl<'a> Radio<'a> {
     // iwm_send_phy_db_data, iwm_send_bt_init_conf and iwm_send_dqa_cmd.
     // INIT calibration and REGULAR are separate images, never retries.
     pub fn run(&mut self, fw: &Firmware, rev: u32, l1: bool, log: &mut Log) -> Result<()> {
+        let keys = if crate::boot_argument(b"wifi-wpa2=prompt") {
+            self.stage = "local WPA2 input";
+            Some(prompt::read(self.timer, log)?)
+        } else {
+            None
+        };
         self.boot(&fw.init, rev, l1, fw.phy, "INIT", log)?;
         self.stage = "calibrate";
         self.command(0x98, &3u32.to_le_bytes())?;
@@ -457,7 +474,7 @@ impl<'a> Radio<'a> {
         log(&format!("wifi: INIT_COMPLETE {} PHY records", db.len()));
         self.stage = "stop INIT";
         self.stop().map_err(StopError::reason)?;
-        unsafe { ptr::write_bytes(self.mem(0), 0, PAGES * PAGE) }
+
         self.rx = 0;
         self.tx = 0;
         self.events = Events::default();
@@ -478,9 +495,9 @@ impl<'a> Radio<'a> {
         self.write(0x460, 0x100);
         self.command(0x1d, &wire::AUX_QUEUE)?;
         self.command(0x18, &wire::aux())?;
-        self.scan(log)
+        self.scan(log, keys)
     }
-    fn scan(&mut self, log: &mut Log) -> Result<()> {
+    fn scan(&mut self, log: &mut Log, keys: Option<Credentials>) -> Result<()> {
         self.stage = "scan config";
         // OpenBSD if_iwm.c IWM_WFMP_MAC_ADDR_0/1 fallback byte order.
         let [a, b, c, d] = self.peripheral(0xa03080).to_be_bytes();
@@ -495,7 +512,7 @@ impl<'a> Radio<'a> {
         self.events.scanning = true;
         self.command(0x10d, &wire::scan())?;
         self.receive(5_000_000, "scan completion timeout", |e| e.complete)?;
-        let ap = self
+        let mut ap = self
             .events
             .result
             .take()
@@ -504,7 +521,10 @@ impl<'a> Radio<'a> {
             "wifi: scan complete, strongest channel={} RSSI={} dBm",
             ap.channel, ap.dbm
         ));
-        self.associate(mac, &ap, log)
+        if let Some(k) = &keys {
+            ap.enable_wpa(&k.ssid)?;
+        }
+        self.associate(mac, &ap, log, keys)
     }
 
     fn setup(&mut self, id: u16, data: &[u8], log: &mut Log) -> Result<()> {
@@ -517,8 +537,14 @@ impl<'a> Radio<'a> {
     }
 
     // OpenBSD iwm_auth, iwm_enable_txq and FreeBSD iwm_auth. One
-    // non-aggregating management queue, no data queues or key material.
-    fn associate(&mut self, mac: [u8; 6], ap: &Beacon, log: &mut Log) -> Result<()> {
+    // non-aggregating queue. The firmware never receives keys.
+    fn associate(
+        &mut self,
+        mac: [u8; 6],
+        ap: &Beacon,
+        log: &mut Log,
+        keys: Option<Credentials>,
+    ) -> Result<()> {
         let q = u32::from(association::QUEUE);
         self.stage = "PHY context";
         log("wifi: adding PHY and MAC contexts, binding and station");
@@ -543,22 +569,24 @@ impl<'a> Radio<'a> {
             ap.rate()
         ));
         self.exchange(mac, ap, Step::Auth, log)?;
-        self.exchange(mac, ap, Step::Assoc, log)?;
+        if keys.is_some() {
+            self.events.keys = Some(wire::KeyEvents::new(ap, mac));
+        }
+        let aid = self.exchange(mac, ap, Step::Assoc, log)?;
+        if let Some(keys) = keys {
+            self.stage = "associated MAC";
+            self.setup(0x28, &ap.associated_mac(mac, aid)?, log)?;
+            return self.handshake(mac, ap, keys, log);
+        }
         log("wifi: observed matching association response with status 0, stopping");
         Ok(())
     }
 
-    fn exchange(&mut self, mac: [u8; 6], ap: &Beacon, step: Step, log: &mut Log) -> Result<()> {
+    fn exchange(&mut self, mac: [u8; 6], ap: &Beacon, step: Step, log: &mut Log) -> Result<u16> {
         self.stage = step.label();
         let slot = usize::from(step.slot());
         let offset = FRAMES + slot * 256;
         let tx = ap.tx(mac, step, self.address(offset))?;
-        self.store(offset, &tx.cmd);
-        self.store(MGMT + slot * 128, &tx.tfd);
-        // iwlagn_scd_bc_tbl: 256 LE16 entries plus the first 64 mirrored.
-        let count = SCHED + 2 * (320 * usize::from(association::QUEUE) + slot);
-        self.store(count, &tx.count);
-        self.store(count + 512, &tx.count);
         self.events.begin_exchange(Exchange::new(step, mac, ap));
         match step {
             Step::Auth => log("wifi: auth TX Open System algorithm=0 transaction=1 status=0"),
@@ -572,16 +600,17 @@ impl<'a> Radio<'a> {
                 }
             )),
         }
-        fence(Ordering::SeqCst);
-        self.write(
-            0x460,
-            (u32::from(association::QUEUE) << 8) | (slot as u32 + 1),
-        );
+        self.submit(slot, &tx);
         // A matching reply can precede the firmware TX completion on the RX ring.
         self.receive(400_000, "TX completion timeout", |e| {
             e.exchange.as_ref().is_some_and(|x| x.tx.is_some())
         })?;
-        let code = self.events.exchange.as_ref().and_then(|x| x.tx).ok_or("missing TX status")?;
+        let code = self
+            .events
+            .exchange
+            .as_ref()
+            .and_then(|x| x.tx)
+            .ok_or("missing TX status")?;
         log(&format!("wifi: {} TX status={code:#04x}", step.label()));
         if !matches!(code, 1 | 2) {
             return Err("management TX failed");
@@ -589,7 +618,12 @@ impl<'a> Radio<'a> {
         self.receive(500_000, "matching response timeout", |e| {
             e.exchange.as_ref().is_some_and(|x| x.response.is_some())
         })?;
-        let reply = self.events.exchange.take().and_then(|x| x.response).ok_or("missing matching reply")?;
+        let reply = self
+            .events
+            .exchange
+            .take()
+            .and_then(|x| x.response)
+            .ok_or("missing matching reply")?;
         match step {
             Step::Auth => log(&format!(
                 "wifi: auth RX Open System transaction=2 status={}",
@@ -600,6 +634,69 @@ impl<'a> Radio<'a> {
                 reply.status, reply.aid
             )),
         }
-        reply.validate(step)
+        reply.validate(step)?;
+        Ok(reply.aid)
+    }
+
+    fn submit(&self, slot: usize, tx: &association::Tx) {
+        let offset = FRAMES + slot * 256;
+        self.store(offset, &tx.cmd);
+        self.store(MGMT + slot * 128, &tx.tfd);
+        // iwlagn_scd_bc_tbl: 256 LE16 entries plus the first 64 mirrored.
+        let count = SCHED + 2 * (320 * usize::from(association::QUEUE) + slot);
+        self.store(count, &tx.count);
+        self.store(count + 512, &tx.count);
+        fence(Ordering::SeqCst);
+        self.write(
+            0x460,
+            (u32::from(association::QUEUE) << 8) | (slot as u32 + 1),
+        );
+    }
+
+    fn handshake(
+        &mut self,
+        mac: [u8; 6],
+        ap: &Beacon,
+        keys: Credentials,
+        log: &mut Log,
+    ) -> Result<()> {
+        let mut session = Handshake::new(ap.bssid, mac, &ap.rsne, keys)?;
+        for (slot, message, timeout) in [(2u8, 2, "M1 timeout"), (3, 4, "M3 timeout")] {
+            self.stage = "WPA2";
+            self.receive(700_000, timeout, |e| {
+                e.keys.as_ref().is_some_and(|k| k.body.is_some())
+            })?;
+            let events = self.events.keys.as_mut().ok_or("EAPOL state")?;
+            let body = events.body.take().ok_or("missing EAPOL-Key")?;
+            let reply = session.reply(&body, log)?;
+            let count = u64::from_be_bytes(reply[9..17].try_into().unwrap());
+            events.slot = Some(slot);
+            events.status = None;
+            let offset = FRAMES + usize::from(slot) * 256;
+            let tx = ap.key_tx(mac, slot, &reply, self.address(offset))?;
+            if !self.events.session_active {
+                return Err("session ended before EAPOL TX");
+            }
+            let field = if message == 2 { "RSNE" } else { "none" };
+            log(&format!(
+                "wifi: EAPOL M{message} TX replay={count} MIC computed data={field}"
+            ));
+            self.submit(usize::from(slot), &tx);
+            self.receive(400_000, "EAPOL TX timeout", |e| {
+                e.keys.as_ref().is_some_and(|k| k.status.is_some())
+            })?;
+            let status = self
+                .events
+                .keys
+                .as_ref()
+                .and_then(|k| k.status)
+                .ok_or("missing EAPOL TX status")?;
+            log(&format!("wifi: EAPOL M{message} TX status={status:#04x}"));
+            if !matches!(status, 1 | 2) {
+                return Err("EAPOL TX failed");
+            }
+        }
+        log("wifi: M3 confirmed PTK locally, M4 transmitted. No key installed, stopping");
+        Ok(())
     }
 }

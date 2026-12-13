@@ -4,6 +4,12 @@ version = "0.2.0"
 edition = "2021"
 
 [dependencies]
+sha1 = { optional = true, version = "0.11", default-features = false, features = ["zeroize"] }
+hmac = { optional = true, version = "0.13", default-features = false, features = ["zeroize"] }
+pbkdf2 = { optional = true, version = "0.13", default-features = false, features = ["hmac"] }
+aes-kw = { optional = true, version = "0.3", default-features = false, features = ["zeroize"] }
+zeroize = { optional = true, version = "1.9", default-features = false, features = ["alloc"] }
+subtle = { optional = true, version = "2.6", default-features = false }
 sha2 = { version = "0.10", optional = true, default-features = false, features = ["force-soft"] }
 openui-core = { path = "../openui-core" }
 limine = "0.5"
@@ -20,6 +26,6 @@ opt-level = 2
 lto = false
 
 [features]
-wifi-probe = ["dep:sha2"]
+wifi-probe = ["dep:sha2", "dep:sha1", "dep:hmac", "dep:pbkdf2", "dep:aes-kw", "dep:zeroize", "dep:subtle"]
 selftest = []
 gpu-profile = []
