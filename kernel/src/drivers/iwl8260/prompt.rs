@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! Lab-only local keyboard input, before radio bus mastering or USB init.
-use super::{firmware::Result, wpa::Credentials, Log, Timer};
+use super::{
+    firmware::Result,
+    wpa::{Credentials, LAB_LENGTH},
+    Log, Timer,
+};
 use crate::drivers::ps2::{self, KeyEvent};
 use alloc::vec::Vec;
 use core::arch::x86_64::{__cpuid, _rdrand64_step};
@@ -42,16 +46,26 @@ pub fn read(timer: Timer, log: &mut Log) -> Result<Credentials> {
 }
 
 fn read_fields(timer: Timer, log: &mut Log) -> Result<Credentials> {
-    log("wifi: use a strong, disposable test passphrase only. Never reuse a real one.");
+    log("wifi: M2 is sent before AP verification. Use only your isolated test AP.");
+    log("wifi: F2 confirms a fresh random passphrase for this boot only. Esc cancels.");
+    timer.poll(120_000_000, "lab confirmation timed out", || {
+        ps2::poll();
+        match ps2::pop_key() {
+            Some(KeyEvent::F2) => Ok(true),
+            Some(KeyEvent::Escape | KeyEvent::Interrupt) => Err("input cancelled"),
+            _ => Ok(false),
+        }
+    })?;
+    ps2::clear_boot_keys();
     log("wifi: WPA2 lab, US keyboard, input hidden. Enter accepts, Esc cancels (120s).");
     log("wifi: type the SSID of your access point");
     let ssid = hidden(timer, 32)?;
     if ssid.is_empty() {
         return Err("empty SSID");
     }
-    log("wifi: type passphrase (8-63 printable ASCII characters)");
-    let mut password = hidden(timer, 63)?;
-    let mut keys = Credentials::new(ssid, &mut password)?;
+    log("wifi: type passphrase (32 random lowercase hex characters). Remove it from the AP after testing.");
+    let mut password = hidden(timer, LAB_LENGTH)?;
+    let mut keys = Credentials::for_lab(ssid, &mut password)?;
     for chunk in keys.snonce.chunks_exact_mut(8) {
         let mut word = Zeroizing::new(0u64);
         if !(0..10).any(|_| unsafe { _rdrand64_step(&mut word) == 1 }) {

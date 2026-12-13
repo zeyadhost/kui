@@ -94,8 +94,27 @@ pub struct Credentials {
     pmk: Zeroizing<Vec<u8>>,
     pub snonce: Zeroizing<Vec<u8>>,
 }
+// M2 precedes authentication of the peer. Limit the real radio to lab
+// credentials and keep the broader WPA2 input range for published vectors.
+pub const LAB_LENGTH: usize = 32;
+
 impl Credentials {
-    pub fn new(ssid: Zeroizing<Vec<u8>>, password: &mut [u8]) -> Result<Self> {
+    pub fn for_lab(ssid: Zeroizing<Vec<u8>>, password: &mut [u8]) -> Result<Self> {
+        // Require 16 random bytes entered as literal lowercase hex. Reject
+        // obvious repetitions. Only the operator can attest to non-reuse.
+        if password.len() != LAB_LENGTH
+            || !password
+                .iter()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            || (1..=LAB_LENGTH / 2).any(|n| password[n..] == password[..LAB_LENGTH - n])
+        {
+            password.zeroize();
+            return Err("need a fresh random 32-character lowercase hex lab passphrase");
+        }
+        Self::new(ssid, password)
+    }
+
+    fn new(ssid: Zeroizing<Vec<u8>>, password: &mut [u8]) -> Result<Self> {
         let valid = (1..=32).contains(&ssid.len())
             && (8..=63).contains(&password.len())
             && password.iter().all(|c| (32..=126).contains(c));
@@ -326,6 +345,34 @@ mod tests {
             )),
         }
     }
+    #[test]
+    fn lab_rejects_ordinary_or_repeated_inputs_and_wipes_them() {
+        for mut input in [
+            vec![b'a'; 8],
+            vec![b'0'; LAB_LENGTH],
+            vec![b'g'; LAB_LENGTH],
+            vec![b'1'; LAB_LENGTH + 1],
+            (0..LAB_LENGTH).map(|i| b'a' + (i % 5) as u8).collect(),
+        ] {
+            assert!(Credentials::for_lab(Zeroizing::new(vec![1]), &mut input).is_err());
+            assert!(input.iter().all(|&c| c == 0));
+        }
+    }
+
+    #[test]
+    fn lab_derives_from_literal_ascii_and_wipes_input() {
+        // Synthetic bytes. The AP uses the printable characters, not decoded octets.
+        let mut input = [b'0'; LAB_LENGTH];
+        for (i, c) in input.iter_mut().enumerate() {
+            *c = b"0123456789abcdef"[(i * 7 + i / 3) % 16];
+        }
+        let mut reference = input;
+        let expected = Credentials::new(Zeroizing::new(vec![1]), &mut reference).unwrap();
+        let keys = Credentials::for_lab(Zeroizing::new(vec![1]), &mut input).unwrap();
+        assert!(input.iter().all(|&c| c == 0));
+        assert!(keys.pmk[..] == expected.pmk[..]);
+    }
+
     #[test]
     fn published_pmk_and_input_erasure() {
         let mut input = [b'a'; 32];
