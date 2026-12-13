@@ -235,6 +235,15 @@ fn start(dev: &PciDevice, report: &mut dyn FnMut(&str)) -> Result<[u8; 6]> {
     Ok(addr)
 }
 
+// Negotiation can fail before CARD is installed. Preserve the probe
+// outcome so a disconnected Latitude does not look like a missing NIC.
+static FAILURE: spin::Once<&'static str> = spin::Once::new();
+
+pub fn probe_failure() -> Option<&'static str> {
+    FAILURE.get().copied()
+}
+pub use control::NO_LINK;
+
 pub fn init(devices: &[PciDevice], report: &mut dyn FnMut(&str)) -> Option<[u8; 6]> {
     for dev in devices {
         if (dev.vendor_id, dev.class_code, dev.subclass) != (0x8086, 2, 0) {
@@ -259,6 +268,7 @@ pub fn init(devices: &[PciDevice], report: &mut dyn FnMut(&str)) -> Option<[u8; 
         return match start(dev, report) {
             Ok(addr) => Some(addr),
             Err(reason) => {
+                FAILURE.call_once(|| reason);
                 // Never reactivate firmware DMA after a failed reset.
                 dev.write32(4, original & !PCI_MASTER);
                 report(&format!("i219: {reason}, continuing offline"));

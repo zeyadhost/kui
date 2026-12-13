@@ -1,13 +1,28 @@
 use crate::arch::port::{inb, outb};
 
-#[derive(Debug, Clone, Copy)]
-pub struct RtcTime {
-    pub year: u16,
-    pub month: u8,
-    pub day: u8,
-    pub hour: u8,
-    pub minute: u8,
-    pub second: u8,
+mod clock;
+use crate::arch::gdt_idt::without_interrupts;
+pub use clock::{Clock, RtcTime};
+use spin::Mutex;
+
+static CLOCK: Mutex<Clock> = Mutex::new(Clock::UTC);
+
+pub fn configure(c: Clock) {
+    without_interrupts(|| *CLOCK.lock() = c);
+}
+
+pub fn snapshot() -> (Clock, RtcTime) {
+    without_interrupts(|| (*CLOCK.lock(), read_raw()))
+}
+
+pub fn read_time() -> RtcTime {
+    let (clock, raw) = snapshot();
+    clock.local(raw)
+}
+
+pub fn unix_seconds() -> Option<u64> {
+    let (clock, raw) = snapshot();
+    clock.unix_seconds(raw)
 }
 
 fn read_cmos(reg: u8) -> u8 {
@@ -66,7 +81,7 @@ fn bcd_to_bin(val: u8) -> u8 {
     (val & 0x0F) + ((val >> 4) * 10)
 }
 
-pub fn read_time() -> RtcTime {
+fn read_raw() -> RtcTime {
     // Wait until update-in-progress bit clears
     let mut spins = 0;
     while (read_cmos(0x0A) & 0x80) != 0 && spins < 10_000 {
@@ -101,38 +116,4 @@ pub fn read_time() -> RtcTime {
         minute: min,
         second: sec,
     }
-}
-
-/// Firmware RTC in UTC, with a two-digit year interpreted as 2000..2099.
-pub fn unix_seconds() -> Option<u64> {
-    let t = read_time();
-    if !(2000..2100).contains(&t.year) || t.hour >= 24 || t.minute >= 60 || t.second >= 60 {
-        return None;
-    }
-    let leap = t.year % 4 == 0;
-    let months = [
-        31u8,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    let m = usize::from(t.month.checked_sub(1)?);
-    if t.day == 0 || t.day > *months.get(m)? {
-        return None;
-    }
-    let years = u64::from(t.year - 2000);
-    let days = 10957
-        + 365 * years
-        + years.div_ceil(4)
-        + months[..m].iter().map(|n| u64::from(*n)).sum::<u64>()
-        + u64::from(t.day - 1);
-    Some(((days * 24 + u64::from(t.hour)) * 60 + u64::from(t.minute)) * 60 + u64::from(t.second))
 }

@@ -176,8 +176,10 @@ impl KuiOs {
         let paired = self.gateway_key.is_some();
         let hint = if let Some(fp) = &self.gateway_key {
             format!("SHA-256 fingerprint   {fp}")
-        } else {
+        } else if self.gateway_status.starts_with("kernelui.pages.dev/pair  ") {
             String::from("On your phone, open the address below and enter the code.")
+        } else {
+            String::from("Pair an OpenUI Gateway key from your phone.")
         };
         let warning = match storage {
             "persistent" => "Saved on the home disk. Keep the disk private.",

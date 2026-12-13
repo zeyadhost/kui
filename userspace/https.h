@@ -231,24 +231,29 @@ static int response(sink consume) {
 
 // BearSSL stores pointers to the I/O context until the session ends.
 static int fd = -1;
+static const char no_station[] = "ESP-AT offline. Check the station with fetch -w.";
 static const char *connect_tls(const char *host, int port, char *server, char *root, int wifi) {
     unsigned char seed[48];
     time_t now = time(NULL);
-    if (now < 1 || getrandom(seed, sizeof seed, 0) != sizeof seed)
-        return "clock or entropy unavailable";
+    if (now < 1)
+        return "Invalid clock. Check the firmware date and time.";
+    if (getrandom(seed, sizeof seed, 0) != sizeof seed)
+        return "Random source unavailable. Enable RDRAND.";
     if (!count && !load_roots(root))
-        return "cannot load CA";
+        return "No trusted CAs. Check the system image.";
     struct sockaddr_in dest = {.sin_family = AF_INET, .sin_port = htons(port)};
     fd = -1;
     if (wifi) {
+        if (!station(0))
+            return no_station;
         if (!wifi_open(host, port))
-            return "radio connection failed";
+            return "Radio connection failed. Check ESP-AT with fetch -w.";
     } else {
         if (!resolve(host, server, &dest.sin_addr))
-            return "DNS failed";
+            return "DNS failed. Check your router's DNS settings.";
         fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0 || connect(fd, (void *)&dest, sizeof dest))
-            return "connect failed";
+            return "TCP connection failed. Check the route and server port.";
     }
     br_ssl_client_init_full(&client, &verify, roots, count);
     br_ssl_engine_set_versions(&client.eng, BR_TLS12, BR_TLS12);
@@ -258,7 +263,7 @@ static const char *connect_tls(const char *host, int port, char *server, char *r
     for (size_t i = 0; i < sizeof seed; i++)
         ((volatile unsigned char *)seed)[i] = 0;
     if (!br_ssl_client_reset(&client, host, 0))
-        return "TLS initialization failed";
+        return "TLS initialization failed. Check the system image.";
     br_sslio_init(&tls, &client.eng, wifi ? wifi_read : receive, &fd, wifi ? wifi_write : transmit,
                   &fd);
     return NULL;

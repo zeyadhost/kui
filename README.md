@@ -23,6 +23,12 @@ make demo
 
 Choose **Start → Examples → Hardware**. The demo bridge streams a built-in OpenUI program without an API key. The guest shows heap use, uptime, interrupts and PCI devices.
 
+### Desktop and firmware clocks
+
+Open **System → Clock** in Compact to compare the raw RTC, local desktop time and UTC used for HTTPS. Adjust the offset with the hour and 15-minute buttons. Leave **RTC is UTC** selected when the firmware clock shows UTC. Select **RTC is local** only if the firmware stores local time. The controls apply immediately until reboot and leave the firmware clock untouched.
+
+For a persistent setting, add `utc-offset=+2` to the Limine entry’s `cmdline:` for a UTC clock and a desktop two hours ahead. With local-time firmware use `rtc=local utc-offset=+2` instead. The default is `rtc=utc utc-offset=+00:00`. Signed offsets range from `-12:00` to `+14:00`, including `-03:30` and `+05:45`. Adjust manually for daylight saving. Invalid clock arguments reset both settings to UTC. Run `make check-clock` for the QEMU comparison.
+
 ## OpenUI Gateway from source
 
 The AI layer is thin. The guest sends the prompt and kernel context to OpenUI Gateway over HTTPS. The desktop evaluates the streamed OpenUI Lang as the reply arrives. Guest pairing requires a build newer than v0.2.1.
@@ -164,6 +170,8 @@ Reported frame rates include shared-memory transfers, GPU readback and window up
 ### Intel graphics on hardware
 
 **Host GPU acceleration for QEMU is limited to the VM.** On bare metal, kui renders on the CPU. DMA and native GPU execution remain disabled.
+
+**Latitude 5450 CPU baseline.** On bare metal at `fc32daf` with a 1280x720 desktop, the horse demo printed `GPU unavailable, using software rasterizer`. Three runs of the CPU rasterizer reported 1201 frames each at 238.3, 238.7 and 238.3 FPS, respectively. The [scene](userspace/glmark2.c) is 480x270. These results are not comparable to QEMU host-renderer numbers.
 
 The [Meteor Lake driver](kernel/src/drivers/intel_gpu/mod.rs) recognizes five Intel display IDs and reads the always-on graphics and media IP registers without enabling bus mastering. It checks the pinned GuC 70.53.0 image and its submission ABI, then stages the firmware, RSA signature and scratch page in pinned RAM. It derives the GGTT layout from PCI, checks the bounds of firmware DMA and runtime buffer ranges, and encodes uncached Meteor Lake page table entries.
 

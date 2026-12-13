@@ -20,14 +20,14 @@ iso = Path("build/kui.iso").resolve()
 
 @contextlib.contextmanager
 def boot(temp, label, image=None, demo=False, *, delay=.16, captures=None,
-         nic="none", devices=(), controls=False, manual_bridge=False, observe=None):
+         nic="none", devices=(), controls=False, manual_bridge=False, observe=None, boot_iso=None):
     qmp, uart = temp / "qmp", temp / "uart"
     for path in (qmp, uart):
         path.unlink(missing_ok=True)
     folder = captures or out
     log = folder / (label + ".log")
     args = ["qemu-system-x86_64", "-display", "none", "-m", "512M", "-smp", "2",
-            "-drive", f"file={iso},format=raw,if=none,id=boot,readonly=on,media=cdrom",
+            "-drive", f"file={boot_iso or iso},format=raw,if=none,id=boot,readonly=on,media=cdrom",
             "-device", "ide-cd,drive=boot,bus=ide.1,unit=0,bootindex=1",
             "-drive", f"file={temp/'state'},format=raw,if=none,id=state",
             "-device", "ide-hd,drive=state,bus=ide.0,unit=1,serial=kui-widget-state",

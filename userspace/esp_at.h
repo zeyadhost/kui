@@ -96,10 +96,11 @@ static int wifi_lookup(const char *host, char ip[INET_ADDRSTRLEN]) {
 
 static void wifi_close(void) { at("AT+CIPCLOSE", AT_OK, 1500); }
 
+// Caller has checked the station so it can report an offline radio separately.
 static int wifi_open(const char *host, int port) {
     char cmd[320];
     snprintf(cmd, sizeof cmd, "AT+CIPSTART=\"TCP\",\"%s\",%d", host, port);
-    if (!station(0) || !at("AT+CIPMUX=0", AT_OK, 1500) || !at("AT+CIPRECVTYPE=1", AT_OK, 1500) ||
+    if (!at("AT+CIPMUX=0", AT_OK, 1500) || !at("AT+CIPRECVTYPE=1", AT_OK, 1500) ||
         !at(cmd, AT_OK, 15000))
         return 0;
     return 1;

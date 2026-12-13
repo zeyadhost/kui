@@ -1,6 +1,7 @@
 """Guest pairing with disposable credentials only. --live uses the deployed relay."""
 import base64
 from hashlib import sha256
+from email.utils import formatdate
 import json
 import os
 from pathlib import Path
@@ -200,8 +201,6 @@ def provision_tls():
     tcp.listen(4)
 
     # Only the temporary ISO trusts this CA. Never replace build/kui.iso.
-    image = temp/"fixture.iso"
-    boot.__wrapped__.__globals__["iso"] = image
     root = temp/"iso_root"
     shutil.copytree("build/iso_root", root)
     subprocess.run(["build/tools/sdk/bin/musl-gcc", "-Os", "-march=x86-64", "-mno-avx", "-static",
@@ -216,13 +215,29 @@ def provision_tls():
 
     def serve():
         token = encode(os.urandom(32))
-        for action in ["publish", "fetch", "fetch", "ask", "desktop"]:
+        for action in ["date", "dns", "tls", "skew", "publish", "fetch", "fetch", "ask", "desktop"]:
             query, address = udp.recvfrom(1024)
             assert query[12:] == b"\x02ok\x04test\x00\x00\x01\x00\x01"
+            if action == "dns":
+                udp.sendto(query[:2]+bytes.fromhex("81830001000000000000")+query[12:], address)
+                continue
             udp.sendto(query[:2]+bytes.fromhex("81800001000100000000")+query[12:] +
                        bytes.fromhex("c00c000100010000003c00040a000202"), address)
             conn, _ = tcp.accept()
             conn.settimeout(15)
+            if action == "date":
+                with conn:
+                    try:
+                        with context.wrap_socket(conn, server_side=True):
+                            raise AssertionError("Guest trusted a future certificate")
+                    except (ssl.SSLError, ConnectionError):
+                        pass
+                continue
+            if action == "tls":
+                with conn:
+                    conn.recv(4096)
+                    conn.sendall(bytes.fromhex("15030300020228"))  # fatal handshake_failure
+                continue
             with conn, context.wrap_socket(conn, server_side=True) as channel:
                 req = channel.makefile("rb")
                 path = req.readline().split()[1]
@@ -232,6 +247,12 @@ def provision_tls():
                     headers[name.lower()] = value.strip()
                 assert headers[b"content-type"] == b"application/json"
                 data = json.loads(req.read(int(headers[b"content-length"])))
+                if action == "skew":
+                    assert path == b"/api/pair/publish"
+                    date = formatdate(time.time()+7200, usegmt=True).encode()
+                    channel.sendall(b"HTTP/1.1 400 Bad Request\r\nDate: "+date+b"\r\nContent-Length: 0\r\n\r\n")
+                    req.close()
+                    continue
                 if action in ("ask", "desktop"):
                     assert path == b"/v1/chat/completions"
                     if not secrets.compare_digest(headers[b"authorization"], b"Bearer " + secret):
@@ -313,12 +334,45 @@ def test_ask():
     print("Authenticated TLS 1.2 POST and evaluated SSE from Terminal and Run")
 
 
+def expect_pair_error(expected, label):
+    type_line("gateway pair")
+    wait_for(expected, label, timeout=20)
+    print("Pairing diagnostic:", expected, flush=True)
+
+
+def pairing_errors():
+    global keys, snap
+    # A real misdated RTC must fail certificate verification. All other
+    # errors use a current clock and a different failure at each layer.
+    with boot(temp, "old", boot_iso=image, devices=devices+("-rtc", "base=2020-01-01"), delay=.085,
+              captures=temp) as (keys, snap):
+        keys("f3")
+        time.sleep(.5)
+        expect_pair_error("TLS date mismatch", "date")
+    with boot(temp, "errors", boot_iso=image, devices=devices, delay=.085, captures=temp,
+              controls=True) as (keys, snap, rpc):
+        keys("f3")
+        time.sleep(.5)
+        rpc("set_link", name="nic", up=False)
+        expect_pair_error("No Ethernet link", "down")
+        rpc("set_link", name="nic", up=True)
+        expect_pair_error("DNS failed", "dns")
+        expect_pair_error("TLS failed", "tls")
+        expect_pair_error("Clock skew", "skew")
+    isolated = devices[:4]+("-netdev", "hubport,id=nic,hubid=0", *devices[-2:])
+    with boot(temp, "isolated", boot_iso=image, devices=isolated, delay=.085, captures=temp) as (keys, snap):
+        keys("f3")
+        time.sleep(.5)
+        expect_pair_error("No DHCP lease", "lease")
+
+
 def offline_demo():
     # A new boot must have lost the forgotten key. No network and no COM1 peer.
     keys("f3")
     time.sleep(.5)
     type_line("gateway status")
     wait_for("No key. Demo mode", "forgotten")
+    expect_pair_error("No supported network device", "absent")
     keys("meta_l", "ret")
     time.sleep(.4)
     type_line("hardware")
@@ -347,16 +401,17 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         temp = Path(folder)
         disk = temp/"home"
+        image = temp/("production.iso" if live else "fixture.iso")
         provision()
         devices = ("-drive", f"file={disk},if=none,id=home,format=raw", "-device", "virtio-blk-pci,drive=home",
                    "-netdev", "user,id=nic", "-device", "virtio-net-pci,netdev=nic,disable-legacy=on")
         if live:
-            image = temp/"production.iso"
             shutil.copyfile("build/kui.iso", image)
-            boot.__wrapped__.__globals__["iso"] = image
             live_vector()
+        else:
+            pairing_errors()
         for label, test in [("first", guest_pair), ("again", guest_check)]:
-            with boot(temp, label, devices=devices, delay=.085, captures=temp) as (keys, snap):
+            with boot(temp, label, boot_iso=image, devices=devices, delay=.085, captures=temp) as (keys, snap):
                 test()
             if secret in disk.read_bytes() or secret in (temp/(label+".log")).read_bytes():
                 raise AssertionError("unexpected plaintext on disk or serial")
