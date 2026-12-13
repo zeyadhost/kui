@@ -223,7 +223,11 @@ On a Dell Latitude 5450 (`8086:24f3`, build `1065dd0`), the Intel 8260 completed
 
 **The lab entry now transmits.** Use a controlled radio environment where you have permission to test the strongest AP. `make wifi-probe` builds `build/kui-wifi.iso`. Select **kui (8260 probe)** to pass `intel-wifi=probe`. Only the opt-in kernel includes the [experiment](kernel/src/drivers/iwl8260/mod.rs).
 
-After a single passive scan of channels 1–11 completes, the probe selects the strongest eligible infrastructure beacon with a visible SSID and compatible basic rates. It uses the lowest basic rate for Open System authentication, then sends an association request only if authentication succeeds. It stops after the response or a bounded failure. There is no second AP attempt. Record the `wifi:` lines including TX status, authentication transaction, rates, HT capabilities, association status, AID and any failure registers. Redact network names and addresses before sharing boot photos.
+After a single passive scan of channels 1–11 completes, the probe selects the strongest eligible infrastructure beacon with a visible SSID and compatible basic rates. It uses the lowest basic rate for Open System authentication, then sends an association request only after a successful local TX completion and a matching transaction 2 response with status zero. It stops after the response or a bounded failure. There is no second AP attempt.
+
+Open System replies are unauthenticated. A matching response with status zero does not prove who sent it or whether it belongs to this exchange. Check the AP log independently before claiming that the AP accepted the station.
+
+Record the `wifi:` lines including TX status, authentication transaction, rates, HT capabilities, association status, AID and any failure registers. Redact network names and addresses before sharing boot photos.
 
 The probe runs before storage initialization. With `intel-wifi=probe` the lab kernel uses a RAM-only `/home` for the entire session, even if the radio is absent. It skips the saved Gateway vault and refuses later USB home mounts. Reboot into plain **kui** to use your saved files. The probe has no IOMMU isolation.
 

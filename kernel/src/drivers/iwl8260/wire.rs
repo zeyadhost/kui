@@ -197,6 +197,10 @@ impl Events {
                     if data.len() < 16 || word(data, 4)? != 0 || word(data, 12)? != 0 {
                         return Err("unexpected association time event");
                     }
+                    // fw/api/time-event.h iwl_time_event_resp: bit 0 signals success.
+                    if self.status & 1 == 0 {
+                        return Err("association time event rejected");
+                    }
                     self.session_uid = Some(word(data, 8)?);
                 }
                 self.pending = None;

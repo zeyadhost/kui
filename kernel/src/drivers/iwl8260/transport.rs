@@ -528,7 +528,7 @@ impl<'a> Radio<'a> {
         ));
         self.exchange(mac, ap, Step::Auth, log)?;
         self.exchange(mac, ap, Step::Assoc, log)?;
-        log("wifi: association accepted, stopping before data or key exchange");
+        log("wifi: observed matching association response with status 0, stopping");
         Ok(())
     }
 
@@ -561,7 +561,7 @@ impl<'a> Radio<'a> {
             0x460,
             (u32::from(association::QUEUE) << 8) | (slot as u32 + 1),
         );
-        // The AP reply can precede the firmware TX completion on the RX ring.
+        // A matching reply can precede the firmware TX completion on the RX ring.
         self.receive(400_000, "TX completion timeout", |e| {
             e.exchange.as_ref().is_some_and(|x| x.tx.is_some())
         })?;
@@ -570,10 +570,10 @@ impl<'a> Radio<'a> {
         if !matches!(code, 1 | 2) {
             return Err("management TX failed");
         }
-        self.receive(500_000, "AP response timeout", |e| {
+        self.receive(500_000, "matching response timeout", |e| {
             e.exchange.as_ref().is_some_and(|x| x.response.is_some())
         })?;
-        let reply = self.events.exchange.take().and_then(|x| x.response).ok_or("missing AP reply")?;
+        let reply = self.events.exchange.take().and_then(|x| x.response).ok_or("missing matching reply")?;
         match step {
             Step::Auth => log(&format!(
                 "wifi: auth RX Open System transaction=2 status={}",
@@ -584,6 +584,6 @@ impl<'a> Radio<'a> {
                 reply.status, reply.aid
             )),
         }
-        reply.accepted(step)
+        reply.validate(step)
     }
 }

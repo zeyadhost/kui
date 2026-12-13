@@ -48,6 +48,50 @@ fn mpdu(data: &[u8]) -> Option<&[u8]> {
     Some(frame)
 }
 
+// Beacons and successful association responses both require Supported
+// Rates (IE 1). Extended Supported Rates (IE 50) can only supplement it.
+fn parse_rates<'a>(
+    mut ies: &'a [u8],
+    mut other: impl FnMut(u8, &'a [u8]) -> Option<()>,
+) -> Option<(u16, u16)> {
+    let mut seen = false;
+    let mut supported = 0u16;
+    let mut basic = 0u16;
+    while !ies.is_empty() {
+        let id = ies[0];
+        let n = usize::from(*ies.get(1)?);
+        let bytes = ies.get(2..2 + n)?;
+        ies = &ies[2 + n..];
+        if !matches!(id, 1 | 50) {
+            other(id, bytes)?;
+            continue;
+        }
+        if n == 0 || (id == 1 && (seen || n > 8)) {
+            return None;
+        }
+        seen |= id == 1;
+        for &r in bytes {
+            if let Some(i) = RATES.iter().position(|&v| v == r & 127) {
+                supported |= 1 << i;
+                if r & 128 != 0 {
+                    basic |= 1 << i;
+                }
+            } else if r & 128 != 0 {
+                return None; // unsupported mandatory rate or membership selector
+            }
+        }
+    }
+    (seen && supported != 0).then_some((supported, basic))
+}
+
+// Linux mvm/mac-ctxt.c iwl_mvm_ack_rates: include mandatory rates below
+// the lowest basic rate of each modulation, or all if that set is empty.
+// These are ACK fallbacks only. Management TX still uses the advertised set.
+fn ack_mask(basic: u8, mandatory: u8) -> u8 {
+    let lower = (1u16 << basic.trailing_zeros()) - 1;
+    basic | (mandatory & lower as u8)
+}
+
 pub fn beacon(data: &[u8], (channel, dbm): (u16, i16)) -> Option<Beacon> {
     let f = mpdu(data)?;
     let bssid: [u8; 6] = f.get(16..22)?.try_into().ok()?;
@@ -61,52 +105,32 @@ pub fn beacon(data: &[u8], (channel, dbm): (u16, i16)) -> Option<Beacon> {
     {
         return None;
     }
-    let mut ies = &f[36..];
     let mut ssid = None;
-    let mut supported = 0u16;
-    let mut basic = 0u16;
     let mut ht = false;
     let mut primary = None;
-    while !ies.is_empty() {
-        let n = usize::from(*ies.get(1)?);
-        let bytes = ies.get(2..2 + n)?;
-        match ies[0] {
+    let (supported, basic) = parse_rates(&f[36..], |id, bytes| {
+        match id {
             0 => {
-                if ssid.is_some() || n > 32 || bytes.iter().all(|&b| b == 0) {
+                if ssid.is_some() || bytes.len() > 32 || bytes.iter().all(|&b| b == 0) {
                     return None;
                 }
                 ssid = Some(bytes);
             }
-            1 | 50 => {
-                if n == 0 || (ies[0] == 1 && n > 8) {
-                    return None;
-                }
-                for &r in bytes {
-                    if let Some(i) = RATES.iter().position(|&v| v == r & 127) {
-                        supported |= 1 << i;
-                        if r & 128 != 0 {
-                            basic |= 1 << i;
-                        }
-                    } else if r & 128 != 0 {
-                        return None; // unsupported mandatory rate or membership selector
-                    }
-                }
-            }
             3 | 61 => {
-                if n != (if ies[0] == 3 { 1 } else { 22 }) {
+                if bytes.len() != (if id == 3 { 1 } else { 22 }) {
                     return None;
                 }
                 // Adjacent-channel reception must not retune us to a different BSS.
-                let ch = u16::from(*bytes.first()?);
+                let ch = u16::from(bytes[0]);
                 if primary.replace(ch).is_some_and(|p| p != ch) {
                     return None;
                 }
             }
-            45 if n == 26 => ht = bytes[3] & 1 != 0,
+            45 if bytes.len() == 26 => ht = bytes[3] & 1 != 0,
             _ => {}
         }
-        ies = &ies[2 + n..];
-    }
+        Some(())
+    })?;
     if primary.is_some_and(|ch| ch != channel) {
         return None;
     }
@@ -154,8 +178,8 @@ impl Beacon {
         b[8] = 5; // managed station
         b[16..22].copy_from_slice(&local);
         b[24..30].copy_from_slice(&self.bssid);
-        b[32] = (self.basic & 15) as u8;
-        b[36] = (self.basic >> 4) as u8;
+        b[32] = ack_mask((self.basic & 15) as u8, 0x0f); // CCK 1, 2, 5.5, 11 Mb/s
+        b[36] = ack_mask((self.basic >> 4) as u8, 0x15); // OFDM 6, 12, 24 Mb/s
         b[44] = (self.caps & 0x20) as u8;
         b[48] = if self.caps & 0x400 != 0 { 16 } else { 0 };
         b[52] = 0x44; // group traffic and beacons while unassociated
@@ -296,9 +320,9 @@ pub struct Response {
 }
 
 impl Response {
-    pub fn accepted(self, step: Step) -> Result<()> {
+    pub fn validate(self, step: Step) -> Result<()> {
         if self.status != 0 {
-            return Err("AP rejected request");
+            return Err("nonzero management response status");
         }
         if step == Step::Assoc && !(1..=2007).contains(&self.aid) {
             return Err("invalid AID");
@@ -354,10 +378,16 @@ impl Exchange {
                 status: half(f, 28).unwrap(),
                 aid: 0,
             }),
-            Step::Assoc if f[0] == 0x10 => Some(Response {
-                status: half(f, 26).unwrap(),
-                aid: half(f, 28).unwrap() & 0x3fff,
-            }),
+            Step::Assoc if f[0] == 0x10 => {
+                let status = half(f, 26).unwrap();
+                if status == 0 && parse_rates(&f[30..], |_, _| Some(())).is_none() {
+                    return;
+                }
+                Some(Response {
+                    status,
+                    aid: half(f, 28).unwrap() & 0x3fff,
+                })
+            }
             _ => None,
         };
     }
