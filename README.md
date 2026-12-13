@@ -312,11 +312,11 @@ Run `make check-power` to open the Power menu in disposable QEMU guests and veri
 
 ## Prepare a release
 
-From a clean checkout of the release tag, run `make release-assets` with Python 3, QEMU and the ISO build tools installed. This builds the standard ISO from the tagged commit in a private directory, boots it to capture Compact, and stages the ISO, desktop PNG, captures ZIP and `SHA256SUMS` together in `build/release/<tag>/`. Move any previous bundle aside before rebuilding.
+From a clean checkout of the release tag, run `make release-assets` with Python 3, QEMU and the ISO build tools installed. This builds the standard ISO from the tagged commit in a private directory, boots it to capture Compact, and stages the ISO, desktop PNG, captures ZIP and `SHA256SUMS` together in `build/release/<tag>/`. The captures ZIP records the kui commit, pinned Limine revision and ISO hash. The build ignores local `KUI_*` overrides, including `KUI_BIN_DIR`. Move any previous bundle aside before rebuilding.
 
-Run `make verify-release-assets` and inspect the screenshots. Upload all four files to a draft for the tag on `github.com/zeyadhost/kui`. With the GitHub CLI signed in, run `make verify-release-upload` immediately before publishing. It verifies a fresh download and checks the draft ID, asset IDs and digests before and after the download. Keep the draft unpublished if verification fails.
+Run `make verify-release-assets` and inspect the screenshots. Push the release tag and upload all four files to a draft for that tag on `github.com/zeyadhost/kui`. With the GitHub CLI signed in, run `make verify-release-upload` immediately before publishing. The check resolves the GitHub tag to the recorded commit and checks the draft and asset IDs on both sides of a fresh download. It hashes every downloaded file even when the GitHub CLI omits digest metadata. Keep the draft unpublished if verification fails.
 
-Publishing is manual. Any edit invalidates the check. Verify again after edits, then run `make verify-published-release` after publishing and before announcing the release. This checks the public files against the same local bundle.
+Publishing is manual. Any edit invalidates the check. Verify again after edits, then run `make verify-published-release` after publishing and before announcing the release. This checks the public files against the same local bundle. These maintainer checks require the build record in newly generated archives. For v0.2.1, use the checksum instructions in the [release notes](https://github.com/zeyadhost/kui/releases/tag/v0.2.1).
 
 ## Website and artwork
 

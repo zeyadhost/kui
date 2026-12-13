@@ -14,6 +14,8 @@ import zipfile
 
 
 REPOSITORY = "github.com/zeyadhost/kui"
+# limine-bootloader/limine v9.x-binary. Pin both the EFI image and installer.
+LIMINE_COMMIT = "ee5d29cd0a8034612dcd1df3f00052480db785c5"
 SCENES = ("desktop.png", "start.png", "terminal.png")
 
 
@@ -45,6 +47,12 @@ def names(tag):
     return sorted(f"kui-{tag}-{suffix}" for suffix in ("x86_64.iso", "desktop.png", "captures.zip"))
 
 
+def capture_notes(image, commit):
+    return (f"Native QEMU screenshots of {image.name} (Compact).\n"
+            f"kui commit {commit}\nLimine commit {LIMINE_COMMIT}\n"
+            f"ISO SHA-256 {digest(image)}\nDesktop, Start menu and Terminal.\n")
+
+
 def verify(folder, tag):
     expected = names(tag)
     manifest = folder / "SHA256SUMS"
@@ -61,11 +69,24 @@ def verify(folder, tag):
             raise SystemExit("Incomplete or damaged captures archive")
         if archive.read("desktop.png") != (folder / f"kui-{tag}-desktop.png").read_bytes():
             raise SystemExit("Desktop screenshot differs from the archived frame")
+        notes = archive.read("README.txt").decode("utf-8")
+        commit = re.search(r"^kui commit ([0-9a-f]{40})$", notes, re.MULTILINE)
+        if not commit or notes != capture_notes(folder / f"kui-{tag}-x86_64.iso", commit[1]):
+            raise SystemExit("Missing or inconsistent build record in captures ZIP")
     # A publisher must have every file. Only downloaders use --ignore-missing.
     subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=folder, check=True)
+    return commit[1]
 
 
-def snapshot(tag, draft, expected):
+def snapshot(tag, draft, expected, commit):
+    host, repo = REPOSITORY.split("/", 1)
+    # Resolve the exact ref to a commit, including annotated tags.
+    remote_commit = subprocess.check_output([
+        "gh", "api", "--hostname", host, f"repos/{repo}/commits/refs/tags/{tag}",
+        "--jq", ".sha",
+    ], text=True).strip()
+    if remote_commit != commit:
+        raise SystemExit(f"GitHub tag {tag} resolves to {remote_commit}, expected {commit}")
     data = json.loads(subprocess.check_output([
         "gh", "release", "view", tag, "--repo", REPOSITORY,
         "--json", "databaseId,tagName,isDraft,assets",
@@ -76,15 +97,19 @@ def snapshot(tag, draft, expected):
     assets = data["assets"]
     if len(assets) != len(expected) or any(a["state"] != "uploaded" for a in assets):
         raise SystemExit("Incomplete GitHub asset list")
-    if {a["name"]: a["digest"] for a in assets} != expected:
+    # Older gh versions omit digest. In every case check all downloaded
+    # bytes independently, and compare the asset IDs across the download.
+    if set(expected) != {a["name"] for a in assets} or any(
+        a.get("digest") is not None and a["digest"] != expected[a["name"]] for a in assets
+    ):
         raise SystemExit("GitHub asset names or digests differ from the staged bundle")
     return data["databaseId"], sorted(a["id"] for a in assets)
 
 
 def check_upload(tag, bundle, draft):
-    verify(bundle, tag)
+    commit = verify(bundle, tag)
     expected = {p.name: "sha256:" + digest(p) for p in bundle.iterdir()}
-    before = snapshot(tag, draft, expected)
+    before = snapshot(tag, draft, expected, commit)
     with tempfile.TemporaryDirectory() as tmp:
         subprocess.run(["gh", "release", "download", tag, "--repo", REPOSITORY,
                         "--dir", tmp], check=True)
@@ -92,9 +117,25 @@ def check_upload(tag, bundle, draft):
         verify(remote, tag)
         if {p.name: "sha256:" + digest(p) for p in remote.iterdir()} != expected:
             raise SystemExit("Downloaded files differ from the staged release")
-    if snapshot(tag, draft, expected) != before:
+    if snapshot(tag, draft, expected, commit) != before:
         raise SystemExit("Release or assets replaced during verification")
     print(f"Verified {REPOSITORY} {tag} release {before[0]} at time of download")
+
+
+def release_env():
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith("KUI_") and k != "CARGO_TARGET_DIR"}
+
+
+def pinned_limine(root):
+    dest = root / "limine"
+    subprocess.run(["git", "init", "-q", dest], check=True)
+    subprocess.run(["git", "fetch", "--depth=1",
+                    "https://github.com/limine-bootloader/limine.git", LIMINE_COMMIT],
+                   cwd=dest, check=True)
+    subprocess.run(["git", "checkout", "--detach", LIMINE_COMMIT], cwd=dest, check=True)
+    if not (dest / "BOOTX64.EFI").is_file():
+        raise SystemExit("Pinned Limine checkout lacks BOOTX64.EFI")
 
 
 def build_release(commit, tag, target):
@@ -110,13 +151,12 @@ def build_release(commit, tag, target):
             for src in Path("build").glob(pattern):
                 (root / src.parent).mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, root / src)
-        env = dict(os.environ, KUI_WIFI_PROBE="0", KUI_SELFTEST="0", KUI_GPU_PROFILE="0", KUI_LINUX_ELF="")
-        env.pop("CARGO_TARGET_DIR", None)
-        subprocess.run(["./scripts/build-iso.sh"], cwd=root, env=env, check=True)
-        package(root / "build/kui.iso", tag, target)
+        pinned_limine(root)
+        subprocess.run(["./scripts/build-iso.sh"], cwd=root, env=release_env(), check=True)
+        package(root / "build/kui.iso", tag, target, commit)
 
 
-def package(iso, tag, dest):
+def package(iso, tag, dest, commit):
     if not iso.is_file() or not iso.stat().st_size:
         raise SystemExit(f"Missing or empty release ISO: {iso}")
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -131,8 +171,7 @@ def package(iso, tag, dest):
         capture(image, work)
         shutil.copyfile(work / "desktop.png", bundle / f"kui-{tag}-desktop.png")
         with zipfile.ZipFile(bundle / f"kui-{tag}-captures.zip", "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("README.txt", f"Native QEMU screenshots of {image.name} (Compact).\n"
-                             f"ISO SHA-256 {digest(image)}\nDesktop, Start menu and Terminal.\n")
+            archive.writestr("README.txt", capture_notes(image, commit))
             for name in SCENES:
                 archive.write(work / name, name)
         (bundle / "SHA256SUMS").write_text(
