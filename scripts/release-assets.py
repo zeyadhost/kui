@@ -99,11 +99,40 @@ def snapshot(tag, draft, expected, commit):
         raise SystemExit("Incomplete GitHub asset list")
     # Older gh versions omit digest. In every case check all downloaded
     # bytes independently, and compare the asset IDs across the download.
-    if set(expected) != {a["name"] for a in assets} or any(
-        a.get("digest") is not None and a["digest"] != expected[a["name"]] for a in assets
-    ):
-        raise SystemExit("GitHub asset names or digests differ from the staged bundle")
+    if set(expected) != {a["name"] for a in assets}:
+        raise SystemExit("GitHub asset names differ from the staged bundle")
+    for asset in assets:
+        size, checksum = expected[asset["name"]]
+        if asset.get("size", size) != size or asset.get("digest") not in (None, checksum):
+            raise SystemExit(f"GitHub asset size or digest differs: {asset['name']}")
     return data["databaseId"], sorted(a["id"] for a in assets)
+
+
+def check_stream(tag, name, size, checksum):
+    # No remote bytes go to disk. Read at most the staged size plus one
+    # byte, even if the asset changed after the first metadata check.
+    command = ["gh", "release", "download", tag, "--repo", REPOSITORY,
+               "--pattern", name, "--output", "-"]
+    remaining = size
+    actual = hashlib.sha256()
+    with subprocess.Popen(command, stdout=subprocess.PIPE, bufsize=0) as proc:
+        try:
+            while True:
+                chunk = proc.stdout.read(min(64 * 1024, remaining + 1))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise SystemExit(f"Downloaded asset exceeds staged size: {name}")
+                actual.update(chunk)
+            if proc.wait():
+                raise SystemExit(f"GitHub download failed: {name}")
+        except BaseException:
+            # Stop the writer before the context manager waits for it.
+            proc.kill()
+            raise
+    if remaining or "sha256:" + actual.hexdigest() != checksum:
+        raise SystemExit(f"Downloaded asset differs from the staged release: {name}")
 
 
 def check_upload(tag, bundle, draft):
@@ -116,24 +145,12 @@ def check_upload(tag, bundle, draft):
         if not os.path.samestat(original, bundle.stat()):
             raise SystemExit("Staged bundle replaced while copying")
         commit = verify(staged, tag)
-        expected = {p.name: "sha256:" + digest(p) for p in staged.iterdir()}
+        expected = {p.name: (p.stat().st_size, "sha256:" + digest(p)) for p in staged.iterdir()}
         before = snapshot(tag, draft, expected, commit)
-        remote = Path(tmp) / "download"
-        remote.mkdir()
-        subprocess.run(["gh", "release", "download", tag, "--repo", REPOSITORY,
-                        "--dir", remote], check=True)
-        # A replacement ZIP can have its own matching SHA256SUMS. Check
-        # every file against the private local copy before parsing either.
-        if {p.name for p in remote.iterdir()} != set(expected):
-            raise SystemExit("Downloaded file list differs from the staged release")
-        for name, checksum in expected.items():
-            path = remote / name
-            if (path.is_symlink() or not path.is_file()
-                    or path.stat().st_size != (staged / name).stat().st_size
-                    or "sha256:" + digest(path) != checksum):
-                raise SystemExit(f"Downloaded asset differs from the staged release: {name}")
-        if verify(remote, tag) != commit:
-            raise SystemExit("Downloaded build commit differs from the staged commit")
+        # Only the staged archive is parsed. Its digest covers the build
+        # record too, so a matching remote ZIP must contain the same record.
+        for name, (size, checksum) in expected.items():
+            check_stream(tag, name, size, checksum)
         if snapshot(tag, draft, expected, commit) != before:
             raise SystemExit("Release or assets replaced during verification")
         if not os.path.samestat(original, bundle.stat()):

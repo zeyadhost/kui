@@ -1,14 +1,14 @@
 """Release checks must fail even if the uploader omitted a manifest entry too."""
 import hashlib
+import io
 import json
 import os
-import shutil
 import zipfile
 from pathlib import Path
 import runpy
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 release = runpy.run_path(str(Path(__file__).with_name("release-assets.py")))
 
@@ -25,6 +25,19 @@ def write_bundle(folder, tag, commit):
         f'{release["digest"](folder/name)}  {name}\n' for name in release["names"](tag)
     ))
     return image
+
+
+def fake_download(folder, corrupt=None):
+    def download(args, **kwargs):
+        if args[-2:] != ["--output", "-"] or args[args.index("--repo") + 1] != release["REPOSITORY"]:
+            raise AssertionError(args)
+        name = args[args.index("--pattern") + 1]
+        proc = MagicMock()
+        proc.__enter__.return_value = proc
+        proc.stdout = io.BytesIO(b"xxxx" if name == corrupt else (folder / name).read_bytes())
+        proc.wait.return_value = 0
+        return proc
+    return download
 
 
 class BundleTests(unittest.TestCase):
@@ -48,11 +61,12 @@ class BundleTests(unittest.TestCase):
         asset = dict(name="SHA256SUMS", id="one", state="uploaded", digest="sha256:abc")
         data = dict(databaseId=123, tagName=tag, isDraft=True, assets=[asset])
         output.side_effect = [commit, json.dumps(data)]
-        expected = {"SHA256SUMS": "sha256:abc"}
+        expected = {"SHA256SUMS": (10, "sha256:abc")}
         self.assertEqual(release["snapshot"](tag, True, expected, commit), (123, ["one"]))
         self.assertIn("repos/zeyadhost/kui/commits/refs/tags/v0.0.0", output.call_args_list[0][0][0])
         self.assertIn("github.com/zeyadhost/kui", output.call_args[0][0])
         for changes in [dict(tagName="other"), dict(isDraft=False), dict(assets=[]),
+                        dict(assets=[dict(asset, size=11)]),
                         dict(assets=[dict(asset, digest="sha256:changed")])]:
             output.side_effect = [commit, json.dumps({**data, **changes})]
             with self.assertRaises(SystemExit):
@@ -63,7 +77,8 @@ class BundleTests(unittest.TestCase):
 
     @patch("subprocess.run")
     @patch("subprocess.check_output")
-    def test_download_without_cli_digests(self, output, run):
+    @patch("subprocess.Popen")
+    def test_download_without_cli_digests(self, popen, output, run):
         tag, commit = "v0.0.0", "c" * 40
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -74,17 +89,7 @@ class BundleTests(unittest.TestCase):
                           for p in folder.iterdir()]
                 return json.dumps(dict(databaseId=1, tagName=tag, isDraft=True, assets=assets))
 
-            def download(args, **kwargs):
-                if args[0] == "sha256sum":
-                    return
-                self.assertIn("github.com/zeyadhost/kui", args)
-                dest = Path(args[args.index("--dir") + 1])
-                shutil.copytree(folder, dest, dirs_exist_ok=True)
-                if corrupt:
-                    (dest / image.name).write_bytes(b"changed")
-
-            run.side_effect = download
-            corrupt = False
+            popen.side_effect = fake_download(folder)
             output.side_effect = [commit, record(1), commit, record(1)]
             with patch("builtins.print"):
                 release["check_upload"](tag, folder, True)
@@ -94,10 +99,31 @@ class BundleTests(unittest.TestCase):
             output.side_effect = [commit, record(1), "d" * 40]
             with self.assertRaisesRegex(SystemExit, "GitHub tag"):
                 release["check_upload"](tag, folder, True)
-            corrupt = True
+            popen.side_effect = fake_download(folder, corrupt=image.name)
             output.side_effect = [commit, record(1)]
             with self.assertRaisesRegex(SystemExit, "Downloaded asset differs"):
                 release["check_upload"](tag, folder, True)
+
+    @patch("subprocess.Popen")
+    def test_download_stops_at_first_excess_byte(self, popen):
+        proc = popen.return_value.__enter__.return_value
+        limit = 65540
+        proc.stdout = io.BytesIO(b"x" * (limit * 2))
+        with self.assertRaisesRegex(SystemExit, "exceeds staged size"):
+            release["check_stream"]("v0.0.0", "SHA256SUMS", limit, "unused")
+        self.assertEqual(proc.stdout.tell(), limit + 1)
+        proc.kill.assert_called_once()
+
+    @patch("subprocess.Popen")
+    def test_short_or_failed_download(self, popen):
+        proc = popen.return_value.__enter__.return_value
+        expected = "sha256:" + hashlib.sha256(b"test").hexdigest()
+        for payload, status, reason in [(b"tes", 0, "differs"), (b"test", 1, "failed")]:
+            with self.subTest(status=status):
+                proc.stdout = io.BytesIO(payload)
+                proc.wait.return_value = status
+                with self.assertRaisesRegex(SystemExit, reason):
+                    release["check_stream"]("v0.0.0", "SHA256SUMS", 4, expected)
 
     def test_untrusted_download_is_rejected_before_opening_zip(self):
         tag, commit = "v0.0.0", "c" * 40
@@ -112,12 +138,9 @@ class BundleTests(unittest.TestCase):
                 assets = [dict(name=p.name, state="uploaded", id=p.name) for p in staged.iterdir()]
                 record = json.dumps(dict(databaseId=1, tagName=tag, isDraft=draft, assets=assets))
 
-                def download(args, **kwargs):
-                    if args[0] == "gh":
-                        dest = Path(args[args.index("--dir") + 1])
-                        shutil.copytree(replacement, dest, dirs_exist_ok=True)
-
-                with patch("subprocess.run", side_effect=download), patch(
+                with patch("subprocess.run"), patch(
+                    "subprocess.Popen", side_effect=fake_download(replacement)
+                ), patch(
                     "subprocess.check_output", side_effect=[commit, record]
                 ), patch("zipfile.ZipFile", wraps=zipfile.ZipFile) as opened:
                     with self.assertRaisesRegex(SystemExit, "Downloaded asset differs"):
@@ -144,10 +167,10 @@ class BundleTests(unittest.TestCase):
                             staged.mkdir()
                             write_bundle(staged, tag, "b" * 40)
                         return
-                    dest = Path(args[args.index("--dir") + 1])
-                    shutil.copytree(staged, dest, dirs_exist_ok=True)
 
                 with patch("subprocess.run", side_effect=swap), patch(
+                    "subprocess.Popen", side_effect=fake_download(staged)
+                ), patch(
                     "subprocess.check_output", side_effect=[commit, record, commit, record]
                 ), self.assertRaisesRegex(SystemExit, "Downloaded asset differs|replaced"):
                     release["check_upload"](tag, staged, draft)
