@@ -144,3 +144,124 @@ fn reply_must_match_command_queue_and_slot() {
     rx.page(&[8, 0, 0, 0, 0x18, 0, 8, 0, 1, 0, 0, 0]).unwrap();
     assert!(rx.pending.is_none());
 }
+
+#[path = "../../kernel/src/drivers/iwl8260/shutdown.rs"]
+mod shutdown;
+#[path = "../../kernel/src/drivers/iwl8260/timing.rs"]
+mod timing;
+
+use shutdown::{Readback, Shutdown, StopError};
+
+const OFF: Readback = Readback {
+    id: 0x24f38086,
+    command_status: 0x00100402,
+};
+const ON: Readback = Readback {
+    command_status: 0x00100406,
+    ..OFF
+};
+
+#[test]
+fn timeout_still_disables_master_and_retains_the_arena() {
+    for attempts in [vec![OFF], vec![ON, OFF]] {
+        let mut reads = attempts.into_iter();
+        let result = Shutdown::default().stop(
+            || (Err("STOP_MASTER timeout"), 0x200),
+            || reads.next().unwrap(),
+            || panic!("must not reset or reuse an active arena"),
+        );
+        assert_eq!(result, Err(StopError::Contained("STOP_MASTER timeout")));
+        assert!(reads.next().is_none());
+    }
+}
+
+#[test]
+fn stuck_master_or_unreadable_pci_is_terminal_even_during_init() {
+    for last in [
+        ON,
+        Readback { id: 0, ..OFF },
+        Readback {
+            command_status: u32::MAX,
+            ..OFF
+        },
+    ] {
+        for idle in [Ok(()), Err("STOP_MASTER timeout")] {
+            let mut stop = Shutdown::default();
+            let mut reads = [ON, last].into_iter();
+            let err = stop
+                .stop(
+                    || (idle, 0x200),
+                    || reads.next().unwrap(),
+                    || panic!("no reset after a failed readback"),
+                )
+                .unwrap_err();
+            let StopError::Unconfirmed(fault) = err else {
+                panic!("boot would continue")
+            };
+            assert_eq!(fault.attempts, [ON, last]);
+            assert_eq!(fault.reset, 0x200);
+            assert_eq!(err.reason(), "PCI bus master disable unconfirmed");
+            let mut lines = Vec::new();
+            fault.report(|line| lines.push(line.to_owned()));
+            assert_eq!(lines.len(), 5);
+            assert!(lines[0].contains("HALT"));
+            assert!(lines[1].contains("CSR_RESET (BAR0+0x20)=00000200"));
+            assert!(lines[2].contains("COMMAND/STATUS[0x04]=00100406 BME(bit 2)=1"));
+            assert!(lines[3].contains(&format!("PCI ID[0x00]={:08x}", last.id)));
+            assert!(lines[4].contains("reboot into plain kui"));
+            // INIT failed. Final cleanup must propagate this exact fault once more.
+            assert_eq!(
+                stop.stop(|| unreachable!(), || unreachable!(), || unreachable!()),
+                Err(err)
+            );
+        }
+    }
+}
+
+#[test]
+fn recovered_disable_allows_regular_then_final_stop() {
+    let mut stop = Shutdown::default();
+    for attempts in [vec![ON, OFF], vec![OFF]] {
+        let mut reads = attempts.into_iter();
+        let mut did_reset = false;
+        stop.stop(
+            || (Ok(()), 0x300),
+            || reads.next().unwrap(),
+            || {
+                did_reset = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(did_reset && reads.next().is_none());
+    }
+    let result = stop.stop(|| (Ok(()), 0x300), || OFF, || Err("TSC stalled"));
+    assert_eq!(result, Err(StopError::Contained("TSC stalled")));
+}
+
+#[test]
+fn missing_crystal_or_ratio_uses_bounded_rtc_sample_with_same_limits() {
+    use timing::tsc_hz;
+    assert_eq!(
+        tsc_hz(38_400_000, 140, 2, || unreachable!()),
+        Ok(2_688_000_000)
+    );
+    for args in [
+        (0, 140, 2),
+        (38_400_000, 0, 2),
+        (38_400_000, 140, 0),
+        (0, 0, 0),
+    ] {
+        let start = u32::MAX - 1000;
+        assert_eq!(
+            tsc_hz(args.0, args.1, args.2, || Some((
+                start,
+                start.wrapping_add(42_000_000)
+            ))),
+            Ok(2_688_000_000)
+        );
+    }
+    for sample in [None, Some((0, 1_562_499)), Some((0, 156_250_001))] {
+        assert!(tsc_hz(0, 0, 0, || sample).is_err());
+    }
+}

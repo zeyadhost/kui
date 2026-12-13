@@ -443,6 +443,14 @@ mod iwl8260;
 #[cfg(feature = "wifi-probe")]
 fn wifi_probe(devices: &[pci::PciDevice], fb: &mut Framebuffer, row: &mut i32) {
     if boot_argument(b"intel-wifi=probe") {
-        iwl8260::probe(devices, &mut |line| boot_log(fb, row, line));
+        if let Err(fault) = iwl8260::probe(devices, &mut |line| boot_log(fb, row, line)) {
+            // Preserve the diagnostic even if the earlier boot log filled the display.
+            if *row + 5 * 16 > fb.height {
+                fb.clear(0);
+                *row = 8;
+            }
+            fault.report(|line| boot_log(fb, row, line));
+            halt_forever();
+        }
     }
 }

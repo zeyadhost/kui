@@ -213,6 +213,8 @@ An optional ESP32 with [ESP-AT](https://docs.espressif.com/projects/esp-at/en/la
 
 `make wifi-probe` builds `build/kui-wifi.iso`. Select **kui (8260 probe)** to pass `intel-wifi=probe`. Only this opt-in kernel includes the [8260 experiment](kernel/src/drivers/iwl8260/mod.rs). It targets `8086:24f3`, attempts firmware upload and waits for ALIVE before requesting one passive scan on channels 1–11. Record the `wifi:` boot lines, including any failure registers. A successful scan would print the first beacon’s SSID, BSSID, channel and RSSI.
 
+Ordinary probe failures return to the desktop. If two attempts to disable PCI bus mastering cannot confirm that DMA is off, the lab kernel keeps the ring and firmware pages reserved and halts before networking starts. Photograph the `wifi:` register lines, power off and select plain **kui** on the next boot to skip the probe.
+
 No upload, ALIVE or beacon has been verified on hardware in kui. The [host tests](openui-core/tests/iwl8260.rs) exercise image parsing, command bytes, ring arithmetic and synthetic notifications. This probe cannot associate, authenticate, use WPA or obtain a DHCP lease.
 
 ## Processes and memory
