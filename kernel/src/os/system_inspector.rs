@@ -45,8 +45,7 @@ pub(crate) enum InspectorTarget {
     Spawn,
     Ping,
     Timer(u32),
-    SetClock(rtc::Clock),
-    AdjustClock(i16),
+    Clock(rtc::ClockEdit),
     Report,
     AddWidget,
     UndoWidget,
@@ -550,7 +549,8 @@ impl Inspector {
         );
         style.rule(fb, r.x, r.y + 92, r.w);
         title(fb, style, r, r.y + 104, "Desktop offset from UTC");
-        let step = |n| clock.adjusted(n).map(|_| InspectorTarget::AdjustClock(n));
+        use rtc::ClockEdit::{LocalRtc, Reset, Shift};
+        let step = |n| clock.adjusted(n).map(|_| InspectorTarget::Clock(Shift(n)));
         actions(
             fb,
             controls,
@@ -577,26 +577,17 @@ impl Inspector {
                 (
                     "RTC is UTC",
                     "@clock-utc",
-                    clock
-                        .local_rtc
-                        .then_some(InspectorTarget::SetClock(rtc::Clock {
-                            local_rtc: false,
-                            ..clock
-                        })),
+                    clock.local_rtc.then_some(InspectorTarget::Clock(LocalRtc(false))),
                 ),
                 (
                     "RTC is local",
                     "@clock-local",
-                    (!clock.local_rtc).then_some(InspectorTarget::SetClock(rtc::Clock {
-                        local_rtc: true,
-                        ..clock
-                    })),
+                    (!clock.local_rtc).then_some(InspectorTarget::Clock(LocalRtc(true))),
                 ),
                 (
                     "Reset",
                     "@clock-reset",
-                    (clock != rtc::Clock::UTC)
-                        .then_some(InspectorTarget::SetClock(rtc::Clock::UTC)),
+                    (clock != rtc::Clock::UTC).then_some(InspectorTarget::Clock(Reset)),
                 ),
             ],
         );
@@ -1210,8 +1201,7 @@ impl KuiOs {
             InspectorTarget::Timer(rate) => {
                 self.state.syscall("pit.set_hz", &Value::object_from(vec![("hz", Value::Num(f64::from(rate)))]));
             }
-            InspectorTarget::SetClock(clock) => rtc::configure(clock),
-            InspectorTarget::AdjustClock(delta) => rtc::adjust(delta),
+            InspectorTarget::Clock(change) => rtc::edit(change),
             InspectorTarget::Report => self.open_hardware_report(),
             InspectorTarget::AddWidget => self.send_prompt("widget memory"),
             InspectorTarget::UndoWidget => {

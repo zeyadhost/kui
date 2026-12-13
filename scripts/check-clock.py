@@ -49,15 +49,16 @@ def check(label, args, raw, local):
         return rows
 
 
-with tempfile.TemporaryDirectory() as folder:
-    temp = Path(folder)
-    (temp/"state").write_bytes(b"kui-widget-state-v1\n".ljust(262144, b"\0"))
-    root = temp/"iso_root"
-    shutil.copytree("build/iso_root", root)
-    config = root/"boot/limine/limine.conf"
-    original = config.read_text()
-    manual = check("utc", "", "14:07", "14:07")
-    assert check("east", "utc-offset=+2", "14:07", "16:07") == manual
-    west = check("west", "rtc=local utc-offset=-03:30", "10:37", "10:37")
-    assert west[0] == west[1] != west[2] == manual[2]
-    print("UTC 14:07, Cairo 16:07 and UTC-03:30 10:37 agree in System and on serial")
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as folder:
+        temp = Path(folder)
+        (temp/"state").write_bytes(b"kui-widget-state-v1\n".ljust(262144, b"\0"))
+        root = temp/"iso_root"
+        shutil.copytree("build/iso_root", root)
+        config = root/"boot/limine/limine.conf"
+        original = config.read_text()
+        manual = check("utc", "", "14:07", "14:07")
+        assert check("east", "utc-offset=+2", "14:07", "16:07") == manual
+        west = check("west", "rtc=local utc-offset=-03:30", "10:37", "10:37")
+        assert west[0] == west[1] != west[2] == manual[2]
+        print("UTC 14:07, Cairo 16:07 and UTC-03:30 10:37 agree in System and on serial")

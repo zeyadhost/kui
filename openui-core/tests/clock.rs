@@ -106,3 +106,24 @@ fn reject_invalid_readings_offsets_and_modes() {
         })
         .is_none());
 }
+
+#[test]
+fn queued_mode_switch_preserves_intervening_offset_edits() {
+    use clock::ClockEdit::{LocalRtc, Reset, Shift};
+    let mut clock = Clock::UTC;
+    // All actions are created from a single paint, then dispatched in order.
+    for action in [Shift(60), Shift(60), LocalRtc(true)] {
+        clock.apply(action);
+    }
+    assert_eq!(clock.minutes, 120);
+    assert_eq!(clock.utc(RTC).hour, 12);
+    clock.apply(Shift(-15));
+    clock.apply(LocalRtc(false));
+    assert_eq!(clock.minutes, 105);
+    assert_eq!(clock.utc(RTC), RTC);
+    clock.apply(LocalRtc(true));
+    clock.apply(Shift(840));
+    assert_eq!(clock.minutes, 105);
+    clock.apply(Reset);
+    assert_eq!(clock, Clock::UTC);
+}

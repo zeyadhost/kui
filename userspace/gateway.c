@@ -195,7 +195,11 @@ static int pair(void) {
     char pub[44], code[9], json[192], msg[100];
     int ok = 0, waiting = 0, cancelled = 0;
     const char *problem = "Key generation failed. Enable RDRAND and retry.";
-    time_t exp = time(NULL) + 300;
+    // The relay needs a Unix expiry. Local polling uses CLOCK_MONOTONIC
+    // so an edit in System > Clock cannot shorten or extend the session.
+    const int lifetime = 300;
+    const long long deadline = millis() + lifetime * 1000LL;
+    time_t exp = time(NULL) + lifetime;
     if (syscall(SYS_ioctl, ai, KEYPAIR, secret) != 0)
         goto end;
     identity(secret + 32, pub, code);
@@ -217,12 +221,14 @@ static int pair(void) {
     problem = "Code expired. Request a new code.";
     waiting = 1;
     const char *retry = NULL;
-    for (int i = 0; i < 100 && time(NULL) < exp; i++) {
+    for (int i = 0; i < 100 && millis() < deadline; i++) {
         sleep(3);
         if (syscall(SYS_ioctl, ai, CANCELLED, 0) != 0) {
             cancelled = 1;
             break;
         }
+        if (millis() >= deadline)
+            break;
         status = post("/api/pair/fetch", json, NULL);
         if (status == 204 || status == 503 || !status) {
             problem = failure ? failure : status == 204 ? "Code expired. Request a new code."

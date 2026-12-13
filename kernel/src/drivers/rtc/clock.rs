@@ -27,7 +27,28 @@ pub struct Clock {
     pub local_rtc: bool,
 }
 
+// Controls can dispatch several edits before their next paint. Only Reset
+// is an absolute replacement of both the offset and the RTC convention.
+#[derive(Debug, Clone, Copy)]
+pub enum ClockEdit {
+    Shift(i16),
+    LocalRtc(bool),
+    Reset,
+}
+
 impl Clock {
+    pub fn apply(&mut self, edit: ClockEdit) {
+        match edit {
+            ClockEdit::Shift(delta) => {
+                if let Some(next) = self.adjusted(delta) {
+                    *self = next;
+                }
+            }
+            ClockEdit::LocalRtc(local) => self.local_rtc = local,
+            ClockEdit::Reset => *self = Self::UTC,
+        }
+    }
+
     pub const UTC: Self = Self {
         minutes: 0,
         local_rtc: false,

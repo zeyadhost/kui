@@ -124,6 +124,17 @@ def setup_menu():
     time.sleep(.6)
 
 
+def advance_utc_during_pairing():
+    # Start > Apps > System > Clock. A local RTC at UTC-01:00 moves
+    # guest UTC forward an hour, well beyond the five-minute expiry.
+    keys("meta_l", "down", "ret", "up", "up", "ret")
+    keys("tab", "left", "tab", "ret", "tab", "tab", "tab", "tab", "ret")
+    read_clock = runpy.run_path("scripts/check-clock.py")["clock_rows"]
+    raw, desktop, utc = read_clock(snap("pair-clock-step"))
+    assert raw == desktop != utc, "Failed to advance guest UTC while pairing"
+    setup_menu()  # Return to the same pending session.
+
+
 def guest_pair():
     if not live:
         setup_menu()
@@ -144,6 +155,8 @@ def guest_pair():
                     assert min(original) < 100
                 assert code == original, "Pairing code changed during " + state
                 assert (min(diagnostic) < 100) == (state == "retry"), state
+                if state == "retry":
+                    advance_utc_during_pairing()
             finally:
                 resume.set()
         print("Pairing code stayed visible through a failed fetch and recovery")
@@ -235,8 +248,8 @@ def provision_tls():
 
     def serve():
         token = encode(os.urandom(32))
-        for action in ["date", "dns", "tls", "skew", "publish", "fetch", "fetch", "fetch",
-                       "dns", "ask", "desktop"]:
+        for action in ["date", "dns", "tls", "skew", "publish", "cancel",
+                       "publish", "fetch", "fetch", "fetch", "dns", "ask", "desktop"]:
             query, address = udp.recvfrom(1024)
             assert query[12:] == b"\x02ok\x04test\x00\x00\x01\x00\x01"
             if action == "dns":
@@ -305,6 +318,11 @@ def provision_tls():
                     fetches = 0
                 else:
                     assert data == {"token":token, "code":code}
+                    if action == "cancel":
+                        channel.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
+                        req.close()
+                        cancelled.set()
+                        continue
                     polling.set()
                     assert resume.wait(10), "Gateway setup capture stalled"
                     resume.clear()
@@ -321,6 +339,8 @@ def provision_tls():
                 body = json.dumps(result).encode()
                 channel.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n"%len(body) + body)
                 req.close()
+            if action == "publish":
+                published.set()
             if action == "fetch":
                 sent.set()
             print("Fixture", action, flush=True)
@@ -331,6 +351,8 @@ def provision_tls():
     threading.Thread(target=serve, daemon=True).start()
 
 
+published = threading.Event()
+cancelled = threading.Event()
 polling = threading.Event()
 resume = threading.Event()
 sent = threading.Event()
@@ -391,6 +413,11 @@ def pairing_errors():
         expect_pair_error("DNS failed", "dns")
         expect_pair_error("TLS failed", "tls")
         expect_pair_error("Clock skew", "skew")
+        setup_menu()
+        assert published.wait(15), "Missing publish before cancellation"
+        keys("tab", "ret")  # Close is the only enabled control while pairing.
+        assert cancelled.wait(15), "Closing Gateway setup did not cancel the pending session"
+        print("Relay received cancellation for the published code")
     isolated = devices[:4]+("-netdev", "hubport,id=nic,hubid=0", *devices[-2:])
     with boot(temp, "isolated", boot_iso=image, devices=isolated, delay=.085, captures=temp) as (keys, snap):
         keys("f3")
