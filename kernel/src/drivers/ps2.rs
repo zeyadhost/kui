@@ -49,7 +49,7 @@ struct InputState {
     // Some only during the lab prompt. Preserve the physical key state
     // across fields even when queued characters are scrubbed.
     #[cfg(feature = "wifi-probe")]
-    boot_enter_down: Option<bool>,
+    boot_keys_down: Option<[bool; 2]>,
     shift: u8,
     ctrl: u8,
     extended: bool,
@@ -73,7 +73,7 @@ impl InputState {
             k_head: 0,
             k_tail: 0,
             #[cfg(feature = "wifi-probe")]
-            boot_enter_down: None,
+            boot_keys_down: None,
             shift: 0,
             ctrl: 0,
             extended: false,
@@ -319,9 +319,16 @@ fn keyboard_byte(scancode: u8) {
     }
 
     #[cfg(feature = "wifi-probe")]
-    if scancode & 0x7f == 0x1c {
-        if let Some(held) = &mut st.boot_enter_down {
-            if core::mem::replace(held, scancode == 0x1c) {
+    if let Some(held) = &mut st.boot_keys_down {
+        // Suppress typematic makes before queueing, including repeats after
+        // F2 opens the SSID field or Enter advances to the passphrase.
+        let key = match scancode & 0x7f {
+            0x1c => Some(&mut held[0]), // Enter
+            0x3c => Some(&mut held[1]), // F2
+            _ => None,
+        };
+        if let Some(down) = key {
+            if core::mem::replace(down, scancode & 0x80 == 0) {
                 return;
             }
         }
@@ -388,11 +395,11 @@ fn mouse_byte(byte: u8) {
 
 #[cfg(feature = "wifi-probe")]
 pub fn with_boot_keys<T>(read: impl FnOnce() -> T) -> T {
-    without_interrupts(|| INPUT.lock().boot_enter_down = Some(false));
+    without_interrupts(|| INPUT.lock().boot_keys_down = Some([false; 2]));
     clear_boot_keys();
     let result = read();
     clear_boot_keys();
-    without_interrupts(|| INPUT.lock().boot_enter_down = None);
+    without_interrupts(|| INPUT.lock().boot_keys_down = None);
     result
 }
 
