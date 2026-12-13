@@ -102,7 +102,6 @@ static int wifi_open(const char *host, int port) {
     if (!station(0) || !at("AT+CIPMUX=0", AT_OK, 1500) || !at("AT+CIPRECVTYPE=1", AT_OK, 1500) ||
         !at(cmd, AT_OK, 15000))
         return 0;
-    atexit(wifi_close);
     return 1;
 }
 

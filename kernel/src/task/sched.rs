@@ -18,6 +18,7 @@ use crate::vfs::{
     Files,
 };
 pub mod compositor;
+pub mod gateway;
 mod descriptors;
 mod filesystem;
 #[cfg(feature = "selftest")]
@@ -778,6 +779,10 @@ fn linux_dispatch(sched: &mut Scheduler, frame_rsp: u64) -> u64 {
             Err(e) => return set_error(frame, frame_rsp, e),
         }
     }
+    if matches!(frame.rax, 1 | 16) && task.files.as_ref().is_some_and(|f| f.ai(frame.rdi)) {
+        frame.rax = abi(gateway::io(task.pid, task.image.as_ref().unwrap(), frame));
+        return frame_rsp;
+    }
     if let Some(rsp) = sched.inet_call(frame) {
         return rsp;
     }
@@ -924,20 +929,25 @@ fn random_bytes(img: &UserImage, f: &TrapFrame) -> Result<i64, i64> {
     if f.rdx & !3 != 0 {
         return Err(vfs::EINVAL);
     }
+    let mut bytes = [0; 256];
+    let n = bytes.len().min(f.rsi as usize);
+    fill_random(&mut bytes[..n])?;
+    img.copy_to_user(f.rdi, &bytes[..n]).ok_or(vfs::EFAULT)?;
+    Ok(n as i64)
+}
+
+fn fill_random(bytes: &mut [u8]) -> Result<(), i64> {
     if core::arch::x86_64::__cpuid(1).ecx & (1 << 30) == 0 {
         return Err(-19);
     }
-    let mut bytes = [0; 256];
-    let n = bytes.len().min(f.rsi as usize);
-    for chunk in bytes[..n].chunks_mut(8) {
+    for chunk in bytes.chunks_mut(8) {
         let mut word = 0;
         if !(0..10).any(|_| unsafe { core::arch::x86_64::_rdrand64_step(&mut word) } == 1) {
             return Err(-11);
         }
         chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
     }
-    img.copy_to_user(f.rdi, &bytes[..n]).ok_or(vfs::EFAULT)?;
-    Ok(n as i64)
+    Ok(())
 }
 
 fn abi(result: Result<i64, i64>) -> u64 {

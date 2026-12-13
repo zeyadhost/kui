@@ -8,9 +8,9 @@
 
 kui is an experimental x86-64 Rust kernel with a framebuffer desktop. It reads OpenUI Lang, draws the controls and connects them to kernel data.
 
-**Release v0.2.0** · Download the 28.3 MB BIOS and UEFI ISO from [GitHub Releases](https://github.com/zeyadhost/kui/releases). Limine starts Compact by default and also offers Classic.
+**Release v0.2.1** · Download the 28.3 MB BIOS and UEFI ISO from [GitHub Releases](https://github.com/zeyadhost/kui/releases). Limine starts Compact by default and also offers Classic.
 
-The ISO grew from 5.35 MB to 28.30 MB. Of the 14.75 MB in `/userspace-source`, 9.37 MB is the glmark2 archive with the models. The SDK adds 3.92 MB, the program archive 1.45 MB and Intel firmware 0.32 MB.
+The v0.2.0 ISO grew from 5.35 MB to 28.30 MB. Of the 14.75 MB in `/userspace-source`, 9.37 MB is the glmark2 archive with the models. The SDK adds 3.92 MB, the program archive 1.45 MB and Intel firmware 0.32 MB.
 
 ## Run from source
 
@@ -23,11 +23,20 @@ make demo
 
 Choose **Start → Examples → Hardware**. The demo bridge streams a built-in OpenUI program without an API key. The guest shows heap use, uptime, interrupts and PCI devices.
 
-## OpenUI and the host bridge
+## OpenUI Gateway from source
 
-The AI layer is thin. Set `OPENUI_API_KEY` on the host and run `make run`. The bridge sends the prompt and kernel context to OpenUI Gateway over HTTPS and streams OpenUI Lang back over COM1. Check the connection under **Start → Gateway setup**.
+The AI layer is thin. The guest sends the prompt and kernel context to OpenUI Gateway over HTTPS. The desktop evaluates the streamed OpenUI Lang as the reply arrives. Guest pairing requires a build newer than v0.2.1.
 
-The guest evaluates the window on redraw. On physical hardware, live prompts require a host bridge on COM1. Input, battery and network support depend on the hardware.
+1. Run `make iso` and `./scripts/run.sh --no-bridge`. The guest needs working IPv4, DNS, a correct UTC clock and RDRAND.
+2. Choose **Start → Gateway setup** or run `gateway pair` in Terminal. On your phone, visit [kernelui.pages.dev/pair](https://kernelui.pages.dev/pair) and enter the eight characters shown on kui. The code expires after five minutes.
+3. Check the code on both screens. Enter the Gateway key on the phone only. Compare the eight hexadecimal digits shown by kui with the first eight digits of the key’s SHA-256 digest. Anyone with the code can send the first encrypted message. If the fingerprint differs, choose **Forget** and start again.
+4. Type a request in Run or try `gateway ask "make a network meter"`. Use `gateway status` to check storage, `gateway key` for the fingerprint alone and `gateway forget` to remove the local records. Forgetting a key does not revoke it at the provider.
+
+The kernel generates a fresh X25519 keypair. The [guest client](userspace/gateway.c) decrypts the phone’s single-use reply with BearSSL and seals the key again with AES-256-GCM. The vault and its random wrapping key occupy separate root-only files under `/home/.kui-gateway`. With a persistent home volume they survive a reboot. With RAM-only home they last for one session. Anyone with a copy of the home disk can recover both files, and older filesystem generations can retain deleted data. This setup assumes a trusted local operator.
+
+Without a paired key, Run uses a connected COM1 bridge or local demo windows. To use a host key in QEMU, set `OPENUI_API_KEY` on the host and run `make run` with an unpaired guest. File viewer generation still uses the bridge. Input, battery and network support depend on the hardware.
+
+Run `make check-gateway` with Python’s `cryptography` package, OpenSSL, ImageMagick and QEMU for the [phone vector](scripts/test-gateway.c), local TLS fixture and reboot test. `make check-gateway-live` also needs Internet access. It tests the [deployed relay protocol](https://github.com/zeyadhost/kui-website/blob/4e3356f/DEPLOY.md) with synthetic data and makes no paid model request.
 
 The desktop state disk defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/kui/widgets.img`. Set `KUI_WIDGET_DISK` to use another image. Run `./scripts/run.sh --no-bridge` to reopen installed viewers offline. Saving an ordinary generated window only pins it for the current session.
 
@@ -196,7 +205,7 @@ Jobs with a data grant cannot use the network. Responses need a content length o
 
 The SDK includes `esp_at.h` with station status, DNS and TCP functions. Use `resolve -w example.org` to query the station resolver. Local applications take turns owning the serial interface.
 
-An optional ESP32 with [ESP-AT](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/Wi-Fi_AT_Commands.html) on COM2 at 115200 8N1 can use a previously configured station profile. Use `fetch -w` for status, `fetch -w reconnect` to rejoin and `fetch -w https://example.org/` for HTTPS with module DNS and TCP. The radio must support [passive receive](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/TCP-IP_AT_Commands.html). This transport is specific to fetch. Native PCI/USB Wi-Fi drivers are still missing.
+An optional ESP32 with [ESP-AT](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/Wi-Fi_AT_Commands.html) on COM2 at 115200 8N1 can use a previously configured station profile. Use `fetch -w` for status, `fetch -w reconnect` to rejoin and `fetch -w https://example.org/` for HTTPS with module DNS and TCP. The radio must support [passive receive](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/TCP-IP_AT_Commands.html). Gateway also tries the station when the guest has no resolver file. Native PCI/USB Wi-Fi drivers are still missing.
 
 `make check-dns` exercises musl getaddrinfo with DHCP and DNS on an isolated virtual link. `make check-https` runs a local DNS and TLS server with a temporary CA, checks name and trust rejection, then boots without a NIC to test the emulated serial adapter. The test requires OpenSSL and a guest CPU with RDRAND. Physical radio operation remains unverified.
 

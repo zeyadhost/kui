@@ -30,6 +30,7 @@ pub struct File {
 #[derive(Clone)]
 enum Descriptor {
     Stdin,
+    Ai,
     Local(home::Handle),
     Pipe(End),
     Pty(pty::Handle),
@@ -48,6 +49,7 @@ enum Descriptor {
 pub struct Files {
     pub local: bool,
     pub browser: bool,
+    pub gateway: bool,
     pub uid: u32,
     pub cwd: String,
     pub mask: u32,
@@ -85,7 +87,7 @@ impl Files {
         let nonblock = |enabled| if enabled { 0x800 } else { 0 };
         Ok(match desc {
             Descriptor::Stdin => 0,
-            Descriptor::Output(_) => 1,
+            Descriptor::Ai | Descriptor::Output(_) => 1,
             Descriptor::Regular { status, .. } => status.load(Relaxed),
             Descriptor::Local(h) => h.flags(),
             Descriptor::Pipe(end) => u64::from(end.writer) | nonblock(pipes.nonblock(*end)),
@@ -158,6 +160,12 @@ impl Files {
         let handle = home::with(|fs| fs.open(path, flags, mode & !self.mask, self.uid))?;
         self.allocate(Descriptor::Local(handle), flags)
     }
+    pub fn open_ai(&mut self) -> Result<i64,i64> {
+        self.allocate(Descriptor::Ai, 0x80000)
+    }
+    pub fn ai(&self, fd:u64) -> bool {
+        self.gateway && matches!(self.slots.get(fd as usize),Some(Some(Descriptor::Ai)))
+    }
     pub fn granted(&self) -> Option<File> {
         self.grant
     }
@@ -170,6 +178,7 @@ impl Files {
             grant,
             local: false,
             browser: false,
+            gateway: false,
             uid: 1000,
             cwd: String::from("/"),
             mask: 0o022,
