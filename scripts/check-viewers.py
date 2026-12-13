@@ -97,6 +97,15 @@ def boot(temp, label, image=None, demo=False, *, delay=.16, captures=None,
                 bridge.wait()
 
 
+def park_pointer(rpc):
+    # #14: present() erases the 12x19 pointer at (640, 360) before move_cursor()
+    # redraws it. QMP can catch either frame. Move left of the viewer on both
+    # boots so we still compare every pixel, including the rows under the pointer.
+    for _ in range(5):
+        rpc("input-send-event", events=[dict(type="rel", data=dict(axis="x", value=-110))])
+        time.sleep(.1)
+
+
 def picker(keys):
     keys("meta_l", "down", "down", "down", "ret")
 
@@ -156,7 +165,8 @@ def run(temp):
     def fingerprints():
         return [hashlib.sha256(path.read_bytes()).hexdigest() for path in (iso, image)]
     before = fingerprints()
-    with boot(temp, "install", image, True) as (keys, snap):
+    with boot(temp, "install", image, True, controls=True) as (keys, snap, rpc):
+        park_pointer(rpc)
         snap("00-boot")
         picker(keys)
         snap("01-pick")
@@ -175,7 +185,8 @@ def run(temp):
         snap("07-csv")
         keys("tab", *"west", "ret")
         snap("08-filter")
-    with boot(temp, "offline", image) as (keys, snap):
+    with boot(temp, "offline", image, controls=True) as (keys, snap, rpc):
+        park_pointer(rpc)
         snap("09-reboot")
         keys("meta_l","down","ret")
         snap("10-apps")
