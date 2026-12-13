@@ -25,7 +25,7 @@ Choose **Start → Examples → Hardware**. The demo bridge streams a built-in O
 
 ### Desktop and firmware clocks
 
-Open **System → Clock** in Compact to compare the raw RTC, local desktop time and UTC used for HTTPS. Adjust the offset with the hour and 15-minute buttons. Leave **RTC is UTC** selected when the firmware clock shows UTC. Select **RTC is local** only if the firmware stores local time. The controls apply immediately until reboot and leave the firmware clock untouched.
+Open **System → Clock** in Compact to compare the raw RTC, local desktop time and UTC used for HTTPS. Adjust the offset with the hour and 15-minute buttons. Leave **RTC is UTC** selected when the firmware clock shows UTC. Select **RTC is local** only if the firmware stores local time. The controls apply immediately until reboot and leave the firmware clock untouched. Network Watch records the raw RTC time for each link change and measures downtime using uptime.
 
 For a persistent setting, add `utc-offset=+2` to the Limine entry’s `cmdline:` for a UTC clock and a desktop two hours ahead. With local-time firmware use `rtc=local utc-offset=+2` instead. The default is `rtc=utc utc-offset=+00:00`. Signed offsets range from `-12:00` to `+14:00`, including `-03:30` and `+05:45`. Adjust manually for daylight saving. Invalid clock arguments reset both settings to UTC. Run `make check-clock` for the QEMU comparison.
 

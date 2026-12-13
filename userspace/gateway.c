@@ -41,10 +41,13 @@ static int collect(const byte *p, size_t n) {
 // NET_STATE reports the actual probe, link and DHCP state, not the
 // presence of a resolver file. A configured static fallback may still work.
 enum { NO_DEVICE = 1, NO_LINK, NO_LEASE, INIT_FAILED, NO_DNS };
-static const char *network_error(long state, const char *fallback) {
-    // Static networking can work without a lease. Preserve local setup
-    // failures (clock, entropy, trust store) even when DHCP failed.
-    if (fallback != no_station && fallback != dns_failure && fallback != tcp_failure)
+static const char *network_error(const char *fallback, int explicit_dns) {
+    // Consult Ethernet only for a wired connection failure or absent COM2.
+    // An ESP-AT station failure and local TLS setup errors stand on their own.
+    if (fallback != no_radio && fallback != dns_failure && fallback != tcp_failure)
+        return fallback;
+    long state = syscall(SYS_ioctl, ai, NET_STATE, 0);
+    if (state == NO_DNS && (explicit_dns || fallback == tcp_failure))
         return fallback;
     switch (state) {
     case NO_DEVICE: return "No supported network device. Check the adapter.";
@@ -108,8 +111,7 @@ static int post(const char *path, const char *json, const char *key) {
     // and an explicit resolver does not need the DHCP nameserver.
     const char *err = connect_tls(host, port, server, root, radio);
     if (err) {
-        long state = syscall(SYS_ioctl, ai, NET_STATE, 0);
-        failure = state == NO_DNS && (server || err == tcp_failure) ? err : network_error(state, err);
+        failure = network_error(err, server != NULL);
         goto end;
     }
     int n = snprintf(headers, sizeof headers,

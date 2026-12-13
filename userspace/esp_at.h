@@ -2,6 +2,7 @@
  * station profile. Passive receive keeps TLS records binary-safe. */
 #ifndef KUI_ESP_AT_H
 #define KUI_ESP_AT_H
+#include <errno.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <time.h>
@@ -70,12 +71,29 @@ static int at(const char *cmd, const char *marker, int ms) {
 }
 
 #define AT_OK "\r\nOK\r\n"
-static int station(int reconnect) {
-    if (syscall(0x4b04, 0, 0, 0) < 0 || !at("AT", AT_OK, 1500) || !at("ATE0", AT_OK, 1500))
-        return 0;
+static const char no_radio[] = "ESP-AT unavailable. Check COM2.";
+static const char *station_error(int reconnect) {
+    // COM2 is owned until process exit. A pair session opens several TLS
+    // connections and cannot claim the same UART again on every poll.
+    static int claimed;
+    if (!claimed) {
+        if (syscall(0x4b04, 0, 0, 0) < 0)
+            return errno == ENODEV ? no_radio : "Cannot open COM2. Check fetch -w.";
+        claimed = 1;
+    }
+    if (!at("AT", AT_OK, 1500) || !at("ATE0", AT_OK, 1500))
+        return "ESP-AT not responding. Check COM2.";
     if (reconnect && !at("AT+CWJAP", AT_OK, 30000))
-        return 0;
-    return at("AT+CWSTATE?", AT_OK, 2000) && strstr(answer, "+CWSTATE:2,");
+        return "ESP-AT reconnect failed. Check the saved profile.";
+    if (!at("AT+CWSTATE?", AT_OK, 2000))
+        return "Station check failed. Run fetch -w.";
+    if (!strstr(answer, "+CWSTATE:2,"))
+        return "ESP-AT offline. Run fetch -w reconnect";
+    return NULL;
+}
+
+static int station(int reconnect) {
+    return station_error(reconnect) == NULL;
 }
 
 static int wifi_lookup(const char *host, char ip[INET_ADDRSTRLEN]) {

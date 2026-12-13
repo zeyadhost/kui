@@ -233,7 +233,6 @@ static int response(sink consume) {
 static int fd = -1;
 static const char dns_failure[] = "DNS failed. Check your router's DNS settings.";
 static const char tcp_failure[] = "TCP connection failed. Check the route and server port.";
-static const char no_station[] = "ESP-AT offline. Check the station with fetch -w.";
 static const char *connect_tls(const char *host, int port, char *server, char *root, int wifi) {
     unsigned char seed[48];
     time_t now = time(NULL);
@@ -246,8 +245,9 @@ static const char *connect_tls(const char *host, int port, char *server, char *r
     struct sockaddr_in dest = {.sin_family = AF_INET, .sin_port = htons(port)};
     fd = -1;
     if (wifi) {
-        if (!station(0))
-            return no_station;
+        const char *error = station_error(0);
+        if (error)
+            return error;
         if (!wifi_open(host, port))
             return "Radio connection failed. Check ESP-AT with fetch -w.";
     } else {

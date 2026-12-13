@@ -734,8 +734,10 @@ impl KernelState {
             net.present.then_some(net.link_up),
             pic_pit::uptime_ms() / 1000,
         ) {
-            let t = rtc::read_time();
-            let time = format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second);
+            // Journal timestamps predate desktop offsets and carry no zone.
+            // Keep the firmware basis even across session edits and reboots.
+            let (_, raw) = rtc::snapshot();
+            let time = raw.to_string();
             let mut next = self.installed_apps.clone();
             let result = next.record(LinkEvent { time, up, downtime_seconds })
                 .map_err(String::from)

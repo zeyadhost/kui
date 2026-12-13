@@ -54,15 +54,19 @@ def radio_peer():
         radio.connect(str(temp/"radio"))
         radio.settimeout(45)
         stream = radio.makefile("rb")
+        connected = False
         while True:
             line = stream.readline()
             if not line:
                 return
             cmd = line.decode().strip()
+            if cmd == "AT+CWJAP":
+                connected = True
             if cmd in ("AT", "ATE0", "AT+CWJAP", "AT+CIPMUX=0", "AT+CIPRECVTYPE=1"):
                 radio.sendall(b"\r\nOK\r\n")
             elif cmd == "AT+CWSTATE?":
-                radio.sendall(b'\r\n+CWSTATE:2,"fixture"\r\n\r\nOK\r\n')
+                state = 2 if connected else 4
+                radio.sendall(f'\r\n+CWSTATE:{state},"fixture"\r\n\r\nOK\r\n'.encode())
             elif cmd == 'AT+CIPDOMAIN="ok.test"':
                 radio.sendall(b"\r\n+CIPDOMAIN:192.0.2.55\r\n\r\nOK\r\n")
             elif cmd == 'AT+CIPSTART="TCP","ok.test",443':
@@ -150,6 +154,8 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket
         radio.start()
         keys("f3")
         time.sleep(.5)
+        # COM2 responds, but its station is disconnected and there is no Ethernet NIC.
+        command("gateway pair", "ESP-AT offline. Run fetch -w reconnect", "gateway-station")
         command("fetch -w reconnect", "Wi-Fi station online", "station")
         command("resolve -w ok.test","192.0.2.55","wifi-dns")
         keys(*[codes.get(c, c) for c in "fetch -w -c /home/ca.der https://ok.test/hello"], "ret")
