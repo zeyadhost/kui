@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Disposable 8086:24f3 experiment. No driver registration or NIC handle.
+mod association;
 mod firmware;
 mod shutdown;
 mod timing;

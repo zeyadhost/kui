@@ -1,4 +1,6 @@
 extern crate alloc;
+#[path = "../../kernel/src/drivers/iwl8260/association.rs"]
+mod association;
 #[path = "../../kernel/src/drivers/iwl8260/firmware.rs"]
 mod firmware;
 #[path = "../../kernel/src/drivers/iwl8260/wire.rs"]
@@ -92,33 +94,321 @@ fn alive_and_async_notices_can_share_a_page_with_a_reply() {
     assert!(rx.page(&[255; 8]).is_err());
     assert!(rx.page(&packet(0x6b, &[1, 0, 80, 0])).is_err());
 }
-#[test]
-fn valid_beacon_only_after_scan_and_phy() {
-    let mut rx = wire::Events::default();
+use association::{beacon, Exchange, Step};
+const LOCAL: [u8; 6] = [2, 0, 0, 0, 0, 1];
+const AP: [u8; 6] = [2, 0, 0, 0, 0, 2];
+
+fn wrap(frame: &[u8]) -> Vec<u8> {
+    let mut p = (frame.len() as u32).to_le_bytes().to_vec();
+    p.extend(frame);
+    p.extend(3u32.to_le_bytes());
+    p
+}
+
+fn advertisement(peer: [u8; 6]) -> Vec<u8> {
+    let mut f = vec![0; 36];
+    f[0] = 0x80;
+    f[4..10].fill(255);
+    f[10..16].copy_from_slice(&peer);
+    f[16..22].copy_from_slice(&peer);
+    f[34..36].copy_from_slice(&0x421u16.to_le_bytes());
+    f.extend([
+        0, 2, b'x', 0xff, 1, 8, 0x82, 0x84, 11, 22, 12, 18, 24, 36, 50, 4, 48, 72, 96, 108, 3, 1, 6,
+    ]);
+    f
+}
+
+fn over_air(f: &[u8], energy: u8) -> Vec<u8> {
     let mut phy = [0; 68];
     phy[22] = 6;
-    phy[28..31].copy_from_slice(&[80, 55, 0]);
-    let mut frame = vec![0; 40];
-    frame[0] = 40;
-    frame[4] = 0x80;
-    frame[20..26].copy_from_slice(&[2, 3, 4, 5, 6, 7]);
-    frame.extend([0, 2, b'x', b'\n', 3, 0, 0, 0]);
+    phy[28..31].copy_from_slice(&[90, energy, 0]);
     let mut pair = packet(0xc0, &phy);
-    pair.extend(packet(0xc1, &frame));
-    rx.page(&pair).unwrap();
+    pair.extend(packet(0xc1, &wrap(f)));
+    pair
+}
+
+#[test]
+fn strongest_beacon_is_final_only_after_matching_scan_complete() {
+    let mut rx = wire::Events::default();
+    let weak = over_air(&advertisement(AP), 79);
+    rx.page(&weak).unwrap();
     assert!(rx.result.is_none());
     rx.scanning = true;
-    rx.page(&pair).unwrap();
-    let found = rx.result.unwrap();
+    rx.page(&packet(0xc1, &wrap(&advertisement(AP)))).unwrap();
+    assert!(rx.result.is_none());
+    rx.page(&weak).unwrap();
+    let other = [2, 0, 0, 0, 0, 3];
+    let mut extended_only = advertisement(other);
+    extended_only.drain(40..50); // Remove Supported Rates but keep Extended Supported Rates.
+    extended_only[42] |= 0x80;
+    rx.page(&over_air(&extended_only, 20)).unwrap();
+    assert_eq!(rx.result.as_ref().unwrap().bssid, AP);
+    rx.page(&over_air(&advertisement(other), 44)).unwrap();
+    rx.page(&weak).unwrap();
+    rx.page(&packet(0xb5, &[0; 16])).unwrap();
+    let mut done = [0; 16];
+    done[6] = 1;
+    done[0] = 1;
+    rx.page(&packet(0xf, &done)).unwrap();
+    assert!(!rx.complete && rx.scanning);
+    done[0] = 0;
+    let mut wide = packet(0xf, &done);
+    wide[5] = 1;
+    rx.page(&wide).unwrap();
+    assert!(rx.complete && !rx.scanning);
+    rx.page(&over_air(&advertisement(AP), 20)).unwrap();
+    let winner = rx.result.unwrap();
+    assert_eq!((winner.channel, winner.dbm, winner.bssid), (6, -44, other));
+    let mut aborted = wire::Events::default();
+    aborted.scanning = true;
+    done[6] = 2;
+    assert!(aborted.page(&packet(0xf, &done)).is_err());
+}
+
+#[test]
+fn invalid_beacons_do_not_select_a_target() {
+    let frame = advertisement(AP);
+    let parse = |f: &[u8]| beacon(&wrap(f), (6, -50));
+    for n in 0..50 {
+        assert!(parse(&frame[..n]).is_none());
+    }
+    for (i, v) in [
+        (0, 0x40),
+        (1, 4),
+        (10, 3),
+        (34, 2),
+        (37, 33),
+        (42, 0xfe),
+        (58, 1),
+    ] {
+        let mut bad = frame.clone();
+        bad[i] = v;
+        assert!(parse(&bad).is_none(), "{i}");
+    }
+    let mut bad = wrap(&frame);
+    bad[4 + frame.len()] = 2;
+    assert!(beacon(&bad, (6, -50)).is_none());
+    assert!(beacon(&wrap(&frame), (7, -50)).is_none());
+    let mut hidden = frame;
+    hidden[38..40].fill(0);
+    assert!(parse(&hidden).is_none());
+}
+
+#[test]
+fn station_contexts_and_requests_preserve_ssid_octets_and_rates() {
+    assert_eq!((Step::Auth.label(), Step::Assoc.label()), ("auth", "assoc"));
+    let mut f = advertisement(AP);
+    let parse = |f: &[u8]| beacon(&wrap(f), (6, -70)).unwrap();
+    let ap = parse(&f);
+    assert_eq!(&ap.phy()[16..20], &[1, 6, 0, 0]);
+    assert_eq!(word(&ap.phy(), 24), Ok(0x1406));
+    assert_eq!(word(&association::binding(), 12), Ok(u32::MAX));
+    assert_eq!(&ap.mac(LOCAL)[16..22], &LOCAL);
+    assert_eq!(&ap.mac(LOCAL)[24..30], &AP);
+    assert_eq!(word(&ap.station(), 40), Ok(1 << association::QUEUE));
+    assert_eq!(association::QUEUE_CFG[3], association::QUEUE);
+    assert_eq!(association::session()[34..], [3, 8]);
+    let auth = ap.request(LOCAL, Step::Auth);
+    assert_eq!(auth[0], 0xb0);
+    assert_eq!(&auth[4..10], &AP);
+    assert_eq!(&auth[10..16], &LOCAL);
+    assert_eq!(&auth[16..22], &AP);
+    assert_eq!(&auth[24..], &[0, 0, 1, 0, 0, 0]);
+    let assoc = ap.request(LOCAL, Step::Assoc);
+    assert_eq!(assoc[0], 0);
     assert_eq!(
-        (found.ssid.as_str(), found.bssid, found.channel, found.dbm),
-        ("x?", [2, 3, 4, 5, 6, 7], 6, -55)
+        &assoc[24..],
+        &[
+            0x21, 4, 10, 0, 0, 2, b'x', 255, 1, 8, 0x82, 0x84, 11, 22, 12, 18, 24, 36, 50, 4, 48,
+            72, 96, 108
+        ]
     );
-    frame[44] = 2;
-    assert!(wire::beacon(&frame, (6, -55)).is_none());
-    frame[44] = 3;
-    frame[41] = 33;
-    assert!(wire::beacon(&frame, (6, -55)).is_none());
+    f.extend([45, 26]);
+    let mut ht = [0; 26];
+    ht[3] = 255;
+    f.extend(ht);
+    let high = parse(&f).request(LOCAL, Step::Assoc);
+    assert_eq!(&high[assoc.len()..assoc.len() + 6], &[45, 26, 0, 0, 0, 255]);
+    assert_eq!(
+        &high[assoc.len() + 28..],
+        &[221, 7, 0, 0x50, 0xf2, 2, 0, 1, 0]
+    );
+}
+
+#[test]
+fn management_tfd_and_lowest_basic_cck_or_ofdm_rate() {
+    let mut f = advertisement(AP);
+    let ap = beacon(&wrap(&f), (6, -70)).unwrap();
+    let tx = ap.tx(LOCAL, Step::Auth, 0x10000).unwrap();
+    assert_eq!(&tx.cmd[..6], &[0x1c, 0, 0, 5, 30, 0]);
+    assert_eq!(word(&tx.cmd, 16), Ok(0x420a));
+    assert_eq!(word(&tx.cmd, 48), Ok(0x1000c));
+    assert_eq!(&tx.cmd[60..90], &ap.request(LOCAL, Step::Auth));
+    assert_eq!(tx.tfd[3], 3);
+    for (i, addr, len) in [(4, 0x10000, 16), (10, 0x10010, 68), (16, 0x10054, 6)] {
+        assert_eq!(word(&tx.tfd, i), Ok(addr));
+        assert_eq!(
+            u16::from_le_bytes(tx.tfd[i + 4..i + 6].try_into().unwrap()),
+            len << 4
+        );
+    }
+    assert_eq!(tx.count, [10, 0]);
+    f[42..44].copy_from_slice(&[2, 4]);
+    f[46] = 0x8c;
+    let ap = beacon(&wrap(&f), (6, -42)).unwrap();
+    let tx = ap.tx(LOCAL, Step::Assoc, 0x10100).unwrap();
+    assert_eq!(ap.rate(), 12);
+    assert_eq!(word(&tx.cmd, 16), Ok(0x400d));
+    assert_eq!(tx.cmd[2], 1);
+    assert_eq!(tx.cmd[56], 3);
+    assert!(ap.tx(LOCAL, Step::Assoc, u32::MAX).is_err());
+}
+
+#[test]
+fn mandatory_ack_fallbacks_do_not_change_management_rates() {
+    let mut f = advertisement(AP);
+    f[42..44].copy_from_slice(&[2, 4]);
+    f[48] = 0x98; // 12 Mb/s basic, 6 Mb/s supported
+    let ap = beacon(&wrap(&f), (6, -42)).unwrap();
+    assert_eq!(ap.mac(LOCAL)[36], 0b101);
+    assert_eq!(ap.rate(), 24);
+    assert_eq!(
+        word(&ap.tx(LOCAL, Step::Auth, 0x10000).unwrap().cmd, 16),
+        Ok(0x4005)
+    );
+    assert_eq!(&ap.request(LOCAL, Step::Assoc)[34..42], &f[42..50]);
+    f[48] = 24;
+    f[55] = 0xec; // 54 Mb/s basic in Extended Supported Rates
+    let ap = beacon(&wrap(&f), (6, -42)).unwrap();
+    assert_eq!(ap.mac(LOCAL)[36], 0b10010101);
+    f[45] = 0x96; // 11 Mb/s basic
+    let ap = beacon(&wrap(&f), (6, -42)).unwrap();
+    assert_eq!(ap.mac(LOCAL)[32], 0xf);
+    assert_eq!(ap.rate(), 22);
+}
+
+fn response(code: u8, body: [u8; 6]) -> Vec<u8> {
+    let mut f = vec![0; 24];
+    f[0] = code;
+    f[4..10].copy_from_slice(&LOCAL);
+    f[10..16].copy_from_slice(&AP);
+    f[16..22].copy_from_slice(&AP);
+    f.extend(body);
+    f
+}
+
+#[test]
+fn early_reply_survives_tx_completion_but_mismatched_frames_do_not() {
+    let ap = beacon(&wrap(&advertisement(AP)), (6, -50)).unwrap();
+    let mut rx = wire::Events::default();
+    rx.begin_exchange(Exchange::new(Step::Auth, LOCAL, &ap));
+    let auth = response(0xb0, [0, 0, 2, 0, 0, 0]);
+    for i in [0, 4, 10, 16, 24, 26] {
+        let mut wrong = auth.clone();
+        wrong[i] ^= 1;
+        rx.page(&over_air(&wrong, 50)).unwrap();
+    }
+    rx.exchange.as_mut().unwrap().reply(&wrap(&auth), 1);
+    assert!(rx.exchange.as_ref().unwrap().response.is_none());
+    let mut data = [0; 44];
+    data[0] = 1;
+    data[36] = 1;
+    let mut done = packet(0x1c, &data);
+    done[7] = 5;
+    done[6] = 1;
+    rx.page(&done).unwrap();
+    assert!(rx.exchange.as_ref().unwrap().tx.is_none());
+    done[6] = 0;
+    let mut both = over_air(&auth, 50);
+    both.extend(done);
+    rx.page(&both).unwrap();
+    let exchange = rx.exchange.take().unwrap();
+    assert_eq!(exchange.tx, Some(1));
+    assert_eq!(exchange.response.unwrap().status, 0);
+    let mut assoc = Exchange::new(Step::Assoc, LOCAL, &ap);
+    assert!(assoc.completion(1, &data[..36]).is_err());
+    assoc.reply(&wrap(&auth), 6);
+    assert!(assoc.response.is_none());
+    let mut complete = response(0x10, [0, 0, 0, 0, 42, 0xc0]);
+    complete.extend([1, 2, 0x82, 0x84]);
+    assoc.reply(&wrap(&complete), 6);
+    assert_eq!(assoc.response.unwrap().aid, 42);
+    assert_eq!(assoc.response.unwrap().validate(Step::Assoc), Ok(()));
+    for aid in [0, 2008, 0x3fff] {
+        let reply = association::Response { status: 0, aid };
+        assert!(reply.validate(Step::Assoc).is_err());
+    }
+    let mut rejected = Exchange::new(Step::Auth, LOCAL, &ap);
+    rejected.reply(&wrap(&response(0xb0, [0, 0, 2, 0, 13, 0])), 6);
+    assert_eq!(rejected.response.unwrap().status, 13);
+    assert!(rejected.response.unwrap().validate(Step::Auth).is_err());
+}
+
+#[test]
+fn association_needs_complete_rates_only_for_status_zero() {
+    let ap = beacon(&wrap(&advertisement(AP)), (6, -50)).unwrap();
+    let mut assoc = Exchange::new(Step::Assoc, LOCAL, &ap);
+    for ies in [
+        &[][..],
+        &[50, 1, 0x82],
+        &[1, 0],
+        &[1, 2, 0x82],
+        &[1, 9, 2, 4, 11, 22, 12, 18, 24, 36, 48],
+        &[1, 1, 0x82, 50],
+        &[1, 1, 0x82, 1, 1, 0x84],
+    ] {
+        let mut f = response(0x10, [0, 0, 0, 0, 42, 0xc0]);
+        f.extend(ies);
+        assoc.reply(&wrap(&f), 6);
+        assert!(assoc.response.is_none(), "{ies:?}");
+    }
+    assoc.reply(&wrap(&response(0x10, [0, 0, 17, 0, 0, 0])), 6);
+    assert_eq!(assoc.response.unwrap().status, 17);
+}
+
+#[test]
+fn rejected_time_event_cannot_arm_a_later_start() {
+    for status in [0, 2] {
+        let mut rx = wire::Events::default();
+        rx.pending = Some((0x29, 7));
+        let mut reply = [0; 16];
+        reply[0] = status;
+        reply[8] = 42;
+        let mut cmd = packet(0x29, &reply);
+        cmd[6] = 7;
+        cmd[7] = 0;
+        assert_eq!(rx.page(&cmd), Err("association time event rejected"));
+        assert_eq!(rx.pending, Some((0x29, 7)));
+        let mut event = [0; 24];
+        event[8] = 42;
+        event[16] = 1;
+        event[20] = 1;
+        rx.page(&packet(0x2a, &event)).unwrap();
+        assert!(!rx.session_active);
+    }
+}
+
+#[test]
+fn association_event_must_match_the_requested_slot() {
+    let mut rx = wire::Events::default();
+    rx.pending = Some((0x29, 7));
+    let mut reply = [0; 16];
+    reply[0] = 1;
+    reply[8] = 42;
+    let mut cmd = packet(0x29, &reply);
+    cmd[6] = 7;
+    cmd[7] = 0;
+    rx.page(&cmd).unwrap();
+    let mut event = [0; 24];
+    event[16] = 1;
+    event[20] = 1;
+    rx.page(&packet(0x2a, &event)).unwrap();
+    assert!(!rx.session_active);
+    event[8] = 42;
+    rx.page(&packet(0x2a, &event)).unwrap();
+    assert!(rx.session_active);
+    event[16] = 2;
+    assert!(rx.page(&packet(0x2a, &event)).is_err());
 }
 
 #[test]

@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: MIT
+//! One station, one exchange per step. No data frames, keys or network device.
+//! IEEE 802.11 management frame bodies, with API 36 command field offsets
+//! checked against OpenBSD if_iwmreg.h. All multibyte fields are little endian.
+use super::firmware::{word, Result};
+use alloc::vec::Vec;
+
+pub const QUEUE: u8 = 5; // IWM_DQA_MIN_MGMT_QUEUE
+pub const QUEUE_CFG: [u8; 12] = [0, 0, 0, QUEUE, 1, 0, 1, 64, 0, 0, 0, 0];
+
+// 500 kb/s units in firmware bitmap order, then Intel PLCP codes
+// (if_iwmreg.h IWM_RATE_*_PLCP). Bit 7 in an IE marks a basic rate.
+const RATES: [u8; 12] = [2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108];
+const PLCP: [u8; 12] = [10, 20, 55, 110, 13, 15, 5, 7, 9, 11, 1, 3];
+
+fn half(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
+}
+fn put(b: &mut [u8], at: usize, value: u32) {
+    b[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+// Keep the original SSID octets for the request, never format them in diagnostics.
+pub struct Beacon {
+    pub bssid: [u8; 6],
+    pub channel: u16,
+    pub dbm: i16,
+    ssid: Vec<u8>,
+    pub rates: Vec<u8>,
+    pub ht: bool,
+    caps: u16,
+    basic: u16,
+    rate_index: usize,
+}
+
+// if_iwmreg.h iwm_rx_mpdu_res_start and IWM_RX_MPDU_RES_STATUS_*.
+// Require both CRC and overrun checks before interpreting the MAC header.
+fn mpdu(data: &[u8]) -> Option<&[u8]> {
+    let end = 4 + usize::from(half(data, 0)?);
+    if word(data, end).ok()? & 3 != 3 {
+        return None;
+    }
+    let frame = data.get(4..end)?;
+    // Management response or beacon, no DS, fragmentation, protection or HT control.
+    if frame.get(1)? & 0xc7 != 0 || frame.get(22)? & 15 != 0 {
+        return None;
+    }
+    Some(frame)
+}
+
+// Beacons and successful association responses both require Supported
+// Rates (IE 1). Extended Supported Rates (IE 50) can only supplement it.
+fn parse_rates<'a>(
+    mut ies: &'a [u8],
+    mut other: impl FnMut(u8, &'a [u8]) -> Option<()>,
+) -> Option<(u16, u16)> {
+    let mut seen = false;
+    let mut supported = 0u16;
+    let mut basic = 0u16;
+    while !ies.is_empty() {
+        let id = ies[0];
+        let n = usize::from(*ies.get(1)?);
+        let bytes = ies.get(2..2 + n)?;
+        ies = &ies[2 + n..];
+        if !matches!(id, 1 | 50) {
+            other(id, bytes)?;
+            continue;
+        }
+        if n == 0 || (id == 1 && (seen || n > 8)) {
+            return None;
+        }
+        seen |= id == 1;
+        for &r in bytes {
+            if let Some(i) = RATES.iter().position(|&v| v == r & 127) {
+                supported |= 1 << i;
+                if r & 128 != 0 {
+                    basic |= 1 << i;
+                }
+            } else if r & 128 != 0 {
+                return None; // unsupported mandatory rate or membership selector
+            }
+        }
+    }
+    (seen && supported != 0).then_some((supported, basic))
+}
+
+// Linux mvm/mac-ctxt.c iwl_mvm_ack_rates: include mandatory rates below
+// the lowest basic rate of each modulation, or all if that set is empty.
+// These are ACK fallbacks only. Management TX still uses the advertised set.
+fn ack_mask(basic: u8, mandatory: u8) -> u8 {
+    let lower = (1u16 << basic.trailing_zeros()) - 1;
+    basic | (mandatory & lower as u8)
+}
+
+pub fn beacon(data: &[u8], (channel, dbm): (u16, i16)) -> Option<Beacon> {
+    let f = mpdu(data)?;
+    let bssid: [u8; 6] = f.get(16..22)?.try_into().ok()?;
+    let caps = half(f, 34)?;
+    if f[0] != 0x80
+        || caps & 3 != 1
+        || bssid[0] & 1 != 0
+        || bssid == [0; 6]
+        || f[10..16] != bssid
+        || !(1..=11).contains(&channel)
+    {
+        return None;
+    }
+    let mut ssid = None;
+    let mut ht = false;
+    let mut primary = None;
+    let (supported, basic) = parse_rates(&f[36..], |id, bytes| {
+        match id {
+            0 => {
+                if ssid.is_some() || bytes.len() > 32 || bytes.iter().all(|&b| b == 0) {
+                    return None;
+                }
+                ssid = Some(bytes);
+            }
+            3 | 61 => {
+                if bytes.len() != (if id == 3 { 1 } else { 22 }) {
+                    return None;
+                }
+                // Adjacent-channel reception must not retune us to a different BSS.
+                let ch = u16::from(bytes[0]);
+                if primary.replace(ch).is_some_and(|p| p != ch) {
+                    return None;
+                }
+            }
+            45 if bytes.len() == 26 => ht = bytes[3] & 1 != 0,
+            _ => {}
+        }
+        Some(())
+    })?;
+    if primary.is_some_and(|ch| ch != channel) {
+        return None;
+    }
+    let rate_index = (0..RATES.len())
+        .filter(|i| basic & (1 << i) != 0)
+        .min_by_key(|&i| RATES[i])?;
+    let mut rates = Vec::new();
+    for (i, &rate) in RATES.iter().enumerate() {
+        if supported & (1 << i) != 0 {
+            rates.push(rate | if basic & (1 << i) != 0 { 128 } else { 0 });
+        }
+    }
+    Some(Beacon {
+        bssid,
+        channel,
+        dbm,
+        ssid: ssid?.to_vec(),
+        rates,
+        ht,
+        caps,
+        basic,
+        rate_index,
+    })
+}
+
+impl Beacon {
+    pub fn rate(&self) -> u8 {
+        RATES[self.rate_index]
+    }
+
+    // OpenBSD iwm_phy_ctxt_cmd_data, iwm_mac_ctxt_cmd_common and
+    // iwm_add_sta_cmd. PHY/MAC/binding/station ID 0, 2.4 GHz HT20, one stream.
+    pub fn phy(&self) -> [u8; 36] {
+        let mut b = [0; 36];
+        b[4] = 1;
+        b[16] = 1;
+        b[17] = self.channel as u8;
+        put(&mut b, 20, 3);
+        put(&mut b, 24, (3 << 1) | (1 << 10) | (1 << 12));
+        b
+    }
+    pub fn mac(&self, local: [u8; 6]) -> [u8; 148] {
+        let mut b = [0; 148];
+        b[4] = 1;
+        b[8] = 5; // managed station
+        b[16..22].copy_from_slice(&local);
+        b[24..30].copy_from_slice(&self.bssid);
+        b[32] = ack_mask((self.basic & 15) as u8, 0x0f); // CCK 1, 2, 5.5, 11 Mb/s
+        b[36] = ack_mask((self.basic >> 4) as u8, 0x15); // OFDM 6, 12, 24 Mb/s
+        b[44] = (self.caps & 0x20) as u8;
+        b[48] = if self.caps & 0x400 != 0 { 16 } else { 0 };
+        b[52] = 0x44; // group traffic and beacons while unassociated
+        for (fifo, aifs) in [7, 3, 2, 2].into_iter().enumerate() {
+            let off = 60 + 8 * fifo;
+            b[off..off + 6].copy_from_slice(&[15, 0, 255, 3, aifs, 1 << fifo]);
+        }
+        b
+    }
+    pub fn station(&self) -> [u8; 48] {
+        let mut b = [0; 48];
+        b[2..4].fill(255);
+        b[8..14].copy_from_slice(&self.bssid);
+        put(&mut b, 24, 0x3c000000); // mask width/MIMO, use 20 MHz SISO
+        put(&mut b, 40, 1 << QUEUE);
+        b
+    }
+
+    pub fn request(&self, local: [u8; 6], step: Step) -> Vec<u8> {
+        let mut f = Vec::with_capacity(128);
+        f.extend([if step == Step::Auth { 0xb0 } else { 0 }, 0, 0, 0]);
+        f.extend(self.bssid);
+        f.extend(local);
+        f.extend(self.bssid);
+        f.extend([0, 0]); // firmware supplies sequence control
+        if step == Step::Auth {
+            f.extend([0, 0, 1, 0, 0, 0]); // Open System, transaction 1, status 0
+            return f;
+        }
+        f.extend((1 | (self.caps & 0x420)).to_le_bytes());
+        f.extend(10u16.to_le_bytes()); // listen interval in beacons
+        f.extend([0, self.ssid.len() as u8]);
+        f.extend(&self.ssid);
+        for (i, rates) in self.rates.chunks(8).enumerate() {
+            f.extend([if i == 0 { 1 } else { 50 }, rates.len() as u8]);
+            f.extend(rates);
+        }
+        if self.ht {
+            // HT20, static SM power save, MCS 0..7, no SGI or aggregation requests.
+            let mut ht = [0; 26];
+            ht[3] = 0xff;
+            ht[15] = 1; // TX MCS set defined, same as RX
+            f.extend([45, 26]);
+            f.extend(ht);
+            // WMM information element, station, no U-APSD.
+            f.extend([221, 7, 0, 0x50, 0xf2, 2, 0, 1, 0]);
+        }
+        f
+    }
+
+    // OpenBSD iwm_tx, iwm_update_sched, iwm_tx_cmd v6. Split TB0 at
+    // 16 bytes so the firmware can write back the scratch word. API 36
+    // advertises DW_BC_TABLE. The scheduler includes CRC and delimiter.
+    pub fn tx(&self, local: [u8; 6], step: Step, addr: u32) -> Result<Tx> {
+        let frame = self.request(local, step);
+        addr.checked_add(59 + frame.len() as u32)
+            .ok_or("TX beyond DMA32")?;
+        let mut cmd = [0; 256];
+        cmd[..4].copy_from_slice(&[0x1c, 0, step.slot(), QUEUE]);
+        cmd[4..6].copy_from_slice(&(frame.len() as u16).to_le_bytes());
+        put(&mut cmd, 8, 0x3008); // ACK, BT disable, firmware sequence
+        let flags = (1 << 14) | if self.rate_index < 4 { 1 << 9 } else { 0 };
+        put(&mut cmd, 16, flags | u32::from(PLCP[self.rate_index]));
+        put(&mut cmd, 44, u32::MAX);
+        put(&mut cmd, 48, addr + 12);
+        cmd[53..57].copy_from_slice(&[3, 3, 8, if step == Step::Auth { 2 } else { 3 }]);
+        cmd.get_mut(60..60 + frame.len())
+            .ok_or("management frame length")?
+            .copy_from_slice(&frame);
+        let mut tfd = [0; 128];
+        tfd[3] = 3;
+        for (i, (off, len)) in [(0, 16), (16, 68), (84, frame.len() - 24)]
+            .into_iter()
+            .enumerate()
+        {
+            let pos = 4 + 6 * i;
+            put(&mut tfd, pos, addr + off);
+            tfd[pos + 4..pos + 6].copy_from_slice(&((len as u16) << 4).to_le_bytes());
+        }
+        Ok(Tx {
+            cmd,
+            tfd,
+            count: ((frame.len() + 8).div_ceil(4) as u16).to_le_bytes(),
+        })
+    }
+}
+
+pub struct Tx {
+    pub cmd: [u8; 256],
+    pub tfd: [u8; 128],
+    pub count: [u8; 2],
+}
+
+// iwm_binding_cmd_v1 (no CDB capability) and iwm_protect_session.
+pub fn binding() -> [u8; 24] {
+    let mut b = [0; 24];
+    b[4] = 1;
+    b[12..20].fill(255);
+    b
+}
+pub fn session() -> [u8; 36] {
+    let mut b = [0; 36];
+    b[4] = 1;
+    b[16] = 50;
+    b[24] = 1;
+    put(&mut b, 28, 2000); // bounded aggressive association event, TU
+    b[32] = 1;
+    b[34..36].copy_from_slice(&0x803u16.to_le_bytes());
+    b
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Auth,
+    Assoc,
+}
+impl Step {
+    pub fn slot(self) -> u8 {
+        if self == Self::Auth {
+            0
+        } else {
+            1
+        }
+    }
+    pub fn label(self) -> &'static str {
+        if self == Self::Auth {
+            "auth"
+        } else {
+            "assoc"
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Response {
+    pub status: u16,
+    pub aid: u16,
+}
+
+impl Response {
+    pub fn validate(self, step: Step) -> Result<()> {
+        if self.status != 0 {
+            return Err("nonzero management response status");
+        }
+        if step == Step::Assoc && !(1..=2007).contains(&self.aid) {
+            return Err("invalid AID");
+        }
+        Ok(())
+    }
+}
+
+pub struct Exchange {
+    step: Step,
+    local: [u8; 6],
+    peer: [u8; 6],
+    channel: u16,
+    pub tx: Option<u8>,
+    pub response: Option<Response>,
+}
+impl Exchange {
+    pub fn new(step: Step, local: [u8; 6], ap: &Beacon) -> Self {
+        Self {
+            step,
+            local,
+            peer: ap.bssid,
+            channel: ap.channel,
+            tx: None,
+            response: None,
+        }
+    }
+    pub fn completion(&mut self, slot: u8, data: &[u8]) -> Result<()> {
+        if slot != self.step.slot() || self.tx.is_some() {
+            return Ok(());
+        }
+        // iwm_tx_resp v3, one status entry, then the scheduler SSN.
+        if data.len() < 44 || data[0] != 1 {
+            return Err("invalid TX response");
+        }
+        self.tx = Some(data[36]);
+        Ok(())
+    }
+    pub fn reply(&mut self, data: &[u8], channel: u16) {
+        if channel != self.channel || self.response.is_some() {
+            return;
+        }
+        let Some(f) = mpdu(data) else { return };
+        if f.len() < 30
+            || f[4..10] != self.local
+            || f[10..16] != self.peer
+            || f[16..22] != self.peer
+        {
+            return;
+        }
+        self.response = match self.step {
+            Step::Auth if f[0] == 0xb0 && f[24..28] == [0, 0, 2, 0] => Some(Response {
+                status: half(f, 28).unwrap(),
+                aid: 0,
+            }),
+            Step::Assoc if f[0] == 0x10 => {
+                let status = half(f, 26).unwrap();
+                if status == 0 && parse_rates(&f[30..], |_, _| Some(())).is_none() {
+                    return;
+                }
+                Some(Response {
+                    status,
+                    aid: half(f, 28).unwrap() & 0x3fff,
+                })
+            }
+            _ => None,
+        };
+    }
+}
