@@ -16,10 +16,11 @@ def device(log=None):
     subprocess.run(["bash","scripts/build-gpu.sh"],check=True)
     with tempfile.TemporaryDirectory(prefix="kui-gpu-",dir="/dev/shm") as folder:
         shared=Path(folder)/"device"
+        renderer = "renderer-profile" if os.getenv("KUI_GPU_PROFILE") == "1" else "renderer"
         with shared.open("w+b") as fd:
             fd.truncate(32<<20)
             with mmap.mmap(fd.fileno(),0) as memory, subprocess.Popen(
-                ["build/gpu/renderer",shared],stderr=log) as gpu:
+                [Path("build/gpu") / renderer,shared],stderr=log) as gpu:
                 try:
                     deadline=time.monotonic()+10
                     while struct.unpack_from("<I",memory)[0]!=0x4b475031:

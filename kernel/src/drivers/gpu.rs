@@ -77,12 +77,14 @@ fn submit(op: u32, words: &[u32], pixels: &mut [u8]) -> bool {
         return false;
     };
     let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed) % (u32::MAX - 1) + 1;
+    gpu_trace!("send", ((seq as u64) << 8) | op as u64);
     let field = |i: usize| unsafe { &*((base + i * 4) as *const AtomicU32) };
     unsafe {
         ptr::copy_nonoverlapping(words.as_ptr(), (base + REQUEST) as *mut u32, words.len());
     }
     field(3).store(op, Ordering::Relaxed);
     field(4).store(words.len() as u32, Ordering::Relaxed);
+    gpu_trace!("publish", words.len() * 4);
     field(1).store(seq, Ordering::Release);
     let start = pic_pit::uptime_ms();
     while field(2).load(Ordering::Acquire) != seq {
@@ -93,6 +95,7 @@ fn submit(op: u32, words: &[u32], pixels: &mut [u8]) -> bool {
         }
         core::hint::spin_loop();
     }
+    gpu_trace!("ack", pixels.len());
     if field(5).load(Ordering::Relaxed) != 1 {
         return false;
     }
@@ -103,6 +106,7 @@ fn submit(op: u32, words: &[u32], pixels: &mut [u8]) -> bool {
             pixels.len(),
         );
     }
+    gpu_trace!("received", seq);
     true
 }
 

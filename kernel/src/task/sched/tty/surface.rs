@@ -195,6 +195,7 @@ pub fn poll_gpu() {
             .min_by_key(|t| (t.pid <= last, t.pid))?;
         LAST.store(t.pid, Ordering::Relaxed);
         let f = unsafe { *(t.saved_rsp as *const TrapFrame) };
+        gpu_trace!("batch", t.pid);
         match batch(t, &f) {
             Ok(words) => Some((t.pid, f.rdx, words)),
             Err(e) => {
@@ -225,5 +226,6 @@ pub fn poll_gpu() {
             0
         };
         t.resume(result);
+        gpu_trace!("ready", pid);
     });
 }

@@ -1639,7 +1639,9 @@ impl KuiOs {
                 };
             }
         }
+        gpu_trace!("raster");
         draw_desktop(fb, &self.chrome_style.palette(self.palette()));
+        gpu_trace!("done");
         let rects: Vec<_> = self.shell.windows.iter().map(|w| {
             if w.minimized { Rect::new(0, 0, 0, 0) } else { w.rect }
         }).collect();
@@ -1654,17 +1656,21 @@ impl KuiOs {
         };
         let desktop_input = mouse.y < self.area.h && self.shell.menu.is_none();
         let icon_click = down && desktop_input && target.is_none();
+        gpu_trace!("raster");
         self.desktop_icons(fb, mouse, icon_click);
+        gpu_trace!("done");
         // Opening an icon may reorder the stack during this frame.
         if icon_click { scene = None; }
         let active = match &scene {
             Some(s) => s.active.map(|i| self.shell.windows[i].id),
             None => self.active_id(),
         };
+        gpu_trace!("pack");
         let mut layers = scene.as_ref().and_then(|_| {
             crate::drivers::gpu::Layers::start(fb.width,fb.height,&fb.back,&rects)
         });
         let mut output = Vec::new();
+        gpu_trace!("done");
         if layers.is_none() && scene.is_some() && rects.len() > 1 && output.try_reserve_exact(fb.back.len()).is_ok() {
             output.extend_from_slice(&fb.back);
         }
@@ -1675,6 +1681,7 @@ impl KuiOs {
                 continue;
             }
             let id = self.shell.windows[i].id;
+            gpu_trace!("raster");
             let view = self.draw_window(
                 fb,
                 i,
@@ -1682,8 +1689,11 @@ impl KuiOs {
                 active == Some(id),
                 desktop_input && target == Some(id),
             );
+            gpu_trace!("done");
             if let Some(ref mut frame)=layers {
+                gpu_trace!("pack");
                 frame.capture(rects[i],&fb.back);
+                gpu_trace!("done");
             }
             // Rasterize built-ins with their original chrome, then blit only
             // the visible spans selected by the userspace display service.
@@ -1729,6 +1739,8 @@ impl KuiOs {
             self.shell.dragging_slider = None;
             self.shell.text_drag = None;
         }
+        gpu_trace!("raster");
         self.taskbar(fb, mouse, down, up);
+        gpu_trace!("done");
     }
 }

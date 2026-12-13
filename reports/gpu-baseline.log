@@ -1,0 +1,528 @@
+kui host renderer measurements | before
+Base 6a06db4, QEMU/KVM, two vCPUs, 1280x720 Bochs framebuffer.
+Surfaceless EGL driver iris, Intel ANV Vulkan libvulkan_intel.so, i915. Mesa 26.3.1-arch3.5.
+480x270 kui scene loop, 7,172 horse triangles, client arrays then VBO, 5 guest seconds each.
+Rates include transfers, readback and window updates. This demo has no native upstream glmark2 score.
+The checkout path in Cargo output is normalized to <repo>. The initial git revision identifies
+the base of the checkout. The after run includes the PR changes in the working tree.
+
+--- Complete stock make check-gpu output, profiling disabled ---
+kui 6a06db43bbac860932c423b101213795ddd20607
+Model name:                              Intel(R) Core(TM) Ultra 5 135U
+mesa 3:26.3.1-5
+vulkan-intel 3:26.3.1-5
+QEMU emulator version 11.1.4
+Copyright (c) 2003-2026 Fabrice Bellard and the QEMU Project developers
+DRM: 0x8086 0x7d45 i915
+make check-gpu (includes make iso)
+./scripts/build-iso.sh
+==> Building kui bare-metal x86_64 kernel...
+   Compiling version_check v0.9.5
+   Compiling typenum v1.20.1
+   Compiling scopeguard v1.2.0
+   Compiling libm v0.2.16
+   Compiling cfg-if v1.0.5
+   Compiling cpufeatures v0.2.17
+   Compiling bitflags v2.13.2
+   Compiling lock_api v0.4.14
+   Compiling limine v0.5.0
+   Compiling generic-array v0.14.7
+   Compiling spinning_top v0.2.5
+   Compiling spin v0.9.9
+   Compiling linked_list_allocator v0.10.6
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling digest v0.10.7
+   Compiling sha2 v0.10.9
+   Compiling openui-core v0.2.0 (<repo>/openui-core)
+   Compiling kui-kernel v0.2.0 (<repo>/kernel)
+warning: fields `nam_base`, `nabm_base`, `playing`, `active_hz`, and `buffers_played` are never read
+  --> src/drivers/ac97.rs:76:9
+   |
+74 | pub struct Ac97Info {
+   |            -------- fields in this struct
+75 |     pub present: bool,
+76 |     pub nam_base: u16,
+   |         ^^^^^^^^
+77 |     pub nabm_base: u16,
+   |         ^^^^^^^^^
+78 |     pub sample_rate: u32,
+79 |     pub playing: bool,
+   |         ^^^^^^^
+80 |     pub active_hz: u32,
+   |         ^^^^^^^^^
+81 |     pub buffers_played: u64,
+   |         ^^^^^^^^^^^^^^
+   |
+   = note: `Ac97Info` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `mac` is never read
+   --> src/drivers/e1000.rs:107:5
+    |
+105 | struct E1000Device {
+    |        ----------- field in this struct
+106 |     mmio_base: u64,
+107 |     mac: [u8; 6],
+    |     ^^^
+
+warning: function `mac` is never used
+   --> src/drivers/e1000.rs:338:8
+    |
+338 | pub fn mac() -> Option<[u8; 6]> {
+    |        ^^^
+
+warning: field `speed` is never read
+  --> src/drivers/xhci.rs:78:9
+   |
+74 | pub struct UsbPortInfo {
+   |            ----------- field in this struct
+...
+78 |     pub speed: u8,
+   |         ^^^^^
+   |
+   = note: `UsbPortInfo` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: static `EPHEMERAL_PORT` is never used
+  --> src/net/mod.rs:50:8
+   |
+50 | static EPHEMERAL_PORT: AtomicU16 = AtomicU16::new(49152);
+   |        ^^^^^^^^^^^^^^
+
+warning: static `DNS_TX_ID` is never used
+  --> src/net/mod.rs:51:8
+   |
+51 | static DNS_TX_ID: AtomicU16 = AtomicU16::new(0x4B01);
+   |        ^^^^^^^^^
+
+warning: function `next_ephemeral_port` is never used
+   --> src/net/mod.rs:194:15
+    |
+194 | pub(crate) fn next_ephemeral_port() -> u16 {
+    |               ^^^^^^^^^^^^^^^^^^^
+
+warning: function `dns_lookup` is never used
+   --> src/net/mod.rs:661:8
+    |
+661 | pub fn dns_lookup(host: &str) -> Option<[u8; 4]> {
+    |        ^^^^^^^^^^
+
+warning: function `tcp_http_get` is never used
+   --> src/net/mod.rs:724:8
+    |
+724 | pub fn tcp_http_get(ip: [u8; 4], port: u16, host: &str, path: &str) -> Option<String> {
+    |        ^^^^^^^^^^^^
+
+warning: constant `DHCP_NAK` is never used
+  --> src/net/ipv4.rs:20:11
+   |
+20 | pub const DHCP_NAK: u8 = 6;
+   |           ^^^^^^^^
+
+warning: constant `DNS_PORT` is never used
+  --> src/net/ipv4.rs:22:11
+   |
+22 | pub const DNS_PORT: u16 = 53;
+   |           ^^^^^^^^
+
+warning: field `code` is never read
+   --> src/net/ipv4.rs:147:9
+    |
+145 | pub struct IcmpEcho<'a> {
+    |            -------- field in this struct
+146 |     pub icmp_type: u8,
+147 |     pub code: u8,
+    |         ^^^^
+    |
+    = note: `IcmpEcho` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: function `build_dns_query` is never used
+   --> src/net/ipv4.rs:391:8
+    |
+391 | pub fn build_dns_query(tx_id: u16, host: &str) -> Option<Vec<u8>> {
+    |        ^^^^^^^^^^^^^^^
+
+warning: function `skip_dns_name` is never used
+   --> src/net/ipv4.rs:420:4
+    |
+420 | fn skip_dns_name(data: &[u8], mut offset: usize) -> Option<usize> {
+    |    ^^^^^^^^^^^^^
+
+warning: function `parse_dns_response` is never used
+   --> src/net/ipv4.rs:447:8
+    |
+447 | pub fn parse_dns_response(data: &[u8], expected_tx_id: u16) -> Option<[u8; 4]> {
+    |        ^^^^^^^^^^^^^^^^^^
+
+warning: constant `TCP_WINDOW_SIZE` is never used
+  --> src/net/tcp.rs:17:7
+   |
+17 | const TCP_WINDOW_SIZE: u16 = 16384;
+   |       ^^^^^^^^^^^^^^^
+
+warning: constant `TCP_MAX_SEGMENT_PAYLOAD` is never used
+  --> src/net/tcp.rs:18:7
+   |
+18 | const TCP_MAX_SEGMENT_PAYLOAD: usize = 1400;
+   |       ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: constant `TCP_MAX_RESPONSE_BYTES` is never used
+  --> src/net/tcp.rs:19:7
+   |
+19 | const TCP_MAX_RESPONSE_BYTES: usize = 65536;
+   |       ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: constant `TCP_IDLE_DONE_MS` is never used
+  --> src/net/tcp.rs:20:7
+   |
+20 | const TCP_IDLE_DONE_MS: u64 = 350;
+   |       ^^^^^^^^^^^^^^^^
+
+warning: static `ISN_COUNTER` is never used
+  --> src/net/tcp.rs:22:8
+   |
+22 | static ISN_COUNTER: AtomicU32 = AtomicU32::new(0x1357_2468);
+   |        ^^^^^^^^^^^
+
+warning: function `tcp_exchange` is never used
+   --> src/net/tcp.rs:116:8
+    |
+116 | pub fn tcp_exchange(
+    |        ^^^^^^^^^^^^
+
+warning: function `http_get` is never used
+   --> src/net/tcp.rs:332:8
+    |
+332 | pub fn http_get(dst_ip: [u8; 4], port: u16, host: &str, path: &str) -> Option<String> {
+    |        ^^^^^^^^
+
+warning: constant `MAX_ARGUMENT` is never used
+  --> src/task/sched/../../../../userspace/sh/protocol.rs:19:11
+   |
+19 | pub const MAX_ARGUMENT: usize = u8::MAX as usize;
+   |           ^^^^^^^^^^^^
+
+warning: struct `Command` is never constructed
+  --> src/task/sched/../../../../userspace/sh/protocol.rs:22:12
+   |
+22 | pub struct Command {
+   |            ^^^^^^^
+
+warning: `kui-kernel` (bin "kui-kernel") generated 24 warnings
+    Finished `release` profile [optimized] target(s) in 15.06s
+warning: constant `MAX` is never used
+  --> userspace/sh/protocol.rs:16:11
+   |
+16 | pub const MAX: usize = 1024;
+   |           ^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `job` is never used
+  --> userspace/sh/protocol.rs:48:8
+   |
+48 | pub fn job(payload: &[u8]) -> Option<(bool, Vec<u32>)> {
+   |        ^^^
+
+warning: 2 warnings emitted
+
+==> Creating bootable UEFI + BIOS ISO (build/kui.iso)...
+==> Built build/kui.iso (27M)
+python3 scripts/check-gpu.py
+gpu/compose.comp
+horse-array
+horse-profile
+horse-buffer
+results
+kui:/$ glmark2
+horse / 7172 tris / 480x270
+horse GLES array
+kui demo / 100 frames 20.0 FPS
+horse GLES VBO
+kui demo / 99 frames 19.6 FPS
+kui:/$ ?
+Vulkan compositor Intel(R) Graphics (MTL) [8086:7d45]
+OpenGL ES renderer Mesa Intel(R) Graphics (MTL)
+Completed GPU operation 1 (83x47, count 3)
+Completed GPU operation 2 (480x270, count 21516)
+Completed GPU operation 3 (480x270, count 21516)
+Completed GPU operation 4 (480x270, count 21516)
+
+interactive
+software
+software-next
+recovered
+kui:/$ glmark2
+horse / 7172 tris / 480x270
+horse GLES array
+kui demo / 100 frames 20.0 FPS
+horse GLES VBO
+kui demo / 99 frames 19.6 FPS
+kui:/$ horse
+horse / 7172 tris / 480x270
+GPU unavailable, using software raster
+horse CPU
+kui demo / 195 frames 82.6 FPS
+kui:/$ ?
+qemu-system-x86_64: terminating on signal 15 from pid 81586 (python3)
+cat
+offline-results
+kui:/$ glmark2 cat
+cat / 14348 tris / 480x270
+GPU unavailable, using software raster
+cat CPU
+kui demo / 376 frames 75.2 FPS
+kui:/$ ?
+qemu-system-x86_64: terminating on signal 15 from pid 81586 (python3)
+GPU composition, glmark2, renderer loss and standalone CPU rendering passed
+
+Derived milliseconds per frame (1000 divided by the displayed FPS, rounded at source)
+horse GLES array: 20.0 FPS, 50.000 ms/frame
+horse GLES VBO: 19.6 FPS, 51.020 ms/frame
+interactive horse CPU after renderer termination: 82.6 FPS, 12.107 ms/frame
+offline cat CPU: 75.2 FPS, 13.298 ms/frame
+
+--- Paired profiling runs ---
+Order: before, after, after, before. Each run uses the same profiling ISO, same scenes
+and scripts/check-gpu.py. The renderer and shader change between full and dirty readback.
+Each run includes a fresh QEMU process, renderer and state disk. Live fallback runs are
+functional checks. The two accelerated horse scenes are the comparison sample.
+Reporting window: first draw request through last input return, per scene and combined.
+Guest TSC is aligned to host monotonic time by matching shared-memory sequence IDs.
+VK and GL device times are nested within submission/wait. Profiling adds GL timers and
+glFinish before glReadPixels to separate completion from readback. Host work takes priority
+when guest execution overlaps it. Window means updating the app surface, present means scanout.
+Readback includes GPU output to host and publication to shared RAM. Transfer total also includes
+the guest batch and layer pack, shared writes, host staging, shared reads and copy to the app.
+CPU = QEMU and helper process user+system ticks sampled every 50 ms. 100% is one logical CPU.
+Run KUI_GPU_PROFILE=1 make check-gpu to collect another profile. Profiling is off by default.
+
+--- Run 1 of 4 ---
+gpu/compose.comp
+horse-array
+horse-profile
+horse-buffer
+results
+kui:/$ glmark2
+horse / 7172 tris / 480x270
+horse GLES array
+kui demo / 100 frames 19.9 FPS
+horse GLES VBO
+kui demo / 100 frames 19.8 FPS
+kui:/$ ?
+Vulkan compositor Intel(R) Graphics (MTL) [8086:7d45]
+OpenGL ES renderer Mesa Intel(R) Graphics (MTL)
+Completed GPU operation 1 (83x47, count 3)
+Completed GPU operation 2 (480x270, count 21516)
+Completed GPU operation 3 (480x270, count 21516)
+Completed GPU operation 4 (480x270, count 21516)
+
+interactive
+software
+software-next
+recovered
+kui:/$ glmark2
+horse / 7172 tris / 480x270
+horse GLES array
+kui demo / 100 frames 19.9 FPS
+horse GLES VBO
+kui demo / 100 frames 19.8 FPS
+kui:/$ horse
+horse / 7172 tris / 480x270
+GPU unavailable, using software raster
+horse CPU
+kui demo / 187 frames 79.9 FPS
+kui:/$ ?
+qemu-system-x86_64: terminating on signal 15 from pid 94825 (python3)
+cat
+offline-results
+kui:/$ glmark2 cat
+cat / 14348 tris / 480x270
+GPU unavailable, using software raster
+cat CPU
+kui demo / 281 frames 55.8 FPS
+kui:/$ ?
+qemu-system-x86_64: terminating on signal 15 from pid 94825 (python3)
+GPU composition, glmark2, renderer loss and standalone CPU rendering passed
+Guest TSC 2687.98 MHz, 539 matched operations
+array: 100 frames, 50.160 ms/frame
+  VK readback         16.795 ms  33.5%
+  other tasks         13.960 ms  27.8%
+  halt                 7.784 ms  15.5%
+  guest raster         2.481 ms   4.9%
+  submit + wait        2.426 ms   4.8%
+  present              1.196 ms   2.4%
+  host staging         1.156 ms   2.3%
+  shm write            1.105 ms   2.2%
+  layer pack           0.991 ms   2.0%
+  GL readback          0.987 ms   2.0%
+  shm read             0.634 ms   1.3%
+  transport wait       0.213 ms   0.4%
+  guest batch          0.179 ms   0.4%
+  window               0.096 ms   0.2%
+  other                0.082 ms   0.2%
+  copy to app          0.062 ms   0.1%
+  trace                0.011 ms   0.0%
+  VK device (nested)   0.546 ms   1.1%
+  GL device (nested)   0.090 ms   0.2%
+  Transfer total      21.910 ms  43.7%
+  CPU (100% = 1 core) QEMU 85.5% + helper 39.0% = 124.5%
+VBO: 100 frames, 50.399 ms/frame
+  VK readback         17.785 ms  35.3%
+  other tasks         13.871 ms  27.5%
+  halt                 8.073 ms  16.0%
+  guest raster         2.374 ms   4.7%
+  submit + wait        2.186 ms   4.3%
+  shm write            1.063 ms   2.1%
+  layer pack           1.012 ms   2.0%
+  GL readback          0.986 ms   2.0%
+  host staging         0.979 ms   1.9%
+  present              0.913 ms   1.8%
+  shm read             0.635 ms   1.3%
+  transport wait       0.224 ms   0.4%
+  window               0.104 ms   0.2%
+  other                0.077 ms   0.2%
+  copy to app          0.066 ms   0.1%
+  guest batch          0.038 ms   0.1%
+  trace                0.012 ms   0.0%
+  VK device (nested)   0.563 ms   1.1%
+  GL device (nested)   0.071 ms   0.1%
+  Transfer total      22.563 ms  44.8%
+  CPU (100% = 1 core) QEMU 85.4% + helper 40.2% = 125.6%
+both: 200 frames, 50.279 ms/frame
+  VK readback         17.290 ms  34.4%
+  other tasks         13.916 ms  27.7%
+  halt                 7.929 ms  15.8%
+  guest raster         2.427 ms   4.8%
+  submit + wait        2.306 ms   4.6%
+  shm write            1.084 ms   2.2%
+  host staging         1.068 ms   2.1%
+  present              1.055 ms   2.1%
+  layer pack           1.002 ms   2.0%
+  GL readback          0.986 ms   2.0%
+  shm read             0.634 ms   1.3%
+  transport wait       0.219 ms   0.4%
+  guest batch          0.109 ms   0.2%
+  window               0.100 ms   0.2%
+  other                0.080 ms   0.2%
+  copy to app          0.064 ms   0.1%
+  trace                0.011 ms   0.0%
+  VK device (nested)   0.554 ms   1.1%
+  GL device (nested)   0.080 ms   0.2%
+  Transfer total      22.236 ms  44.2%
+  CPU (100% = 1 core) QEMU 85.5% + helper 39.6% = 125.1%
+
+--- Run 4 of 4 ---
+gpu/compose.comp
+horse-array
+horse-profile
+horse-buffer
+results
+kui:/$ glmark2
+horse / 7172 tris / 480x270
+horse GLES array
+kui demo / 96 frames 19.2 FPS
+horse GLES VBO
+kui demo / 98 frames 19.5 FPS
+kui:/$ ?
+Vulkan compositor Intel(R) Graphics (MTL) [8086:7d45]
+OpenGL ES renderer Mesa Intel(R) Graphics (MTL)
+Completed GPU operation 1 (83x47, count 3)
+Completed GPU operation 2 (480x270, count 21516)
+Completed GPU operation 3 (480x270, count 21516)
+Completed GPU operation 4 (480x270, count 21516)
+
+interactive
+software
+software-next
+recovered
+kui:/$ glmark2
+horse / 7172 tris / 480x270
+horse GLES array
+kui demo / 96 frames 19.2 FPS
+horse GLES VBO
+kui demo / 98 frames 19.5 FPS
+kui:/$ horse
+horse / 7172 tris / 480x270
+GPU unavailable, using software raster
+horse CPU
+kui demo / 201 frames 85.9 FPS
+kui:/$ ?
+qemu-system-x86_64: terminating on signal 15 from pid 98683 (python3)
+cat
+offline-results
+kui:/$ glmark2 cat
+cat / 14348 tris / 480x270
+GPU unavailable, using software raster
+cat CPU
+kui demo / 381 frames 76.2 FPS
+kui:/$ ?
+qemu-system-x86_64: terminating on signal 15 from pid 98683 (python3)
+GPU composition, glmark2, renderer loss and standalone CPU rendering passed
+Guest TSC 2687.98 MHz, 528 matched operations
+array: 96 frames, 52.157 ms/frame
+  VK readback         19.673 ms  37.7%
+  other tasks         13.122 ms  25.2%
+  halt                 7.268 ms  13.9%
+  guest raster         2.795 ms   5.4%
+  submit + wait        2.385 ms   4.6%
+  host staging         1.254 ms   2.4%
+  shm write            1.204 ms   2.3%
+  layer pack           1.108 ms   2.1%
+  GL readback          1.032 ms   2.0%
+  present              0.986 ms   1.9%
+  shm read             0.660 ms   1.3%
+  transport wait       0.208 ms   0.4%
+  guest batch          0.188 ms   0.4%
+  other                0.099 ms   0.2%
+  window               0.095 ms   0.2%
+  copy to app          0.068 ms   0.1%
+  trace                0.012 ms   0.0%
+  VK device (nested)   0.539 ms   1.0%
+  GL device (nested)   0.087 ms   0.2%
+  Transfer total      25.187 ms  48.3%
+  CPU (100% = 1 core) QEMU 87.0% + helper 43.2% = 130.2%
+VBO: 98 frames, 51.221 ms/frame
+  VK readback         19.258 ms  37.6%
+  other tasks         13.022 ms  25.4%
+  halt                 8.159 ms  15.9%
+  guest raster         2.192 ms   4.3%
+  submit + wait        2.178 ms   4.3%
+  shm write            1.086 ms   2.1%
+  layer pack           1.016 ms   2.0%
+  host staging         1.016 ms   2.0%
+  GL readback          0.954 ms   1.9%
+  present              0.902 ms   1.8%
+  shm read             0.600 ms   1.2%
+  other                0.403 ms   0.8%
+  transport wait       0.223 ms   0.4%
+  window               0.097 ms   0.2%
+  copy to app          0.066 ms   0.1%
+  guest batch          0.037 ms   0.1%
+  trace                0.012 ms   0.0%
+  VK device (nested)   0.544 ms   1.1%
+  GL device (nested)   0.070 ms   0.1%
+  Transfer total      24.033 ms  46.9%
+  CPU (100% = 1 core) QEMU 85.2% + helper 42.2% = 127.4%
+both: 194 frames, 51.684 ms/frame
+  VK readback         19.464 ms  37.7%
+  other tasks         13.072 ms  25.3%
+  halt                 7.718 ms  14.9%
+  guest raster         2.490 ms   4.8%
+  submit + wait        2.281 ms   4.4%
+  shm write            1.144 ms   2.2%
+  host staging         1.133 ms   2.2%
+  layer pack           1.062 ms   2.1%
+  GL readback          0.992 ms   1.9%
+  present              0.944 ms   1.8%
+  shm read             0.630 ms   1.2%
+  other                0.252 ms   0.5%
+  transport wait       0.216 ms   0.4%
+  guest batch          0.112 ms   0.2%
+  window               0.096 ms   0.2%
+  copy to app          0.067 ms   0.1%
+  trace                0.012 ms   0.0%
+  VK device (nested)   0.541 ms   1.0%
+  GL device (nested)   0.079 ms   0.2%
+  Transfer total      24.604 ms  47.6%
+  CPU (100% = 1 core) QEMU 86.1% + helper 42.7% = 128.8%

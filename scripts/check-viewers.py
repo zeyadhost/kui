@@ -20,7 +20,7 @@ iso = Path("build/kui.iso").resolve()
 
 @contextlib.contextmanager
 def boot(temp, label, image=None, demo=False, *, delay=.16, captures=None,
-         nic="none", devices=(), controls=False, manual_bridge=False):
+         nic="none", devices=(), controls=False, manual_bridge=False, observe=None):
     qmp, uart = temp / "qmp", temp / "uart"
     for path in (qmp, uart):
         path.unlink(missing_ok=True)
@@ -88,7 +88,8 @@ def boot(temp, label, image=None, demo=False, *, delay=.16, captures=None,
 
             rpc("qmp_capabilities")
             time.sleep(.8)
-            yield (keys, snap, rpc) if controls else (keys, snap)
+            with observe(vm, rpc, log) if observe else contextlib.nullcontext():
+                yield (keys, snap, rpc) if controls else (keys, snap)
         finally:
             vm.terminate()
             if bridge:

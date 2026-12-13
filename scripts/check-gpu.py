@@ -1,5 +1,6 @@
 """Hardware integration test. Software Vulkan/GLES must not pass this gate."""
 from pathlib import Path
+import os
 import runpy
 import struct
 import subprocess
@@ -36,10 +37,29 @@ def composition(mem):
             time.sleep(.001)
         assert struct.unpack_from("<I", mem, 20)[0] == valid
 
+        if valid:
+            assert list(struct.unpack_from(f"<{w*h}I", mem, 24 << 20)) == expect
+
     request(90000, True)
-    assert list(struct.unpack_from(f"<{w*h}I", mem, 24 << 20)) == expect
+    # Mesh draws reuse the result slot. An unchanged desktop must still return
+    # the complete original, even if the previous contents were overwritten.
+    mem[24 << 20:(24 << 20) + w*h*4] = bytes(w*h*4)
+    request(90001, True)
+    # Two disjoint changes, including a partial tile at the lower right.
+    data[512] = expect[0] = 0x123456
+    # The second layer reaches the edge. The last layer is a single interior pixel.
+    data[data[13] + 56 * 26 - 1] = expect[-1] = 0xABCDEF
+    request(90002, True)
+    offset = data[8]
     data[8] = len(data)-1
-    request(90001, False)
+    request(90003, False)
+    data[8] = offset
+    request(90004, True)
+    # Empty layer list, same pixel count but different shape, then a resize.
+    for w, h in ((47, 83), (1, 1), (64, 16)):
+        expect = [0x123456] * (w*h)
+        data = [w, h, 0] + [0]*509 + expect
+        request(90004 + w, True)
 
 
 def frame(snap, name):
@@ -70,7 +90,11 @@ with tempfile.TemporaryDirectory() as folder, (out/"renderer.log").open("w") as 
     (temp/"state").write_bytes(b"kui-widget-state-v1\n".ljust(262144, b"\0"))
     with device(log) as (extra, mem, renderer):
         composition(mem)
-        with boot(temp, "desktop", devices=extra, delay=.13, captures=out) as (keys, snap):
+        observe = None
+        if os.getenv("KUI_GPU_PROFILE") == "1":
+            from gpu_profile import capture, report as profile_report
+            observe = capture(renderer, out)
+        with boot(temp, "desktop", devices=extra, delay=.13, captures=out, observe=observe) as (keys, snap):
             keys("f3", *"glmark2", "ret")
             time.sleep(.6)
             a = frame(snap, "horse-array")
@@ -104,4 +128,6 @@ with tempfile.TemporaryDirectory() as folder, (out/"renderer.log").open("w") as 
         frame(snap, "cat")
         time.sleep(4.6)
         terminal(snap, "offline-results", ["cat CPU", "GPU unavailable"])
+if observe:
+    profile_report(out)
 print("GPU composition, glmark2, renderer loss and standalone CPU rendering passed")

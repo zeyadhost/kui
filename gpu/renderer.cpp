@@ -7,6 +7,9 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
+#ifdef KUI_GPU_PROFILE
+#include <GLES2/gl2ext.h>
+#endif
 #include <atomic>
 #include <cmath>
 #include <fcntl.h>
@@ -19,6 +22,12 @@ constexpr size_t size = 32 << 20, resultOffset = 24 << 20;
 constexpr uint32_t magic = 0x4b475031, maxVertices = 196608;
 
 class Mesh {
+#ifdef KUI_GPU_PROFILE
+    GLuint qid{};
+    PFNGLBEGINQUERYEXTPROC beginQ{};
+    PFNGLENDQUERYEXTPROC endQ{};
+    PFNGLGETQUERYOBJECTUI64VEXTPROC resultQ{};
+#endif
     EGLDisplay display{};
     EGLContext context{};
     EGLSurface surface{};
@@ -77,6 +86,17 @@ class Mesh {
             strstr(renderer, "SwiftShader"))
             throw std::runtime_error("Hardware OpenGL ES required");
         fprintf(stderr, "OpenGL ES renderer %s\n", renderer);
+#ifdef KUI_GPU_PROFILE
+        if (!strstr((const char *)glGetString(GL_EXTENSIONS), "GL_EXT_disjoint_timer_query"))
+            throw std::runtime_error("No GL timer");
+        auto gen = (PFNGLGENQUERIESEXTPROC)eglGetProcAddress("glGenQueriesEXT");
+        beginQ = (PFNGLBEGINQUERYEXTPROC)eglGetProcAddress("glBeginQueryEXT");
+        endQ = (PFNGLENDQUERYEXTPROC)eglGetProcAddress("glEndQueryEXT");
+        resultQ = (PFNGLGETQUERYOBJECTUI64VEXTPROC)eglGetProcAddress("glGetQueryObjectui64vEXT");
+        if (!gen || !beginQ || !endQ || !resultQ)
+            throw std::runtime_error("Missing GLES query functions");
+        gen(1, &qid);
+#endif
         program = glCreateProgram();
         shader(GL_VERTEX_SHADER,
                "const vec4 LightSourcePosition=vec4(20.,20.,10.,1.);\n"
@@ -123,6 +143,9 @@ class Mesh {
                 if (!std::isfinite(f))
                     return false;
         }
+#ifdef KUI_GPU_PROFILE
+        trace.ready = stamp();
+#endif
         glBindBuffer(GL_ARRAY_BUFFER, op == 2 ? 0 : buffer);
         if (op == 3) {
             cached = 0;
@@ -140,9 +163,18 @@ class Mesh {
                            matrix);
         glUniformMatrix4fv(glGetUniformLocation(program, "NormalMatrix"), 1, GL_FALSE, matrix + 16);
         glViewport(0, 0, w, h);
+#ifdef KUI_GPU_PROFILE
+        beginQ(GL_TIME_ELAPSED_EXT, qid);
+#endif
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         glDrawArrays(GL_TRIANGLES, 0, n);
+#ifdef KUI_GPU_PROFILE
+        endQ(GL_TIME_ELAPSED_EXT);
+        // Profiling only: isolate readback from previously queued GPU work.
+        glFinish();
+        trace.finish = stamp();
+#endif
         pixels.resize(w * h);
         glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
         if (glGetError())
@@ -152,6 +184,16 @@ class Mesh {
                 uint32_t c = pixels[(h - 1 - y) * w + x];
                 dst[y * w + x] = ((c & 255) << 16) | (c & 0xff00) | ((c >> 16) & 255);
             }
+#ifdef KUI_GPU_PROFILE
+        trace.end = stamp();
+        GLuint64 value;
+        resultQ(qid, GL_QUERY_RESULT_EXT, &value);
+        GLint disjoint = 0;
+        glGetIntegerv(GL_GPU_DISJOINT_EXT, &disjoint);
+        if (disjoint || glGetError())
+            throw std::runtime_error("invalid GL query");
+        trace.gpu = value;
+#endif
         return true;
     }
 
@@ -182,6 +224,12 @@ int main(int argc, char **argv) try {
     Mesh mesh;
     uint32_t seen = 0;
     bool logged[5]{};
+#ifdef KUI_GPU_PROFILE
+    FILE *stats = fopen("build/gpu/host.csv", "w");
+    if (!stats)
+        throw std::runtime_error("Cannot write host trace");
+    setvbuf(stats, nullptr, _IOLBF, 0);
+#endif
     __atomic_store_n(mem, magic, __ATOMIC_RELEASE);
     for (;;) {
         uint32_t seq = __atomic_load_n(mem + 1, __ATOMIC_ACQUIRE);
@@ -193,6 +241,9 @@ int main(int argc, char **argv) try {
         }
         uint32_t op = mem[3], length = mem[4];
         auto src = mem + 1024, dst = mem + resultOffset / 4;
+#ifdef KUI_GPU_PROFILE
+        trace.start = stamp();
+#endif
         bool ok = false;
         if (op == 1)
             ok = compositor.draw(src, length, dst);
@@ -206,6 +257,11 @@ int main(int argc, char **argv) try {
         mem[5] = ok;
         seen = seq;
         __atomic_store_n(mem + 2, seq, __ATOMIC_RELEASE);
+#ifdef KUI_GPU_PROFILE
+        if (ok)
+            fprintf(stats, "%u %u %lu %lu %lu %lu %lu %lu\n", seq, op, trace.start, trace.ready,
+                    trace.finish, trace.end, trace.gpu, stamp());
+#endif
     }
     return 0;
 } catch (const std::exception &e) {

@@ -2,19 +2,33 @@
 // The first layer is the desktop. Later opaque layers cover earlier ones.
 layout(local_size_x=16,local_size_y=16) in;
 layout(binding=0,std430) readonly buffer Scene { uint src[]; };
-layout(binding=1,std430) writeonly buffer Scanout { uint dst[]; };
+layout(binding=1,std430) buffer Scanout { uint dst[]; };
+shared uint changed;
+
 void main() {
+    if (gl_LocalInvocationIndex == 0) changed=0;
+    barrier();
     uvec2 p=gl_GlobalInvocationID.xy;
-    if (p.x>=src[0] || p.y>=src[1]) return;
-    uint target=p.y*src[0]+p.x;
-    uint index=512+target;
-    for (uint n=src[2];n>0;n--) {
-        uint i=4+(n-1)*5;
-        uvec2 local=p-uvec2(src[i],src[i+1]);
-        if (local.x<src[i+2] && local.y<src[i+3]) {
-            index=src[i+4]+local.y*src[i+2]+local.x;
-            break;
+    // Edge lanes still participate in both barriers.
+    if (p.x<src[0] && p.y<src[1]) {
+        uint target=p.y*src[0]+p.x;
+        uint index=512+target;
+        for (uint n=src[2];n>0;n--) {
+            uint i=4+(n-1)*5;
+            uvec2 local=p-uvec2(src[i],src[i+1]);
+            if (local.x<src[i+2] && local.y<src[i+3]) {
+                index=src[i+4]+local.y*src[i+2]+local.x;
+                break;
+            }
         }
+        uint pixel=src[index];
+        if (src[3]!=0 || dst[target]!=pixel)
+            atomicOr(changed,1u);
+        dst[target]=pixel;
     }
-    dst[target]=src[index];
+    barrier();
+    if (gl_LocalInvocationIndex == 0) {
+        uint tile=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+        dst[src[0]*src[1]+tile]=changed;
+    }
 }
