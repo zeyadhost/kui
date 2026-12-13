@@ -96,8 +96,33 @@ class BundleTests(unittest.TestCase):
                 release["check_upload"](tag, folder, True)
             corrupt = True
             output.side_effect = [commit, record(1)]
-            with self.assertRaisesRegex(SystemExit, "must cover"):
+            with self.assertRaisesRegex(SystemExit, "Downloaded asset differs"):
                 release["check_upload"](tag, folder, True)
+
+    def test_untrusted_download_is_rejected_before_opening_zip(self):
+        tag, commit = "v0.0.0", "c" * 40
+        for draft in (True, False):
+            with self.subTest(draft=draft), tempfile.TemporaryDirectory() as tmp:
+                staged, replacement = Path(tmp) / "local", Path(tmp) / "other"
+                staged.mkdir()
+                replacement.mkdir()
+                write_bundle(staged, tag, commit)
+                # Valid ZIP and matching SHA256SUMS, but for another build.
+                write_bundle(replacement, tag, "d" * 40)
+                assets = [dict(name=p.name, state="uploaded", id=p.name) for p in staged.iterdir()]
+                record = json.dumps(dict(databaseId=1, tagName=tag, isDraft=draft, assets=assets))
+
+                def download(args, **kwargs):
+                    if args[0] == "gh":
+                        dest = Path(args[args.index("--dir") + 1])
+                        shutil.copytree(replacement, dest, dirs_exist_ok=True)
+
+                with patch("subprocess.run", side_effect=download), patch(
+                    "subprocess.check_output", side_effect=[commit, record]
+                ), patch("zipfile.ZipFile", wraps=zipfile.ZipFile) as opened:
+                    with self.assertRaisesRegex(SystemExit, "Downloaded asset differs"):
+                        release["check_upload"](tag, staged, draft)
+                    self.assertEqual(opened.call_count, 1, "only the trusted ZIP may be opened")
 
     def test_staging_replaced_after_local_validation(self):
         # GitHub already has B's assets but the tag still points to A.
@@ -124,7 +149,7 @@ class BundleTests(unittest.TestCase):
 
                 with patch("subprocess.run", side_effect=swap), patch(
                     "subprocess.check_output", side_effect=[commit, record, commit, record]
-                ), self.assertRaisesRegex(SystemExit, "commit|replaced"):
+                ), self.assertRaisesRegex(SystemExit, "Downloaded asset differs|replaced"):
                     release["check_upload"](tag, staged, draft)
                 self.assertTrue(previous.exists())
 

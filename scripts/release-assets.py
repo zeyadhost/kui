@@ -122,10 +122,18 @@ def check_upload(tag, bundle, draft):
         remote.mkdir()
         subprocess.run(["gh", "release", "download", tag, "--repo", REPOSITORY,
                         "--dir", remote], check=True)
+        # A replacement ZIP can have its own matching SHA256SUMS. Check
+        # every file against the private local copy before parsing either.
+        if {p.name for p in remote.iterdir()} != set(expected):
+            raise SystemExit("Downloaded file list differs from the staged release")
+        for name, checksum in expected.items():
+            path = remote / name
+            if (path.is_symlink() or not path.is_file()
+                    or path.stat().st_size != (staged / name).stat().st_size
+                    or "sha256:" + digest(path) != checksum):
+                raise SystemExit(f"Downloaded asset differs from the staged release: {name}")
         if verify(remote, tag) != commit:
             raise SystemExit("Downloaded build commit differs from the staged commit")
-        if {p.name: "sha256:" + digest(p) for p in remote.iterdir()} != expected:
-            raise SystemExit("Downloaded files differ from the staged release")
         if snapshot(tag, draft, expected, commit) != before:
             raise SystemExit("Release or assets replaced during verification")
         if not os.path.samestat(original, bundle.stat()):
