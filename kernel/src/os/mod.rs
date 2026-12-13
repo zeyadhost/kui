@@ -27,6 +27,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::arch::pic_pit;
+use crate::task::sched::gateway;
 use crate::drivers::{
     pci::PciDevice,
     pcspeaker,
@@ -156,8 +157,10 @@ pub struct KuiOs {
     host_request: Option<(u64, bool, u64)>,
     area: Rect,
     pinned_icons: BTreeMap<String, IconKind>,
+    gateway_key: Option<String>,
+    gateway_status: String,
+    gateway_stream: bool,
     ai_linked: bool,
-    serial_present: bool,
     rx_line: Vec<u8>,
     rx_line_overflow: bool,
     widget_error: Option<String>,
@@ -231,8 +234,10 @@ impl KuiOs {
             host_request: None,
             area: Rect::new(0, 0, width, (height - chrome_style.taskbar_height()).max(1)),
             pinned_icons: BTreeMap::new(),
+            gateway_key: None,
+            gateway_status: String::new(),
+            gateway_stream: false,
             ai_linked: false,
-            serial_present,
             rx_line: Vec::new(),
             rx_line_overflow: false,
             widget_error: None,
@@ -240,6 +245,10 @@ impl KuiOs {
             last_rx_tick: 0,
             last_sample_tick: 0,
         };
+        if crate::home::with(|fs| fs.stat("/home/.kui-gateway/vault", 0)).is_ok() {
+            os.gateway_key = Some("pending verification".into());
+            os.gateway_setup("status");
+        }
         os.open_default_windows();
         crate::serial_println!("KUI_HELLO");
         os
@@ -252,6 +261,7 @@ impl KuiOs {
     }
 
     fn restart_shell(&mut self) {
+        gateway::cancel_setup();
         self.shell = DesktopShell::new(ps2::mouse_state().left);
         self.generation += 1;
         self.bridge_sync_pending = true;
@@ -317,7 +327,19 @@ impl KuiOs {
         self.shell.prompt_focused = false;
     }
 
+    fn gateway_setup(&mut self, command: &str) {
+        if gateway::busy() { return; }
+        self.gateway_status = if gateway::launch(command, Vec::new()) {
+            "Checking Gateway…"
+        } else {
+            "Could not start /bin/gateway"
+        }.into();
+    }
+
     fn open_shell(&mut self, kind: WindowKind) {
+        if kind == WindowKind::Gateway {
+            self.gateway_setup(if self.gateway_key.is_some() { "status" } else { "pair" });
+        }
         if matches!(kind, WindowKind::Power(_)) {
             self.shell.power_error = None;
         }
@@ -417,6 +439,9 @@ impl KuiOs {
     }
 
     fn close(&mut self, id: usize) {
+        if self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Gateway) {
+            gateway::cancel_setup();
+        }
         if let Some(WindowKind::Surface(pid))=self.shell.windows.iter().find(|w|w.id==id).map(|w|w.kind){
             crate::task::sched::tty::surface::close(pid);
         }
@@ -686,17 +711,16 @@ impl KuiOs {
         } else {
             None
         };
-        if !self.serial_present {
-            self.shell.hud_status = "No serial bridge on this machine".into();
-            self.shell.hud_lines.push("Open Start > Gateway setup for connection details.".into());
-            if let Some(run) = run {
-                self.show_run_feedback(run, prompt, RunFeedback::Error("No bridge. Open Gateway setup from Start."));
-            } else {
-                self.open_shell(WindowKind::Gateway);
+        // A paired guest never forwards its prompt to COM1. A live bridge
+        // still handles unpaired QEMU sessions, including its richer demos.
+        let local = self.gateway_key.is_some() || !self.ai_linked;
+        if gateway::busy() {
+            if let Some(id) = run {
+                self.show_run_feedback(id, prompt, RunFeedback::Waiting("Gateway is busy."));
             }
             return;
         }
-        if self.bridge_sync_pending {
+        if !local && self.bridge_sync_pending {
             self.shell.hud_status = "Waiting for bridge after restart".into();
             self.send_bridge_sync();
             if let Some(run) = run {
@@ -747,6 +771,15 @@ impl KuiOs {
             palette.desktop, palette.face, palette.title_active_l, palette.text,
             installed.join(","), edit_source
         );
+        if local {
+            let input = format!("{}\n{}", prompt.replace(['\r', '\n'], " "), ctx);
+            self.gateway_stream = gateway::launch("desktop", input.into_bytes());
+            if !self.gateway_stream {
+                self.handle_ai_line("KUI_ERR:Could not start Gateway");
+                self.handle_ai_line("KUI_END");
+            }
+            return;
+        }
         crate::serial_println!(
             "KUI_PROMPT:{}|||{}",
             prompt.replace(['\r', '\n'], " "),
@@ -780,6 +813,7 @@ impl KuiOs {
             self.poll_file_program();
             self.check_control_timeout();
         }
+        self.poll_gateway();
         self.poll_serial();
         if self.terminal.poll(self.data) || self.terminal.replay(self.data) {
             if let Some(w) = self.shell.windows.iter().find(|w| w.kind == WindowKind::Terminal) {
@@ -792,6 +826,33 @@ impl KuiOs {
         self.state.run_tasks(now);
         while let Some(key) = ps2::pop_key() {
             self.handle_key(key);
+        }
+    }
+
+    fn poll_gateway(&mut self) {
+        for line in gateway::take() {
+            if let Some(text) = line.strip_prefix("STATUS:") {
+                self.gateway_status = text.into();
+            } else if let Some(fp) = line.strip_prefix("KEY:") {
+                self.gateway_key = Some(fp.into());
+                self.gateway_status = "Paired with OpenUI Gateway".into();
+            } else if line == "EMPTY" {
+                self.gateway_key = None;
+            } else if line == "EXIT" {
+                if self.gateway_stream {
+                    self.handle_ai_line("KUI_ERR:Gateway stopped before completion");
+                    self.handle_ai_line("KUI_END");
+                    self.gateway_stream = false;
+                }
+            } else if line == "KUI_BEGIN" {
+                if self.shell.stream_target.is_none() || self.gateway_stream {
+                    self.gateway_stream = true;
+                    self.handle_ai_line(&line);
+                }
+            } else if self.gateway_stream {
+                self.handle_ai_line(&line);
+                if line == "KUI_END" { self.gateway_stream = false; }
+            }
         }
     }
 
@@ -927,6 +988,16 @@ impl KuiOs {
         if self.bridge_sync_pending && line != "KUI_PONG" {
             return;
         }
+        if !self.gateway_stream || line == "KUI_PONG" {
+            if matches!(line, "KUI_PONG" | "KUI_BEGIN" | "KUI_END") || line.starts_with("OUI:") || line.starts_with("KUI_ERR:") {
+                self.handle_ai_line(line);
+                self.ai_linked = true;
+                self.last_rx_tick = pic_pit::ticks();
+            }
+        }
+    }
+
+    fn handle_ai_line(&mut self, line: &str) {
         match line {
             "KUI_PONG" => {}
             "KUI_BEGIN" => {
@@ -1124,8 +1195,6 @@ impl KuiOs {
                 }
             }
         }
-        self.ai_linked = true;
-        self.last_rx_tick = pic_pit::ticks();
     }
 
     fn focus_control(&mut self, id: usize, target: &HitTarget) {
@@ -1530,6 +1599,9 @@ impl KuiOs {
             HitKind::Pin => {
                 self.pin_window(id, None);
             }
+            HitKind::Gateway(forget) => {
+                self.gateway_setup(if forget { "forget" } else { "pair" });
+            }
             HitKind::ConfirmPower => {
                 self.confirm_power();
             }
@@ -1600,7 +1672,7 @@ impl KuiOs {
                 }),
                 HitKind::Pin if self.chrome_style == ChromeStyle::Classic => down,
                 HitKind::Pin | HitKind::Action(_) | HitKind::RunSubmit | HitKind::RunExample(_) | HitKind::Close
-                | HitKind::ConfirmPower | HitKind::PreviewChoice(_) => {
+                | HitKind::ConfirmPower | HitKind::Gateway(_) | HitKind::PreviewChoice(_) => {
                     up && self.shell.pressed.is_some_and(|(window, x, y)| {
                         window == id && target.rect.contains(x, y)
                     })

@@ -53,6 +53,15 @@ check-dns: iso
 	KUI_NIC=e1000 python3 scripts/check-dns.py
 	KUI_NIC=rtl8139 python3 scripts/check-dns.py
 
+.PHONY: check-gateway check-gateway-live
+check-gateway: iso
+	cc -no-pie -Ibuild/tools/bearssl-0.6/inc scripts/test-gateway.c build/tools/bearssl-0.6/build/libbearssl.a -o build/test-gateway
+	./build/test-gateway
+	python3 scripts/check-gateway.py
+
+check-gateway-live: iso
+	python3 scripts/check-gateway.py --live
+
 .PHONY: check-https check-hotplug
 check-https: iso
 	python3 scripts/check-https.py

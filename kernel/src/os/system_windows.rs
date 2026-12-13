@@ -8,7 +8,6 @@ use crate::{
     gfx::{
         controls::{compact, dialog_actions, ButtonRole, ControlStyle},
         icons::{draw_icon_32, symbol_16, symbol_32, IconKind},
-        win95::Win95Palette,
         Framebuffer, Rect,
     },
     mm::allocator,
@@ -169,34 +168,31 @@ impl KuiOs {
         }
     }
 
-    pub(super) fn draw_gateway_setup(&self, fb: &mut Framebuffer, body: Rect, p: &Win95Palette) {
-        let (x, y) = (body.x + 17, body.y + 13);
-        let bridge = if self.ai_linked {
-            "Serial bridge connected"
-        } else if self.serial_present {
-            "Waiting for serial bridge"
+    pub(super) fn draw_gateway_setup(&self, fb: &mut Framebuffer, body: Rect, controls: &mut NativeControls<'_>) {
+        let p = controls.style.palette;
+        let pad = compact::DIALOG_PAD;
+        let (x, y, width) = (body.x + pad, body.y + pad, body.w - 2 * pad);
+        let storage = crate::home::with(|fs| Ok(fs.status())).unwrap_or("offline");
+        let paired = self.gateway_key.is_some();
+        let hint = if let Some(fp) = &self.gateway_key {
+            format!("SHA-256 fingerprint   {fp}")
         } else {
-            "Serial bridge unavailable"
+            String::from("On your phone, open the address below and enter the code.")
         };
-        fb.draw_text(x, y, bridge, p.text, true);
-        let lines = [
-            "Set the OpenUI Gateway key on the QEMU host.",
-            "From a Bash shell in the kui repository:",
-            "",
-            "read -rsp 'OpenUI key: ' KUI_KEY",
-            "OPENUI_API_KEY=\"$KUI_KEY\" make run",
-            "unset KUI_KEY",
-            "",
-            "Bare-metal OpenUI needs a COM1 bridge.",
-        ];
-        for (row, line) in lines.iter().enumerate() {
-            let y = y + 24 + row as i32 * 18;
-            if (3..=5).contains(&row) {
-                fb.draw_mono_text_clipped(x, y, body.w - 34, line, p.text, false);
-            } else {
-                fb.draw_text_clipped(x, y, body.w - 34, line, p.text, false);
-            }
-        }
+        let warning = match storage {
+            "persistent" => "Saved on the home disk. Keep the disk private.",
+            "RAM only" => "No home disk. The key will be lost on reboot.",
+            _ => "Home disk unavailable.",
+        };
+        fb.draw_text_clipped(x, y, width, &hint, p.text, false);
+        fb.draw_text_clipped(x, y + 32, width, &self.gateway_status, p.text, true);
+        fb.draw_text_clipped(x, y + 68, width, warning, p.muted, false);
+        fb.draw_text_clipped(x, y + 92, width, "Check the fingerprint after pairing. Never type a key into Run.", p.muted, false);
+        let [action,close] = dialog_actions(Rect::new(x, body.y + body.h - compact::ACTION_HEIGHT - 4, width, compact::ACTION_HEIGHT));
+        controls.button(fb, action, if paired {"Forget"} else {"Pair"}, "gateway",
+            if paired {ButtonRole::Destructive} else {ButtonRole::Primary},
+            (!crate::task::sched::gateway::busy()).then_some(HitKind::Gateway(paired)));
+        controls.button(fb, close, "Close", "close", ButtonRole::Normal, Some(HitKind::Close));
     }
 
     pub(super) fn draw_power_dialog(

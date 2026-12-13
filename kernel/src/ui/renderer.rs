@@ -40,6 +40,7 @@ pub enum HitKind {
     Pin,
     PreviewChoice(bool),
     ConfirmPower,
+    Gateway(bool),
     Action(Vec<ResolvedAction>),
     TextVar(String, FieldView),
     ToggleVar(String, bool),

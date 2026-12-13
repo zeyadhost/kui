@@ -236,7 +236,7 @@ impl KuiOs {
                     self.state.modules.len()), style, &chrome_p);
             }
             WindowKind::About => self.draw_about(fb, chrome.body, controls),
-            WindowKind::Gateway => self.draw_gateway_setup(fb, chrome.body, &p),
+            WindowKind::Gateway => self.draw_gateway_setup(fb, chrome.body, &mut native),
             WindowKind::Power(action) => {
                 self.draw_power_dialog(fb, chrome.body, action, &mut native);
             }
@@ -289,12 +289,12 @@ impl KuiOs {
                         left,
                         if self.shell.stream_target.is_some() {
                             "Building..."
+                        } else if self.gateway_key.is_some() {
+                            "Gateway paired"
                         } else if self.ai_linked {
                             "Bridge connected"
-                        } else if !self.serial_present {
-                            "No serial bridge"
                         } else {
-                            "Waiting for bridge"
+                            "Demo mode"
                         },
                         style,
                         &chrome_p,

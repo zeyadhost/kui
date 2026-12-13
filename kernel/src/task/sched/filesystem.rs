@@ -184,6 +184,11 @@ impl Scheduler {
                     return files.open(name.as_bytes(), flags);
                 }
                 let path = files.walk(dir, &name, flags & 0x20000 == 0 && flags & 0xc0 != 0xc0)?;
+                if path == "/dev/ai0" {
+                    if !files.gateway || flags & 3 != 1 { return Err(-13); }
+                    gateway::claim(t.pid)?;
+                    return files.open_ai();
+                }
                 if let Some(n) = path
                     .strip_prefix("/dev/pts/")
                     .and_then(|s| s.parse::<u32>().ok())

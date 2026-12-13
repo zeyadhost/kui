@@ -7,6 +7,9 @@ mod links;
 mod mounts;
 #[path = "home/storage.rs"]
 mod storage;
+#[path = "home/vault.rs"]
+mod vault;
+pub use vault::MAX_RECORD;
 use storage::{Page, PAGE};
 const RECORD: usize = 48;
 const SYMLINK: u32 = 0o120000;
@@ -179,6 +182,7 @@ impl Tree {
         ] {
             fs.insert(p, DIR | mode, uid);
         }
+        fs.insert("/dev/ai0", 0o20200, 0);
         for device in ["/dev/null", "/dev/zero"] {
             fs.insert(device, 0o20666, 0);
         }
