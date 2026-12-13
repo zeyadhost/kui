@@ -35,7 +35,7 @@ use crate::drivers::{
     serial,
 };
 use crate::gfx::{
-    controls::compact,
+    controls::{compact, GATEWAY_MIN_HEIGHT},
     icons::IconKind,
     typography::TextFace,
     win95::{draw_desktop, CaptionButton, ChromeStyle, Win95Palette},
@@ -1486,7 +1486,7 @@ impl KuiOs {
                     WindowKind::Power(_) | WindowKind::ThemePreview | WindowKind::ControlPreview
                         if self.chrome_style == ChromeStyle::Compact => 148,
                     WindowKind::SetupPreview if self.chrome_style == ChromeStyle::Compact => 204,
-                    WindowKind::Gateway if self.chrome_style == ChromeStyle::Compact => 232,
+                    WindowKind::Gateway => GATEWAY_MIN_HEIGHT,
                     WindowKind::Files => 320,
                     WindowKind::Viewer(_) => 240,
                     WindowKind::System => system_inspector::MIN_HEIGHT,

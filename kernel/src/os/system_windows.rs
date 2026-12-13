@@ -6,7 +6,7 @@ use crate::{
     arch::{pic_pit, smp},
     drivers::{battery, power, touchpad},
     gfx::{
-        controls::{compact, dialog_actions, ButtonRole, ControlStyle},
+        controls::{compact, dialog_actions, gateway_footer, ButtonRole, ControlStyle},
         icons::{draw_icon_32, symbol_16, symbol_32, IconKind},
         Framebuffer, Rect,
     },
@@ -188,13 +188,14 @@ impl KuiOs {
         };
         fb.draw_text_clipped(x, y, width, &hint, p.text, false);
         fb.draw_text_clipped(x, y + 32, width, &self.gateway_status, p.text, true);
+        let (retry_y, [action, close]) = gateway_footer(body);
         if !self.gateway_retry.is_empty() {
-            let retry = format!("Retrying… {}", self.gateway_retry);
-            fb.draw_text_clipped(x, y + 116, width, &retry, p.text, false);
+            let label = pending_label!(controls.style.is_compact(), "Retrying");
+            let retry = format!("{label} {}", self.gateway_retry);
+            fb.draw_text_clipped(x, retry_y, width, &retry, p.text, false);
         }
         fb.draw_text_clipped(x, y + 68, width, warning, p.muted, false);
         fb.draw_text_clipped(x, y + 92, width, "Check the fingerprint after pairing. Never type a key into Run.", p.muted, false);
-        let [action,close] = dialog_actions(Rect::new(x, body.y + body.h - compact::ACTION_HEIGHT - 4, width, compact::ACTION_HEIGHT));
         controls.button(fb, action, if paired {"Forget"} else {"Pair"}, "gateway",
             if paired {ButtonRole::Destructive} else {ButtonRole::Primary},
             (!crate::task::sched::gateway::busy()).then_some(HitKind::Gateway(paired)));

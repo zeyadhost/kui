@@ -109,6 +109,22 @@ pub fn dialog_actions(row: Rect) -> [Rect; 2] {
     ]
 }
 
+// A theme switch preserves the window size. Allow 58 px for Classic chrome,
+// 144 through the retry line, 6 clearance and 32 for actions and bottom inset.
+pub const GATEWAY_MIN_HEIGHT: i32 = 240;
+
+pub fn gateway_footer(body: Rect) -> (i32, [Rect; 2]) {
+    let pad = compact::DIALOG_PAD;
+    let retry_y = body.y + pad + 116;
+    let row = Rect::new(
+        body.x + pad,
+        body.y + body.h - compact::ACTION_HEIGHT - compact::UNIT,
+        body.w - 2 * pad,
+        compact::ACTION_HEIGHT,
+    );
+    (retry_y, dialog_actions(row))
+}
+
 pub fn trailing_action(row: Rect) -> Rect {
     let w = row.w.clamp(0, compact::ACTION_WIDTH);
     Rect::new(row.x + row.w - w, row.y, w, compact::ACTION_HEIGHT)
