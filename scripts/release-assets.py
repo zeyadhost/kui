@@ -2,6 +2,7 @@
 """Package a standard kui ISO and native QMP screenshots. Never publish."""
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -12,12 +13,16 @@ import tempfile
 import zipfile
 
 
+REPOSITORY = "github.com/zeyadhost/kui"
 SCENES = ("desktop.png", "start.png", "terminal.png")
 
 
 def digest(path):
+    checksum = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(chunk)
+    return checksum.hexdigest()
 
 
 def capture(iso, folder):
@@ -60,14 +65,55 @@ def verify(folder, tag):
     subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=folder, check=True)
 
 
-def check_upload(tag, bundle):
+def snapshot(tag, draft, expected):
+    data = json.loads(subprocess.check_output([
+        "gh", "release", "view", tag, "--repo", REPOSITORY,
+        "--json", "databaseId,tagName,isDraft,assets",
+    ]))
+    if data["tagName"] != tag or data["isDraft"] != draft:
+        state = "draft" if draft else "published release"
+        raise SystemExit(f"Expected {REPOSITORY} {state} for {tag}")
+    assets = data["assets"]
+    if len(assets) != len(expected) or any(a["state"] != "uploaded" for a in assets):
+        raise SystemExit("Incomplete GitHub asset list")
+    if {a["name"]: a["digest"] for a in assets} != expected:
+        raise SystemExit("GitHub asset names or digests differ from the staged bundle")
+    return data["databaseId"], sorted(a["id"] for a in assets)
+
+
+def check_upload(tag, bundle, draft):
     verify(bundle, tag)
+    expected = {p.name: "sha256:" + digest(p) for p in bundle.iterdir()}
+    before = snapshot(tag, draft, expected)
     with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run(["gh", "release", "download", tag, "--dir", tmp], check=True)
+        subprocess.run(["gh", "release", "download", tag, "--repo", REPOSITORY,
+                        "--dir", tmp], check=True)
         remote = Path(tmp)
         verify(remote, tag)
-        if (remote / "SHA256SUMS").read_bytes() != (bundle / "SHA256SUMS").read_bytes():
-            raise SystemExit("Uploaded files differ from the staged release")
+        if {p.name: "sha256:" + digest(p) for p in remote.iterdir()} != expected:
+            raise SystemExit("Downloaded files differ from the staged release")
+    if snapshot(tag, draft, expected) != before:
+        raise SystemExit("Release or assets replaced during verification")
+    print(f"Verified {REPOSITORY} {tag} release {before[0]} at time of download")
+
+
+def build_release(commit, tag, target):
+    # A concurrent make iso can replace both build/kui.iso and its source
+    # tree. Build the checked commit in a private directory outside Cargo's workspace.
+    with tempfile.TemporaryDirectory(prefix="kui-release-") as tmp:
+        root = Path(tmp)
+        archive = root / "source.tar"
+        subprocess.run(["git", "archive", "--output", archive, commit], check=True)
+        subprocess.run(["tar", "-xf", archive, "-C", root], check=True)
+        # Only reuse downloads whose hashes the build scripts verify again.
+        for pattern in ("tools/*.tar.gz", "tools/*.tar.bz2", "tools/cacert-*.pem", "gpu/glmark.tar.gz"):
+            for src in Path("build").glob(pattern):
+                (root / src.parent).mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, root / src)
+        env = dict(os.environ, KUI_WIFI_PROBE="0", KUI_SELFTEST="0", KUI_GPU_PROFILE="0", KUI_LINUX_ELF="")
+        env.pop("CARGO_TARGET_DIR", None)
+        subprocess.run(["./scripts/build-iso.sh"], cwd=root, env=env, check=True)
+        package(root / "build/kui.iso", tag, target)
 
 
 def package(iso, tag, dest):
@@ -102,15 +148,16 @@ if __name__ == "__main__":
     parser.add_argument("tag", help="vMAJOR.MINOR.PATCH")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--verify", action="store_true", help="verify an existing bundle only")
-    action.add_argument("--check-upload", action="store_true", help="compare GitHub assets with the local bundle")
+    action.add_argument("--check-upload", action="store_true", help="verify the upstream draft")
+    action.add_argument("--published", action="store_true", help="verify the upstream published release")
     args = parser.parse_args()
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", args.tag):
         parser.error("expected a tag such as v0.2.1")
     target = Path("build/release") / args.tag
     if args.verify:
         verify(target, args.tag)
-    elif args.check_upload:
-        check_upload(args.tag, target)
+    elif args.check_upload or args.published:
+        check_upload(args.tag, target, draft=args.check_upload)
     else:
         head = subprocess.check_output(["git", "rev-parse", "HEAD"])
         tagged = subprocess.check_output(["git", "rev-parse", "--verify", f"refs/tags/{args.tag}^{{commit}}"])
@@ -118,6 +165,4 @@ if __name__ == "__main__":
             parser.error("build from a clean checkout of the release tag")
         if target.exists():
             parser.error(f"move the previous bundle out of {target} first")
-        env = dict(os.environ, KUI_WIFI_PROBE="0", KUI_SELFTEST="0", KUI_GPU_PROFILE="0", KUI_LINUX_ELF="")
-        subprocess.run(["./scripts/build-iso.sh"], env=env, check=True)
-        package(Path("build/kui.iso"), args.tag, target)
+        build_release(tagged.decode().strip(), args.tag, target)

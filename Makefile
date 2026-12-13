@@ -20,8 +20,8 @@ icons:
 iso:
 	./scripts/build-iso.sh
 
-.PHONY: release-assets verify-release-assets verify-release-upload
-release-assets verify-release-assets verify-release-upload: export VERSION ?= $(shell git describe --tags --exact-match HEAD 2>/dev/null)
+.PHONY: release-assets verify-release-assets verify-release-upload verify-published-release
+release-assets verify-release-assets verify-release-upload verify-published-release: export VERSION ?= $(shell git describe --tags --exact-match HEAD 2>/dev/null)
 release-assets:
 	python3 scripts/release-assets.py "$$VERSION"
 
@@ -30,6 +30,9 @@ verify-release-assets:
 
 verify-release-upload:
 	python3 scripts/release-assets.py "$$VERSION" --check-upload
+
+verify-published-release:
+	python3 scripts/release-assets.py "$$VERSION" --published
 
 .PHONY: wifi-probe check-wifi-boot lab-usb check-lab-log
 wifi-probe:
