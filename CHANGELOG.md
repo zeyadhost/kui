@@ -7,6 +7,7 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 ### Added
 
 - Pair an OpenUI Gateway key from a phone in **Start → Gateway setup**. Run and `gateway ask` can stream OpenUI directly over guest HTTPS. The sealed vault persists with a writable home disk. Unpaired guests can use local examples or the QEMU serial bridge.
+- Add a separate `make wifi-probe` image for Intel 8260 (`8086:24f3`). The opt-in `intel-wifi=probe` path attempts firmware upload, ALIVE and one passive scan. None of these stages has been verified on hardware in kui. The probe implements no association, authentication, WPA or DHCP.
 
 ## [0.2.1] - 2026-12-13
 

@@ -284,8 +284,8 @@ pub extern "C" fn _start() -> ! {
             "com1: unavailable"
         },
     );
-
-    // DHCP and device timeouts use the timer verified above.
+    #[cfg(feature = "wifi-probe")]
+    wifi_probe(&pci_devs, &mut fb, &mut row);
     net::init(&pci_devs, &mut |msg| boot_log(&mut fb, &mut row, msg));
     home::set_resolver(net::stats().dns);
     boot_log(&mut fb, &mut row, "desktop: initializing");
@@ -434,4 +434,15 @@ impl Write for FaultLine {
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     fatal(format_args!("panic: {info}"));
+}
+
+#[cfg(feature = "wifi-probe")]
+#[path = "drivers/iwl8260/mod.rs"]
+mod iwl8260;
+
+#[cfg(feature = "wifi-probe")]
+fn wifi_probe(devices: &[pci::PciDevice], fb: &mut Framebuffer, row: &mut i32) {
+    if boot_argument(b"intel-wifi=probe") {
+        iwl8260::probe(devices, &mut |line| boot_log(fb, row, line));
+    }
 }

@@ -205,9 +205,15 @@ Jobs with a data grant cannot use the network. Responses need a content length o
 
 The SDK includes `esp_at.h` with station status, DNS and TCP functions. Use `resolve -w example.org` to query the station resolver. Local applications take turns owning the serial interface.
 
-An optional ESP32 with [ESP-AT](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/Wi-Fi_AT_Commands.html) on COM2 at 115200 8N1 can use a previously configured station profile. Use `fetch -w` for status, `fetch -w reconnect` to rejoin and `fetch -w https://example.org/` for HTTPS with module DNS and TCP. The radio must support [passive receive](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/TCP-IP_AT_Commands.html). Gateway also tries the station when the guest has no resolver file. Native PCI/USB Wi-Fi drivers are still missing.
+An optional ESP32 with [ESP-AT](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/Wi-Fi_AT_Commands.html) on COM2 at 115200 8N1 can use a previously configured station profile. Use `fetch -w` for status, `fetch -w reconnect` to rejoin and `fetch -w https://example.org/` for HTTPS with module DNS and TCP. The radio must support [passive receive](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/TCP-IP_AT_Commands.html). Gateway also tries the station when the guest has no resolver file. kui has no native PCI or USB wireless network interface.
 
 `make check-dns` exercises musl getaddrinfo with DHCP and DNS on an isolated virtual link. `make check-https` runs a local DNS and TLS server with a temporary CA, checks name and trust rejection, then boots without a NIC to test the emulated serial adapter. The test requires OpenSSL and a guest CPU with RDRAND. Physical radio operation remains unverified.
+
+### Intel 8260 probe only
+
+`make wifi-probe` builds `build/kui-wifi.iso`. Select **kui (8260 probe)** to pass `intel-wifi=probe`. Only this opt-in kernel includes the [8260 experiment](kernel/src/drivers/iwl8260/mod.rs). It targets `8086:24f3`, attempts firmware upload and waits for ALIVE before requesting one passive scan on channels 1–11. Record the `wifi:` boot lines, including any failure registers. A successful scan would print the first beacon’s SSID, BSSID, channel and RSSI.
+
+No upload, ALIVE or beacon has been verified on hardware in kui. The [host tests](openui-core/tests/iwl8260.rs) exercise image parsing, command bytes, ring arithmetic and synthetic notifications. This probe cannot associate, authenticate, use WPA or obtain a DHCP lease.
 
 ## Processes and memory
 
@@ -263,6 +269,8 @@ This repository’s [assets directory](assets/) is the canonical source for the 
 ## Licenses
 
 The kernel and the kui logo use [MIT](LICENSE). Compact uses [adapted IBM Carbon symbols](assets/icons/carbon/NOTICE) under [Apache-2.0](assets/icons/carbon/LICENSE). Classic Papirus artwork uses [GPL-3.0](assets/icons/papirus/LICENSE) and its [source catalog](assets/icons/catalog.tsv) lists the original icons. Inter glyph atlases use the [SIL Open Font License 1.1](assets/fonts/compact-ui/OFL.txt).
+
+The probe build embeds the unmodified [Intel 8260 firmware](assets/firmware/iwl8260/source.json) under [Intel’s firmware license](assets/firmware/iwl8260/LICENCE.iwlwifi_firmware). The probe ISO includes the notice and metadata under `/firmware-source/iwl8260`. The normal build excludes this firmware.
 
 The repository and ISO include the unmodified Intel Meteor Lake GuC 70.53.0 binary (320,320 bytes) under [Intel’s separate firmware license](assets/firmware/mtl/LICENSE.i915). The build checks the [pinned SHA-256](assets/firmware/mtl/source.json) and ships the notice and source metadata in `/firmware-source` alongside the binary in `/boot`.
 

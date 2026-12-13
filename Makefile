@@ -19,6 +19,10 @@ icons:
 iso:
 	./scripts/build-iso.sh
 
+.PHONY: wifi-probe
+wifi-probe:
+	KUI_WIFI_PROBE=1 ./scripts/build-iso.sh
+
 run:
 	./scripts/run.sh
 
