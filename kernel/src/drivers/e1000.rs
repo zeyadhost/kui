@@ -4,7 +4,6 @@
 //! allocated from physically contiguous 4 KiB pages via `mm::pmm::alloc_contiguous`
 //! and mapped MMIO BAR0 via `mm::paging::map_mmio`.
 
-use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
 
 use spin::Mutex;
@@ -408,7 +407,7 @@ pub fn send_frame(frame: &[u8]) -> bool {
 }
 
 /// Polls the e1000 RX descriptor ring and returns the next received Ethernet frame, if any.
-pub fn recv_frame() -> Option<Vec<u8>> {
+pub fn recv_frame(dst: &mut [u8]) -> Option<usize> {
     without_interrupts(|| {
         let mut guard = E1000.lock();
         let dev = guard.as_mut()?;
@@ -425,13 +424,12 @@ pub fn recv_frame() -> Option<Vec<u8>> {
             let length = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*desc_ptr).length)) } as usize;
             let errors = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*desc_ptr).errors)) };
 
-            let packet = if errors == 0 && length > 0 && length <= BUF_SIZE {
-                let mut buf = Vec::with_capacity(length);
+            let packet = if errors == 0 && (1..=BUF_SIZE.min(dst.len())).contains(&length) {
                 unsafe {
                     let src = (dev.rx_bufs_virt + (idx * BUF_SIZE) as u64) as *const u8;
-                    buf.extend_from_slice(core::slice::from_raw_parts(src, length));
+                    core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), length);
                 }
-                Some(buf)
+                Some(length)
             } else {
                 None
             };

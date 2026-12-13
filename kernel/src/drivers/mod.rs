@@ -4,6 +4,7 @@ pub mod ata;
 pub mod battery;
 pub mod block;
 pub mod e1000;
+pub mod i219;
 pub mod pci;
 pub mod pcspeaker;
 pub mod power;

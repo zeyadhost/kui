@@ -5,7 +5,6 @@ use crate::{
     arch::gdt_idt::without_interrupts,
     mm::{paging, phys_to_virt, pmm},
 };
-use alloc::vec::Vec;
 use core::{
     ptr::{read_volatile, write_volatile},
     sync::atomic::{fence, Ordering},
@@ -267,14 +266,16 @@ pub fn send_frame(frame: &[u8]) -> bool {
         true
     })
 }
-pub fn recv_frame() -> Option<Vec<u8>> {
+pub fn recv_frame(dst: &mut [u8]) -> Option<usize> {
     without_interrupts(|| unsafe {
         let mut guard = DEVICE.lock();
         let rx = &mut guard.as_mut()?.rx;
         let (id, len) = rx.pop()?;
-        let result = (HEADER + 14..=STRIDE)
-            .contains(&len)
-            .then(|| core::slice::from_raw_parts(rx.payload(id), len - HEADER).to_vec());
+        let result = ((HEADER + 14..=STRIDE).contains(&len) && len - HEADER <= dst.len())
+            .then(|| {
+                core::ptr::copy_nonoverlapping(rx.payload(id), dst.as_mut_ptr(), len - HEADER);
+                len - HEADER
+            });
         rx.submit(id, STRIDE);
         rx.kick();
         result

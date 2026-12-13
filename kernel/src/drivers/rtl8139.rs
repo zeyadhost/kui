@@ -5,7 +5,6 @@ use crate::{
     arch::port::{inb, inl, outb, outl, outw},
     mm::{phys_to_virt, pmm},
 };
-use alloc::vec::Vec;
 use core::{
     ptr,
     sync::atomic::{fence, Ordering},
@@ -87,7 +86,7 @@ pub fn send_frame(bytes: &[u8]) -> bool {
     d.tx = (d.tx + 1) % 4;
     true
 }
-pub fn recv_frame() -> Option<Vec<u8>> {
+pub fn recv_frame(dst: &mut [u8]) -> Option<usize> {
     let mut guard = CARD.lock();
     let d = guard.as_mut()?;
     unsafe {
@@ -110,8 +109,10 @@ pub fn recv_frame() -> Option<Vec<u8>> {
             d.rx = 0;
             return None;
         }
-        let data = (header & 1 != 0 && len >= 18)
-            .then(|| core::slice::from_raw_parts(ptr.add(4), len - 4).to_vec());
+        let data = (header & 1 != 0 && len >= 18 && len - 4 <= dst.len()).then(|| {
+            ptr::copy_nonoverlapping(ptr.add(4), dst.as_mut_ptr(), len - 4);
+            len - 4
+        });
         d.rx = (d.rx + 4 + len).next_multiple_of(4) % RING;
         fence(Ordering::Release);
         outw(d.io + 0x38, (d.rx as u16).wrapping_sub(16));

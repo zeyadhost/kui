@@ -69,12 +69,17 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as link
     link.bind(str(temp / "link"))
     link.listen(1)
     threading.Thread(target=serve, daemon=True).start()
-    rtl=os.getenv("KUI_NIC")=="rtl8139"
+    model = os.getenv("KUI_NIC", "virtio")
+    device, name = {
+        "virtio": ("virtio-net-pci,disable-legacy=on", "virtio-net"),
+        "rtl8139": ("rtl8139", "RTL8139"),
+        "e1000": ("e1000", "Intel e1000"),
+    }[model]
     devices = ("-netdev", f"stream,id=lab,server=off,addr.type=unix,addr.path={temp/'link'}",
-               "-device", "rtl8139,netdev=lab" if rtl else "virtio-net-pci,netdev=lab,disable-legacy=on")
+               "-device", f"{device},netdev=lab")
     with boot(temp, "resolver", devices=devices, delay=.1, captures=out) as (keys, snap):
         log = (out / "resolver.log").read_text()
-        if rtl: assert "RTL8139 online" in log, log
+        assert f"[net] {name} online" in log, log
         assert "dns=192.0.2.1 (DHCP bound)" in log, log
         keys("f3")
         time.sleep(.5)
@@ -83,4 +88,4 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as link
         while "192.0.2.42" not in (lines := rows(snap("lookup"))):
             assert time.monotonic() < deadline, (lines, questions)
         assert questions
-    print("DHCP-supplied DNS and musl getaddrinfo passed on an isolated link")
+    print(f"{name}: DHCP-supplied DNS and musl getaddrinfo passed on an isolated link")

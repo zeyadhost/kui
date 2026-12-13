@@ -329,8 +329,8 @@ fn run_dhcp_discovery(mac: [u8; 6], timeout_ms: u32) -> Option<DhcpMessage> {
 }
 
 /// Initializes the primary NIC and runs DHCPv4 auto-configuration (with QEMU SLIRP fallback).
-pub fn init(pci_devices: &[PciDevice]) -> bool {
-    let Some(mac) = nic::init(pci_devices) else {
+pub fn init(pci_devices: &[PciDevice], report: &mut dyn FnMut(&str)) -> bool {
+    let Some(mac) = nic::init(pci_devices, report) else {
         crate::serial_println!("[net] no supported network adapter detected");
         return false;
     };
@@ -346,18 +346,19 @@ pub fn init(pci_devices: &[PciDevice]) -> bool {
         st.dhcp_bound = false;
     });
 
-    if let Some(lease) = run_dhcp_discovery(mac, 1500) {
-        let gw = if lease.router != [0, 0, 0, 0] {
+    let slirp = nic::slirp_fallback();
+    if let Some(lease) = run_dhcp_discovery(mac, if slirp { 1500 } else { 5000 }) {
+        let gw = if !slirp || lease.router != [0, 0, 0, 0] {
             lease.router
         } else {
             FALLBACK_GW
         };
-        let dns = if lease.dns != [0, 0, 0, 0] {
+        let dns = if !slirp || lease.dns != [0, 0, 0, 0] {
             lease.dns
         } else {
             FALLBACK_DNS
         };
-        let mask = if lease.subnet_mask != [0, 0, 0, 0] {
+        let mask = if !slirp || lease.subnet_mask != [0, 0, 0, 0] {
             lease.subnet_mask
         } else {
             FALLBACK_MASK
@@ -372,14 +373,16 @@ pub fn init(pci_devices: &[PciDevice]) -> bool {
             st.dhcp_bound = true;
         });
 
-        crate::serial_println!(
+        report(&format!(
             "[net] {} online mac={} link={} ip={} gw={} dns={} (DHCP bound)",
             adapter_name(), format_mac(mac),
             if nic::link_up() { "UP" } else { "DOWN" },
             format_ipv4(lease.yiaddr),
             format_ipv4(gw),
             format_ipv4(dns),
-        );
+        ));
+    } else if !slirp {
+        report("[net] I219-LM DHCP timeout, no IPv4 lease");
     } else {
         without_interrupts(|| {
             let mut st = NET.lock();
@@ -408,8 +411,9 @@ pub fn init(pci_devices: &[PciDevice]) -> bool {
 pub fn poll() {
     let mut outbound_replies: Vec<Vec<u8>> = Vec::new();
 
+    let mut frame = [0u8; 2048];
     for _ in 0..MAX_POLL_FRAMES {
-        let Some(frame) = nic::recv_frame() else {
+        let Some(len) = nic::recv_frame(&mut frame) else {
             break;
         };
         let now_ms = uptime_ms();
@@ -421,7 +425,7 @@ pub fn poll() {
             }
             st.rx_packets = st.rx_packets.saturating_add(1);
 
-            let Some((eth_hdr, eth_payload)) = parse_eth(&frame) else {
+            let Some((eth_hdr, eth_payload)) = parse_eth(&frame[..len]) else {
                 return;
             };
 

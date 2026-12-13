@@ -120,6 +120,18 @@ pub fn map_page(pml4_phys: u64, virt: u64, phys: u64, flags: u64) -> bool {
 /// Maps a physical MMIO region (e.g., e1000, xHCI, LAPIC BAR) into the kernel HHDM window
 /// with uncacheable flags (PWT | PCD) and returns its virtual base address.
 pub fn map_mmio(phys_base: u64, size: usize) -> u64 {
+    map_mmio_pages(phys_base, size).0
+}
+
+pub fn try_map_mmio(phys_base: u64, size: usize) -> Option<u64> {
+    let (base, mapped) = map_mmio_pages(phys_base, size);
+    mapped.then_some(base)
+}
+
+// Track failures for fallible probes while retaining best-effort mappings
+// for the original callers.
+fn map_mmio_pages(phys_base: u64, size: usize) -> (u64, bool) {
+    let mut mapped = true;
     let aligned_phys = phys_base & !0xFFF;
     let offset = phys_base & 0xFFF;
     let total = size + offset as usize;
@@ -131,9 +143,9 @@ pub fn map_mmio(phys_base: u64, size: usize) -> u64 {
     for i in 0..pages {
         let p = aligned_phys + (i as u64) * 4096;
         let v = hhdm.wrapping_add(p);
-        let _ = map_page(kcr3, v, p, flags);
+        mapped &= map_page(kcr3, v, p, flags);
     }
-    hhdm.wrapping_add(phys_base)
+    (hhdm.wrapping_add(phys_base), mapped)
 }
 
 /// Creates a brand-new 4-level PML4 for a Ring-3 process, cloning kernel higher-half mappings
