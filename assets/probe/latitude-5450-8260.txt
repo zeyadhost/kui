@@ -7,10 +7,10 @@ wifi: lab boot uses RAM home only. Saved files and vault stay offline.
 wifi: FLR done HW_REV=00000201 L1=true
 wifi: image API 36.c8e8e144.0 SHA256 ok PHY=00330018
 wifi: INIT uploaded LOAD=ffffffff
-wifi: INIT ALIVE cafe LMAC=<redacted> SCD=00817b00
+wifi: INIT ALIVE cafe LMAC=<redacted> SCD=00817080
 wifi: INIT_COMPLETE 15 PHY records
 wifi: REGULAR uploaded LOAD=ffffffff
-wifi: REGULAR ALIVE cafe LMAC=<redacted> SCD=00817b00
+wifi: REGULAR ALIVE cafe LMAC=<redacted> SCD=00817080
 wifi: one passive scan, channels 1-11
 wifi: SSID=<redacted> BSSID=<redacted> channel=1 RSSI=-79 dBm
 wifi: probe stopped, DMA off
