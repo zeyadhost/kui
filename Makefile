@@ -75,6 +75,8 @@ check-gateway-live: iso
 
 .PHONY: check-https check-hotplug
 check-https: iso
+	cc scripts/test-esp-at.c -o build/test-esp-at
+	./build/test-esp-at
 	python3 scripts/check-https.py
 check-hotplug: iso
 	python3 scripts/check-hotplug.py

@@ -114,14 +114,21 @@ static int wifi_lookup(const char *host, char ip[INET_ADDRSTRLEN]) {
 
 static void wifi_close(void) { at("AT+CIPCLOSE", AT_OK, 1500); }
 
-// Caller has checked the station so it can report an offline radio separately.
-static int wifi_open(const char *host, int port) {
+static const char *wifi_open_error(const char *host, int port) {
+    const char *error = station_error(0);
+    if (error)
+        return error;
     char cmd[320];
     snprintf(cmd, sizeof cmd, "AT+CIPSTART=\"TCP\",\"%s\",%d", host, port);
     if (!at("AT+CIPMUX=0", AT_OK, 1500) || !at("AT+CIPRECVTYPE=1", AT_OK, 1500) ||
         !at(cmd, AT_OK, 15000))
-        return 0;
-    return 1;
+        return "Radio connection failed. Check ESP-AT with fetch -w.";
+    return NULL;
+}
+
+// Keep the SDK's boolean API for callers that open TCP directly.
+static int wifi_open(const char *host, int port) {
+    return wifi_open_error(host, port) == NULL;
 }
 
 static int wifi_write(void *ctx, const unsigned char *p, size_t n) {
