@@ -286,7 +286,7 @@ pub extern "C" fn _start() -> ! {
     );
 
     // DHCP and device timeouts use the timer verified above.
-    net::init(&pci_devs);
+    net::init(&pci_devs, &mut |msg| boot_log(&mut fb, &mut row, msg));
     home::set_resolver(net::stats().dns);
     boot_log(&mut fb, &mut row, "desktop: initializing");
     if let Some(icons) = boot_asset(b"kui-icons.rgba") {

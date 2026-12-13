@@ -42,7 +42,7 @@ mem = Query("sys.mem", {}, {used_kb: 0, total_kb: 1, ram_mb: 0, history: []})
 sys = Query("sys.info", {}, {ticks: 0, uptime_s: 0, pit_hz: 100, irqs: 0, drivers: 0, modules: 0})
 pci = Query("sys.pci", {}, {vendors: [], classes: [], ids: []})
 procs = Query("sys.procs", {}, {pids: [], names: [], rings: [], ticks: [], syscalls: [], switches: 0, total_syscalls: 0})
-netinfo = Query("sys.net", {}, {ip: "0.0.0.0", gateway: "0.0.0.0", mac: "-", rx: 0, tx: 0, ping_label: "Not tested"})
+netinfo = Query("sys.net", {}, {adapter: "Unavailable", ip: "0.0.0.0", gateway: "0.0.0.0", mac: "-", rx: 0, tx: 0, ping_label: "Not tested"})
 hw = Query("sys.hw", {}, {cpus_online: 1, cpus_total: 1, usb_ports: 0, usb_connected: 0, audio_name: "PC Speaker"})
 tabs = Tabs([tab_ov, tab_proc, tab_net, tab_hw, tab_widgets])
 tab_ov = TabItem("overview", "General", Stack([stats, mem_box, actions]))
@@ -54,9 +54,9 @@ pstats = Row([Stat("Context switches", procs.switches, "IRQ0 preemptive"), Stat(
 ptbl = Table([Col("PID", procs.pids), Col("Name", procs.names), Col("Ring", procs.rings), Col("Ticks", procs.ticks), Col("Syscalls", procs.syscalls)])
 pbtns = Buttons([Button("Spawn User Task", @Syscall("proc.spawn", {name: "worker"}), "primary")], "row")
 tab_net = TabItem("net", "Network", Stack([nstats, nbox, nbtns]))
-nstats = Row([Stat("IP Address", netinfo.ip, "e1000 NIC"), Stat("Gateway", netinfo.gateway, netinfo.ping_label), Stat("Packets", netinfo.rx + " / " + netinfo.tx, "RX / TX")])
+nstats = Row([Stat("IP Address", netinfo.ip, netinfo.adapter), Stat("Gateway", netinfo.gateway, netinfo.ping_label), Stat("Packets", netinfo.rx + " / " + netinfo.tx, "RX / TX")])
 nbox = GroupBox("Interface", [TextContent("MAC: " + netinfo.mac, "normal")])
-nbtns = Buttons([Button("Ping Gateway", @Syscall("net.ping", {ip: "10.0.2.2"}), "primary")], "row")
+nbtns = Buttons([Button("Ping Gateway", @Syscall("net.ping", {ip: netinfo.gateway}), "primary")], "row")
 tab_hw = TabItem("hardware", "Hardware", Stack([hw_stats, pci_tbl, timer_box]))
 hw_stats = Row([Stat("USB xHCI", hw.usb_connected + "/" + hw.usb_ports, "ports active"), Stat("Drivers", sys.drivers, sys.modules + " VM modules")])
 pci_tbl = Table([Col("Vendor", pci.vendors), Col("Device", pci.classes), Col("ID", pci.ids)])
@@ -1066,6 +1066,7 @@ impl KernelHost for KernelState {
                 };
                 Some(Value::object_from(vec![
                     ("present", Value::Bool(st.present)),
+                    ("adapter", Value::Str(net::adapter_name().into())),
                     ("link", Value::Bool(st.link_up)),
                     ("mac", Value::Str(net::format_mac(st.mac))),
                     ("ip", Value::Str(net::format_ipv4(st.ip))),

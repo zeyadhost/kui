@@ -182,7 +182,9 @@ If you see `RESTORE-FAIL`, reboot into your usual OS and report the result befor
 
 Use `audio test` to play a stereo test signal on Intel HD Audio. `audio FILE` accepts up to one second of 48 kHz interleaved signed 16-bit little-endian stereo samples. Playback replaces the previous clip. The C source is at `/usr/src/audio.c`.
 
-Ethernet supports VirtIO, RTL8139 and Intel e1000. `make check-dns` boots both VirtIO and RTL8139 guests on an isolated network. Each guest obtains a DHCP lease and resolves a hostname through musl.
+`make check-dns` boots QEMU with VirtIO, RTL8139 and Intel e1000 in turn. Each guest obtains a DHCP lease and resolves a hostname through musl on an isolated network.
+
+The experimental [I219-LM driver](kernel/src/drivers/i219/mod.rs) targets only Intel `8086:550a`. Physical link negotiation, DHCP and HTTPS on the Latitude 5450 still need a hardware test. Connect wired Ethernet before boot. Watch for `i219:` and `[net]` on the boot screen, then open System → Network and try **Ping Gateway**. Press F3 and run `resolve example.org` and `fetch https://example.org/`. If DHCP times out, the adapter stays unconfigured. Reboot with the cable connected to retry.
 
 ### HTTPS and Wi-Fi
 

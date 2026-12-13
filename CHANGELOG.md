@@ -6,6 +6,8 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 ### Added
 
+- Experimental wired Intel I219-LM driver for `8086:550a` with boot diagnostics for the MAC, link and DHCP result. Hardware verification is pending.
+- `make check-dns` now checks Intel e1000 alongside VirtIO and RTL8139 in QEMU.
 - [Hardware evidence from a Dell Latitude 5450](assets/probe/meteor-lake-7d45-hardware.png) on 2026-12-13 (`a3a7937`). Intel `8086:7d45` reported IP 12.70, `GuC staged`, `WOPCM ok 832 KiB` and `GGTT busy 254P/0Z`. The scan found no zero entry, so the probe skipped the GGTT write, readback and restore. The CPU rendered the desktop.
 
 ### Fixed
