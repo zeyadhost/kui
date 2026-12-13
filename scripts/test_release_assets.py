@@ -13,6 +13,20 @@ from unittest.mock import patch
 release = runpy.run_path(str(Path(__file__).with_name("release-assets.py")))
 
 
+def write_bundle(folder, tag, commit):
+    image = folder / f"kui-{tag}-x86_64.iso"
+    image.write_bytes(b"test")
+    (folder / f"kui-{tag}-desktop.png").write_bytes(b"desktop.png")
+    with zipfile.ZipFile(folder / f"kui-{tag}-captures.zip", "w") as archive:
+        archive.writestr("README.txt", release["capture_notes"](image, commit))
+        for name in release["SCENES"]:
+            archive.writestr(name, name)
+    (folder / "SHA256SUMS").write_text("".join(
+        f'{release["digest"](folder/name)}  {name}\n' for name in release["names"](tag)
+    ))
+    return image
+
+
 class BundleTests(unittest.TestCase):
     def test_streaming_hash(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -53,16 +67,7 @@ class BundleTests(unittest.TestCase):
         tag, commit = "v0.0.0", "c" * 40
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            image = folder / f"kui-{tag}-x86_64.iso"
-            image.write_bytes(b"test")
-            (folder / f"kui-{tag}-desktop.png").write_bytes(b"desktop.png")
-            with zipfile.ZipFile(folder / f"kui-{tag}-captures.zip", "w") as archive:
-                archive.writestr("README.txt", release["capture_notes"](image, commit))
-                for name in release["SCENES"]:
-                    archive.writestr(name, name)
-            (folder / "SHA256SUMS").write_text("".join(
-                f'{release["digest"](folder/name)}  {name}\n' for name in release["names"](tag)
-            ))
+            image = write_bundle(folder, tag, commit)
 
             def record(index):
                 assets = [dict(name=p.name, state="uploaded", id=f"{index}-{p.name}")
@@ -93,6 +98,35 @@ class BundleTests(unittest.TestCase):
             output.side_effect = [commit, record(1)]
             with self.assertRaisesRegex(SystemExit, "must cover"):
                 release["check_upload"](tag, folder, True)
+
+    def test_staging_replaced_after_local_validation(self):
+        # GitHub already has B's assets but the tag still points to A.
+        # Switch the local directory between reading A's commit and hashing.
+        tag, commit = "v0.0.0", "a" * 40
+        for draft in (True, False):
+            with self.subTest(draft=draft), tempfile.TemporaryDirectory() as tmp:
+                staged = Path(tmp) / tag
+                staged.mkdir()
+                write_bundle(staged, tag, commit)
+                assets = [dict(name=p.name, state="uploaded", id=p.name) for p in staged.iterdir()]
+                record = json.dumps(dict(databaseId=1, tagName=tag, isDraft=draft, assets=assets))
+                previous = Path(tmp) / "previous"
+
+                def swap(args, **kwargs):
+                    if args[0] == "sha256sum":
+                        if not previous.exists():
+                            staged.rename(previous)
+                            staged.mkdir()
+                            write_bundle(staged, tag, "b" * 40)
+                        return
+                    dest = Path(args[args.index("--dir") + 1])
+                    shutil.copytree(staged, dest, dirs_exist_ok=True)
+
+                with patch("subprocess.run", side_effect=swap), patch(
+                    "subprocess.check_output", side_effect=[commit, record, commit, record]
+                ), self.assertRaisesRegex(SystemExit, "commit|replaced"):
+                    release["check_upload"](tag, staged, draft)
+                self.assertTrue(previous.exists())
 
     def test_incomplete_upload(self):
         tag = "v0.0.0"

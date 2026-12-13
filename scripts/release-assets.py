@@ -107,18 +107,29 @@ def snapshot(tag, draft, expected, commit):
 
 
 def check_upload(tag, bundle, draft):
-    commit = verify(bundle, tag)
-    expected = {p.name: "sha256:" + digest(p) for p in bundle.iterdir()}
-    before = snapshot(tag, draft, expected, commit)
     with tempfile.TemporaryDirectory() as tmp:
+        # A rebuild may move the old bundle aside and reuse its path. Read
+        # the build record and all digests from the same private copy.
+        original = bundle.stat()
+        staged = Path(tmp) / "staged"
+        shutil.copytree(bundle, staged)
+        if not os.path.samestat(original, bundle.stat()):
+            raise SystemExit("Staged bundle replaced while copying")
+        commit = verify(staged, tag)
+        expected = {p.name: "sha256:" + digest(p) for p in staged.iterdir()}
+        before = snapshot(tag, draft, expected, commit)
+        remote = Path(tmp) / "download"
+        remote.mkdir()
         subprocess.run(["gh", "release", "download", tag, "--repo", REPOSITORY,
-                        "--dir", tmp], check=True)
-        remote = Path(tmp)
-        verify(remote, tag)
+                        "--dir", remote], check=True)
+        if verify(remote, tag) != commit:
+            raise SystemExit("Downloaded build commit differs from the staged commit")
         if {p.name: "sha256:" + digest(p) for p in remote.iterdir()} != expected:
             raise SystemExit("Downloaded files differ from the staged release")
-    if snapshot(tag, draft, expected, commit) != before:
-        raise SystemExit("Release or assets replaced during verification")
+        if snapshot(tag, draft, expected, commit) != before:
+            raise SystemExit("Release or assets replaced during verification")
+        if not os.path.samestat(original, bundle.stat()):
+            raise SystemExit("Staged bundle replaced during verification")
     print(f"Verified {REPOSITORY} {tag} release {before[0]} at time of download")
 
 
