@@ -2,7 +2,7 @@
 //! Lab-only local keyboard input, before radio bus mastering or USB init.
 use super::{
     firmware::Result,
-    wpa::{Credentials, LAB_LENGTH},
+    wpa::{Credentials, MAX_PASSPHRASE, PASSPHRASE_ERROR},
     Log, Timer,
 };
 use crate::drivers::ps2::{self, KeyEvent};
@@ -10,14 +10,14 @@ use alloc::vec::Vec;
 use core::arch::x86_64::{__cpuid, _rdrand64_step};
 use zeroize::{Zeroize, Zeroizing};
 
-fn hidden(timer: Timer, limit: usize) -> Result<Zeroizing<Vec<u8>>> {
+fn hidden(timer: Timer, limit: usize, invalid: &'static str) -> Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(Vec::<u8>::with_capacity(limit));
     let mut overflow = 0usize;
     let result = timer.poll(120_000_000, "input timed out", || {
         ps2::poll();
         match ps2::pop_key() {
             Some(KeyEvent::Escape | KeyEvent::Interrupt) => return Err("input cancelled"),
-            Some(KeyEvent::Enter) if overflow != 0 => return Err("input too long"),
+            Some(KeyEvent::Enter) if overflow != 0 => return Err(invalid),
             Some(KeyEvent::Enter) => return Ok(true),
             Some(KeyEvent::Backspace) if overflow != 0 => overflow -= 1,
             Some(KeyEvent::Backspace) => {
@@ -28,7 +28,7 @@ fn hidden(timer: Timer, limit: usize) -> Result<Zeroizing<Vec<u8>>> {
             }
             Some(KeyEvent::Char(' '..='~')) if bytes.len() == limit => overflow += 1,
             Some(KeyEvent::Char(c @ ' '..='~')) => bytes.push(c as u8),
-            Some(_) => return Err("expected printable US ASCII"),
+            Some(_) => return Err(invalid),
             None => {}
         }
         Ok(false)
@@ -46,8 +46,9 @@ pub fn read(timer: Timer, log: &mut Log) -> Result<Credentials> {
 }
 
 fn read_fields(timer: Timer, log: &mut Log) -> Result<Credentials> {
-    log("wifi: M2 is sent before AP verification. Use only your isolated test AP.");
-    log("wifi: F2 confirms a fresh random passphrase for this boot only. Esc cancels.");
+    log("wifi: M2 is sent before AP verification.");
+    log("wifi: We recommend an isolated test AP and a disposable passphrase.");
+    log("wifi: F2 confirms the WPA2 lab test. Esc cancels.");
     timer.poll(120_000_000, "lab confirmation timed out", || {
         ps2::poll();
         match ps2::pop_key() {
@@ -59,13 +60,13 @@ fn read_fields(timer: Timer, log: &mut Log) -> Result<Credentials> {
     ps2::clear_boot_keys();
     log("wifi: WPA2 lab, US keyboard, input hidden. Enter accepts, Esc cancels (120s).");
     log("wifi: type the SSID of your access point");
-    let ssid = hidden(timer, 32)?;
+    let ssid = hidden(timer, 32, "SSID must be 1-32 printable US ASCII characters")?;
     if ssid.is_empty() {
         return Err("empty SSID");
     }
-    log("wifi: type passphrase (32 random lowercase hex characters). Remove it from the AP after testing.");
-    let mut password = hidden(timer, LAB_LENGTH)?;
-    let mut keys = Credentials::for_lab(ssid, &mut password)?;
+    log("wifi: type passphrase (8-63 printable US ASCII characters, spaces count)");
+    let mut password = hidden(timer, MAX_PASSPHRASE, PASSPHRASE_ERROR)?;
+    let mut keys = Credentials::new(ssid, &mut password)?;
     for chunk in keys.snonce.chunks_exact_mut(8) {
         let mut word = Zeroizing::new(0u64);
         if !(0..10).any(|_| unsafe { _rdrand64_step(&mut word) == 1 }) {
