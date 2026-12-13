@@ -94,38 +94,25 @@ pub struct Credentials {
     pmk: Zeroizing<Vec<u8>>,
     pub snonce: Zeroizing<Vec<u8>>,
 }
-// M2 precedes authentication of the peer. Limit the real radio to lab
-// credentials and keep the broader WPA2 input range for published vectors.
-pub const LAB_LENGTH: usize = 32;
+
+pub const MAX_PASSPHRASE: usize = 63;
+pub const PASSPHRASE_ERROR: &str = "passphrase must be 8-63 printable US ASCII characters";
 
 impl Credentials {
-    pub fn for_lab(ssid: Zeroizing<Vec<u8>>, password: &mut [u8]) -> Result<Self> {
-        // Require 16 random bytes entered as literal lowercase hex. Reject
-        // obvious repetitions. Only the operator can attest to non-reuse.
-        if password.len() != LAB_LENGTH
-            || !password
-                .iter()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            || (1..=LAB_LENGTH / 2).any(|n| password[n..] == password[..LAB_LENGTH - n])
+    pub fn new(ssid: Zeroizing<Vec<u8>>, password: &mut [u8]) -> Result<Self> {
+        if !(1..=32).contains(&ssid.len()) {
+            password.zeroize();
+            return Err("SSID must be 1-32 bytes");
+        }
+        if !(8..=MAX_PASSPHRASE).contains(&password.len())
+            || !password.iter().all(|c| (b' '..=b'~').contains(c))
         {
             password.zeroize();
-            return Err("need a fresh random 32-character lowercase hex lab passphrase");
+            return Err(PASSPHRASE_ERROR);
         }
-        Self::new(ssid, password)
-    }
-
-    fn new(ssid: Zeroizing<Vec<u8>>, password: &mut [u8]) -> Result<Self> {
-        let valid = (1..=32).contains(&ssid.len())
-            && (8..=63).contains(&password.len())
-            && password.iter().all(|c| (32..=126).contains(c));
         let mut pmk = Zeroizing::new(vec![0; 32]);
-        if valid {
-            pbkdf2::pbkdf2_hmac::<Sha1>(password, &ssid, 4096, &mut pmk);
-        }
+        pbkdf2::pbkdf2_hmac::<Sha1>(password, &ssid, 4096, &mut pmk);
         password.zeroize();
-        if !valid {
-            return Err("invalid WPA2 input");
-        }
         Ok(Self {
             ssid,
             pmk,
@@ -346,31 +333,46 @@ mod tests {
         }
     }
     #[test]
-    fn lab_rejects_ordinary_or_repeated_inputs_and_wipes_them() {
-        for mut input in [
-            vec![b'a'; 8],
-            vec![b'0'; LAB_LENGTH],
-            vec![b'g'; LAB_LENGTH],
-            vec![b'1'; LAB_LENGTH + 1],
-            (0..LAB_LENGTH).map(|i| b'a' + (i % 5) as u8).collect(),
-        ] {
-            assert!(Credentials::for_lab(Zeroizing::new(vec![1]), &mut input).is_err());
-            assert!(input.iter().all(|&c| c == 0));
+    fn lab_passphrase_boundaries_and_erasure() {
+        // Repeated printable characters are valid at both endpoints.
+        for (len, valid) in [(7, false), (8, true), (63, true), (64, false)] {
+            let mut input = vec![b'~'; len];
+            let result = Credentials::new(Zeroizing::new(vec![1]), &mut input);
+            assert!(input.iter().all(|&byte| byte == 0));
+            assert_eq!(result.is_ok(), valid);
+            if !valid {
+                assert_eq!(
+                    result.err(),
+                    Some("passphrase must be 8-63 printable US ASCII characters")
+                );
+            }
         }
     }
 
     #[test]
-    fn lab_derives_from_literal_ascii_and_wipes_input() {
-        // Synthetic bytes. The AP uses the printable characters, not decoded octets.
-        let mut input = [b'0'; LAB_LENGTH];
-        for (i, c) in input.iter_mut().enumerate() {
-            *c = b"0123456789abcdef"[(i * 7 + i / 3) % 16];
+    fn lab_passphrase_rejects_non_ascii_and_control_bytes() {
+        for byte in [0, 0x1f, 0x7f, 0x80, 0xff] {
+            let mut input = [b'A'; 8];
+            input[3] = byte;
+            let result = Credentials::new(Zeroizing::new(vec![1]), &mut input);
+            assert!(input.iter().all(|&byte| byte == 0));
+            assert_eq!(
+                result.err(),
+                Some("passphrase must be 8-63 printable US ASCII characters")
+            );
         }
-        let mut reference = input;
-        let expected = Credentials::new(Zeroizing::new(vec![1]), &mut reference).unwrap();
-        let keys = Credentials::for_lab(Zeroizing::new(vec![1]), &mut input).unwrap();
-        assert!(input.iter().all(|&c| c == 0));
-        assert!(keys.pmk[..] == expected.pmk[..]);
+    }
+
+    #[test]
+    fn lab_passphrase_takes_spaces_literally() {
+        // Include leading, doubled internal and trailing spaces. Compare
+        // against the original bytes, independently of prompt validation.
+        let mut input = [b' ', b'A', b'!', b' ', b' ', b'z', b'~', b' '];
+        let mut expected = Zeroizing::new([0; 32]);
+        pbkdf2::pbkdf2_hmac::<Sha1>(&input, &[1], 4096, &mut *expected);
+        let keys = Credentials::new(Zeroizing::new(vec![1]), &mut input).unwrap();
+        assert!(input.iter().all(|&byte| byte == 0));
+        assert!(keys.pmk[..] == expected[..]);
     }
 
     #[test]

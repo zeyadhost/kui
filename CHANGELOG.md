@@ -14,7 +14,7 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 ### Fixed
 
 - The opt-in Intel 8260 probe now waits for the matching START notification after a zero-status time-event reply. It logs the request fields and both firmware responses separately. The Latitude on `ae6e3f7` reported successful management TX, Open System status zero, association status zero with AID 1 and DMA off.
-- Add `wifi-wpa2=prompt` to the 8260 lab entry for an optional WPA2-PSK/CCMP four-way exchange. The local keyboard prompt hides both fields. The probe checks message 3 and stops after sending message 4 or on failure. Hardware verification is pending. No key installation, encrypted data or DHCP.
+- Add `wifi-wpa2=prompt` to the 8260 lab entry for an optional WPA2-PSK/CCMP four-way exchange. The local keyboard prompt hides both fields and accepts 8–63 printable ASCII characters for the passphrase, including spaces. The probe checks message 3 and stops after sending message 4 or on failure. Hardware verification is pending. No key installation, encrypted data or DHCP.
 - Gateway pairing reports adapter, link, DHCP, DNS, TLS and date errors separately. A desktop offset leaves HTTPS time unchanged on UTC firmware.
 
 ## [0.2.1] - 2026-12-13
