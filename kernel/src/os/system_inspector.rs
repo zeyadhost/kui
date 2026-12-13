@@ -46,6 +46,7 @@ pub(crate) enum InspectorTarget {
     Ping,
     Timer(u32),
     SetClock(rtc::Clock),
+    AdjustClock(i16),
     Report,
     AddWidget,
     UndoWidget,
@@ -549,7 +550,7 @@ impl Inspector {
         );
         style.rule(fb, r.x, r.y + 92, r.w);
         title(fb, style, r, r.y + 104, "Desktop offset from UTC");
-        let step = |n| clock.adjusted(n).map(InspectorTarget::SetClock);
+        let step = |n| clock.adjusted(n).map(|_| InspectorTarget::AdjustClock(n));
         actions(
             fb,
             controls,
@@ -1210,6 +1211,7 @@ impl KuiOs {
                 self.state.syscall("pit.set_hz", &Value::object_from(vec![("hz", Value::Num(f64::from(rate)))]));
             }
             InspectorTarget::SetClock(clock) => rtc::configure(clock),
+            InspectorTarget::AdjustClock(delta) => rtc::adjust(delta),
             InspectorTarget::Report => self.open_hardware_report(),
             InspectorTarget::AddWidget => self.send_prompt("widget memory"),
             InspectorTarget::UndoWidget => {

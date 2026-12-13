@@ -11,6 +11,16 @@ pub fn configure(c: Clock) {
     without_interrupts(|| *CLOCK.lock() = c);
 }
 
+// Key repeats can be dispatched before the controls are painted again.
+pub fn adjust(delta: i16) {
+    without_interrupts(|| {
+        let mut clock = CLOCK.lock();
+        if let Some(next) = clock.adjusted(delta) {
+            *clock = next;
+        }
+    });
+}
+
 pub fn snapshot() -> (Clock, RtcTime) {
     without_interrupts(|| (*CLOCK.lock(), read_raw()))
 }
