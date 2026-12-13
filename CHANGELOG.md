@@ -13,6 +13,7 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 ### Fixed
 
+- The opt-in Intel 8260 probe now waits for the matching START notification after a zero-status time-event reply. It logs the request fields and both firmware responses separately. The new path still needs a hardware boot.
 - Gateway pairing reports adapter, link, DHCP, DNS, TLS and date errors separately. A desktop offset leaves HTTPS time unchanged on UTC firmware.
 
 ## [0.2.1] - 2026-12-13

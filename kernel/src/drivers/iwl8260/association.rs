@@ -3,7 +3,7 @@
 //! IEEE 802.11 management frame bodies, with API 36 command field offsets
 //! checked against OpenBSD if_iwmreg.h. All multibyte fields are little endian.
 use super::firmware::{word, Result};
-use alloc::vec::Vec;
+use alloc::{format, vec::Vec};
 
 pub const QUEUE: u8 = 5; // IWM_DQA_MIN_MGMT_QUEUE
 pub const QUEUE_CFG: [u8; 12] = [0, 0, 0, QUEUE, 1, 0, 1, 64, 0, 0, 0, 0];
@@ -280,6 +280,8 @@ pub fn binding() -> [u8; 24] {
     b[12..20].fill(255);
     b
 }
+// Linux mvm/time-event.c iwl_mvm_protect_session: immediate GP2 start,
+// host START and END notifications. No TSF dependency or absolute end.
 pub fn session() -> [u8; 36] {
     let mut b = [0; 36];
     b[4] = 1;
@@ -289,6 +291,57 @@ pub fn session() -> [u8; 36] {
     b[32] = 1;
     b[34..36].copy_from_slice(&0x803u16.to_le_bytes());
     b
+}
+
+// Decode the actual submitted bytes. Only association setup commands are
+// eligible for diagnostics. Never dump station addresses or frame bodies.
+pub fn log_setup(id: u16, slot: u8, data: &[u8], log: &mut dyn FnMut(&str)) {
+    log(&format!(
+        "wifi: setup group={:#04x} id={:#04x} Q0 slot={slot} payload={} B",
+        id >> 8,
+        id & 255,
+        data.len()
+    ));
+    if id == 0x29 && data.len() == 36 {
+        let field = |off| word(data, off).unwrap();
+        log(&format!(
+            "wifi: TE ADD mac_ctx={} action={} type={} apply_gp2={} max_delay={} TU depends_on={}",
+            field(0),
+            field(4),
+            field(8),
+            field(12),
+            field(16),
+            field(20)
+        ));
+        log(&format!(
+            "wifi: TE interval={} TU duration={} TU repeat={} max_frags={} policy={:#06x}",
+            field(24),
+            field(28),
+            data[32],
+            data[33],
+            u16::from_le_bytes([data[34], data[35]])
+        ));
+        return;
+    }
+    let private = match id {
+        0x28 => 16..32, // local address and BSSID, including padding
+        0x18 => 8..16,  // station address and padding
+        0x08 | 0x2b | 0x1d => 0..0,
+        _ => return,
+    };
+    for (i, chunk) in data.chunks(16).enumerate() {
+        let offset = i * 16;
+        let mut line = format!("wifi: setup +{offset:03}:");
+        for (j, byte) in chunk.iter().enumerate() {
+            if private.contains(&(offset + j)) {
+                line.push_str(" **");
+            } else {
+                use core::fmt::Write;
+                let _ = write!(line, " {byte:02x}");
+            }
+        }
+        log(&line);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

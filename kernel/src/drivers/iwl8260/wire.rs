@@ -3,7 +3,7 @@
 //! layout crosses the device boundary. Numbers below are wire offsets.
 use super::association::{self, Beacon, Exchange};
 use super::firmware::{word, Result};
-use alloc::vec::Vec;
+use alloc::{format, vec::Vec};
 fn put(buf: &mut [u8], off: usize, value: u32) {
     buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
 }
@@ -145,12 +145,85 @@ pub struct Events {
     pub exchange: Option<Exchange>,
     pub session_active: bool,
     session_uid: Option<u32>,
+    // Preserve the two replies independently of later packets on the same page.
+    add_reply: Option<[u32; 4]>,
+    notification: Option<[u32; 6]>,
+    pub last_len: usize,
     pub pending: Option<(u16, u8)>,
     pub last: u16,
     pub status: u32,
     phy: Option<(u16, i16)>,
 }
 impl Events {
+    // Linux v6.12 mvm/time-event.c iwl_mvm_time_event_response obtains
+    // the UID here. OpenBSD if_iwm.c iwm_send_time_event_cmd permits zero,
+    // while fw/api/time-event.h describes bit 0 as success. Accept either
+    // receipt without error bits. Only the separate START can authorize TX.
+    fn time_event_reply(&mut self, data: &[u8]) -> Result<()> {
+        if data.len() != 16 {
+            return Err("invalid ADD response length");
+        }
+        let reply = [
+            word(data, 0)?,
+            word(data, 4)?,
+            word(data, 8)?,
+            word(data, 12)?,
+        ];
+        self.add_reply = Some(reply);
+        let [status, kind, uid, mac] = reply;
+        if kind != 0 || mac != 0 {
+            return Err("ADD type or MAC context mismatch");
+        }
+        if status & !1 != 0 {
+            return Err("ADD response error bits");
+        }
+        self.session_uid = Some(uid);
+        Ok(())
+    }
+
+    // fw/api/time-event.h iwl_time_event_notif and iwl_mvm_te_notif.
+    fn time_event_notice(&mut self, data: &[u8]) -> Result<()> {
+        let Some(uid) = self.session_uid else {
+            return Ok(());
+        };
+        if word(data, 8)? != uid {
+            return Ok(());
+        }
+        self.session_active = false;
+        if data.len() != 24 {
+            return Err("invalid time event notification length");
+        }
+        let mac = word(data, 12)?;
+        let action = word(data, 16)?;
+        let status = word(data, 20)?;
+        self.notification = Some([word(data, 0)?, word(data, 4)?, uid, mac, action, status]);
+        if mac != 0 {
+            return Err("notification MAC context mismatch");
+        }
+        if status == 0 {
+            return Err("time event not executed");
+        }
+        if action & 2 != 0 {
+            return Err("time event ended");
+        }
+        if action != 1 {
+            return Err("unexpected time event action");
+        }
+        self.session_active = true;
+        Ok(())
+    }
+
+    pub fn log_time_event(&mut self, log: &mut dyn FnMut(&str)) {
+        if let Some([status, kind, uid, mac]) = self.add_reply.take() {
+            log(&format!(
+                "wifi: TE ADD reply status={status:08x} type={kind} uid={uid} mac_ctx={mac}"
+            ));
+        }
+        if let Some([gp2, session, uid, mac, action, status]) = self.notification.take() {
+            log(&format!("wifi: TE notify gp2={gp2} session={session} uid={uid} mac_ctx={mac} action={action:#x} status={status}"));
+        }
+    }
+
     pub fn begin_exchange(&mut self, exchange: Exchange) {
         self.phy = None;
         self.exchange = Some(exchange);
@@ -181,6 +254,7 @@ impl Events {
             let data = page.get(8..end).ok_or("RX length")?;
             let id = u16::from_le_bytes([page[4], page[5]]);
             self.last = id;
+            self.last_len = data.len();
             self.status = word(data, 0).unwrap_or(0);
             if id == 2 {
                 return Err("firmware error response");
@@ -193,15 +267,7 @@ impl Events {
                     return Err("binding rejected");
                 }
                 if id == 0x29 {
-                    // iwm_time_event_resp precedes the matching START notification.
-                    if data.len() < 16 || word(data, 4)? != 0 || word(data, 12)? != 0 {
-                        return Err("unexpected association time event");
-                    }
-                    // fw/api/time-event.h iwl_time_event_resp: bit 0 signals success.
-                    if self.status & 1 == 0 {
-                        return Err("association time event rejected");
-                    }
-                    self.session_uid = Some(word(data, 8)?);
+                    self.time_event_reply(data)?;
                 }
                 self.pending = None;
             } else if id == 0x1c && page[7] == association::QUEUE {
@@ -236,19 +302,7 @@ impl Events {
                         self.scanning = false;
                         self.phy = None;
                     }
-                    0x2a if self.session_uid == Some(word(data, 8)?) => {
-                        // iwm_time_event_notif, association slot only.
-                        if word(data, 12)? != 0 || word(data, 20)? == 0 {
-                            return Err("association time event failed");
-                        }
-                        let action = word(data, 16)?;
-                        if action & 2 != 0 {
-                            return Err("association time event ended");
-                        }
-                        if action & 1 != 0 {
-                            self.session_active = true;
-                        }
-                    }
+                    0x2a => self.time_event_notice(data)?,
                     _ => {}
                 }
             } else if page[5] & 0x40 != 0 && self.pending.is_some_and(|(_, slot)| slot == page[6]) {
