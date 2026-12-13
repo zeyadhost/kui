@@ -414,6 +414,52 @@ fn selected_file_uses_selection_instead_of_primary() {
 }
 
 #[test]
+fn gateway_retry_line_clears_both_actions_after_resize() {
+    use gfx::controls::{gateway_footer, GATEWAY_MIN_HEIGHT};
+    use gfx::win95::{draw_window_frame, CaptionInput, IconKind, WindowFooter};
+
+    let mut fb = unsafe { Framebuffer::new(std::ptr::null_mut(), 544, 245, 544 * 4) };
+    for (style, face) in [
+        (ChromeStyle::Classic, TextFace::Bitmap),
+        (ChromeStyle::Compact, TextFace::Compact),
+    ] {
+        fb.set_text_face(face);
+        for (w, h) in [(320, 220_i32.max(GATEWAY_MIN_HEIGHT)), (544, 245)] {
+            let footer = match style {
+                ChromeStyle::Classic => WindowFooter::Status,
+                ChromeStyle::Compact => WindowFooter::ResizeOnly,
+            };
+            let frame = draw_window_frame(
+                &mut fb,
+                Rect::new(0, 0, w, h),
+                "Gateway setup",
+                IconKind::Gateway,
+                true,
+                false,
+                false,
+                footer,
+                style,
+                &Win95Palette::default(),
+                CaptionInput {
+                    pointer: None,
+                    press: None,
+                    button_down: false,
+                },
+            );
+            let (retry_y, actions) = gateway_footer(frame.body);
+            for button in actions {
+                let gap = button.y - (retry_y + face.line_height());
+                assert!(
+                    gap >= compact::UNIT,
+                    "{style:?} {w}x{h}: retry clearance {gap}px"
+                );
+                assert!(button.y + button.h <= frame.body.y + frame.body.h);
+            }
+        }
+    }
+}
+
+#[test]
 fn title_hits_resize_corner_and_run_actions_fit_the_frame() {
     use gfx::win95::{
         draw_resize_grip, draw_window_frame, CaptionButton, CaptionInput, IconKind, WindowFooter,

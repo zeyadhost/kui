@@ -1,6 +1,7 @@
 """Guest pairing with disposable credentials only. --live uses the deployed relay."""
 import base64
 from hashlib import sha256
+from email.utils import formatdate
 import json
 import os
 from pathlib import Path
@@ -123,9 +124,42 @@ def setup_menu():
     time.sleep(.6)
 
 
+def advance_utc_during_pairing():
+    # Start > Apps > System > Clock. A local RTC at UTC-01:00 moves
+    # guest UTC forward an hour, well beyond the five-minute expiry.
+    keys("meta_l", "down", "ret", "up", "up", "ret")
+    keys("tab", "left", "tab", "ret", "tab", "tab", "tab", "tab", "ret")
+    read_clock = runpy.run_path("scripts/check-clock.py")["clock_rows"]
+    raw, desktop, utc = read_clock(snap("pair-clock-step"))
+    assert raw == desktop != utc, "Failed to advance guest UTC while pairing"
+    setup_menu()  # Return to the same pending session.
+
+
 def guest_pair():
     if not live:
         setup_menu()
+        # The fixture holds each fetch until its preceding state is on screen.
+        # Sample the code and retry rows of the Compact dialog at 1280x720.
+        for state in ("pending", "retry", "recovered"):
+            assert polling.wait(35), "Missing fetch during " + state
+            polling.clear()
+            try:
+                path = snap("setup-" + state)
+                def row(y, width):
+                    return subprocess.check_output([shutil.which("magick") or "convert", path,
+                        "-crop", f"{width}x18+389+{y}", "-depth", "8", "gray:-"])
+                # The tip of the software pointer reaches y=378 at x=640.
+                code, diagnostic = row(294, 490), row(378, 220)
+                if state == "pending":
+                    original = code
+                    assert min(original) < 100
+                assert code == original, "Pairing code changed during " + state
+                assert (min(diagnostic) < 100) == (state == "retry"), state
+                if state == "retry":
+                    advance_utc_during_pairing()
+            finally:
+                resume.set()
+        print("Pairing code stayed visible through a failed fetch and recovery")
         assert sent.wait(35), "Start did not pair"
         time.sleep(1)
         snap("setup-paired")
@@ -200,8 +234,6 @@ def provision_tls():
     tcp.listen(4)
 
     # Only the temporary ISO trusts this CA. Never replace build/kui.iso.
-    image = temp/"fixture.iso"
-    boot.__wrapped__.__globals__["iso"] = image
     root = temp/"iso_root"
     shutil.copytree("build/iso_root", root)
     subprocess.run(["build/tools/sdk/bin/musl-gcc", "-Os", "-march=x86-64", "-mno-avx", "-static",
@@ -216,13 +248,30 @@ def provision_tls():
 
     def serve():
         token = encode(os.urandom(32))
-        for action in ["publish", "fetch", "fetch", "ask", "desktop"]:
+        for action in ["date", "dns", "tls", "skew", "publish", "cancel",
+                       "publish", "fetch", "fetch", "fetch", "dns", "ask", "desktop"]:
             query, address = udp.recvfrom(1024)
             assert query[12:] == b"\x02ok\x04test\x00\x00\x01\x00\x01"
+            if action == "dns":
+                udp.sendto(query[:2]+bytes.fromhex("81830001000000000000")+query[12:], address)
+                continue
             udp.sendto(query[:2]+bytes.fromhex("81800001000100000000")+query[12:] +
                        bytes.fromhex("c00c000100010000003c00040a000202"), address)
             conn, _ = tcp.accept()
             conn.settimeout(15)
+            if action == "date":
+                with conn:
+                    try:
+                        with context.wrap_socket(conn, server_side=True):
+                            raise AssertionError("Guest trusted a future certificate")
+                    except (ssl.SSLError, ConnectionError):
+                        pass
+                continue
+            if action == "tls":
+                with conn:
+                    conn.recv(4096)
+                    conn.sendall(bytes.fromhex("15030300020228"))  # fatal handshake_failure
+                continue
             with conn, context.wrap_socket(conn, server_side=True) as channel:
                 req = channel.makefile("rb")
                 path = req.readline().split()[1]
@@ -232,6 +281,12 @@ def provision_tls():
                     headers[name.lower()] = value.strip()
                 assert headers[b"content-type"] == b"application/json"
                 data = json.loads(req.read(int(headers[b"content-length"])))
+                if action == "skew":
+                    assert path == b"/api/pair/publish"
+                    date = formatdate(time.time()+7200, usegmt=True).encode()
+                    channel.sendall(b"HTTP/1.1 400 Bad Request\r\nDate: "+date+b"\r\nContent-Length: 0\r\n\r\n")
+                    req.close()
+                    continue
                 if action in ("ask", "desktop"):
                     assert path == b"/v1/chat/completions"
                     if not secrets.compare_digest(headers[b"authorization"], b"Bearer " + secret):
@@ -260,18 +315,32 @@ def provision_tls():
                     code = data["code"]
                     blob = phone(code, data["pub"])
                     result = {"token":token}
-                    waiting = True
+                    fetches = 0
                 else:
                     assert data == {"token":token, "code":code}
-                    if waiting:
+                    if action == "cancel":
                         channel.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
-                        waiting = False
+                        req.close()
+                        cancelled.set()
+                        continue
+                    polling.set()
+                    assert resume.wait(10), "Gateway setup capture stalled"
+                    resume.clear()
+                    fetches += 1
+                    if fetches < 3:
+                        if fetches == 1:
+                            # Truncated HTTPS response. Keep the session alive.
+                            channel.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{")
+                        else:
+                            channel.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
                         req.close()
                         continue
                     result = blob
                 body = json.dumps(result).encode()
                 channel.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n"%len(body) + body)
                 req.close()
+            if action == "publish":
+                published.set()
             if action == "fetch":
                 sent.set()
             print("Fixture", action, flush=True)
@@ -282,11 +351,17 @@ def provision_tls():
     threading.Thread(target=serve, daemon=True).start()
 
 
+published = threading.Event()
+cancelled = threading.Event()
+polling = threading.Event()
+resume = threading.Event()
 sent = threading.Event()
 served = threading.Event()
 
 
 def test_ask():
+    type_line('gateway ask "test window"')
+    wait_for("gateway: DNS failed", "ask-dns", timeout=20)
     for cmd in ("terminal", "desktop"):
         if cmd == "terminal":
             type_line('gateway ask "test window"')
@@ -313,12 +388,50 @@ def test_ask():
     print("Authenticated TLS 1.2 POST and evaluated SSE from Terminal and Run")
 
 
+def expect_pair_error(expected, label):
+    type_line("gateway pair")
+    wait_for(expected, label, timeout=20)
+    print("Pairing diagnostic:", expected, flush=True)
+
+
+def pairing_errors():
+    global keys, snap
+    # A real misdated RTC must fail certificate verification. All other
+    # errors use a current clock and a different failure at each layer.
+    with boot(temp, "old", boot_iso=image, devices=devices+("-rtc", "base=2020-01-01"), delay=.085,
+              captures=temp) as (keys, snap):
+        keys("f3")
+        time.sleep(.5)
+        expect_pair_error("TLS date mismatch", "date")
+    with boot(temp, "errors", boot_iso=image, devices=devices, delay=.085, captures=temp,
+              controls=True) as (keys, snap, rpc):
+        keys("f3")
+        time.sleep(.5)
+        rpc("set_link", name="nic", up=False)
+        expect_pair_error("No Ethernet link", "down")
+        rpc("set_link", name="nic", up=True)
+        expect_pair_error("DNS failed", "dns")
+        expect_pair_error("TLS failed", "tls")
+        expect_pair_error("Clock skew", "skew")
+        setup_menu()
+        assert published.wait(15), "Missing publish before cancellation"
+        keys("tab", "ret")  # Close is the only enabled control while pairing.
+        assert cancelled.wait(15), "Closing Gateway setup did not cancel the pending session"
+        print("Relay received cancellation for the published code")
+    isolated = devices[:4]+("-netdev", "hubport,id=nic,hubid=0", *devices[-2:])
+    with boot(temp, "isolated", boot_iso=image, devices=isolated, delay=.085, captures=temp) as (keys, snap):
+        keys("f3")
+        time.sleep(.5)
+        expect_pair_error("No DHCP lease", "lease")
+
+
 def offline_demo():
     # A new boot must have lost the forgotten key. No network and no COM1 peer.
     keys("f3")
     time.sleep(.5)
     type_line("gateway status")
     wait_for("No key. Demo mode", "forgotten")
+    expect_pair_error("No supported network device", "absent")
     keys("meta_l", "ret")
     time.sleep(.4)
     type_line("hardware")
@@ -347,16 +460,17 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         temp = Path(folder)
         disk = temp/"home"
+        image = temp/("production.iso" if live else "fixture.iso")
         provision()
         devices = ("-drive", f"file={disk},if=none,id=home,format=raw", "-device", "virtio-blk-pci,drive=home",
                    "-netdev", "user,id=nic", "-device", "virtio-net-pci,netdev=nic,disable-legacy=on")
         if live:
-            image = temp/"production.iso"
             shutil.copyfile("build/kui.iso", image)
-            boot.__wrapped__.__globals__["iso"] = image
             live_vector()
+        else:
+            pairing_errors()
         for label, test in [("first", guest_pair), ("again", guest_check)]:
-            with boot(temp, label, devices=devices, delay=.085, captures=temp) as (keys, snap):
+            with boot(temp, label, boot_iso=image, devices=devices, delay=.085, captures=temp) as (keys, snap):
                 test()
             if secret in disk.read_bytes() or secret in (temp/(label+".log")).read_bytes():
                 raise AssertionError("unexpected plaintext on disk or serial")

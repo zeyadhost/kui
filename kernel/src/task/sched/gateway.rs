@@ -158,6 +158,27 @@ pub(super) fn io(pid: u32, img: &UserImage, f: &TrapFrame) -> Result<i64, i64> {
             result.map(|_| 0)
         }
         0x4b15 => Ok(i64::from(CHANNEL.lock().cancelled)),
+        // NET_STATE in userspace/gateway.c. Static SLIRP fallback can
+        // still carry traffic. Report a missing lease only if it fails.
+        0x4b16 => {
+            use crate::drivers::i219;
+            let net = crate::net::stats();
+            Ok(if !net.present {
+                match i219::probe_failure() {
+                    Some(i219::NO_LINK) => 2,
+                    Some(_) => 4,
+                    None => 1,
+                }
+            } else if !net.link_up {
+                2
+            } else if !net.dhcp_bound {
+                3
+            } else if net.dns == [0; 4] {
+                5
+            } else {
+                0
+            })
+        }
         _ => Err(-25),
     }
 }

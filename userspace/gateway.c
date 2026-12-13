@@ -1,5 +1,6 @@
 // The production client has no endpoint or CA override. Only the disposable
 // test image can direct a credential to the loopback TLS fixture.
+#define _GNU_SOURCE
 #include "https.h"
 #include "pair.h"
 #include "gateway-prompt.h"
@@ -7,7 +8,7 @@
 #include <fcntl.h>
 #include <sys/syscall.h>
 
-enum { LOAD = 0x4b10, STORE, FORGET, PERSISTENT, KEYPAIR, CANCELLED };
+enum { LOAD = 0x4b10, STORE, FORGET, PERSISTENT, KEYPAIR, CANCELLED, NET_STATE };
 static int ai;
 static int frame(const char *s) {
     char buf[4097];
@@ -37,6 +38,58 @@ static int collect(const byte *p, size_t n) {
     reply[length] = 0;
     return 1;
 }
+// NET_STATE reports the actual probe, link and DHCP state, not the
+// presence of a resolver file. A configured static fallback may still work.
+enum { NO_DEVICE = 1, NO_LINK, NO_LEASE, INIT_FAILED, NO_DNS };
+static const char *network_error(const char *fallback, int explicit_dns) {
+    // Consult Ethernet only for a wired connection failure or absent COM2.
+    // An ESP-AT station failure and local TLS setup errors stand on their own.
+    if (fallback != no_radio && fallback != dns_failure && fallback != tcp_failure)
+        return fallback;
+    long state = syscall(SYS_ioctl, ai, NET_STATE, 0);
+    if (state == NO_DNS && (explicit_dns || fallback == tcp_failure))
+        return fallback;
+    switch (state) {
+    case NO_DEVICE: return "No supported network device. Check the adapter.";
+    case NO_LINK: return "No Ethernet link. Connect the cable and reboot.";
+    case NO_LEASE: return "No DHCP lease. Check router DHCP and reboot.";
+    case INIT_FAILED: return "I219 setup failed. Check the i219 boot message.";
+    case NO_DNS: return "No DNS server. Check router DHCP settings.";
+    default: return fallback;
+    }
+}
+
+static const char *tls_error(int error) {
+    switch (error) {
+    case BR_ERR_X509_TIME_UNKNOWN:
+        return "UTC unavailable. Check System > Clock.";
+    case BR_ERR_X509_EXPIRED:
+        // BearSSL uses one code for both ends of the validity interval.
+        return "TLS date mismatch. Check System > Clock or certificate.";
+    default:
+        return "TLS failed. Check server trust and TLS 1.2 support.";
+    }
+}
+
+// A valid certificate may span months while the relay accepts only a
+// short-lived publish. Inspect its authenticated Date on HTTP 400 only.
+// Never set the clock from the network or retry without verification.
+static int relay_skew(void) {
+    char header[512];
+    for (int i = 0; i < 64 && line(header, sizeof header) && *header; i++) {
+        if (strncasecmp(header, "Date: ", 6))
+            continue;
+        struct tm tm = {0};
+        char *end = strptime(header + 6, "%a, %d %b %Y %H:%M:%S GMT", &tm);
+        if (!end || *end)
+            return 0;
+        time_t delta = timegm(&tm) - time(NULL);
+        return delta >= 300 || delta < -300;
+    }
+    return 0;
+}
+
+static const char *failure;
 static int post(const char *path, const char *json, const char *key) {
     const char *host = key ? "api.thesys.dev" : "kernelui.pages.dev";
     int port = 443, status = 0;
@@ -53,9 +106,12 @@ static int post(const char *path, const char *json, const char *key) {
     read_timeout = key ? 60000 : 12000;
     // With no LAN resolver, use the already associated ESP-AT station.
     int radio = !server && access("/etc/resolv.conf", R_OK) != 0;
+    failure = NULL;
+    // Try the selected transport first. Link state can change during DNS,
+    // and an explicit resolver does not need the DHCP nameserver.
     const char *err = connect_tls(host, port, server, root, radio);
     if (err) {
-        fprintf(stderr, "gateway: %s\n", err);
+        failure = network_error(err, server != NULL);
         goto end;
     }
     int n = snprintf(headers, sizeof headers,
@@ -65,9 +121,18 @@ static int post(const char *path, const char *json, const char *key) {
                      path, host, key ? "text/event-stream" : "application/json",
                      key ? "Authorization: Bearer " : "", key ? key : "", key ? "\r\n" : "",
                      strlen(json));
-    if (n > 0 && n < (int)sizeof headers && !br_sslio_write_all(&tls, headers, n) &&
-        !br_sslio_write_all(&tls, json, strlen(json)) && !br_sslio_flush(&tls))
+    if (n <= 0 || n >= (int)sizeof headers) {
+        failure = "Request too large. Check the key length.";
+    } else if (br_sslio_write_all(&tls, headers, n) ||
+               br_sslio_write_all(&tls, json, strlen(json)) || br_sslio_flush(&tls)) {
+        failure = tls_error(br_ssl_engine_last_error(&client.eng));
+    } else {
         status = response(key ? sse : collect);
+        if (status == 400 && !key && relay_skew())
+            failure = "Clock skew. Correct UTC in System > Clock.";
+        else if (!status)
+            failure = "Incomplete HTTPS reply. Retry the connection.";
+    }
 end:
     if (fd >= 0)
         close(fd);
@@ -131,15 +196,22 @@ static int pair(void) {
     byte secret[64];
     char pub[44], code[9], json[192], msg[100];
     int ok = 0, waiting = 0, cancelled = 0;
-    time_t exp = time(NULL) + 300;
+    const char *problem = "Key generation failed. Enable RDRAND and retry.";
+    // The relay needs a Unix expiry. Local polling uses CLOCK_MONOTONIC
+    // so an edit in System > Clock cannot shorten or extend the session.
+    const int lifetime = 300;
+    const long long deadline = millis() + lifetime * 1000LL;
+    time_t exp = time(NULL) + lifetime;
     if (syscall(SYS_ioctl, ai, KEYPAIR, secret) != 0)
         goto end;
     identity(secret + 32, pub, code);
     snprintf(json, sizeof json, "{\"code\":\"%s\",\"pub\":\"%s\",\"exp\":%lld}", code, pub,
              (long long)exp);
     int status = post("/api/pair/publish", json, NULL);
+    problem = failure ? failure : "Relay rejected pairing. Request a new code.";
     if (status != 200 || !parse(reply))
         goto end;
+    problem = "Invalid relay response. Retry pairing.";
     const char *token = strfield(0, "token");
     byte check[32];
     if (!token || decode(token, check, 32) != 32)
@@ -148,18 +220,42 @@ static int pair(void) {
     snprintf(json, sizeof json, "{\"code\":\"%s\",\"token\":\"%s\"}", code, token);
     snprintf(msg, sizeof msg, "kernelui.pages.dev/pair  %.4s-%s", code, code + 4);
     notice(msg);
+    problem = "Code expired. Request a new code.";
     waiting = 1;
-    for (int i = 0; i < 100 && time(NULL) < exp; i++) {
+    const char *retry = NULL;
+    for (int i = 0; i < 100 && millis() < deadline; i++) {
         sleep(3);
         if (syscall(SYS_ioctl, ai, CANCELLED, 0) != 0) {
             cancelled = 1;
             break;
         }
-        status = post("/api/pair/fetch", json, NULL);
-        if (status == 204 || status == 503 || !status)
-            continue;
-        if (status != 200 || !parse(reply))
+        if (millis() >= deadline)
             break;
+        status = post("/api/pair/fetch", json, NULL);
+        if (status == 204 || status == 503 || !status) {
+            problem = failure ? failure : status == 204 ? "Code expired. Request a new code."
+                                                       : "Relay busy. Retry pairing later.";
+            // The same code and token remain valid during a transient failure.
+            const char *next = status == 204 ? NULL : problem;
+            if (next != retry) {
+                char line[144];
+                // Reserve manual recovery instructions for the final failure.
+                const char *reason = next ? next : "";
+                const char *end = strstr(reason, ". ");
+                int len = end ? (int)(end - reason + 1) : (int)strlen(reason);
+                snprintf(line, sizeof line, "RETRY:%.*s", len, reason);
+                frame(line);
+                if (next)
+                    fprintf(stderr, "gateway: %.*s Retrying.\n", len, reason);
+                retry = next;
+            }
+            continue;
+        }
+        if (status != 200 || !parse(reply)) {
+            problem = failure ? failure : "Relay session ended. Request a new code.";
+            break;
+        }
+        problem = "Invalid sealed key. Pair again from your phone.";
         waiting = 0;
         const char *eph = strfield(0, "eph"), *iv = strfield(0, "nonce"), *ct = strfield(0, "ct");
         if (!eph || !iv || !ct)
@@ -167,6 +263,7 @@ static int pair(void) {
         size_t n = unseal(secret, code, eph, iv, ct, plain);
         if (!valid_key(plain, n) || !random_fill(record, 32 + NONCE))
             break;
+        problem = "Cannot save key. Check the home disk and retry.";
         byte copy[KEY_MAX];
         memcpy(copy, plain, n);
         ok = crypt_box(1, record, record + 32, domain, plain, n) &&
@@ -185,7 +282,7 @@ end:
     if (cancelled)
         notice("Pairing cancelled");
     else if (!ok)
-        notice("Pair failed. Check network and clock, then retry.");
+        notice(problem);
     return ok;
 }
 
@@ -233,11 +330,17 @@ static int ask(const char *prompt, const char *ctx, int n) {
                escape(ctx) && append("\\nUser request: ") && escape(prompt) && append("\"}]}")) {
         int status = post("/v1/chat/completions", request, (char *)plain);
         ok = status == 200 && finish_stream();
-        if (!ok)
+        if (!ok && !failure)
             fprintf(stderr, "gateway: incomplete response (HTTP %d)\n", status);
     }
-    if (!ok)
-        frame("KUI_ERR:Gateway request failed or incomplete");
+    if (!ok) {
+        if (failure)
+            fprintf(stderr, "gateway: %s\n", failure);
+        char line[144];
+        snprintf(line, sizeof line, "KUI_ERR:%s",
+                 failure ? failure : "Gateway request failed or incomplete");
+        frame(line);
+    }
     return frame("KUI_END") && ok;
 }
 int main(int argc, char **argv) {

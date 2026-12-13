@@ -10,7 +10,7 @@ use openui_core::{eval::KernelHost, Value};
 
 use crate::{
     arch::{pic_pit, smp},
-    drivers::{ac97, intel_gpu, ps2::KeyEvent, xhci},
+    drivers::{ac97, i219, intel_gpu, ps2::KeyEvent, rtc, xhci},
     gfx::{
         controls::{compact, compact_tab_rects, ButtonRole, ControlState, ControlStyle},
         lighten, Framebuffer, Rect,
@@ -26,7 +26,7 @@ pub(super) const MIN_HEIGHT: i32 = 370;
 pub(super) const WINDOW_HEIGHT: i32 = 426;
 pub(super) const WINDOW_WIDTH: i32 = 600;
 const TABLE_KEY: &str = "@system-table";
-const PAGE_LABELS: [&str; 5] = ["General", "Processes", "Network", "Hardware", "Widgets"];
+const PAGE_LABELS: [&str; 6] = ["General", "Processes", "Network", "Hardware", "Widgets", "Clock"];
 const COL_PAD: i32 = 8;
 const NARROW_COL_PAD: i32 = 5;
 const INSET: i32 = 10;
@@ -45,6 +45,7 @@ pub(crate) enum InspectorTarget {
     Spawn,
     Ping,
     Timer(u32),
+    Clock(rtc::ClockEdit),
     Report,
     AddWidget,
     UndoWidget,
@@ -511,9 +512,85 @@ impl Inspector {
             2 => self.draw_system_network(fb, content, footer, controls),
             3 => self.draw_system_hardware(fb, content, footer, state, controls),
             4 => self.draw_system_widgets(fb, content, footer, state, controls),
+            5 => self.draw_clock(fb, content, footer, controls),
             _ => unreachable!(),
         }
         fb.set_clip(previous);
+    }
+
+    fn draw_clock(
+        &self,
+        fb: &mut Framebuffer,
+        r: Rect,
+        footer: Rect,
+        controls: &mut NativeControls<'_>,
+    ) {
+        let style = controls.style;
+        let (clock, raw) = rtc::snapshot();
+        let source = if clock.local_rtc { "local time" } else { "UTC" };
+        title(fb, style, r, r.y, "Time and date");
+        properties(
+            fb,
+            style,
+            r,
+            r.y + 24,
+            &[
+                ("Raw RTC", format!("{raw}   ({source})")),
+                ("Desktop", format!("{}   {clock}", clock.local(raw))),
+                (
+                    "UTC for HTTPS",
+                    if clock.unix_seconds(raw).is_some() {
+                        clock.utc(raw).to_string()
+                    } else {
+                        String::from("Invalid RTC. Set the firmware clock.")
+                    },
+                ),
+            ],
+        );
+        style.rule(fb, r.x, r.y + 92, r.w);
+        title(fb, style, r, r.y + 104, "Desktop offset from UTC");
+        use rtc::ClockEdit::{LocalRtc, Reset, Shift};
+        let step = |n| clock.adjusted(n).map(|_| InspectorTarget::Clock(Shift(n)));
+        actions(
+            fb,
+            controls,
+            Rect::new(r.x, r.y + 128, r.w, compact::ACTION_HEIGHT),
+            &[
+                ("-1 hour", "@clock-h-minus", step(-60)),
+                ("-15 min", "@clock-m-minus", step(-15)),
+                ("+15 min", "@clock-m-plus", step(15)),
+                ("+1 hour", "@clock-h-plus", step(60)),
+            ],
+        );
+        line(
+            fb,
+            style,
+            r,
+            r.y + 168,
+            "Match the RTC setting to your firmware. Changes last until reboot.",
+        );
+        actions(
+            fb,
+            controls,
+            footer,
+            &[
+                (
+                    "RTC is UTC",
+                    "@clock-utc",
+                    clock.local_rtc.then_some(InspectorTarget::Clock(LocalRtc(false))),
+                ),
+                (
+                    "RTC is local",
+                    "@clock-local",
+                    (!clock.local_rtc).then_some(InspectorTarget::Clock(LocalRtc(true))),
+                ),
+                (
+                    "Reset",
+                    "@clock-reset",
+                    (clock != rtc::Clock::UTC).then_some(InspectorTarget::Clock(Reset)),
+                ),
+            ],
+        );
     }
 
     fn draw_system_general(
@@ -726,7 +803,7 @@ impl Inspector {
         let connected = st.present && st.link_up;
         title(fb, style, r, r.y, "Ethernet connection");
         let state = if !st.present {
-            "Adapter unavailable"
+            i219::probe_failure().unwrap_or("Adapter unavailable")
         } else if !st.link_up {
             "Disconnected"
         } else if st.ip == [0; 4] {
@@ -774,6 +851,8 @@ impl Inspector {
                     "Adapter",
                     if st.present {
                         net::adapter_name()
+                    } else if i219::probe_failure().is_some() {
+                        "Intel I219-LM"
                     } else {
                         "Unavailable"
                     }
@@ -1122,6 +1201,7 @@ impl KuiOs {
             InspectorTarget::Timer(rate) => {
                 self.state.syscall("pit.set_hz", &Value::object_from(vec![("hz", Value::Num(f64::from(rate)))]));
             }
+            InspectorTarget::Clock(change) => rtc::edit(change),
             InspectorTarget::Report => self.open_hardware_report(),
             InspectorTarget::AddWidget => self.send_prompt("widget memory"),
             InspectorTarget::UndoWidget => {

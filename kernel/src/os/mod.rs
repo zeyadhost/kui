@@ -35,7 +35,7 @@ use crate::drivers::{
     serial,
 };
 use crate::gfx::{
-    controls::compact,
+    controls::{compact, GATEWAY_MIN_HEIGHT},
     icons::IconKind,
     typography::TextFace,
     win95::{draw_desktop, CaptionButton, ChromeStyle, Win95Palette},
@@ -159,6 +159,7 @@ pub struct KuiOs {
     pinned_icons: BTreeMap<String, IconKind>,
     gateway_key: Option<String>,
     gateway_status: String,
+    gateway_retry: String,
     gateway_stream: bool,
     ai_linked: bool,
     rx_line: Vec<u8>,
@@ -236,6 +237,7 @@ impl KuiOs {
             pinned_icons: BTreeMap::new(),
             gateway_key: None,
             gateway_status: String::new(),
+            gateway_retry: String::new(),
             gateway_stream: false,
             ai_linked: false,
             rx_line: Vec::new(),
@@ -329,6 +331,7 @@ impl KuiOs {
 
     fn gateway_setup(&mut self, command: &str) {
         if gateway::busy() { return; }
+        self.gateway_retry.clear();
         self.gateway_status = if gateway::launch(command, Vec::new()) {
             "Checking Gateway…"
         } else {
@@ -831,14 +834,22 @@ impl KuiOs {
 
     fn poll_gateway(&mut self) {
         for line in gateway::take() {
-            if let Some(text) = line.strip_prefix("STATUS:") {
+            if let Some(text) = line.strip_prefix("RETRY:") {
+                self.gateway_retry = text.into();
+            } else if let Some(text) = line.strip_prefix("STATUS:") {
+                self.gateway_retry.clear();
                 self.gateway_status = text.into();
             } else if let Some(fp) = line.strip_prefix("KEY:") {
+                self.gateway_retry.clear();
                 self.gateway_key = Some(fp.into());
                 self.gateway_status = "Paired with OpenUI Gateway".into();
             } else if line == "EMPTY" {
                 self.gateway_key = None;
             } else if line == "EXIT" {
+                self.gateway_retry.clear();
+                if self.gateway_status.starts_with("kernelui.pages.dev/pair  ") {
+                    self.gateway_status = "Pairing stopped. Request a new code.".into();
+                }
                 if self.gateway_stream {
                     self.handle_ai_line("KUI_ERR:Gateway stopped before completion");
                     self.handle_ai_line("KUI_END");
@@ -1475,7 +1486,7 @@ impl KuiOs {
                     WindowKind::Power(_) | WindowKind::ThemePreview | WindowKind::ControlPreview
                         if self.chrome_style == ChromeStyle::Compact => 148,
                     WindowKind::SetupPreview if self.chrome_style == ChromeStyle::Compact => 204,
-                    WindowKind::Gateway if self.chrome_style == ChromeStyle::Compact => 232,
+                    WindowKind::Gateway => GATEWAY_MIN_HEIGHT,
                     WindowKind::Files => 320,
                     WindowKind::Viewer(_) => 240,
                     WindowKind::System => system_inspector::MIN_HEIGHT,

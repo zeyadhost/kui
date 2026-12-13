@@ -60,6 +60,10 @@ check-dns: iso
 	KUI_NIC=e1000 python3 scripts/check-dns.py
 	KUI_NIC=rtl8139 python3 scripts/check-dns.py
 
+.PHONY: check-clock
+check-clock: iso
+	python3 scripts/check-clock.py
+
 .PHONY: check-gateway check-gateway-live
 check-gateway: iso
 	cc -no-pie -Ibuild/tools/bearssl-0.6/inc scripts/test-gateway.c build/tools/bearssl-0.6/build/libbearssl.a -o build/test-gateway
@@ -105,7 +109,7 @@ check-power: iso
 	python3 scripts/check-power.py
 
 .PHONY: check-desktop
-check-desktop: iso
+check-desktop: iso check-clock
 	python3 scripts/check-start.py
 	python3 scripts/check-generated.py
 	python3 scripts/check-files.py

@@ -3,6 +3,7 @@
 //! Register references: Intel e1000e ich8lan, phy and defines (PCH MTP).
 use super::ring;
 
+pub const NO_LINK: &str = "autonegotiation timeout (check Ethernet cable)";
 pub const CTRL: u32 = 0;
 pub const STATUS: u32 = 8;
 pub const CTRL_EXT: u32 = 0x18;
@@ -195,6 +196,6 @@ pub trait Registers {
                 }
             }
         }
-        Err("autonegotiation timeout (check Ethernet cable)")
+        Err(NO_LINK)
     }
 }

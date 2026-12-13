@@ -167,6 +167,17 @@ pub extern "C" fn _start() -> ! {
     let mut fb = unsafe { Framebuffer::new(fb_addr, width, height, pitch) };
     fb.clear(0);
     let mut row = 8;
+    if let Some(response) = EXECUTABLE_FILE_REQUEST.get_response() {
+        let file = response.file();
+        if let Some(clock) = drivers::rtc::Clock::parse(file.string().to_bytes()) {
+            drivers::rtc::configure(clock);
+        } else {
+            boot_log(&mut fb, &mut row, "Invalid rtc or utc-offset. Using UTC.");
+        }
+    }
+    let (clock, raw) = drivers::rtc::snapshot();
+    serial_println!("clock: raw={raw} utc={} local={} {clock} rtc={}",
+        clock.utc(raw), clock.local(raw), if clock.local_rtc { "local" } else { "utc" });
     boot_log(
         &mut fb,
         &mut row,
