@@ -723,3 +723,114 @@ fn associated_unicast_eapol_can_share_the_reply_page() {
     f[24] = 128;
     assert!(wpa::key_body(&f, &AP, &LOCAL).is_none());
 }
+
+#[path = "../../kernel/src/drivers/iwl8260/retry.rs"]
+mod retry;
+
+#[test]
+fn typo_then_match_preserves_spaces_without_echoing_input() {
+    let mut session = retry::Session::default();
+    let mut fields = [
+        b" sample ".to_vec(),
+        b" sample".to_vec(),
+        b" sample ".to_vec(),
+        b" sample ".to_vec(),
+    ]
+    .into_iter();
+    let mut lines = Vec::new();
+    let password = session
+        .passphrase(&mut |s| lines.push(s.to_owned()), || {
+            Ok(zeroize::Zeroizing::new(fields.next().unwrap()))
+        })
+        .unwrap();
+    assert_eq!(password.as_slice(), b" sample ");
+    assert_eq!(
+        lines.iter().filter(|s| s.contains("do not match")).count(),
+        1
+    );
+    assert!(lines.iter().all(|s| !s.contains("sample")));
+    assert!(fields.next().is_none());
+}
+
+#[test]
+fn three_mismatches_stop_without_an_exchange() {
+    let mut reads = 0;
+    let result = retry::run(true, |input| {
+        input.unwrap().passphrase(&mut |_| {}, || {
+            reads += 1;
+            Ok(zeroize::Zeroizing::new(vec![b'a' + reads; 8]))
+        })?;
+        panic!("mismatched fields reached the radio");
+    });
+    assert_eq!(reads, 6);
+    assert_eq!(
+        result,
+        Err(StopError::Contained("passphrase attempts exhausted"))
+    );
+}
+
+#[test]
+fn local_corrections_and_radio_retry_share_three_pairs() {
+    let mut calls = 0;
+    let mut fields = [1, 2, 3, 3, 4, 5].into_iter();
+    let result = retry::run(true, |input| {
+        calls += 1;
+        let session = input.unwrap();
+        if calls == 1 {
+            session.ssid = Some(zeroize::Zeroizing::new(vec![b'x']));
+        }
+        assert_eq!(session.ssid.as_ref().unwrap().as_slice(), b"x");
+        session.passphrase(&mut |_| {}, || {
+            Ok(zeroize::Zeroizing::new(vec![fields.next().unwrap(); 8]))
+        })?;
+        Ok(retry::Outcome::HandshakeFailed("M3 timeout"))
+    });
+    assert_eq!(calls, 2);
+    assert_eq!(
+        result,
+        Err(StopError::Contained("passphrase attempts exhausted"))
+    );
+}
+
+#[test]
+fn retry_only_one_failed_handshake_after_clean_teardown() {
+    use retry::Outcome::*;
+    for succeed in [true, false] {
+        let mut calls = 0;
+        let result = retry::run(true, |input| {
+            calls += 1;
+            input
+                .unwrap()
+                .passphrase(&mut |_| {}, || Ok(zeroize::Zeroizing::new(vec![b'a'; 8])))?;
+            Ok(if succeed && calls == 2 {
+                Complete
+            } else {
+                HandshakeFailed("M3 timeout")
+            })
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(result.is_ok(), succeed);
+    }
+    for why in [
+        StopError::Contained("input cancelled"),
+        StopError::Unconfirmed(shutdown::DmaFault {
+            reset: 0,
+            attempts: [OFF; 2],
+        }),
+    ] {
+        let mut calls = 0;
+        assert_eq!(
+            retry::run(true, |_| {
+                calls += 1;
+                Err(why)
+            }),
+            Err(why)
+        );
+        assert_eq!(calls, 1);
+    }
+    retry::run(false, |input| {
+        assert!(input.is_none());
+        Ok(Complete)
+    })
+    .unwrap();
+}

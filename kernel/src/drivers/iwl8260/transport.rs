@@ -4,11 +4,11 @@
 use super::{
     association::{self, Beacon, Exchange, Step},
     firmware::{Firmware, Image, Result},
-    prompt,
+    retry::Session,
     shutdown::{Readback, Shutdown, StopError},
     wire::{self, Events},
     wpa::{Credentials, Handshake},
-    Log, Timer,
+    Log, Outcome, Timer,
 };
 use crate::{drivers::pci::PciDevice, mm::phys_to_virt};
 use alloc::{format, vec::Vec};
@@ -445,10 +445,17 @@ impl<'a> Radio<'a> {
     // OpenBSD if_iwm.c iwm_run_init_mvm_ucode, iwm_init_hw,
     // iwm_send_phy_db_data, iwm_send_bt_init_conf and iwm_send_dqa_cmd.
     // INIT calibration and REGULAR are separate images, never retries.
-    pub fn run(&mut self, fw: &Firmware, rev: u32, l1: bool, log: &mut Log) -> Result<()> {
-        let keys = if crate::boot_argument(b"wifi-wpa2=prompt") {
+    pub fn run(
+        &mut self,
+        fw: &Firmware,
+        rev: u32,
+        l1: bool,
+        input: Option<&mut Session>,
+        log: &mut Log,
+    ) -> Result<Outcome> {
+        let keys = if let Some(input) = input {
             self.stage = "local WPA2 input";
-            Some(prompt::read(self.timer, log)?)
+            Some(input.read(self.timer, log)?)
         } else {
             None
         };
@@ -497,7 +504,7 @@ impl<'a> Radio<'a> {
         self.command(0x18, &wire::aux())?;
         self.scan(log, keys)
     }
-    fn scan(&mut self, log: &mut Log, keys: Option<Credentials>) -> Result<()> {
+    fn scan(&mut self, log: &mut Log, keys: Option<Credentials>) -> Result<Outcome> {
         self.stage = "scan config";
         // OpenBSD if_iwm.c IWM_WFMP_MAC_ADDR_0/1 fallback byte order.
         let [a, b, c, d] = self.peripheral(0xa03080).to_be_bytes();
@@ -544,7 +551,7 @@ impl<'a> Radio<'a> {
         ap: &Beacon,
         log: &mut Log,
         keys: Option<Credentials>,
-    ) -> Result<()> {
+    ) -> Result<Outcome> {
         let q = u32::from(association::QUEUE);
         self.stage = "PHY context";
         log("wifi: adding PHY and MAC contexts, binding and station");
@@ -576,10 +583,13 @@ impl<'a> Radio<'a> {
         if let Some(keys) = keys {
             self.stage = "associated MAC";
             self.setup(0x28, &ap.associated_mac(mac, aid)?, log)?;
-            return self.handshake(mac, ap, keys, log);
+            if let Err(why) = self.handshake(mac, ap, keys, log) {
+                return Ok(Outcome::HandshakeFailed(why));
+            }
+        } else {
+            log("wifi: observed matching association response with status 0, stopping");
         }
-        log("wifi: observed matching association response with status 0, stopping");
-        Ok(())
+        Ok(Outcome::Complete)
     }
 
     fn exchange(&mut self, mac: [u8; 6], ap: &Beacon, step: Step, log: &mut Log) -> Result<u16> {

@@ -3,6 +3,7 @@
 mod association;
 mod firmware;
 mod prompt;
+mod retry;
 mod shutdown;
 mod timing;
 mod transport;
@@ -16,6 +17,7 @@ use crate::{
 use alloc::format;
 use core::arch::x86_64::{__cpuid, _rdtsc};
 use firmware::Result;
+use retry::Outcome;
 use shutdown::{DmaFault, StopError};
 
 type Log<'a> = dyn FnMut(&str) + 'a;
@@ -114,6 +116,19 @@ fn reset(dev: &PciDevice, t: Timer, log: &mut Log) -> Result<bool> {
 }
 
 fn run(dev: &PciDevice, t: Timer, log: &mut Log) -> core::result::Result<(), StopError> {
+    // A human retry outlasts the association time event. Start fresh with
+    // a new radio, DMA arena, firmware session and nonce after teardown.
+    retry::run(crate::boot_argument(b"wifi-wpa2=prompt"), |input| {
+        attempt(dev, t, input, log)
+    })
+}
+
+fn attempt(
+    dev: &PciDevice,
+    t: Timer,
+    input: Option<&mut retry::Session>,
+    log: &mut Log,
+) -> core::result::Result<Outcome, StopError> {
     let bar = dev.read_bar(0);
     log(&format!(
         "wifi: 8086:24f3 {:02x}:{:02x}.{} rev={:02x} BAR0={:#x}",
@@ -145,9 +160,9 @@ fn run(dev: &PciDevice, t: Timer, log: &mut Log) -> core::result::Result<(), Sto
     ));
     let dma = pmm::alloc_dma32(transport::PAGES).ok_or("DMA32 allocation")?;
     let mut radio = transport::Radio::new(dev, t, mmio, dma as u32);
-    let result = radio.run(&fw, rev, l1, log);
-    if let Err(e) = result {
-        radio.report(e, log);
+    let result = radio.run(&fw, rev, l1, input, log);
+    if let Err(why) | Ok(Outcome::HandshakeFailed(why)) = &result {
+        radio.report(why, log);
     }
     // Do not recycle any DMA memory unless the device confirmed stop.
     match radio.stop() {
@@ -157,6 +172,9 @@ fn run(dev: &PciDevice, t: Timer, log: &mut Log) -> core::result::Result<(), Sto
             return Err("PCI master off, DMA arena retained".into());
         }
         Err(fault) => return Err(fault),
+    }
+    if matches!(result, Ok(Outcome::HandshakeFailed(_))) {
+        log("wifi: handshake stopped, DMA off");
     }
     result.map_err(StopError::from)
 }
