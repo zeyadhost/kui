@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Package a standard kui ISO and native QMP screenshots. Never publish."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -57,7 +58,28 @@ def capture_notes(image, commit):
             f"ISO SHA-256 {digest(image)}\nDesktop, Start menu and Terminal.\n")
 
 
+@contextmanager
+def verified_bundle(bundle, tag):
+    with tempfile.TemporaryDirectory() as tmp:
+        # A rebuild may move the old bundle aside and reuse its path. Read
+        # the build record and all digests from the same private copy.
+        original = bundle.stat()
+        staged = Path(tmp) / "staged"
+        shutil.copytree(bundle, staged)
+        if not os.path.samestat(original, bundle.stat()):
+            raise SystemExit("Staged bundle replaced while copying")
+        commit = _verify_contents(staged, tag)
+        yield staged, commit
+        if not os.path.samestat(original, bundle.stat()):
+            raise SystemExit("Staged bundle replaced during verification")
+
+
 def verify(folder, tag):
+    with verified_bundle(folder, tag) as (_, commit):
+        return commit
+
+
+def _verify_contents(folder, tag):
     expected = names(tag)
     manifest = folder / "SHA256SUMS"
     for name in [*expected, manifest.name]:
@@ -140,15 +162,7 @@ def check_stream(tag, name, size, checksum):
 
 
 def check_upload(tag, bundle, draft):
-    with tempfile.TemporaryDirectory() as tmp:
-        # A rebuild may move the old bundle aside and reuse its path. Read
-        # the build record and all digests from the same private copy.
-        original = bundle.stat()
-        staged = Path(tmp) / "staged"
-        shutil.copytree(bundle, staged)
-        if not os.path.samestat(original, bundle.stat()):
-            raise SystemExit("Staged bundle replaced while copying")
-        commit = verify(staged, tag)
+    with verified_bundle(bundle, tag) as (staged, commit):
         expected = {p.name: (p.stat().st_size, "sha256:" + digest(p)) for p in staged.iterdir()}
         before = snapshot(tag, draft, expected, commit)
         # Only the staged archive is parsed. Its digest covers the build
@@ -157,8 +171,6 @@ def check_upload(tag, bundle, draft):
             check_stream(tag, name, size, checksum)
         if snapshot(tag, draft, expected, commit) != before:
             raise SystemExit("Release or assets replaced during verification")
-        if not os.path.samestat(original, bundle.stat()):
-            raise SystemExit("Staged bundle replaced during verification")
     print(f"Verified {REPOSITORY} {tag} release {before[0]} at time of download")
 
 
@@ -217,7 +229,7 @@ def package(iso, tag, dest, commit):
         (bundle / "SHA256SUMS").write_text(
             "".join(f"{digest(bundle/name)}  {name}\n" for name in names(tag))
         )
-        verify(bundle, tag)
+        _verify_contents(bundle, tag)
         bundle.rename(dest)
     print(f"Verified release assets in {dest}")
 

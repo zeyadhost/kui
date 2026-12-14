@@ -8,6 +8,7 @@ import zipfile
 from pathlib import Path
 import runpy
 import socket
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
@@ -176,6 +177,30 @@ class BundleTests(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, "Downloaded asset differs"):
                         release["check_upload"](tag, staged, draft)
                     self.assertEqual(opened.call_count, 1, "only the trusted ZIP may be opened")
+
+    def test_local_replacement_before_checksum(self):
+        tag, commit = "v0.0.0", "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp) / tag
+            staged.mkdir()
+            image = write_bundle(staged, tag, commit)
+            run = subprocess.run
+
+            def swap(args, **kwargs):
+                # The archive has passed. A replacement with only an ISO
+                # and its own one-line manifest also passes sha256sum alone.
+                self.assertEqual(args, ["sha256sum", "-c", "SHA256SUMS"])
+                staged.rename(Path(tmp) / "previous")
+                staged.mkdir()
+                image.write_bytes(b"replacement")
+                (staged / "SHA256SUMS").write_text(f'{release["digest"](image)}  {image.name}\n')
+                return run(args, **kwargs, stdout=subprocess.PIPE)
+
+            with patch("subprocess.run", side_effect=swap) as checksum:
+                with self.assertRaisesRegex(SystemExit, "replaced"):
+                    release["verify"](staged, tag)
+                checksum.assert_called_once()
+                self.assertNotEqual(checksum.call_args.kwargs["cwd"], staged)
 
     def test_staging_replaced_after_local_validation(self):
         # GitHub already has B's assets but the tag still points to A.
