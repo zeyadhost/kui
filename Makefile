@@ -3,6 +3,7 @@
 check: test build
 	python3 bridge/test_viewer.py
 	python3 scripts/test_recover_home.py
+	python3 scripts/test_release_assets.py
 	python3 scripts/check-repo.py --self-test
 	python3 scripts/check-repo.py
 
@@ -18,6 +19,20 @@ icons:
 
 iso:
 	./scripts/build-iso.sh
+
+.PHONY: release-assets verify-release-assets verify-release-upload verify-published-release
+release-assets verify-release-assets verify-release-upload verify-published-release: export VERSION ?= $(shell git describe --tags --exact-match HEAD 2>/dev/null)
+release-assets:
+	python3 scripts/release-assets.py "$$VERSION"
+
+verify-release-assets:
+	python3 scripts/release-assets.py "$$VERSION" --verify
+
+verify-release-upload:
+	python3 scripts/release-assets.py "$$VERSION" --check-upload
+
+verify-published-release:
+	python3 scripts/release-assets.py "$$VERSION" --published
 
 .PHONY: wifi-probe check-wifi-boot lab-usb check-lab-log
 wifi-probe:

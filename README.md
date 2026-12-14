@@ -310,6 +310,18 @@ Run `make check-power` to open the Power menu in disposable QEMU guests and veri
 
 `make check-hardware` exercises Bochs display page flips, HDA playback, modern VirtIO networking, DHCP and IPv4 TCP client and server connections and UDP datagrams. These desktop checks use QEMU and ImageMagick 7.
 
+## Prepare a release
+
+From a clean checkout of the release tag, run `make release-assets` with Python 3, QEMU and the ISO build tools installed. This builds the standard ISO from the tagged commit in a private directory, boots it to capture Compact, and stages the ISO, desktop PNG, captures ZIP and `SHA256SUMS` together in `build/release/<tag>/`. The captures ZIP records the kui commit, pinned Limine revision and ISO hash. The build ignores local `KUI_*` overrides, including `KUI_BIN_DIR`. Move any previous bundle aside before rebuilding.
+
+Run `make verify-release-assets` locally and inspect the screenshots. Both remote checks, `make verify-release-upload` and `make verify-published-release`, require GitHub CLI 2.54 or newer. Check `gh --version` and sign in to GitHub before running them.
+
+Push the release tag and upload all four files to a draft on `github.com/zeyadhost/kui`. Run `make verify-release-upload` immediately before publishing. The check resolves the GitHub tag to the recorded commit and checks the draft and asset IDs before and after downloading. It streams each asset through SHA-256 without writing it to disk and stops at the first byte beyond the staged size, even when the GitHub CLI omits digest metadata. Keep the draft unpublished if verification fails.
+
+Keep one editor in charge from verification through publication. The check cannot lock the draft. A change after verification could go public when you click Publish. If anyone edits the draft or you lose track of its state, verify again before publishing.
+
+After publishing, run `make verify-published-release` before announcing the release. This checks the public files against the same local bundle. These maintainer checks require the build record in newly generated archives. For v0.2.1, use the checksum instructions in the [release notes](https://github.com/zeyadhost/kui/releases/tag/v0.2.1).
+
 ## Website and artwork
 
 The [kui website](https://github.com/zeyadhost/kui-website) has its own repository. Edit the download page, boot guide and site assets there.

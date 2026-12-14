@@ -51,6 +51,19 @@ The driver passed host tests. Physical wired verification on the Latitude 5450 r
 - The rewritten guide ties design rules to measured behaviour. GitHub Actions runs desktop regression checks in software-only QEMU. (`6353d29`, `27101fe`)
 - The README and social preview use the kui wordmark. The website moved to [zeyadhost/kui-website](https://github.com/zeyadhost/kui-website). (`58c8340`, [#9](https://github.com/zeyadhost/kui/pull/9), `4ffd34c`, [#10](https://github.com/zeyadhost/kui/pull/10), `6a06db4`, [#11](https://github.com/zeyadhost/kui/pull/11))
 
+### Release assets
+
+The [v0.2.1 release](https://github.com/zeyadhost/kui/releases/tag/v0.2.1) contains four files. The desktop PNG and the ZIP's Desktop, Start menu and Terminal screenshots were captured in QEMU from the published ISO after release.
+
+| File | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `kui-v0.2.1-captures.zip` | 139,855 | `cb71b4a442764d6cfbb40181dfd91add3dcfe108eacc9794ed752ebdbabcb1f4` |
+| `kui-v0.2.1-desktop.png` | 49,340 | `25e551d6ae7b1beea863b4282577f83cf62fdf19fd042940a69551c8e4c55107` |
+| `kui-v0.2.1-x86_64.iso` | 28,315,648 | `d6ef259e9d62adca7e0333ce9abc5abd7c40c2aa8f8ec8c8a93263094e5e046f` |
+| `SHA256SUMS` | 267 | Checksums for the three files above |
+
+Save `SHA256SUMS` beside the ISO and run `sha256sum -c --ignore-missing SHA256SUMS`. Look for `kui-v0.2.1-x86_64.iso: OK`.
+
 ## [0.2.0] - 2026-12-12
 
 The boot ISO grew from 5.35 MB to 28.30 MB. The sources, licenses and build inputs in `/userspace-source` total 14.75 MB. That includes the 9.37 MB glmark2 archive with the models. The guest SDK adds 3.92 MB, the program archive 1.45 MB and Intel firmware 0.32 MB. The data disk remains optional.
