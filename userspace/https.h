@@ -35,7 +35,11 @@ static void subject(void *ctx, const void *data, size_t n) {
 }
 
 static int load_roots(const char *path) {
+#ifdef MONID_HOST
+    FILE *f = fopen("roots.der", "rb");
+#else
     FILE *f = fopen(path ? path : "/usr/share/roots.der", "rb");
+#endif
     if (!f)
         return 0;
     while (count < 256) {
@@ -180,14 +184,16 @@ static int body(size_t length, sink consume) {
     return 1;
 }
 
-static int response(sink consume) {
+// Monid carries the cost refusal in a JSON body on HTTP 400. Other
+// callers still get non-200 status immediately (Gateway reads Date).
+static int response_body(sink consume, int read_bad_request) {
     static char header[4096];
     if (!line(header, sizeof header) || strlen(header) < 13 ||
         (strncmp(header, "HTTP/1.1 ", 9) && strncmp(header, "HTTP/1.0 ", 9)) ||
         strspn(header + 9, "0123456789") != 3 || header[12] != ' ')
         return 0;
     int status = atoi(header + 9);
-    if (status != 200)
+    if (status != 200 && !(read_bad_request && status == 400))
         return status;
     size_t length = 0;
     int known = 0, chunks = 0;
@@ -196,7 +202,7 @@ static int response(sink consume) {
             return 0;
         if (!*header) {
             if (!chunks)
-                return known && body(length, consume) ? 200 : 0;
+                return known && body(length, consume) ? status : 0;
             if (known)
                 return 0;
             for (;;) {
@@ -207,7 +213,7 @@ static int response(sink consume) {
                 if (*end && *end != ';')
                     return 0;
                 if (!n)
-                    return line(header, sizeof header) && !header[0] ? 200 : 0;
+                    return line(header, sizeof header) && !header[0] ? status : 0;
                 if (!body(n, consume) || !line(header, sizeof header) || *header)
                     return 0;
             }
@@ -228,6 +234,8 @@ static int response(sink consume) {
     }
     return 0;
 }
+
+static int response(sink consume) { return response_body(consume, 0); }
 
 // BearSSL stores pointers to the I/O context until the session ends.
 static int fd = -1;

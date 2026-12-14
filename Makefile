@@ -1,6 +1,9 @@
 .PHONY: check test build icons iso run demo clean
 
 check: test build
+	mkdir -p build
+	cc -std=gnu11 -Wall -Wextra -Werror scripts/test-monid.c -o build/test-monid
+	./build/test-monid
 	python3 bridge/test_viewer.py
 	python3 scripts/test_recover_home.py
 	python3 scripts/test_release_assets.py
@@ -93,6 +96,13 @@ check-gateway: iso
 
 check-gateway-live: iso
 	python3 scripts/check-gateway.py --live
+
+.PHONY: monid-smoke check-monid
+monid-smoke:
+	python3 scripts/monid-smoke.py
+
+check-monid: iso
+	python3 scripts/check-https.py --monid
 
 .PHONY: check-https check-hotplug
 check-https: iso

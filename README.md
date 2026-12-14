@@ -46,6 +46,18 @@ Run `make check-gateway` with Python’s `cryptography` package, OpenSSL, ImageM
 
 The desktop state disk defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/kui/widgets.img`. Set `KUI_WIDGET_DISK` to use another image. Run `./scripts/run.sh --no-bridge` to reopen installed viewers offline. Saving an ordinary generated window only pins it for the current session.
 
+## Call one Monid tool
+
+**This can spend credit.** On a Linux host, set `MONID_API_KEY` in the environment or put a single `MONID_API_KEY=…` line in `~/.config/kui/monid.env` outside the checkout. Use a regular file owned by your user with mode `0600`, without quotes or an `export` prefix. Keep the key out of command arguments, terminal history, screenshots and build images.
+
+Run `make monid-smoke` to try the [cookbook’s Reddit search](https://github.com/thesysdev/burn-the-chat-cookbook/tree/main/monid/reddit-times). The host client does free discovery and price inspection, then sends one capped `scrapecreators` request to `/reddit/search`. It prints the status and reported USD charge, or labels the listed price if billing is absent. Repeating the host command can incur another charge.
+
+In kui, provide `MONID_API_KEY` through a trusted launcher or provision `/home/monid.env` with the same format and permissions. The host key stays on the host. This file is plaintext and a persistent home disk can retain older copies. Run `monid` in Terminal for the same search, or `monid provider /endpoint /home/input.json` for a specific tool. Add `-w` immediately after `monid` to use a connected ESP-AT station. The input is a JSON object up to 4096 bytes with optional `queryParams`, `pathParams` and `body` objects. The client prints no provider data and runs independently of OpenUI.
+
+Each guest invocation reserves **$0.002** before contacting Monid. The [catalog](https://api.monid.ai/public/v1/endpoints?provider=scrapecreators&q=reddit) listed the example at $0.00188. The client accepts only fixed USD prices within the cap and always sends `maxCost`. [Monid applies that field to estimates](https://monid.ai/openapi.json), so the client refuses metered pricing. Five attempts use the **$0.01 per-boot budget**. Failures and timeouts retain their slots. Check Monid runs before retrying. Processes share exclusive reservation files in RAM under `/tmp`. This assumes a trusted operator who leaves those files intact. Set workspace controls separately to cover other clients or price changes.
+
+The [client](userspace/monid.c) allows 45 seconds total and buffers up to 64 KiB per response. Its [JSON reader](userspace/gateway-json.h) accepts up to 4096 tokens and 20 levels below the root. It checks the status, provider HTTP errors, `output.success` and billing. It skips tool-specific interpretation and never retries or polls. Run `make check` for offline fixtures and `make check-monid` for a local QEMU test with real TLS and an emulated ESP-AT module. Both tests use synthetic credentials.
+
 ## Use the shell
 
 Press **F3** or choose **Start → Terminal**. Try `ls /bin`, `echo "hello kui" | uppercase`, or `sleep 30 &` followed by `jobs` and `fg PID`. Type `help` to list commands.
