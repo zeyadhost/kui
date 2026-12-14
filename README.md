@@ -241,10 +241,10 @@ Open System replies are unauthenticated. A matching response with status zero do
 
 On `0f72f5a` the Latitude found a channel 7 beacon at −52 dBm. The driver stopped while checking the time-event ADD reply, before authentication TX. The probe now waits for a successful START notification with the same event UID and MAC context before transmitting.
 
-**Save the boot log on a removable USB stick.** The Latitude's usual EFI partition is on its internal NVMe. The lab never writes there. To export a log, boot from a dedicated USB stick prepared with the [lab image builder](scripts/make-lab-usb.py). The ISO and the installed internal boot entries leave export off.
+**Save the boot log on a removable USB stick.** Boot the lab kernel from the internal ESP or another device. The [exporter](kernel/src/drivers/lab_log.rs) only considers USB mass storage that reports removable media on xHCI. It never selects an internal drive.
 
-1. Run `make lab-usb` with the usual ISO tools plus `sfdisk`, `mkfs.fat` and `mtools`. The builder creates a new `build/kui-lab.img` and refuses to replace an existing file. Write the whole raw image to a spare USB stick you can erase. Leave its GPT and FAT layout intact. Keep only that stick attached as USB storage and avoid duplicate copies with the same GUIDs.
-2. Boot that stick in UEFI mode. Both **kui (8260 probe)** and **kui (8260 wpa2)** include `intel-wifi=probe wifi-log=volume` and a digest of the prepared layout. The second also enables the hidden prompts described below. Wait for the desktop before powering off.
+1. Before powering on, attach one writable FAT32 volume with the exact filesystem label `KUI-LOG`, a free root directory entry and at least 1 MiB free. Use a spare stick. No boot files are required. The volume can occupy the whole stick, a primary FAT32 MBR partition or a GPT partition. The driver requires 512-byte sectors.
+2. Select **kui (8260 probe)** or **kui (8260 wpa2)**. Both use `intel-wifi=probe`, which enables logging automatically. The second also enables the hidden prompts described below. Wait for the desktop, power off, then remove the stick.
 3. On CachyOS keep the stick unmounted until you can mount it read-only. With one `KUI-LOG` volume attached, this copies the readable text from `/mnt/kui-log/KUIBOOT.LOG` to your home directory and unmounts the stick.
 
 ```sh
@@ -253,7 +253,9 @@ sudo mkdir -p /mnt/kui-log && sudo mount -t vfat -o ro,nodev,nosuid,noexec,uid=$
 
 Each boot takes one of 16 preallocated 64 KiB slots in `KUIBOOT.LOG`. Each slot holds an ASCII header (sequence, build, entry and UTC epoch seconds when available), the boot banner and probe messages, then NUL padding. The log keeps firmware versions, status codes, AID, MIC results and register dumps. It excludes keyboard input and serial traffic. Sensitive lines are redacted before buffering. A long record ends with `[boot log truncated]`. After a power loss, a partially written slot stays occupied.
 
-The [exporter](kernel/src/drivers/lab_log.rs) requires a removable USB mass-storage device on xHCI, both Limine boot GUIDs and the exact prepared FAT32 layout. It writes only unused log sectors, flushes and reads them back. A missing, changed, read-only or full volume prints `lab-log: ERROR` and boot continues without switching disks. After 16 boots archive the file and prepare a fresh stick. A read-write mount or a partition repair can change the layout and disable export. Run `make check-lab-log` with KVM, QEMU with io_uring, and OVMF to test disposable images. Set `OVMF_DIR` to the directory containing `OVMF_CODE.4m.fd` and `OVMF_VARS.4m.fd` if it differs from `/usr/share/edk2/x64`.
+On first use kui creates the 1 MiB file in the root directory, updating the FAT and directory metadata. Keep the stick plugged in during creation. If power fails during allocation, check the filesystem before reuse. On later boots kui writes only unused log sectors, flushes and reads them back. No matching stick means silent boot. Duplicate targets, a full file, a failed allocation or a write error produce `lab-log: ERROR` and the desktop still starts. The allocation search checks at most 524,288 clusters. After 16 boots, archive the log and remove the file to start a fresh one.
+
+The optional [lab image builder](scripts/make-lab-usb.py) still produces a bootable image with the log preallocated. Run `make check-lab-log` with KVM, QEMU with io_uring, OVMF, `sfdisk`, `dosfstools` and `mtools` to test disposable images. Set `OVMF_DIR` to the directory containing `OVMF_CODE.4m.fd` and `OVMF_VARS.4m.fd` if it differs from `/usr/share/edk2/x64`.
 
 The probe runs before storage initialization. With `intel-wifi=probe` the lab kernel uses a RAM-only `/home` for the entire session, even if the radio is absent. It skips the saved Gateway vault and refuses later USB home mounts. Reboot into plain **kui** to use your saved files. The probe has no IOMMU isolation.
 

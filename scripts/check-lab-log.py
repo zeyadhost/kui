@@ -40,12 +40,12 @@ def synthetic(temp):
     with (kernel / "Cargo.toml").open("a") as manifest:
         manifest.write("\n[workspace]\n")
     source = kernel / "src/drivers/iwl8260/mod.rs"
-    marker = 'log("wifi: 8086:24f3 absent, skipped");'
+    marker = 'output("wifi: 8086:24f3 absent, skipped", None);'
     code = source.read_text()
     assert code.count(marker) == 1
     private = [f"wifi: SSID={CANARIES[0]} BSSID={CANARIES[1]}", f"i219: MAC {CANARIES[2]}",
                f"wifi: passphrase={CANARIES[3]}", f"wifi: SNonce={CANARIES[4]}"]
-    calls = "\n".join(f"log({json.dumps(line)});" for line in private + TRACE)
+    calls = "\n".join(f"output({json.dumps(line)}, None);" for line in private + TRACE)
     source.write_text(code.replace(marker, calls))
     target = temp / "target"
     subprocess.run(["cargo", "build", "--locked", "--release", "--features", "wifi-probe",
@@ -57,25 +57,34 @@ def synthetic(temp):
     return root
 
 
-def boot(temp, image, home, readonly=False, removable=True):
+def boot(temp, image, home, readonly=False, removable=True, internal=None, second=None):
     firmware = Path(os.getenv("OVMF_DIR", "/usr/share/edk2/x64"))
     nvram = temp / "vars.fd"
     shutil.copyfile(firmware / "OVMF_VARS.4m.fd", nvram)
     serial = temp / "serial.log"
     serial.write_bytes(b"")
     before = home.read_bytes()
-    # Use io_uring for the USB backend. Under KVM the default threaded
+    # Use io_uring for both boot backends. Under KVM the default threaded
     # backend intermittently timed out inside OVMF/Limine before entry.
     cmd = [
         "qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", "2",
         "-m", "1024M", "-display", "none", "-nic", "none", "-no-reboot", "-monitor", "none",
         "-drive", f"if=pflash,format=raw,readonly=on,file={firmware}/OVMF_CODE.4m.fd",
         "-drive", f"if=pflash,format=raw,file={nvram}", "-serial", f"file:{serial}",
-        "-device", "qemu-xhci,id=x", "-drive", f"if=none,id=stick,aio=io_uring,format=raw,file={image}"
-        + (",readonly=on" if readonly else ""),
-        "-device", "usb-storage,bus=x.0,drive=stick,removable=" + ("on" if removable else "off"),
+        "-device", "qemu-xhci,id=x",
         "-drive", f"file={home},format=raw,if=none,id=home", "-device", "virtio-blk-pci,drive=home",
     ]
+    if internal:
+        esp = internal.read_bytes()
+        cmd += ["-drive", f"if=none,id=esp,aio=io_uring,format=raw,file={internal}",
+                "-device", "virtio-blk-pci,drive=esp,bootindex=1"]
+    if image:
+        cmd += ["-drive", f"if=none,id=stick,aio=io_uring,format=raw,file={image}"
+                + (",readonly=on" if readonly else ""),
+                "-device", "usb-storage,bus=x.0,drive=stick,removable=" + ("on" if removable else "off")]
+    if second:
+        cmd += ["-drive", f"if=none,id=extra,aio=io_uring,format=raw,file={second}",
+                "-device", "usb-storage,bus=x.0,drive=extra,removable=on"]
     with subprocess.Popen(cmd) as proc:
         try:
             deadline = time.monotonic() + 50
@@ -94,7 +103,9 @@ def boot(temp, image, home, readonly=False, removable=True):
     log = serial.read_text(errors="replace")
     assert "[home] RAM only" in log and "Saved files and vault stay offline" in log
     assert "[block] home=" not in log and home.read_bytes() == before
-    print(next(line for line in log.splitlines() if line.startswith("lab-log:")), flush=True)
+    if internal:
+        assert internal.read_bytes() == esp
+    print(next((line for line in log.splitlines() if line.startswith("lab-log:")), "silent"), flush=True)
     return log
 
 
@@ -113,22 +124,68 @@ def record(image, before, slot):
     return lines
 
 
+def separate_usb(temp, internal, home):
+    print("internal virtio boot without USB", flush=True)
+    log = boot(temp, None, home, internal=internal)
+    assert "lab-log:" not in log and TRACE[-1] in log
+
+    # Nonbootable removable disk, unrelated first partition, FAT32 second.
+    stick = temp / "carrier.img"
+    fat = temp / "partition.img"
+    offset = 4096 * 512
+    with stick.open("xb") as f:
+        f.truncate(offset + 64 * 1024**2)
+    subprocess.run(["sfdisk", "--quiet", stick], check=True, input=(
+        b"label: dos\nstart=2048, size=2048, type=83\nstart=4096, type=c\n"))
+    with fat.open("xb") as f:
+        f.truncate(64 * 1024**2)
+    subprocess.run(["mkfs.fat", "-F", "32", "-n", "KUI-LOG", fat], check=True)
+    sentinel = temp / "KEEP.TXT"
+    sentinel.write_bytes(b"unrelated data")
+    subprocess.run(["mcopy", "-i", fat, sentinel, "::/"], check=True)
+    with stick.open("r+b") as f, fat.open("rb") as source:
+        f.seek(offset)
+        shutil.copyfileobj(source, f)
+    before = stick.read_bytes()
+    print("internal virtio boot with separate USB partition 2", flush=True)
+    assert "KUIBOOT.LOG appended" in boot(temp, stick, home, internal=internal)
+    after = stick.read_bytes()
+    assert before[:offset] == after[:offset]
+    fat.write_bytes(after[offset:])
+    subprocess.run(["fsck.fat", "-n", fat], check=True)
+    assert subprocess.check_output(["mtype", "-i", fat, "::/KEEP.TXT"]) == sentinel.read_bytes()
+    data = subprocess.check_output(["mtype", "-i", fat, "::/KUIBOOT.LOG"])
+    assert len(data) == 16 * SLOT and not any(data[SLOT:])
+    lines = data.rstrip(b"\0").decode("ascii").splitlines()
+    assert "entry=kui (8260 wpa2)" in lines[0] and all(line in lines for line in TRACE)
+    assert not any(token in "\n".join(lines) for token in CANARIES)
+    # Attach the same labelled filesystem as a second, partitionless
+    # device. The exporter must finish discovery before its first write.
+    other = fat.read_bytes()
+    assert "multiple KUI-LOG" in boot(temp, stick, home, internal=internal, second=fat)
+    assert stick.read_bytes() == after and fat.read_bytes() == other
+    print(f"USB creation: {len(lines)} lines, internal virtio, home, partition 1 and KEEP.TXT unchanged", flush=True)
+
+
 def check(temp):
     home = temp / "home"
     prepare(home, 4 * 1024**2)
     image = temp / "usb.img"
-    builder["create"](Path("build/wifi-root"), image, timeout=2)
+    builder["create"](Path("build/wifi-root"), image, timeout=0)
     original = image.read_bytes()
     assert "KUIBOOT.LOG appended" in boot(temp, image, home)
     assert "wifi: 8086:24f3 absent, skipped" in record(image, original, 0)
     saved = image.read_bytes()
     assert "lab-log: ERROR" in boot(temp, image, home, readonly=True)
     assert image.read_bytes() == saved
-    assert "need removable" in boot(temp, image, home, removable=False)
+    assert "lab-log:" not in boot(temp, image, home, removable=False)
     assert image.read_bytes() == saved
 
     fixture = temp / "fixture.img"
-    builder["create"](synthetic(temp), fixture, timeout=2, default_entry=2)
+    builder["create"](synthetic(temp), fixture, timeout=0, default_entry=2)
+    # The internal virtio image is itself a labelled ESP with a preallocated log, so
+    # the byte comparison also catches accidental writes to the boot device.
+    separate_usb(temp, fixture, home)
     for slot in range(2):
         before = fixture.read_bytes()
         log = boot(temp, fixture, home)

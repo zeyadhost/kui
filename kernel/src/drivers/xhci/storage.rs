@@ -266,7 +266,7 @@ impl MassStorage {
         let sectors = last + 1;
         // Only the lab exporter needs the SCSI INQUIRY removable-media bit.
         #[cfg(feature = "wifi-probe")]
-        let removable = crate::wifi_lab() && crate::boot_argument(b"wifi-log=volume")
+        let removable = crate::wifi_lab()
             && self.command(c, slot, &[0x12, 0, 0, 0, 36, 0], 36, true) == Some(true)
             && unsafe { core::ptr::read_volatile(phys_to_virt(self.data.phys()).add(1)) & 0x80 != 0 };
         self.volume = Some(Volume {

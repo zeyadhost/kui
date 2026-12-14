@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Create a fresh, file-backed UEFI lab image. Never open a host device for writing."""
 import argparse
-import hashlib
 from pathlib import Path
 import shutil
 import struct
@@ -11,7 +10,6 @@ import tempfile
 START = 2048
 SECTORS = 131072
 LOG_BYTES = 16 * 65536
-PLACEHOLDER = b"wifi-log-layout=" + b"0" * 64
 
 
 def create(root, output, timeout="no", default_entry=1):
@@ -32,7 +30,7 @@ def create(root, output, timeout="no", default_entry=1):
         entries = []
         for label, flag in [("probe", ""), ("wpa2", " wifi-wpa2=prompt")]:
             entries.append(entry.replace("(8260 probe)", f"(8260 {label})").replace(
-                "intel-wifi=probe", f"intel-wifi=probe{flag} wifi-log=volume {PLACEHOLDER.decode()}"))
+                "intel-wifi=probe", f"intel-wifi=probe{flag}"))
         cfg = tmp / "limine.conf"
         cfg.write_text(f"timeout: {timeout}\ndefault_entry: {default_entry}\n\n" + "\n\n".join(entries) + "\n")
         boot = tmp / "boot"
@@ -50,8 +48,7 @@ def create(root, output, timeout="no", default_entry=1):
             f.truncate((SECTORS + 2 * START) * 512)
         subprocess.run(["sfdisk", "--quiet", image], input=(
             f"label: gpt\nstart={START}, size={SECTORS}, type=U\n").encode(), check=True)
-        # Pin the generated partition table, FAT geometry, allocation tables
-        # and root directory. The placeholder lives in file data outside them.
+        # The compatibility test compares changes to just the occupied slot.
         data = bytearray(fat.read_bytes())
         reserved = struct.unpack_from("<H", data, 14)[0]
         fat_size = struct.unpack_from("<I", data, 36)[0]
@@ -68,11 +65,6 @@ def create(root, output, timeout="no", default_entry=1):
                 or struct.unpack_from("<HI", directory, 58) != (3, LOG_BYTES)
                 or any(data[first:first+LOG_BYTES])):
             raise ValueError("expected contiguous KUIBOOT.LOG in clusters 3 through 2050")
-        with image.open("rb") as f:
-            digest = hashlib.sha256(f.read(34 * 512) + data[:first]).hexdigest()
-        if data.count(PLACEHOLDER) != 2:
-            raise ValueError("unexpected lab entry count")
-        data = data.replace(PLACEHOLDER, b"wifi-log-layout=" + digest.encode())
         with image.open("r+b") as f:
             f.seek(START * 512)
             f.write(data)

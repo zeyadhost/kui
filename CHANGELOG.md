@@ -6,7 +6,7 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 ### Added
 
-- Build a removable UEFI lab stick with `make lab-usb`. Both radio entries can append redacted boot records to its preallocated `KUIBOOT.LOG`. The internal ESP stays untouched. An unconfirmed DMA stop still halts before USB starts.
+- Both 8260 lab entries append redacted records to `KUIBOOT.LOG` on a removable FAT32 volume labelled `KUI-LOG`, even when booting from NVMe. The optional `make lab-usb` image still works. The internal ESP stays untouched. An unconfirmed DMA stop still halts before USB starts.
 
 - Call one fixed-price Monid tool from Terminal with `monid`. The guest caps requests at $0.002 and reserves up to $0.01 per boot. The separate `make monid-smoke` host check can spend credit.
 - Pair an OpenUI Gateway key from a phone in **Start → Gateway setup**. Run and `gateway ask` can stream OpenUI directly over guest HTTPS. The sealed vault persists with a writable home disk. Unpaired guests can use local examples or the QEMU serial bridge.

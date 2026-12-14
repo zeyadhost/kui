@@ -162,6 +162,14 @@ impl Dma {
     }
 }
 
+// Lab discovery is deliberately passed a USB handle. Never enumerate
+// general disk controllers or bind HOME, even if the boot disk is NVMe.
+#[cfg(feature = "wifi-probe")]
+pub(super) fn log_spans(usb: super::xhci::Volume) -> alloc::vec::Vec<(u64, u64)> {
+    let mut disk = Disk::new(usb.sectors, Transport::Usb(usb));
+    partition::spans(&mut disk, true).unwrap_or_default()
+}
+
 pub fn init() {
     // Revoking PCI mastering after the probe cannot undo earlier DMA.
     // Do not bind the persistent home or import files during a lab boot.
