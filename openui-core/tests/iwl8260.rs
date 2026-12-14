@@ -3,6 +3,8 @@ extern crate alloc;
 mod association;
 #[path = "../../kernel/src/drivers/iwl8260/firmware.rs"]
 mod firmware;
+#[path = "../../kernel/src/drivers/iwl8260/survey.rs"]
+mod survey;
 #[path = "../../kernel/src/drivers/iwl8260/wire.rs"]
 mod wire;
 #[path = "../../kernel/src/drivers/iwl8260/wpa.rs"]
@@ -134,17 +136,17 @@ fn strongest_beacon_is_final_only_after_matching_scan_complete() {
     let mut rx = wire::Events::default();
     let weak = over_air(&advertisement(AP), 79);
     rx.page(&weak).unwrap();
-    assert!(rx.result.is_none());
+    assert!(rx.survey.result.is_none());
     rx.scanning = true;
     rx.page(&packet(0xc1, &wrap(&advertisement(AP)))).unwrap();
-    assert!(rx.result.is_none());
+    assert!(rx.survey.result.is_none());
     rx.page(&weak).unwrap();
     let other = [2, 0, 0, 0, 0, 3];
     let mut extended_only = advertisement(other);
     extended_only.drain(40..50); // Remove Supported Rates but keep Extended Supported Rates.
     extended_only[42] |= 0x80;
     rx.page(&over_air(&extended_only, 20)).unwrap();
-    assert_eq!(rx.result.as_ref().unwrap().bssid, AP);
+    assert_eq!(rx.survey.result.as_ref().unwrap().bssid, AP);
     rx.page(&over_air(&advertisement(other), 44)).unwrap();
     rx.page(&weak).unwrap();
     rx.page(&packet(0xb5, &[0; 16])).unwrap();
@@ -159,7 +161,7 @@ fn strongest_beacon_is_final_only_after_matching_scan_complete() {
     rx.page(&wide).unwrap();
     assert!(rx.complete && !rx.scanning);
     rx.page(&over_air(&advertisement(AP), 20)).unwrap();
-    let winner = rx.result.unwrap();
+    let winner = rx.survey.result.unwrap();
     assert_eq!((winner.channel, winner.dbm, winner.bssid), (6, -44, other));
     let mut aborted = wire::Events::default();
     aborted.scanning = true;
@@ -833,4 +835,144 @@ fn retry_only_one_failed_handshake_after_clean_teardown() {
         Ok(Complete)
     })
     .unwrap();
+}
+
+fn lab_beacon(peer: [u8; 6], name: &[u8]) -> Vec<u8> {
+    let mut f = advertisement(peer);
+    f[32] = 100;
+    f[34] |= 16;
+    f[37] = name.len() as u8;
+    f.splice(38..40, name.iter().copied());
+    f.extend([5, 4, 1, 2, 0, 0]);
+    f.extend(wpa::RSNE);
+    f
+}
+
+fn lab_scan(
+    name: &[u8],
+    frames: &[(Vec<u8>, u8)],
+) -> (firmware::Result<association::Beacon>, Vec<(String, String)>) {
+    let mut rx = wire::Events::default();
+    rx.scanning = true;
+    rx.survey = survey::Survey::for_network(name);
+    for (frame, energy) in frames {
+        rx.page(&over_air(frame, *energy)).unwrap();
+    }
+    let mut done = [0; 16];
+    done[6] = 1;
+    rx.page(&packet(0xf, &done)).unwrap();
+    assert!(rx.complete);
+    let mut lines = Vec::new();
+    let selected = rx.survey.finish(&mut |line, display| {
+        lines.push((line.to_owned(), display.unwrap_or_default().to_owned()))
+    });
+    (selected, lines)
+}
+
+#[test]
+fn requested_network_beats_louder_neighbour_in_either_order() {
+    let mut frames = [
+        (lab_beacon(LOCAL, b"neighbour"), 30),
+        (lab_beacon(AP, b"my ap"), 79),
+    ];
+    for _ in 0..2 {
+        let (result, lines) = lab_scan(b"my ap", &frames);
+        let ap = result.unwrap();
+        assert_eq!((ap.bssid, ap.dbm), (AP, -79));
+        assert_eq!(lines[1].1, r#""neighbour""#);
+        assert_eq!(lines[2].1, r#""my ap""#);
+        assert!(lines[2].0.contains("channel=6 RSSI=-79 dBm requested=yes"));
+        assert!(lines
+            .iter()
+            .all(|(line, _)| !line.contains("my ap") && !line.contains("neighbour")));
+        frames.reverse();
+    }
+}
+
+#[test]
+fn missing_network_never_falls_back_or_logs_names() {
+    let (result, lines) = lab_scan(
+        b"wanted",
+        &[
+            (lab_beacon(AP, b"Wanted"), 36),
+            (lab_beacon(LOCAL, b"evil\n\xff"), 49),
+        ],
+    );
+    assert_eq!(
+        result.err(),
+        Some("requested network not found on channels 1-11")
+    );
+    assert_eq!(lines[2].1, "0x6576696c0aff");
+    assert!(lines[1..]
+        .iter()
+        .all(|(line, _)| line.contains("requested=no")
+            && !line.contains("Wanted")
+            && !line.contains("evil")));
+    assert!(lab_scan(b"wanted", &[]).0.is_err());
+}
+
+#[test]
+fn same_name_selects_strongest_eligible_bssid() {
+    let a = lab_beacon(AP, b"same");
+    let b = lab_beacon(LOCAL, b"same");
+    let (winner, lines) = lab_scan(b"same", &[(a.clone(), 65), (b, 42), (a, 70)]);
+    assert_eq!(winner.unwrap().bssid, LOCAL);
+    assert_eq!(lines.len(), 2);
+    assert!(lines[1].0.contains("RSSI=-42"));
+}
+
+#[test]
+fn single_requested_ap_and_incompatible_lookalikes() {
+    let good = lab_beacon(AP, b"same");
+    let ap = lab_scan(b"same", &[(good.clone(), 65)]).0.unwrap();
+    assert_eq!(ap.bssid, AP);
+    assert!(ap.request(LOCAL, Step::Assoc).ends_with(wpa::RSNE));
+    let mut open = lab_beacon(LOCAL, b"same");
+    open.truncate(open.len() - wpa::RSNE.len());
+    let mut rates = lab_beacon(LOCAL, b"same");
+    rates[44] = 0xff;
+    let mut ibss = lab_beacon(LOCAL, b"same");
+    ibss[34] ^= 3;
+    let mut frames = vec![(open, 30), (rates, 25), (ibss, 35)];
+    let (bad, lines) = lab_scan(b"same", &frames);
+    assert!(bad.err().unwrap().contains("heard but no compatible"));
+    assert!(lines[1].0.contains("requested=yes"));
+    frames.push((good, 65));
+    assert_eq!(lab_scan(b"same", &frames).0.unwrap().bssid, AP);
+}
+
+#[test]
+fn requested_ap_beyond_eight_names_still_wins_and_is_shown() {
+    let mut frames: Vec<_> = (0..12)
+        .map(|n| (lab_beacon([2, 0, 0, 0, 0, n], &[b'a' + n]), 20 + n))
+        .collect();
+    frames.push((lab_beacon(AP, b"wanted"), 80));
+    let (winner, lines) = lab_scan(b"wanted", &frames);
+    assert_eq!(winner.unwrap().dbm, -80);
+    assert_eq!(lines.len(), 9);
+    assert!(lines[0].0.contains("limit 8"));
+    assert_eq!(lines[8].1, r#""wanted""#);
+    assert!(lines[8].0.contains("requested=yes"));
+}
+
+#[test]
+fn hidden_off_channel_and_out_of_band_frames_are_neither_listed_nor_selected() {
+    let mut scan = survey::Survey::for_network(b"wanted");
+    scan.observe(&wrap(&lab_beacon(AP, b"")), 6, -30, 0);
+    scan.observe(&wrap(&lab_beacon(AP, b"wanted")), 7, -40, 0);
+    let mut frame = lab_beacon(AP, b"wanted");
+    // Remove the DS channel IE so only the receive channel can reject it.
+    let pos = frame.len() - wpa::RSNE.len() - 6 - 3;
+    assert_eq!(&frame[pos..pos + 3], &[3, 1, 6]);
+    frame.drain(pos..pos + 3);
+    for channel in [0, 12, 36] {
+        scan.observe(&wrap(&frame), channel, -20, 0);
+    }
+    let mut names = 0;
+    let result = scan.finish(&mut |_, name| names += usize::from(name.is_some()));
+    assert_eq!(names, 0);
+    assert_eq!(
+        result.err(),
+        Some("requested network not found on channels 1-11")
+    );
 }

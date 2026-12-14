@@ -3,7 +3,7 @@
 //! layout crosses the device boundary. Numbers below are wire offsets.
 use super::association::{self, Beacon, Exchange};
 use super::firmware::{word, Result};
-use super::wpa;
+use super::{survey::Survey, wpa};
 use alloc::{format, vec::Vec};
 use zeroize::Zeroizing;
 fn put(buf: &mut [u8], off: usize, value: u32) {
@@ -182,7 +182,7 @@ pub struct Events {
     pub init_done: bool,
     pub scanning: bool,
     pub complete: bool,
-    pub result: Option<Beacon>,
+    pub survey: Survey,
     pub exchange: Option<Exchange>,
     pub keys: Option<KeyEvents>,
     phy_gp2: u32,
@@ -277,12 +277,7 @@ impl Events {
             return Ok(());
         };
         if self.scanning {
-            if self.result.as_ref().is_none_or(|old| dbm > old.dbm) {
-                if let Some(mut ap) = association::beacon(data, (channel, dbm)) {
-                    ap.gp2 = self.phy_gp2;
-                    self.result = Some(ap);
-                }
-            }
+            self.survey.observe(data, channel, dbm, self.phy_gp2);
         } else if let Some(exchange) = &mut self.exchange {
             exchange.reply(data, channel);
             if let Some(keys) = &mut self.keys {

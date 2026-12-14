@@ -8,7 +8,7 @@ use super::{
     shutdown::{Readback, Shutdown, StopError},
     wire::{self, Events},
     wpa::{Credentials, Handshake},
-    Log, Outcome, Timer,
+    Log, Outcome, Output, Timer,
 };
 use crate::{drivers::pci::PciDevice, mm::phys_to_virt};
 use alloc::{format, vec::Vec};
@@ -451,8 +451,9 @@ impl<'a> Radio<'a> {
         rev: u32,
         l1: bool,
         input: Option<&mut Session>,
-        log: &mut Log,
+        output: &mut Output,
     ) -> Result<Outcome> {
+        let log = &mut |s: &str| output(s, None);
         let keys = if let Some(input) = input {
             self.stage = "local WPA2 input";
             Some(input.read(self.timer, log)?)
@@ -502,9 +503,9 @@ impl<'a> Radio<'a> {
         self.write(0x460, 0x100);
         self.command(0x1d, &wire::AUX_QUEUE)?;
         self.command(0x18, &wire::aux())?;
-        self.scan(log, keys)
+        self.scan(output, keys)
     }
-    fn scan(&mut self, log: &mut Log, keys: Option<Credentials>) -> Result<Outcome> {
+    fn scan(&mut self, output: &mut Output, keys: Option<Credentials>) -> Result<Outcome> {
         self.stage = "scan config";
         // OpenBSD if_iwm.c IWM_WFMP_MAC_ADDR_0/1 fallback byte order.
         let [a, b, c, d] = self.peripheral(0xa03080).to_be_bytes();
@@ -515,22 +516,19 @@ impl<'a> Radio<'a> {
         }
         self.command(0x10c, &wire::config(mac))?;
         self.stage = "passive scan";
-        log("wifi: one passive scan, channels 1-11");
+        output("wifi: one passive scan, channels 1-11", None);
+        if let Some(k) = &keys {
+            self.events.survey = super::survey::Survey::for_network(&k.ssid);
+        }
         self.events.scanning = true;
         self.command(0x10d, &wire::scan())?;
         self.receive(5_000_000, "scan completion timeout", |e| e.complete)?;
-        let mut ap = self
-            .events
-            .result
-            .take()
-            .ok_or("no eligible infrastructure beacon")?;
+        let ap = core::mem::take(&mut self.events.survey).finish(output)?;
+        let log = &mut |s: &str| output(s, None);
         log(&format!(
             "wifi: scan complete, strongest channel={} RSSI={} dBm",
             ap.channel, ap.dbm
         ));
-        if let Some(k) = &keys {
-            ap.enable_wpa(&k.ssid)?;
-        }
         self.associate(mac, &ap, log, keys)
     }
 

@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MIT
+//! Keep selection independent of the eight-row display budget.
+use super::{
+    association::{advertisement, Beacon},
+    firmware::Result,
+};
+use alloc::{format, string::String, vec::Vec};
+use core::fmt::Write;
+use zeroize::Zeroizing;
+
+const ROWS: usize = 8;
+
+struct Row {
+    name: Zeroizing<Vec<u8>>,
+    channel: u16,
+    dbm: i16,
+    requested: bool,
+}
+
+#[derive(Default)]
+pub struct Survey {
+    target: Option<Zeroizing<Vec<u8>>>,
+    rows: Vec<Row>,
+    truncated: bool,
+    pub result: Option<Beacon>,
+}
+
+impl Survey {
+    pub fn for_network(target: &[u8]) -> Self {
+        Self {
+            target: Some(Zeroizing::new(target.to_vec())),
+            ..Self::default()
+        }
+    }
+
+    pub fn observe(&mut self, data: &[u8], channel: u16, dbm: i16, gp2: u32) {
+        let Some(ad) = advertisement(data, channel) else {
+            return;
+        };
+        if let Some(target) = &self.target {
+            let requested = target.as_slice() == ad.ssid;
+            self.record(ad.ssid, channel, dbm, requested);
+            if !requested {
+                return;
+            }
+        }
+        if self.result.as_ref().is_some_and(|old| old.dbm >= dbm) {
+            return;
+        }
+        let Some(mut ap) = ad.eligible(dbm) else {
+            return;
+        };
+        if let Some(target) = &self.target {
+            if ap.enable_wpa(target).is_err() {
+                return;
+            }
+        }
+        ap.gp2 = gp2;
+        self.result = Some(ap);
+    }
+
+    // One strongest observation per visible name. Pin the requested name
+    // even if eight other networks are louder. Never bound selection by rows.
+    fn record(&mut self, name: &[u8], channel: u16, dbm: i16, requested: bool) {
+        if let Some(row) = self.rows.iter_mut().find(|r| r.name.as_slice() == name) {
+            if row.dbm < dbm {
+                row.channel = channel;
+                row.dbm = dbm;
+            }
+            return;
+        }
+        if self.rows.len() == ROWS {
+            self.truncated = true;
+            let Some((idx, weakest)) = self
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| !r.requested)
+                .min_by_key(|(_, r)| r.dbm)
+            else {
+                return;
+            };
+            if !requested && dbm <= weakest.dbm {
+                return;
+            }
+            self.rows.swap_remove(idx);
+        }
+        self.rows.push(Row {
+            name: Zeroizing::new(name.to_vec()),
+            channel,
+            dbm,
+            requested,
+        });
+    }
+
+    // The first argument is safe for serial and log export. The second
+    // is a local framebuffer suffix only. Escape control and non-ASCII bytes.
+    pub fn finish(mut self, output: &mut dyn FnMut(&str, Option<&str>)) -> Result<Beacon> {
+        if self.target.is_none() {
+            return self.result.ok_or("no eligible infrastructure beacon");
+        }
+        self.rows
+            .sort_unstable_by_key(|r| core::cmp::Reverse(r.dbm));
+        output(
+            &format!(
+                "wifi: scan list, visible names shown={}{}",
+                self.rows.len(),
+                if self.truncated { " (limit 8)" } else { "" }
+            ),
+            None,
+        );
+        for (i, row) in self.rows.iter().enumerate() {
+            // Quoting makes leading and trailing spaces visible. Hex for
+            // binary names bounds the label to 66 cells on the lab display.
+            let mut name = Zeroizing::new(String::with_capacity(66));
+            if row.name.iter().all(|b| (b' '..=b'~').contains(b)) {
+                name.push('"');
+                name.extend(
+                    row.name
+                        .iter()
+                        .flat_map(|b| b.escape_ascii())
+                        .map(char::from),
+                );
+                name.push('"');
+            } else {
+                name.push_str("0x");
+                for b in row.name.iter() {
+                    let _ = write!(name, "{b:02x}");
+                }
+            }
+            output(
+                &format!(
+                    "wifi: #{} channel={} RSSI={} dBm requested={}",
+                    i + 1,
+                    row.channel,
+                    row.dbm,
+                    if row.requested { "yes" } else { "no" }
+                ),
+                Some(&name),
+            );
+        }
+        self.result.ok_or(if self.rows.iter().any(|r| r.requested) {
+            "requested network heard but no compatible WPA2 AP"
+        } else {
+            "requested network not found on channels 1-11"
+        })
+    }
+}

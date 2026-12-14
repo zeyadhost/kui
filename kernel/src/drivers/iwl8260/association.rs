@@ -22,7 +22,7 @@ fn put(b: &mut [u8], at: usize, value: u32) {
     b[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-// Keep the original SSID octets for the request, never format them in diagnostics.
+// Preserve exact SSID octets for association, independent of the local display.
 pub struct Beacon {
     pub bssid: [u8; 6],
     pub channel: u16,
@@ -104,12 +104,19 @@ fn ack_mask(basic: u8, mandatory: u8) -> u8 {
     basic | (mandatory & lower as u8)
 }
 
-pub fn beacon(data: &[u8], (channel, dbm): (u16, i16)) -> Option<Beacon> {
+// A visible name can be heard even when its basic rates, mode or security
+// exclude association. Validate frame and channel before reporting reception.
+pub struct Advertisement<'a> {
+    frame: &'a [u8],
+    bssid: [u8; 6],
+    pub ssid: &'a [u8],
+    channel: u16,
+}
+
+pub fn advertisement(data: &[u8], channel: u16) -> Option<Advertisement<'_>> {
     let f = mpdu(data)?;
     let bssid: [u8; 6] = f.get(16..22)?.try_into().ok()?;
-    let caps = half(f, 34)?;
     if f[0] != 0x80
-        || caps & 3 != 1
         || bssid[0] & 1 != 0
         || bssid == [0; 6]
         || f[10..16] != bssid
@@ -118,68 +125,95 @@ pub fn beacon(data: &[u8], (channel, dbm): (u16, i16)) -> Option<Beacon> {
         return None;
     }
     let mut ssid = None;
-    let mut ht = false;
-    let mut primary = None;
-    let mut rsne = Vec::new();
-    let mut dtim = None;
-    let (supported, basic) = parse_rates(&f[36..], |id, bytes| {
-        match id {
+    let mut ies = f.get(36..)?;
+    while !ies.is_empty() {
+        let size = usize::from(*ies.get(1)?);
+        let bytes = ies.get(2..2 + size)?;
+        match ies[0] {
             0 => {
-                if ssid.is_some() || bytes.len() > 32 || bytes.iter().all(|&b| b == 0) {
+                if ssid.is_some() || size > 32 || bytes.iter().all(|&b| b == 0) {
                     return None;
                 }
                 ssid = Some(bytes);
             }
             3 | 61 => {
-                if bytes.len() != (if id == 3 { 1 } else { 22 }) {
-                    return None;
-                }
-                // Adjacent-channel reception must not retune us to a different BSS.
-                let ch = u16::from(bytes[0]);
-                if primary.replace(ch).is_some_and(|p| p != ch) {
+                // Ignore adjacent-channel reception and conflicting primary IEs.
+                if size != (if ies[0] == 3 { 1 } else { 22 }) || u16::from(bytes[0]) != channel {
                     return None;
                 }
             }
-            5 if bytes.len() >= 4 && bytes[0] < bytes[1] => dtim = Some((bytes[0], bytes[1])),
-            48 => {
-                // Duplicate IEs cannot match a single valid RSNE.
-                rsne.extend([48, bytes.len() as u8]);
-                rsne.extend(bytes);
-            }
-            45 if bytes.len() == 26 => ht = bytes[3] & 1 != 0,
             _ => {}
         }
-        Some(())
-    })?;
-    if primary.is_some_and(|ch| ch != channel) {
-        return None;
+        ies = &ies[2 + size..];
     }
-    let rate_index = (0..RATES.len())
-        .filter(|i| basic & (1 << i) != 0)
-        .min_by_key(|&i| RATES[i])?;
-    let mut rates = Vec::new();
-    for (i, &rate) in RATES.iter().enumerate() {
-        if supported & (1 << i) != 0 {
-            rates.push(rate | if basic & (1 << i) != 0 { 128 } else { 0 });
-        }
-    }
-    Some(Beacon {
+    Some(Advertisement {
+        frame: f,
+        ssid: ssid?,
         bssid,
         channel,
-        dbm,
-        ssid: ssid?.to_vec(),
-        rates,
-        ht,
-        caps,
-        basic,
-        rate_index,
-        rsne,
-        gp2: 0,
-        interval: half(f, 32)?,
-        tsf: u64::from_le_bytes(f[24..32].try_into().ok()?),
-        dtim,
-        secured: false,
     })
+}
+
+#[cfg(test)]
+pub fn beacon(data: &[u8], (channel, dbm): (u16, i16)) -> Option<Beacon> {
+    advertisement(data, channel)?.eligible(dbm)
+}
+
+impl Advertisement<'_> {
+    pub fn eligible(self, dbm: i16) -> Option<Beacon> {
+        let Self {
+            frame: f,
+            bssid,
+            channel,
+            ssid,
+        } = self;
+        let caps = half(f, 34)?;
+        if caps & 3 != 1 {
+            return None;
+        }
+        let mut ht = false;
+        let mut rsne = Vec::new();
+        let mut dtim = None;
+        let (supported, basic) = parse_rates(&f[36..], |id, bytes| {
+            match id {
+                5 if bytes.len() >= 4 && bytes[0] < bytes[1] => dtim = Some((bytes[0], bytes[1])),
+                48 => {
+                    // Duplicate IEs cannot match a single valid RSNE.
+                    rsne.extend([48, bytes.len() as u8]);
+                    rsne.extend(bytes);
+                }
+                45 if bytes.len() == 26 => ht = bytes[3] & 1 != 0,
+                _ => {}
+            }
+            Some(())
+        })?;
+        let rate_index = (0..RATES.len())
+            .filter(|i| basic & (1 << i) != 0)
+            .min_by_key(|&i| RATES[i])?;
+        let mut rates = Vec::new();
+        for (i, &rate) in RATES.iter().enumerate() {
+            if supported & (1 << i) != 0 {
+                rates.push(rate | if basic & (1 << i) != 0 { 128 } else { 0 });
+            }
+        }
+        Some(Beacon {
+            bssid,
+            channel,
+            dbm,
+            ssid: ssid.to_vec(),
+            rates,
+            ht,
+            caps,
+            basic,
+            rate_index,
+            rsne,
+            gp2: 0,
+            interval: half(f, 32)?,
+            tsf: u64::from_le_bytes(f[24..32].try_into().ok()?),
+            dtim,
+            secured: false,
+        })
+    }
 }
 
 impl Beacon {
@@ -217,7 +251,7 @@ impl Beacon {
     }
     pub fn enable_wpa(&mut self, ssid: &[u8]) -> Result<()> {
         if self.ssid != ssid {
-            return Err("strongest AP differs from requested SSID");
+            return Err("access point name mismatch");
         }
         if self.caps & 16 == 0 || !wpa::compatible(&self.rsne) {
             return Err("need WPA2-PSK/CCMP");
