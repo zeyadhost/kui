@@ -240,13 +240,14 @@ impl KuiOs {
         let picker = &self.shell.picker;
         let Ok(disk) = &self.data else {
             fb.draw_text(x, y, "No readable data disk", p.text, true);
-            fb.draw_text(
-                x,
-                y + 26,
-                "Attach the read-only data image and restart kui.",
-                p.text,
-                false,
-            );
+            let hint = "Attach the read-only data image and restart kui.";
+            #[cfg(feature = "wifi-probe")]
+            let hint = if crate::wifi_lab() {
+                "Restart and select plain kui."
+            } else {
+                hint
+            };
+            fb.draw_text(x, y + 26, hint, p.text, false);
             if let Err(e) = self.data.as_ref() {
                 fb.draw_text_clipped(x, y + 54, w, e, p.muted, false);
             }
