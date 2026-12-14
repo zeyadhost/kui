@@ -21,3 +21,6 @@ pub mod virtio_net;
 pub mod hda;
 pub mod gpu;
 pub mod intel_gpu;
+
+#[cfg(feature = "wifi-probe")]
+pub mod lab_log;

@@ -31,6 +31,10 @@ pub struct WidgetDisk {
 
 impl WidgetDisk {
     pub fn probe(pci: &[PciDevice]) -> Option<Self> {
+        #[cfg(feature = "wifi-probe")]
+        if crate::wifi_lab() {
+            return None;
+        }
         let compatible = pci.iter().any(|device| {
             device.class_code == 1
                 && device.subclass == 1

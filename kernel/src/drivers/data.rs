@@ -118,6 +118,10 @@ impl Volume {
 }
 
 pub fn mount(pci: &[PciDevice]) -> Result<&'static Volume, &'static str> {
+    #[cfg(feature = "wifi-probe")]
+    if crate::wifi_lab() {
+        return Err("data disk offline in radio lab");
+    }
     static DISK: spin::Once<Result<Volume, &'static str>> = spin::Once::new();
     DISK.call_once(|| load(pci)).as_ref().map_err(|&e| e)
 }

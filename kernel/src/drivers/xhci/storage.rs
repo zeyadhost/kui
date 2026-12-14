@@ -10,6 +10,8 @@ static NEXT_VOLUME: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy)]
 pub(in crate::drivers) struct Volume {
     id: u64,
+    #[cfg(feature = "wifi-probe")]
+    pub(in crate::drivers) removable: bool,
     pub(in crate::drivers) sectors: u64,
 }
 
@@ -262,7 +264,14 @@ impl MassStorage {
             return false;
         }
         let sectors = last + 1;
+        // Only the lab exporter needs the SCSI INQUIRY removable-media bit.
+        #[cfg(feature = "wifi-probe")]
+        let removable = crate::wifi_lab() && crate::boot_argument(b"wifi-log=volume")
+            && self.command(c, slot, &[0x12, 0, 0, 0, 36, 0], 36, true) == Some(true)
+            && unsafe { core::ptr::read_volatile(phys_to_virt(self.data.phys()).add(1)) & 0x80 != 0 };
         self.volume = Some(Volume {
+            #[cfg(feature = "wifi-probe")]
+            removable,
             id: NEXT_VOLUME.fetch_add(1, Ordering::Relaxed),
             sectors,
         });

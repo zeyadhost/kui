@@ -18,6 +18,11 @@ OUT_ISO="build/kui.iso"
 features=()
 if [[ ${KUI_WIFI_PROBE:-0} == 1 ]]; then
   [[ ${KUI_SELFTEST:-0} == 0 && ${KUI_GPU_PROFILE:-0} == 0 ]] || exit 2
+  KUI_BUILD_SHA=$(git rev-parse --verify HEAD 2>/dev/null || echo unknown)
+  if [[ $KUI_BUILD_SHA != unknown ]] && ! git diff --quiet HEAD --; then
+    KUI_BUILD_SHA+=-dirty
+  fi
+  export KUI_BUILD_SHA
   ISO_ROOT=build/wifi-root
   OUT_ISO=build/kui-wifi.iso
   features=(--features wifi-probe --target-dir ../build/wifi-target)
