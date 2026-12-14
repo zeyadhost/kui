@@ -6,9 +6,8 @@ mod record;
 mod volume;
 
 use record::Record;
-use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
-use volume::{append, Media, Result, SLOT};
+use volume::{find, Media, Result, SLOT};
 
 #[test]
 fn redact_before_buffering_and_keep_the_diagnostics() {
@@ -65,9 +64,6 @@ const FAT: usize = PART + 32 * 512;
 const SIZE: usize = 1009 * 512;
 const ROOT: usize = FAT + 2 * SIZE;
 const LOG: usize = ROOT + 512;
-const DISK: [u8; 16] = [9; 16];
-const GUID: [u8; 16] = [8; 16];
-
 struct Usb {
     bytes: RefCell<Vec<u8>>,
     writes: Cell<usize>,
@@ -75,19 +71,16 @@ struct Usb {
 }
 impl Usb {
     fn new() -> Self {
-        let mut b = vec![0; LOG + 16 * SLOT];
-        b[512..520].copy_from_slice(b"EFI PART");
-        b[568..584].copy_from_slice(&DISK);
-        b[1040..1056].copy_from_slice(&GUID);
-        b[1056..1064].copy_from_slice(&2048u64.to_le_bytes());
-        b[1064..1072].copy_from_slice(&133119u64.to_le_bytes());
+        let mut b = vec![0; LOG + 16 * SLOT + 4096];
         b[PART + 71..PART + 82].copy_from_slice(b"KUI-LOG    ");
         b[PART + 11..PART + 17].copy_from_slice(&[0, 2, 1, 32, 0, 2]);
+        b[PART + 21] = 0xf8;
         b[PART + 32..PART + 36].copy_from_slice(&131072u32.to_le_bytes());
         b[PART + 36..PART + 40].copy_from_slice(&1009u32.to_le_bytes());
         b[PART + 44] = 2;
         b[PART + 510..PART + 512].copy_from_slice(&[0x55, 0xaa]);
         for base in [FAT, FAT + SIZE] {
+            b[base..base + 8].copy_from_slice(&[0xf8, 255, 255, 15, 255, 255, 255, 15]);
             for c in 2..=2050 {
                 let next = if c == 2 || c == 2050 {
                     0x0fff_ffff
@@ -97,6 +90,7 @@ impl Usb {
                 b[base + 4 * c..base + 4 * c + 4].copy_from_slice(&next.to_le_bytes());
             }
         }
+        b[ROOT..ROOT + 12].copy_from_slice(b"KUI-LOG    \x08");
         b[ROOT + 32..ROOT + 44].copy_from_slice(b"KUIBOOT LOG ");
         b[ROOT + 58] = 3;
         b[ROOT + 60..ROOT + 64].copy_from_slice(&(16 * SLOT as u32).to_le_bytes());
@@ -106,18 +100,21 @@ impl Usb {
             fail_flush: Cell::new(false),
         }
     }
-    fn pin(&self) -> String {
-        let b = self.bytes.borrow();
-        let hash = Sha256::new()
-            .chain_update(&b[..34 * 512])
-            .chain_update(&b[PART..LOG])
-            .finalize();
-        format!("{hash:x}")
+    fn blank() -> Self {
+        let usb = Self::new();
+        {
+            let mut b = usb.bytes.borrow_mut();
+            b[ROOT + 32..ROOT + 64].fill(0);
+            for base in [FAT, FAT + SIZE] {
+                b[base + 12..base + SIZE].fill(0);
+            }
+        }
+        usb
     }
-    fn save(&self, pin: &str) -> Result<usize> {
-        append(self, &DISK, &GUID, pin.as_bytes(), |seq| {
-            Ok(vec![seq as u8; 513])
-        })
+    fn save(&self) -> Result<usize> {
+        find(self, 2048, 131072)?
+            .ok_or("absent")?
+            .append(|seq| vec![seq as u8; 513])
     }
 }
 impl Media for Usb {
@@ -128,9 +125,8 @@ impl Media for Usb {
     }
     fn write(&self, lba: u64, data: &[u8]) -> Result<()> {
         let start = lba as usize * 512;
-        assert!(start >= LOG && (start - LOG) % SLOT == 0 && data.len() <= SLOT);
+        assert!(start >= FAT && data.len() <= SLOT);
         let mut b = self.bytes.borrow_mut();
-        assert!(b[start..start + SLOT].iter().all(|&n| n == 0));
         b[start..start + data.len()].copy_from_slice(data);
         self.writes.set(self.writes.get() + 1);
         Ok(())
@@ -145,37 +141,103 @@ impl Media for Usb {
 }
 
 #[test]
-fn wrong_boot_identity_layout_or_chain_fails_before_write() {
+fn stale_boot_label_unrelated_file_dirty_mirrors_and_bad_chains_never_write() {
     let usb = Usb::new();
-    let pin = usb.pin();
-    for (disk, part) in [(GUID, GUID), (DISK, DISK)] {
-        assert!(append(&usb, &disk, &part, pin.as_bytes(), |_| unreachable!()).is_err());
-    }
-    for pos in [PART + 71, ROOT + 43, ROOT + 58, FAT + 12, FAT + SIZE + 4000] {
+    assert!(find(&usb, 2048, 131071).unwrap().is_none());
+    for pos in [
+        ROOT,
+        ROOT + 43,
+        ROOT + 58,
+        ROOT + 62,
+        FAT + 12,
+        FAT + SIZE + 4000,
+    ] {
         usb.bytes.borrow_mut()[pos] ^= 1;
-        assert!(usb.save(&usb.pin()).is_err());
+        assert!(usb.save().is_err());
         usb.bytes.borrow_mut()[pos] ^= 1;
     }
-    usb.bytes.borrow_mut()[ROOT + 95] ^= 1;
-    assert!(usb.save(&pin).is_err());
+    for base in [FAT, FAT + SIZE] {
+        usb.bytes.borrow_mut()[base + 7] = 7;
+    }
+    assert!(usb.save().unwrap_err().contains("unclean"));
     assert_eq!(usb.writes.get(), 0);
+}
+
+#[test]
+fn create_fragmented_file_then_append_without_touching_metadata_or_neighbour() {
+    let usb = Usb::blank();
+    for base in [FAT, FAT + SIZE] {
+        usb.bytes.borrow_mut()[base + 16..base + 20].copy_from_slice(&0x0fffffffu32.to_le_bytes());
+    }
+    usb.bytes.borrow_mut()[LOG..].fill(42);
+    assert_eq!(usb.save(), Ok(513));
+    let before = usb.bytes.borrow().clone();
+    assert_eq!(&before[ROOT + 32..ROOT + 44], b"KUIBOOT LOG ");
+    assert_eq!(&before[FAT..FAT + SIZE], &before[FAT + SIZE..ROOT]);
+    assert_eq!(&before[LOG..LOG + 512], &[1; 512]);
+    assert_eq!(&before[LOG + 512..LOG + 1024], &[42; 512]);
+    assert_eq!(before[LOG + 1024], 1);
+    assert_eq!(before[LOG + 1025], 0);
+    assert_eq!(usb.save(), Ok(513));
+    let start = LOG + SLOT + 512;
+    let after = usb.bytes.borrow();
+    assert_eq!(after[..start], before[..start]);
+    assert_eq!(after[start], 2);
+    assert_eq!(after[start + 513..], before[start + 513..]);
+}
+
+#[test]
+fn no_free_clusters_or_flush_failure_never_publish_a_file() {
+    let usb = Usb::blank();
+    usb.bytes.borrow_mut()[FAT + 12..FAT + SIZE].fill(255);
+    usb.bytes.borrow_mut()[FAT + SIZE + 12..ROOT].fill(255);
+    assert!(usb.save().unwrap_err().contains("space"));
+    assert_eq!(usb.writes.get(), 0);
+    let usb = Usb::blank();
+    usb.fail_flush.set(true);
+    assert_eq!(usb.save(), Err("flush"));
+    assert_eq!(usb.bytes.borrow()[ROOT + 32], 0);
+}
+
+#[test]
+fn stale_directory_tail_is_not_exposed_by_file_creation() {
+    let usb = Usb::blank();
+    usb.bytes.borrow_mut()[ROOT + 64..ROOT + 75].copy_from_slice(b"STALE   TXT");
+    assert!(usb.save().is_err());
+    assert_eq!(usb.writes.get(), 0);
+}
+
+#[test]
+fn ordinary_four_kib_clusters_support_repeated_appends() {
+    let usb = Usb::blank();
+    let mut b = usb.bytes.borrow_mut();
+    b[PART + 13] = 8;
+    b[PART + 32..PART + 36].copy_from_slice(&800000u32.to_le_bytes());
+    drop(b);
+    for seq in 1..=2 {
+        let file = find(&usb, 2048, 800000).unwrap().unwrap();
+        assert_eq!(file.append(|n| vec![n as u8; SLOT]), Ok(SLOT));
+        assert_eq!(
+            usb.bytes.borrow()[ROOT + 4096 + (seq - 1) * SLOT],
+            seq as u8
+        );
+    }
 }
 
 #[test]
 fn failed_flush_torn_records_and_full_file_never_reuse_a_slot() {
     let usb = Usb::new();
-    let pin = usb.pin();
     usb.fail_flush.set(true);
-    assert_eq!(usb.save(&pin), Err("flush"));
+    assert_eq!(usb.save(), Err("flush"));
     usb.fail_flush.set(false);
     usb.bytes.borrow_mut()[LOG + SLOT + 4096] = 97;
-    assert_eq!(usb.save(&pin), Ok(513));
+    assert_eq!(usb.save(), Ok(513));
     let mut b = usb.bytes.borrow_mut();
     assert_eq!(b[LOG], 1);
     assert_eq!(b[LOG + SLOT + 4096], 97);
     assert_eq!(b[LOG + 2 * SLOT], 3);
     b[LOG + 3 * SLOT..].fill(1);
     drop(b);
-    assert!(usb.save(&pin).unwrap_err().contains("full"));
+    assert!(usb.save().unwrap_err().contains("full"));
     assert_eq!(usb.writes.get(), 2);
 }
