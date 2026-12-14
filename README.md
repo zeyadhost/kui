@@ -229,11 +229,23 @@ Open System replies are unauthenticated. A matching response with status zero do
 
 On `0f72f5a` the Latitude found a channel 7 beacon at −52 dBm. The driver stopped while checking the time-event ADD reply, before authentication TX. The probe now waits for a successful START notification with the same event UID and MAC context before transmitting.
 
-Record the `wifi:` lines including the TE ADD reply, notification, TX status, authentication transaction, rates, HT capabilities, association status, AID and any failure registers. Redact network names and addresses before sharing boot photos.
+**Save the boot log on a removable USB stick.** The Latitude's usual EFI partition is on its internal NVMe. The lab never writes there. To export a log, boot from a dedicated USB stick prepared with the [lab image builder](scripts/make-lab-usb.py). The ISO and the installed internal boot entries leave export off.
+
+1. Run `make lab-usb` with the usual ISO tools plus `sfdisk`, `mkfs.fat` and `mtools`. The builder creates a new `build/kui-lab.img` and refuses to replace an existing file. Write the whole raw image to a spare USB stick you can erase. Leave its GPT and FAT layout intact. Keep only that stick attached as USB storage and avoid duplicate copies with the same GUIDs.
+2. Boot that stick in UEFI mode. Both **kui (8260 probe)** and **kui (8260 wpa2)** include `intel-wifi=probe wifi-log=volume` and a digest of the prepared layout. The second also enables the hidden prompts described below. Wait for the desktop before powering off.
+3. On CachyOS keep the stick unmounted until you can mount it read-only. With one `KUI-LOG` volume attached, this copies the readable text from `/mnt/kui-log/KUIBOOT.LOG` to your home directory and unmounts the stick.
+
+```sh
+sudo mkdir -p /mnt/kui-log && sudo mount -t vfat -o ro,nodev,nosuid,noexec,uid=$(id -u) /dev/disk/by-label/KUI-LOG /mnt/kui-log && tr -d '\000' </mnt/kui-log/KUIBOOT.LOG >"$HOME/KUIBOOT.LOG" && sudo umount /mnt/kui-log
+```
+
+Each boot takes one of 16 preallocated 64 KiB slots in `KUIBOOT.LOG`. Each slot holds an ASCII header (sequence, build, entry and UTC epoch seconds when available), the boot banner and probe messages, then NUL padding. The log keeps firmware versions, status codes, AID, MIC results and register dumps. It excludes keyboard input and serial traffic. Sensitive lines are redacted before buffering. A long record ends with `[boot log truncated]`. After a power loss, a partially written slot stays occupied.
+
+The [exporter](kernel/src/drivers/lab_log.rs) requires a removable USB mass-storage device on xHCI, both Limine boot GUIDs and the exact prepared FAT32 layout. It writes only unused log sectors, flushes and reads them back. A missing, changed, read-only or full volume prints `lab-log: ERROR` and boot continues without switching disks. After 16 boots archive the file and prepare a fresh stick. A read-write mount or a partition repair can change the layout and disable export. Run `make check-lab-log` with KVM, QEMU with io_uring, and OVMF to test disposable images. Set `OVMF_DIR` to the directory containing `OVMF_CODE.4m.fd` and `OVMF_VARS.4m.fd` if it differs from `/usr/share/edk2/x64`.
 
 The probe runs before storage initialization. With `intel-wifi=probe` the lab kernel uses a RAM-only `/home` for the entire session, even if the radio is absent. It skips the saved Gateway vault and refuses later USB home mounts. Reboot into plain **kui** to use your saved files. The probe has no IOMMU isolation.
 
-Ordinary probe failures return to the desktop. If two attempts to disable PCI bus mastering cannot confirm that DMA is off, the lab kernel keeps the ring and firmware pages reserved and halts before networking starts. Photograph the `wifi:` register lines, power off and select plain **kui** on the next boot to skip the probe.
+Ordinary probe failures return to the desktop. If two attempts to disable PCI bus mastering cannot confirm that DMA is off, the lab kernel keeps the ring and firmware pages reserved and halts before networking starts. This halt precedes USB initialization, so the register dump is available only on screen and serial. Power off and select plain **kui** on the next boot to skip the probe.
 
 On `ae6e3f7` the Latitude reported a matching START, TX status `0x01` for both management frames, Open System transaction 2 with status zero, association status zero with AID 1 and a clean DMA stop.
 

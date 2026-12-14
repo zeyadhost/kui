@@ -122,6 +122,8 @@ fn boot_asset(name: &[u8]) -> Option<&'static [u8]> {
 static _END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
 
 fn boot_log(fb: &mut Framebuffer, row: &mut i32, msg: &str) {
+    #[cfg(feature = "wifi-probe")]
+    drivers::lab_log::line(msg);
     serial_println!("{}", msg);
     fb.draw_text(8, *row, msg, 0xc0c0c0, false);
     *row += 16;
@@ -300,6 +302,8 @@ pub extern "C" fn _start() -> ! {
     net::init(&pci_devs, &mut |msg| boot_log(&mut fb, &mut row, msg));
     home::set_resolver(net::stats().dns);
     boot_log(&mut fb, &mut row, "desktop: initializing");
+    #[cfg(feature = "wifi-probe")]
+    drivers::lab_log::finish(&mut fb, &mut row);
     if let Some(icons) = boot_asset(b"kui-icons.rgba") {
         gfx::icons::load_pack(icons);
     }

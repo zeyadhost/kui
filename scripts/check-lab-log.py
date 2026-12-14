@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Exercise the real FAT image and USB stack with disposable KVM disks."""
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import struct
+import subprocess
+import tempfile
+import time
+
+builder = runpy.run_path("scripts/make-lab-usb.py")
+prepare = runpy.run_path("scripts/make-home.py")["prepare"]
+OFFSET = builder["START"] * 512
+SLOT = 65536
+CANARIES = ["fixture name", "02:00:00:00:00:ab", "02-00-00-00-00-cd",
+            "fixture-input", "fixture-nonce"]
+TRACE = [
+    "wifi: 8086:24f3 01:00.0 rev=3a BAR0=0x7c100000",
+    "wifi: PCIe cap=0x40 DEVCAP=10000ec0 FLR=true",
+    "wifi: image API 36.c8e8e144.0 SHA256 ok PHY=00330018",
+    "wifi: INIT ALIVE cafe LMAC=36.c8e8e144 SCD=00817080",
+    "wifi: REGULAR ALIVE cafe LMAC=36.c8e8e144 SCD=00817080",
+    "wifi: scan complete, strongest channel=7 RSSI=-52 dBm",
+    "wifi: assoc RX status=0 AID=1",
+    "wifi: EAPOL M3 MIC verified",
+    "wifi: IF=00089000 GP=0004000d RESET=00000000 INT=00000000",
+    "wifi: probe stopped, DMA off",
+]
+
+
+def synthetic(temp):
+    # Replace only the absent-device message in a disposable kernel source
+    # tree. No synthetic command-line switch or test credentials ship.
+    kernel = temp / "kernel"
+    shutil.copytree("kernel", kernel, ignore=shutil.ignore_patterns("target"))
+    for name in ("assets", "userspace", "openui-core"):
+        (temp / name).symlink_to(Path(name).resolve(), target_is_directory=True)
+    with (kernel / "Cargo.toml").open("a") as manifest:
+        manifest.write("\n[workspace]\n")
+    source = kernel / "src/drivers/iwl8260/mod.rs"
+    marker = 'log("wifi: 8086:24f3 absent, skipped");'
+    code = source.read_text()
+    assert code.count(marker) == 1
+    private = [f"wifi: SSID={CANARIES[0]} BSSID={CANARIES[1]}", f"i219: MAC {CANARIES[2]}",
+               f"wifi: passphrase={CANARIES[3]}", f"wifi: SNonce={CANARIES[4]}"]
+    calls = "\n".join(f"log({json.dumps(line)});" for line in private + TRACE)
+    source.write_text(code.replace(marker, calls))
+    target = temp / "target"
+    subprocess.run(["cargo", "build", "--locked", "--release", "--features", "wifi-probe",
+                    "--target-dir", target], cwd=kernel, check=True,
+                   env=dict(os.environ, KUI_BUILD_SHA="synthetic"))
+    root = temp / "root"
+    shutil.copytree("build/wifi-root", root)
+    shutil.copyfile(target / "x86_64-unknown-none/release/kui-kernel", root / "boot/kui-kernel")
+    return root
+
+
+def boot(temp, image, home, readonly=False, removable=True):
+    firmware = Path(os.getenv("OVMF_DIR", "/usr/share/edk2/x64"))
+    nvram = temp / "vars.fd"
+    shutil.copyfile(firmware / "OVMF_VARS.4m.fd", nvram)
+    serial = temp / "serial.log"
+    serial.write_bytes(b"")
+    before = home.read_bytes()
+    # Use io_uring for the USB backend. Under KVM the default threaded
+    # backend intermittently timed out inside OVMF/Limine before entry.
+    cmd = [
+        "qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", "2",
+        "-m", "1024M", "-display", "none", "-nic", "none", "-no-reboot", "-monitor", "none",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={firmware}/OVMF_CODE.4m.fd",
+        "-drive", f"if=pflash,format=raw,file={nvram}", "-serial", f"file:{serial}",
+        "-device", "qemu-xhci,id=x", "-drive", f"if=none,id=stick,aio=io_uring,format=raw,file={image}"
+        + (",readonly=on" if readonly else ""),
+        "-device", "usb-storage,bus=x.0,drive=stick,removable=" + ("on" if removable else "off"),
+        "-drive", f"file={home},format=raw,if=none,id=home", "-device", "virtio-blk-pci,drive=home",
+    ]
+    with subprocess.Popen(cmd) as proc:
+        try:
+            deadline = time.monotonic() + 50
+            while time.monotonic() < deadline and proc.poll() is None:
+                if b"[wm] userspace compositor pid=" in serial.read_bytes():
+                    break
+                time.sleep(.1)
+            else:
+                raise AssertionError(serial.read_bytes()[-1600:])
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    log = serial.read_text(errors="replace")
+    assert "[home] RAM only" in log and "Saved files and vault stay offline" in log
+    assert "[block] home=" not in log and home.read_bytes() == before
+    print(next(line for line in log.splitlines() if line.startswith("lab-log:")), flush=True)
+    return log
+
+
+def record(image, before, slot):
+    data = image.read_bytes()
+    fat = struct.unpack_from("<I", before, OFFSET + 36)[0]
+    pos = OFFSET + (32 + 2 * fat + 1) * 512 + slot * SLOT
+    assert before[:pos] == data[:pos] and before[pos+SLOT:] == data[pos+SLOT:]
+    file = subprocess.check_output(["mtype", "-i", f"{image}@@{OFFSET}", "::/KUIBOOT.LOG"])
+    raw = file[slot*SLOT:(slot+1)*SLOT]
+    assert raw == data[pos:pos+SLOT]
+    lines = raw.rstrip(b"\0").decode("ascii").splitlines()
+    assert lines[0].startswith(f"--- kui boot {slot+1} build=") and "utc_unix=" in lines[0]
+    assert lines[1].startswith("fb: ") and lines[-1] == "desktop: initializing"
+    print(f"boot {slot+1}: {len(lines)} lines, other sectors and home unchanged", flush=True)
+    return lines
+
+
+def check(temp):
+    home = temp / "home"
+    prepare(home, 4 * 1024**2)
+    image = temp / "usb.img"
+    builder["create"](Path("build/wifi-root"), image, timeout=2)
+    original = image.read_bytes()
+    assert "KUIBOOT.LOG appended" in boot(temp, image, home)
+    assert "wifi: 8086:24f3 absent, skipped" in record(image, original, 0)
+    saved = image.read_bytes()
+    assert "lab-log: ERROR" in boot(temp, image, home, readonly=True)
+    assert image.read_bytes() == saved
+    assert "need removable" in boot(temp, image, home, removable=False)
+    assert image.read_bytes() == saved
+
+    fixture = temp / "fixture.img"
+    builder["create"](synthetic(temp), fixture, timeout=2, default_entry=2)
+    for slot in range(2):
+        before = fixture.read_bytes()
+        log = boot(temp, fixture, home)
+        assert all(token in log for token in CANARIES)
+        lines = record(fixture, before, slot)
+        assert "entry=kui (8260 wpa2)" in lines[0]
+        assert all(line in lines for line in TRACE)
+        assert not any(token in "\n".join(lines) for token in CANARIES)
+        assert lines.count("wifi: [redacted]") == 3 and "i219: MAC [redacted]" in lines
+    print("Lab USB append, redaction, read-only and fixed-media refusal passed.")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as folder:
+        check(Path(folder))
