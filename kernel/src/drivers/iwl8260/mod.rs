@@ -3,7 +3,9 @@
 mod association;
 mod firmware;
 mod prompt;
+mod retry;
 mod shutdown;
+mod survey;
 mod timing;
 mod transport;
 mod wire;
@@ -16,9 +18,12 @@ use crate::{
 use alloc::format;
 use core::arch::x86_64::{__cpuid, _rdtsc};
 use firmware::Result;
+use retry::Outcome;
 use shutdown::{DmaFault, StopError};
 
 type Log<'a> = dyn FnMut(&str) + 'a;
+// Optional second argument is display-only, never serial or boot log content.
+type Output<'a> = dyn FnMut(&str, Option<&str>) + 'a;
 
 #[derive(Clone, Copy)]
 struct Timer(u64);
@@ -113,7 +118,21 @@ fn reset(dev: &PciDevice, t: Timer, log: &mut Log) -> Result<bool> {
     Err("missing PCIe capability")
 }
 
-fn run(dev: &PciDevice, t: Timer, log: &mut Log) -> core::result::Result<(), StopError> {
+fn run(dev: &PciDevice, t: Timer, output: &mut Output) -> core::result::Result<(), StopError> {
+    // A human retry outlasts the association time event. Start fresh with
+    // a new radio, DMA arena, firmware session and nonce after teardown.
+    retry::run(crate::boot_argument(b"wifi-wpa2=prompt"), |input| {
+        attempt(dev, t, input, output)
+    })
+}
+
+fn attempt(
+    dev: &PciDevice,
+    t: Timer,
+    input: Option<&mut retry::Session>,
+    output: &mut Output,
+) -> core::result::Result<Outcome, StopError> {
+    let log = &mut |s: &str| output(s, None);
     let bar = dev.read_bar(0);
     log(&format!(
         "wifi: 8086:24f3 {:02x}:{:02x}.{} rev={:02x} BAR0={:#x}",
@@ -145,9 +164,10 @@ fn run(dev: &PciDevice, t: Timer, log: &mut Log) -> core::result::Result<(), Sto
     ));
     let dma = pmm::alloc_dma32(transport::PAGES).ok_or("DMA32 allocation")?;
     let mut radio = transport::Radio::new(dev, t, mmio, dma as u32);
-    let result = radio.run(&fw, rev, l1, log);
-    if let Err(e) = result {
-        radio.report(e, log);
+    let result = radio.run(&fw, rev, l1, input, output);
+    let log = &mut |s: &str| output(s, None);
+    if let Err(why) | Ok(Outcome::HandshakeFailed(why)) = &result {
+        radio.report(why, log);
     }
     // Do not recycle any DMA memory unless the device confirmed stop.
     match radio.stop() {
@@ -158,23 +178,26 @@ fn run(dev: &PciDevice, t: Timer, log: &mut Log) -> core::result::Result<(), Sto
         }
         Err(fault) => return Err(fault),
     }
+    if matches!(result, Ok(Outcome::HandshakeFailed(_))) {
+        log("wifi: handshake stopped, DMA off");
+    }
     result.map_err(StopError::from)
 }
 
-pub fn probe(devices: &[PciDevice], log: &mut Log) -> core::result::Result<(), DmaFault> {
+pub fn probe(devices: &[PciDevice], output: &mut Output) -> core::result::Result<(), DmaFault> {
     let Some(dev) = devices.iter().find(|p| {
         (p.vendor_id, p.device_id, p.class_code, p.subclass) == (0x8086, 0x24f3, 2, 0x80)
     }) else {
-        log("wifi: 8086:24f3 absent, skipped");
+        output("wifi: 8086:24f3 absent, skipped", None);
         return Ok(());
     };
     let timer = Timer::new();
     match timer
         .map_err(StopError::from)
-        .and_then(|t| run(dev, t, log))
+        .and_then(|t| run(dev, t, output))
     {
-        Ok(()) => log("wifi: probe stopped, DMA off"),
-        Err(StopError::Contained(why)) => log(&format!("wifi: stopped: {why}")),
+        Ok(()) => output("wifi: probe stopped, DMA off", None),
+        Err(StopError::Contained(why)) => output(&format!("wifi: stopped: {why}"), None),
         Err(StopError::Unconfirmed(fault)) => return Err(fault),
     }
     // Give the operator time to photograph the transient boot log.
