@@ -1,4 +1,5 @@
 """Release checks must fail even if the uploader omitted a manifest entry too."""
+import contextlib
 import hashlib
 import io
 import json
@@ -6,6 +7,7 @@ import os
 import zipfile
 from pathlib import Path
 import runpy
+import socket
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
@@ -41,6 +43,34 @@ def fake_download(folder, corrupt=None):
 
 
 class BundleTests(unittest.TestCase):
+    def test_capture_under_long_checkout_and_tmpdir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve() / ("x" * 120)
+            folder.mkdir()
+            image = folder / "release.iso"
+            runtime = []
+
+            @contextlib.contextmanager
+            def boot(temp, label, *, captures, boot_iso):
+                runtime.append(temp)
+                self.assertEqual(captures, folder)
+                self.assertEqual(boot_iso, image)
+                self.assertTrue((temp / "state").is_file())
+
+                def snap(name):
+                    (captures / f"{name}.png").write_bytes(b"\x89PNG\r\n\x1a\n" + name.encode())
+
+                with socket.socket(socket.AF_UNIX) as sock:
+                    sock.bind(str(temp / "qmp"))
+                    yield lambda *keys: None, snap
+
+            with patch("runpy.run_path", return_value={"boot": boot}), patch(
+                "tempfile.tempdir", str(folder)
+            ):
+                release["capture"](image, folder)
+            self.assertFalse(runtime[0].exists())
+            self.assertEqual(sorted(p.name for p in folder.iterdir()), sorted(release["SCENES"]))
+
     def test_streaming_hash(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "large"

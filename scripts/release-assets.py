@@ -29,13 +29,17 @@ def digest(path):
 
 def capture(iso, folder):
     boot = runpy.run_path("scripts/check-viewers.py")["boot"]
-    (folder / "state").write_bytes(b"kui-widget-state-v1\n".ljust(262144, b"\0"))
-    with boot(folder, "release", captures=folder, boot_iso=iso) as (keys, snap):
-        snap("desktop")
-        keys("meta_l")
-        snap("start")
-        keys("esc", "f3")
-        snap("terminal")
+    # Linux limits the entire QMP socket path to 107 bytes. Neither the
+    # checkout nor TMPDIR is bounded. Keep the bundle on its own filesystem.
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="kui-qmp-") as tmp:
+        runtime = Path(tmp)
+        (runtime / "state").write_bytes(b"kui-widget-state-v1\n".ljust(262144, b"\0"))
+        with boot(runtime, "release", captures=folder, boot_iso=iso) as (keys, snap):
+            snap("desktop")
+            keys("meta_l")
+            snap("start")
+            keys("esc", "f3")
+            snap("terminal")
     frames = [(folder / name).read_bytes() for name in SCENES]
     if len(set(frames)) != len(frames) or any(
         not frame.startswith(b"\x89PNG\r\n\x1a\n") for frame in frames
