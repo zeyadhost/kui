@@ -8,6 +8,7 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 - Build a removable UEFI lab stick with `make lab-usb`. Both radio entries can append redacted boot records to its preallocated `KUIBOOT.LOG`. The internal ESP stays untouched. An unconfirmed DMA stop still halts before USB starts.
 
+- Call one fixed-price Monid tool from Terminal with `monid`. The guest caps requests at $0.002 and reserves up to $0.01 per boot. The separate `make monid-smoke` host check can spend credit.
 - Pair an OpenUI Gateway key from a phone in **Start → Gateway setup**. Run and `gateway ask` can stream OpenUI directly over guest HTTPS. The sealed vault persists with a writable home disk. Unpaired guests can use local examples or the QEMU serial bridge.
 - Record the [Latitude 5450 probe](assets/probe/latitude-5450-8260.png) on `1065dd0`. The Intel 8260 (`8086:24f3`) loaded both firmware images, reported ALIVE twice, saw one beacon and stopped with DMA off. Label the firmware section mask explicitly.
 - Extend the opt-in `make wifi-probe` image. With `intel-wifi=probe`, the lab now attempts Open System authentication and association with the strongest eligible AP after one passive scan.

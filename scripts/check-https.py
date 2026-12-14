@@ -1,5 +1,9 @@
 """Guest DNS, TCP and TLS, using a disposable loopback server and CA."""
 from pathlib import Path
+import json
+import secrets
+import shutil
+import sys
 import runpy
 import socket
 import ssl
@@ -47,44 +51,63 @@ def peer():
         raise
 
 
-def radio_peer():
+def radio_peer(monid=False):
     # Simulate the module protocol only. The guest TLS client still talks
     # to a real TLS server, over the second emulated UART with no NIC.
     with socket.socket(socket.AF_UNIX) as radio:
         radio.connect(str(temp/"radio"))
         radio.settimeout(45)
         stream = radio.makefile("rb")
-        connected = False
+        connected = monid
+        remaining = 2 if monid else 1
+        host = "api.monid.ai" if monid else "ok.test"
+        total = 0
+
+        def send(data):
+            nonlocal total
+            radio.sendall(data)
+            total += len(data)
+
         while True:
             line = stream.readline()
             if not line:
                 return
+            total += len(line)
             cmd = line.decode().strip()
             if cmd == "AT+CWJAP":
                 connected = True
             if cmd in ("AT", "ATE0", "AT+CWJAP", "AT+CIPMUX=0", "AT+CIPRECVTYPE=1"):
-                radio.sendall(b"\r\nOK\r\n")
+                send(b"\r\nOK\r\n")
             elif cmd == "AT+CWSTATE?":
                 state = 2 if connected else 4
-                radio.sendall(f'\r\n+CWSTATE:{state},"fixture"\r\n\r\nOK\r\n'.encode())
+                send(f'\r\n+CWSTATE:{state},"fixture"\r\n\r\nOK\r\n'.encode())
             elif cmd == 'AT+CIPDOMAIN="ok.test"':
-                radio.sendall(b"\r\n+CIPDOMAIN:192.0.2.55\r\n\r\nOK\r\n")
-            elif cmd == 'AT+CIPSTART="TCP","ok.test",443':
+                send(b"\r\n+CIPDOMAIN:192.0.2.55\r\n\r\nOK\r\n")
+            elif cmd == f'AT+CIPSTART="TCP","{host}",443':
+                start = time.monotonic()
+                total = len(line)
                 peer = socket.create_connection(tcp.getsockname(), timeout=5)
-                radio.sendall(b"\r\nCONNECT\r\n\r\nOK\r\n")
+                send(b"\r\nCONNECT\r\n\r\nOK\r\n")
             elif cmd.startswith("AT+CIPSEND="):
-                radio.sendall(b"\r\nOK\r\n>")
-                peer.sendall(stream.read(int(cmd.split("=")[1])))
-                radio.sendall(b"\r\nSEND OK\r\n")
+                send(b"\r\nOK\r\n>")
+                count = int(cmd.split("=")[1])
+                total += count
+                peer.sendall(stream.read(count))
+                send(b"\r\nSEND OK\r\n")
             elif cmd.startswith("AT+CIPRECVDATA="):
                 size = int(cmd.split("=")[1])
                 data = peer.recv(size)
                 assert data
-                radio.sendall(f"\r\n+CIPRECVDATA:{len(data)},".encode()+data+b"\r\nOK\r\n")
+                send(f"\r\n+CIPRECVDATA:{len(data)},".encode()+data+b"\r\nOK\r\n")
             elif cmd == "AT+CIPCLOSE":
                 peer.close()
-                radio.sendall(b"\r\nOK\r\n")
-                return
+                send(b"\r\nOK\r\n")
+                remaining -= 1
+                if monid:
+                    name = "inspect" if remaining else "run"
+                    print(f"{name} UART {total} bytes in {time.monotonic()-start:.3f} s")
+                if not remaining:
+                    return
             else:
                 raise AssertionError(cmd)
 
@@ -110,7 +133,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket
     openssl("x509", "-in", "ca.pem", "-outform", "der", "-out", "ca.der")
     openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", "server.key",
             "-out", "server.csr", "-subj", "/CN=ok.test")
-    (temp/"ext").write_text("subjectAltName=DNS:ok.test\nbasicConstraints=CA:FALSE\n")
+    (temp/"ext").write_text("subjectAltName=DNS:ok.test,DNS:api.monid.ai\nbasicConstraints=CA:FALSE\n")
     openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "root.key",
             "-CAcreateserial", "-days", "1", "-out", "server.pem", "-extfile", "ext")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -122,6 +145,12 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket
     ca = (temp/"ca.der").read_bytes()
     path = b"/home/ca.der"
     payload = struct.pack("<5I", 0o100644, 1000, 1000, len(path), len(ca)) + path + ca
+    monid = "--monid" in sys.argv
+    if monid:
+        token = secrets.token_hex(16).encode()
+        path = b"/home/monid.env"
+        data = b"MONID_API_KEY=" + token + b"\n"
+        payload += struct.pack("<5I", 0o100600, 1000, 1000, len(path), len(data)) + path + data
     header = struct.pack("<8sQI", b"KUIHOME1", 1, len(payload))
     with disk.open("r+b") as f:
         f.seek(disk.stat().st_size//2)
@@ -132,6 +161,84 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket
         s.settimeout(45)
     tcp.listen(4)
     net = ("-netdev", "user,id=nic", "-device", "virtio-net-pci,netdev=nic,disable-legacy=on")
+    uart = ("-chardev", f"socket,id=radio,path={temp/'radio'},server=on,wait=off",
+            "-device", "isa-serial,index=1,chardev=radio")
+    if monid:
+        # Change only the packed CA bundle in a disposable image. Boot the
+        # actual shipping binary, with no external NIC or real credentials.
+        root = temp/"root"
+        shutil.copytree("build/iso_root", root)
+        sdk = root/"boot/sdk.bin"
+        data = sdk.read_bytes()
+        offset = 0
+        while offset < len(data):
+            n, size = struct.unpack_from("<HI", data, offset)
+            start = offset + 6 + n
+            if data[offset+6:start] == b"/usr/share/roots.der":
+                bundle = struct.pack("<H", len(ca)) + ca
+                sdk.write_bytes(data[:offset+2] + struct.pack("<I", len(bundle)) +
+                                data[offset+6:start] + bundle + data[start+size:])
+                break
+            offset = start + size
+        else:
+            raise AssertionError("CA bundle missing")
+        iso = temp/"client.iso"
+        subprocess.run(["xorriso", "-as", "mkisofs", "-R", "-r", "-J",
+                        "-b", "boot/limine/limine-bios-cd.bin", "-no-emul-boot",
+                        "-boot-load-size", "4", "-boot-info-table", root, "-o", iso],
+                       check=True, stderr=subprocess.PIPE)
+        with boot(temp, "monid", devices=devices+uart, delay=.09, captures=out,
+                  boot_iso=iso) as (keys, snap):
+            radio = threading.Thread(target=radio_peer, args=(True,), daemon=True)
+            radio.start()
+            keys("f3")
+            time.sleep(.5)
+            keys("m", "o", "n", "i", "d", "spc", "minus", "w", "ret")
+            tcp.settimeout(10)
+            for op in ("inspect", "run"):
+                conn, _ = tcp.accept()
+                conn.settimeout(10)
+                with conn, context.wrap_socket(conn, server_side=True) as channel:
+                    source = channel.makefile("rb")
+                    assert source.readline() == f"POST /v1/{op} HTTP/1.1\r\n".encode()
+                    headers = dict(line.rstrip().split(b": ", 1) for line in
+                                   iter(source.readline, b"\r\n"))
+                    assert headers[b"Authorization"] == b"Bearer " + token
+                    body = source.read(int(headers[b"Content-Length"]))
+                    request = json.loads(body)
+                    assert request["endpoint"] == "/reddit/search"
+                    assert request["provider"] == "scrapecreators"
+                    if op == "run":
+                        assert request["maxCost"] == .002 and request["input"]["queryParams"]
+                    result = dict(provider=request["provider"], endpoint=request["endpoint"],
+                                  price=dict(type="PER_CALL", amount=dict(currency="USD", value=.00188)))
+                    if op == "run":
+                        result.update(status="COMPLETED", providerResponse=dict(httpStatus=200),
+                                      output={"items": []}, billing={"reportedCost": dict(
+                                          currency="USD", unit="MICRO_DOLLAR", value=1880)})
+                    raw = json.dumps(result).encode()
+                    print(f"{op} JSON request {len(body)} B, response {len(raw)} B", flush=True)
+                    channel.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                    b"5\r\n" + raw[:5] + b"\r\n%x\r\n" % (len(raw)-5) +
+                                    raw[5:] + b"\r\n0\r\n\r\n")
+                    source.close()
+            radio.join(10)
+            assert not radio.is_alive()
+            deadline = time.monotonic() + 10
+            while "COMPLETED charged USD 0.001880" not in rows(snap("monid-run")):
+                assert time.monotonic() < deadline, "missing guest completion"
+            # The first invocation owns slot 0. Stand in for four other
+            # processes and require a local refusal with the UART offline.
+            for slot in range(1, 5):
+                keys(*(codes.get(c, c) for c in f"touch /tmp/.monid-call-{slot}"), "ret")
+                time.sleep(.45)
+            keys("m", "o", "n", "i", "d", "spc", "minus", "w", "ret")
+            deadline = time.monotonic() + 8
+            while "Boot budget exhausted" not in " ".join(rows(snap("monid-limit"))):
+                assert time.monotonic() < deadline, "missing guest budget refusal"
+        assert token not in (out/"monid.log").read_bytes()
+        print("Monid ESP-AT and chunked TLS response passed")
+        sys.exit(0)
     results = []
     with boot(temp, "tls", devices=net+devices, delay=.085, captures=out) as (keys, snap):
         worker = threading.Thread(target=peer, daemon=True)
@@ -147,8 +254,6 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket
         worker.join(10)
         assert results == ["ok", "refused", "refused"], results
     print("Guest DNS, TLS, hostname and trust checks passed")
-    uart = ("-chardev", f"socket,id=radio,path={temp/'radio'},server=on,wait=off",
-            "-device", "isa-serial,index=1,chardev=radio")
     with boot(temp, "wifi", devices=devices+uart, delay=.09, captures=out) as (keys, snap):
         radio = threading.Thread(target=radio_peer, daemon=True)
         radio.start()

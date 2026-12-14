@@ -8,7 +8,10 @@ typedef struct {
     char *text;
     int end;
 } Token;
-static Token nodes[512];
+#ifndef JSON_NODES
+#define JSON_NODES 512
+#endif
+static Token nodes[JSON_NODES];
 static int used;
 static char *cursor;
 static void space(void) {
@@ -78,7 +81,7 @@ static int string_value(void) {
 }
 static int value(int depth) {
     space();
-    if (!*cursor || depth > 20 || used == 512)
+    if (!*cursor || depth > 20 || used == JSON_NODES)
         return 0;
     Token *t = nodes + used++;
     t->kind = *cursor;
