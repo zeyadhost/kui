@@ -515,14 +515,23 @@ impl<'a> Radio<'a> {
             return Err("no valid WFMP address");
         }
         self.command(0x10c, &wire::config(mac))?;
-        self.stage = "passive scan";
-        output("wifi: one passive scan, channels 1-11", None);
         if let Some(k) = &keys {
             self.events.survey = super::survey::Survey::for_network(&k.ssid);
         }
-        self.events.scanning = true;
-        self.command(0x10d, &wire::scan())?;
-        self.receive(5_000_000, "scan completion timeout", |e| e.complete)?;
+        for band in association::Band::ALL {
+            self.stage = match band {
+                association::Band::Low => "2.4 GHz passive scan",
+                association::Band::High => "5 GHz passive scan",
+            };
+            output(
+                &format!("wifi: {} channels {:?}", self.stage, band.channels()),
+                None,
+            );
+            self.events.begin_scan(band)?;
+            self.command(0x10d, &wire::scan(band))?;
+            self.receive(5_000_000, "scan completion timeout", |e| e.complete)?;
+        }
+        self.stage = "network selection";
         let ap = core::mem::take(&mut self.events.survey).finish(output)?;
         let log = &mut |s: &str| output(s, None);
         log(&format!(

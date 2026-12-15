@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Original byte encoders for the pinned 8000C firmware. No native Rust
 //! layout crosses the device boundary. Numbers below are wire offsets.
-use super::association::{self, Beacon, Exchange};
+use super::association::{self, Band, Beacon, Exchange};
 use super::firmware::{word, Result};
 use super::{survey::Survey, wpa};
 use alloc::{format, vec::Vec};
@@ -84,25 +84,29 @@ pub fn aux() -> [u8; 48] {
 
 // Linux v6.12 fw/api/scan.h iwl_scan_config_v1, iwl_scan_req_umac.v7,
 // iwl_scan_req_umac_tail_v1. Cross-checked with FreeBSD if_iwm_scan.c iwm_umac_scan.
-// The channel capacity TLV fixes the schedule offset, even for 11 channels.
-const CHANNELS: usize = 11;
+// The channel capacity TLV fixes the schedule offset, independent of pass size.
+
 const CAPACITY: usize = 52;
 pub const TAIL: usize = 48 + 8 * CAPACITY;
 pub fn config(mac: [u8; 6]) -> [u8; 36 + CAPACITY] {
     let mut body = [0; 36 + CAPACITY];
-    put(&mut body, 0, 0x2ef09 | ((CHANNELS as u32) << 26));
+    // Linux mvm/scan.c iwl_mvm_fill_scan_config_v1 lists both bands
+    // in one config. Version 7 channel descriptors carry the channel number.
+    let channels = Band::ALL.into_iter().flat_map(Band::channels);
+    let count = channels.clone().count();
+    put(&mut body, 0, 0x2ef09 | ((count as u32) << 26));
     put(&mut body, 4, 3);
     put(&mut body, 8, 3);
     put(&mut body, 12, 0x0fff0fff);
     body[24..28].copy_from_slice(&[10, 110, 44, 90]);
     body[28..34].copy_from_slice(&mac);
     body[34] = 1;
-    for n in 0..CHANNELS {
-        body[36 + n] = (n + 1) as u8;
+    for (n, &channel) in channels.enumerate() {
+        body[36 + n] = channel;
     }
     body
 }
-pub fn scan() -> [u8; TAIL + 1220] {
+pub fn scan(band: Band) -> [u8; TAIL + 1220] {
     let mut body = [0; TAIL + 1220];
     put(&mut body, 8, 2);
     // Passive, pass all, iteration complete, adaptive dwell. No probe
@@ -110,9 +114,9 @@ pub fn scan() -> [u8; TAIL + 1220] {
     put(&mut body, 12, 0x202c);
     body[16..24].copy_from_slice(&[10, 110, 44, 2, 10, 0, 44, 1]);
     put(&mut body, 40, 2);
-    body[45] = CHANNELS as u8;
-    for n in 0..CHANNELS {
-        body[48 + 8 * n + 4] = (n + 1) as u8;
+    body[45] = band.channels().len() as u8;
+    for (n, &channel) in band.channels().iter().enumerate() {
+        body[48 + 8 * n + 4] = channel;
         body[48 + 8 * n + 5] = 1;
     }
     body[TAIL + 2] = 1;
@@ -129,9 +133,8 @@ pub fn signal(data: &[u8]) -> Option<(u16, i16)> {
         .copied()
         .filter(|n| *n != 0)
         .min()?;
-    (1..=11)
-        .contains(&channel)
-        .then_some((channel, -i16::from(energy)))
+    Band::for_channel(channel)?;
+    Some((channel, -i16::from(energy)))
 }
 // At most one incoming EAPOL-Key. M1 can share the association RX page,
 // and M3 can precede the Q5 completion of M2. No general data queue.
@@ -181,6 +184,7 @@ pub struct Events {
     pub calibration: Vec<Vec<u8>>,
     pub init_done: bool,
     pub scanning: bool,
+    scan_band: Band,
     pub complete: bool,
     pub survey: Survey,
     pub exchange: Option<Exchange>,
@@ -198,6 +202,18 @@ pub struct Events {
     phy: Option<(u16, i16)>,
 }
 impl Events {
+    // Reuse the firmware scan slot only after its completion notification.
+    pub fn begin_scan(&mut self, band: Band) -> Result<()> {
+        if self.scanning {
+            return Err("previous scan still active");
+        }
+        self.complete = false;
+        self.phy = None;
+        self.scan_band = band;
+        self.scanning = true;
+        Ok(())
+    }
+
     // Linux v6.12 mvm/time-event.c iwl_mvm_time_event_response obtains
     // the UID here. OpenBSD if_iwm.c iwm_send_time_event_cmd permits zero,
     // while fw/api/time-event.h describes bit 0 as success. Accept either
@@ -277,7 +293,9 @@ impl Events {
             return Ok(());
         };
         if self.scanning {
-            self.survey.observe(data, channel, dbm, self.phy_gp2);
+            if Band::for_channel(channel) == Some(self.scan_band) {
+                self.survey.observe(data, channel, dbm, self.phy_gp2);
+            }
         } else if let Some(exchange) = &mut self.exchange {
             exchange.reply(data, channel);
             if let Some(keys) = &mut self.keys {

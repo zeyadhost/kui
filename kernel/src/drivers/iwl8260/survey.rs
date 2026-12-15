@@ -59,10 +59,14 @@ impl Survey {
         self.result = Some(ap);
     }
 
-    // One strongest observation per visible name. Pin the requested name
+    // One strongest observation per visible name and band. Pin the requested name
     // even if eight other networks are louder. Never bound selection by rows.
     fn record(&mut self, name: &[u8], channel: u16, dbm: i16, requested: bool) {
-        if let Some(row) = self.rows.iter_mut().find(|r| r.name.as_slice() == name) {
+        if let Some(row) = self
+            .rows
+            .iter_mut()
+            .find(|r| r.name.as_slice() == name && (r.channel <= 11) == (channel <= 11))
+        {
             if row.dbm < dbm {
                 row.channel = channel;
                 row.dbm = dbm;
@@ -139,10 +143,21 @@ impl Survey {
                 Some(&name),
             );
         }
-        self.result.ok_or(if self.rows.iter().any(|r| r.requested) {
+        let low = self.rows.iter().any(|r| r.requested && r.channel <= 11);
+        let high = self.rows.iter().any(|r| r.requested && r.channel > 11);
+        output(
+            match (low, high) {
+                (true, true) => "wifi: requested network heard on both 2.4 GHz and 5 GHz",
+                (true, false) => "wifi: requested network heard on 2.4 GHz only",
+                (false, true) => "wifi: requested network heard on 5 GHz only",
+                (false, false) => "wifi: requested network absent from both scanned bands",
+            },
+            None,
+        );
+        self.result.ok_or(if low || high {
             "requested network heard but no compatible WPA2 AP"
         } else {
-            "requested network not found on channels 1-11"
+            "requested network not found on scanned 2.4 or 5 GHz channels"
         })
     }
 }

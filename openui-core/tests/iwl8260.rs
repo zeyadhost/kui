@@ -43,12 +43,12 @@ fn fh_wrap_and_dma32_tfd() {
 }
 #[test]
 fn passive_v7_request_has_one_iteration_and_no_probe() {
-    let req = wire::scan();
+    let req = wire::scan(Band::Low);
     assert_eq!(req.len(), 1684);
     assert_eq!(req[45], 11);
     assert_eq!(word(&req, 12), Ok(0x202c));
     let cfg = wire::config([1; 6]);
-    assert_eq!(word(&cfg, 0).unwrap() >> 26, 11);
+    assert_eq!(word(&cfg, 0).unwrap() >> 26, 20);
     for i in 0..11 {
         assert_eq!(
             &req[48 + i * 8..56 + i * 8],
@@ -58,6 +58,21 @@ fn passive_v7_request_has_one_iteration_and_no_probe() {
     }
     assert_eq!(req[466], 1);
     assert_eq!(req[136..].iter().filter(|v| **v != 0).count(), 1);
+    let high = wire::scan(Band::High);
+    assert_eq!(high[45], 9);
+    assert_eq!(&high[..45], &req[..45]);
+    for (i, channel) in [36, 40, 44, 48, 149, 153, 157, 161, 165]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(cfg[47 + i], channel);
+        assert_eq!(
+            &high[48 + 8 * i..56 + 8 * i],
+            &[0, 0, 0, 0, channel, 1, 0, 0]
+        );
+    }
+    assert!(high[120..wire::TAIL].iter().all(|&b| b == 0));
+    assert_eq!(&high[wire::TAIL..], &req[wire::TAIL..]);
     assert_eq!(wire::AUX_QUEUE[3], 1);
     assert_eq!(wire::aux()[40], 2);
     let pages = wire::paging(0x200000);
@@ -98,7 +113,7 @@ fn alive_and_async_notices_can_share_a_page_with_a_reply() {
     assert!(rx.page(&[255; 8]).is_err());
     assert!(rx.page(&packet(0x6b, &[1, 0, 80, 0])).is_err());
 }
-use association::{beacon, Exchange, Step};
+use association::{beacon, Band, Exchange, Step};
 const LOCAL: [u8; 6] = [2, 0, 0, 0, 0, 1];
 const AP: [u8; 6] = [2, 0, 0, 0, 0, 2];
 
@@ -900,10 +915,11 @@ fn missing_network_never_falls_back_or_logs_names() {
     );
     assert_eq!(
         result.err(),
-        Some("requested network not found on channels 1-11")
+        Some("requested network not found on scanned 2.4 or 5 GHz channels")
     );
     assert_eq!(lines[2].1, "0x6576696c0aff");
-    assert!(lines[1..]
+    assert!(lines.last().unwrap().0.contains("absent from both"));
+    assert!(lines[1..3]
         .iter()
         .all(|(line, _)| line.contains("requested=no")
             && !line.contains("Wanted")
@@ -917,8 +933,9 @@ fn same_name_selects_strongest_eligible_bssid() {
     let b = lab_beacon(LOCAL, b"same");
     let (winner, lines) = lab_scan(b"same", &[(a.clone(), 65), (b, 42), (a, 70)]);
     assert_eq!(winner.unwrap().bssid, LOCAL);
-    assert_eq!(lines.len(), 2);
+    assert_eq!(lines.len(), 3);
     assert!(lines[1].0.contains("RSSI=-42"));
+    assert!(lines[2].0.contains("2.4 GHz only"));
 }
 
 #[test]
@@ -949,7 +966,7 @@ fn requested_ap_beyond_eight_names_still_wins_and_is_shown() {
     frames.push((lab_beacon(AP, b"wanted"), 80));
     let (winner, lines) = lab_scan(b"wanted", &frames);
     assert_eq!(winner.unwrap().dbm, -80);
-    assert_eq!(lines.len(), 9);
+    assert_eq!(lines.len(), 10);
     assert!(lines[0].0.contains("limit 8"));
     assert_eq!(lines[8].1, r#""wanted""#);
     assert!(lines[8].0.contains("requested=yes"));
@@ -965,7 +982,7 @@ fn hidden_off_channel_and_out_of_band_frames_are_neither_listed_nor_selected() {
     let pos = frame.len() - wpa::RSNE.len() - 6 - 3;
     assert_eq!(&frame[pos..pos + 3], &[3, 1, 6]);
     frame.drain(pos..pos + 3);
-    for channel in [0, 12, 36] {
+    for channel in [0, 12, 35, 52, 144, 166, 292] {
         scan.observe(&wrap(&frame), channel, -20, 0);
     }
     let mut names = 0;
@@ -973,6 +990,88 @@ fn hidden_off_channel_and_out_of_band_frames_are_neither_listed_nor_selected() {
     assert_eq!(names, 0);
     assert_eq!(
         result.err(),
-        Some("requested network not found on channels 1-11")
+        Some("requested network not found on scanned 2.4 or 5 GHz channels")
     );
+}
+
+fn high_beacon(channel: u8) -> Vec<u8> {
+    let mut f = lab_beacon(AP, b"test");
+    // Replace the 2.4 GHz rate and DS elements with eight OFDM rates.
+    f.splice(
+        42..61,
+        [1, 8, 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108, 3, 1, channel],
+    );
+    f
+}
+
+#[test]
+fn high_band_context_and_auth_use_only_ofdm() {
+    for &channel in Band::High.channels() {
+        let mut f = high_beacon(channel);
+        let mut ap = beacon(&wrap(&f), (channel.into(), -55)).unwrap();
+        ap.enable_wpa(b"test").unwrap();
+        assert_eq!(&ap.phy()[16..18], &[0, channel]);
+        assert_eq!((ap.mac(LOCAL)[32], ap.mac(LOCAL)[36]), (0, 0x15));
+        assert_eq!(ap.rate(), 12);
+        for step in [Step::Auth, Step::Assoc] {
+            assert_eq!(
+                word(&ap.tx(LOCAL, step, 0x10000).unwrap().cmd, 16),
+                Ok(0x400d)
+            );
+        }
+        let request = ap.request(LOCAL, Step::Assoc);
+        assert_eq!(
+            &request[34..44],
+            &[1, 8, 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108]
+        );
+        assert!(request.ends_with(wpa::RSNE));
+        f[45] = 2;
+        assert!(!beacon(&wrap(&f), (channel.into(), -55))
+            .unwrap()
+            .rates
+            .contains(&2));
+        f[45] = 0x82;
+        assert!(beacon(&wrap(&f), (channel.into(), -55)).is_none());
+    }
+}
+
+#[test]
+fn scan_passes_share_selection_but_reset_completion_and_filter_late_traffic() {
+    let mut high = over_air(&high_beacon(149), 40);
+    high[8 + 22] = 149;
+    let low = over_air(&lab_beacon(LOCAL, b"test"), 72);
+    let mut done = [0; 16];
+    done[6] = 1;
+    for low_present in [false, true] {
+        let mut rx = wire::Events::default();
+        rx.survey = survey::Survey::for_network(b"test");
+        rx.begin_scan(Band::Low).unwrap();
+        assert!(rx.begin_scan(Band::High).is_err());
+        rx.page(&high).unwrap();
+        assert!(rx.survey.result.is_none());
+        if low_present {
+            rx.page(&low).unwrap();
+        }
+        rx.page(&packet(0xf, &done)).unwrap();
+        rx.begin_scan(Band::High).unwrap();
+        assert!(!rx.complete);
+        rx.page(&low).unwrap();
+        rx.page(&high).unwrap();
+        rx.page(&packet(0xf, &done)).unwrap();
+        assert!(rx.complete);
+        let mut lines = Vec::new();
+        let ap = rx
+            .survey
+            .finish(&mut |s, _| lines.push(s.to_owned()))
+            .unwrap();
+        assert_eq!((ap.channel, ap.dbm), (149, -40));
+        assert!(lines
+            .iter()
+            .any(|s| s.contains("channel=149 RSSI=-40 dBm requested=yes")));
+        assert!(lines.last().unwrap().contains(if low_present {
+            "both 2.4 GHz and 5 GHz"
+        } else {
+            "5 GHz only"
+        }));
+    }
 }
