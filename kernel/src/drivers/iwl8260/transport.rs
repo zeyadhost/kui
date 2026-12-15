@@ -838,7 +838,7 @@ struct Station<'a, 'b> {
 }
 #[cfg(feature = "lab-https")]
 impl super::https::Link for Station<'_, '_> {
-    fn send(&mut self, frame: &[u8]) -> Result<()> {
+    fn send(&mut self, frame: &[u8], deadline: super::timing::HttpsDeadline) -> Result<()> {
         let r = &mut self.radio;
         let slot = r.events.data.as_ref().unwrap().next_slot()? as usize;
         let addr = r.address(FRAMES + slot * association::SLOT_BYTES);
@@ -848,11 +848,12 @@ impl super::https::Link for Station<'_, '_> {
             .as_mut()
             .unwrap()
             .ethernet(self.ap, self.keys, addr, frame)?;
+        deadline.elapsed_us(r.timer.now())?;
         r.submit(slot, &tx);
         drop(tx);
-        r.receive(400_000, "CCMP TX timeout", |e| {
-            e.data.as_ref().unwrap().status.is_some()
-        })?;
+        let (wait, reason) = deadline.tx_wait(r.timer.now())?;
+        r.receive(wait, reason, |e| e.data.as_ref().unwrap().status.is_some())?;
+        deadline.elapsed_us(r.timer.now())?;
         match r.events.data.as_ref().unwrap().status {
             Some(1 | 2) => Ok(()),
             _ => Err("CCMP TX failed"),

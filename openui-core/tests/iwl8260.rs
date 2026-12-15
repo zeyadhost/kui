@@ -1165,13 +1165,18 @@ fn one_shot_upload_requires_clean_build_and_valid_credential() {
 fn lab_record_is_fixed_size_and_rejects_missing_or_modified_data() {
     use log_record::{present, provision, unlock, MISSING, SIZE};
     assert_eq!(MISSING, "lab-log: ERROR no stored token, upload skipped");
-    assert!(!present(&[]));
-    assert!(!present(&[0; SIZE]));
-    assert!(!present(&[0; SIZE - 1]));
+    assert_eq!(present(&[]), Ok(false));
+    assert_eq!(present(&[0; SIZE]), Ok(false));
+    assert!(present(&[0; SIZE - 1]).is_err());
+    assert!(present(&[1; SIZE + 1]).is_err());
     let phrase = b"synthetic unlock phrase";
     let credential = [b'x'; 43];
     let mut record = provision(&credential, phrase, [7; 16]).unwrap();
     assert_eq!(record.len(), 104);
+    assert_eq!(present(&record), Ok(true));
+    let mut damaged = record;
+    damaged[0] ^= 1;
+    assert!(present(&damaged).is_err());
     assert!(!record.windows(credential.len()).any(|w| w == credential));
     assert!(unlock(&record, phrase).is_some_and(|p| *p == credential));
     record[55] ^= 1;
@@ -1179,11 +1184,66 @@ fn lab_record_is_fixed_size_and_rejects_missing_or_modified_data() {
 }
 
 #[test]
+fn https_wait_shares_the_session_deadline_even_across_tsc_wrap() {
+    let start = u64::MAX - 20_000;
+    let deadline = timing::HttpsDeadline {
+        start,
+        ticks_per_us: 2400,
+    };
+    let at = |us: u64| start.wrapping_add(us * 2400);
+    assert_eq!(deadline.tx_wait(at(0)), Ok((400_000, "CCMP TX timeout")));
+    assert_eq!(
+        deadline.tx_wait(at(14_990_000)),
+        Ok((10_000, "HTTPS boot deadline"))
+    );
+    assert_eq!(
+        deadline.tx_wait(at(14_999_999)),
+        Ok((1, "HTTPS boot deadline"))
+    );
+    assert_eq!(
+        deadline.elapsed_us(at(15_000_000)),
+        Err("HTTPS boot deadline")
+    );
+    assert!(deadline.tx_wait(at(15_000_001)).is_err());
+}
+
+#[test]
+fn lab_http_requires_final_status_and_complete_headers() {
+    let head = |s: &str| {
+        let mut bytes = s.bytes();
+        reply::response(|| bytes.next(), None)
+    };
+    let early = "HTTP/1.1 103 Early Hints\r\nLink: </file>\r\n\r\n";
+    let accepted = "HTTP/1.1 201 Created\r\nContent-Length: 9\r\n\r\n";
+    assert_eq!(head(accepted), Some(201));
+    assert_eq!(
+        head(&format!("{early}HTTP/1.1 100 Continue\r\n\r\n{accepted}")),
+        Some(201)
+    );
+    assert_eq!(head("HTTP/1.0 204 No Content\r\n\r\n"), Some(204));
+    assert_eq!(head(&format!("{}{accepted}", early.repeat(300))), None);
+    for bad in [
+        early,
+        "HTTP/1.1 101 Switching Protocols\r\n\r\nHTTP/1.1 201 OK\r\n\r\n",
+        "HTTP/1.1 201 Created\r\n",
+        "HTTP/1.1 201 Created\r\nX: a\r\n",
+        "HTTP/1.1 201 Created\r\nmalformed\r\n\r\n",
+        "HTTP/1.1 201 Created\r\nContent-Length: 7\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 201 Created\r\nContent-Length: 7\r\nContent-Length: 7\r\n\r\n",
+        "HTTP/1.1 201 Created\n\n",
+        "HTTP/1.1 2010 Invalid\r\n\r\n",
+    ] {
+        assert_eq!(head(bad), None);
+    }
+}
+
+#[test]
 fn lab_response_never_displays_arbitrary_headers_or_body() {
     fn show(code: u16, message: &str) -> String {
-        let mut bytes = message.bytes();
-        let mut out = [0; 256];
-        reply::first_line(|| bytes.next(), &mut out);
+        let response = format!("HTTP/1.1 {code} Fixture\r\n{message}");
+        let mut bytes = response.bytes();
+        let mut out = [0xff; 256];
+        assert_eq!(reply::response(|| bytes.next(), Some(&mut out)), Some(code));
         reply::diagnostic(code, &"d".repeat(40), &out).into()
     }
     let hidden = "[response unavailable or redacted]";
@@ -1193,41 +1253,40 @@ fn lab_response_never_displays_arbitrary_headers_or_body() {
         error
     );
     assert_eq!(
-        show(
-            401,
-            "Transfer-Encoding: chunked\r\n\r\n4\r\n{\"er\r\n9\r\nror\":401}\r\n0\r\n\r\n"
-        ),
-        error
+        show(401, &format!("Content-Length: 20\r\n\r\n{error}")),
+        hidden
     );
+    assert_eq!(show(401, &format!("\r\n{error}")), hidden);
+    assert_eq!(show(401, &format!("\r\n{error}\r")), hidden);
     assert_eq!(show(401, &format!("\r\n{error}\nprivate")), error);
-    assert_eq!(show(401, "\r\nBearer private"), hidden);
-    assert_eq!(show(401, &format!("\r\n{error}private")), hidden);
-    assert_eq!(show(403, &format!("\r\n{error}")), hidden);
+    assert_eq!(show(401, &format!("\r\n{error}\r\nprivate")), error);
+    assert_eq!(show(401, "\r\nBearer private\n"), hidden);
+    assert_eq!(show(401, &format!("\r\n{error}private\n")), hidden);
+    assert_eq!(show(403, &format!("\r\n{error}\n")), hidden);
+    let chunks = "Transfer-Encoding: chunked\r\n\r\n4\r\n{\"er\r\n9\r\nror\":401}";
+    for tail in ["", "\r\n", "\r\n0\r\n", "\r\n1\r\n", "\r\nxyz\r\n"] {
+        assert_eq!(show(401, &format!("{chunks}{tail}")), hidden);
+    }
+    assert_eq!(show(401, &format!("{chunks}\r\n0\r\n\r\n")), error);
     assert_eq!(
-        show(
-            401,
-            &format!("Content-Length: 13\r\nTransfer-Encoding: chunked\r\n\r\n{error}")
-        ),
-        hidden
-    );
-    assert_eq!(
-        show(401, &format!("{}\r\n{error}", "X: header\r\n".repeat(1000))),
-        hidden
+        show(401, &format!("{chunks}\r\n0\r\nX: private\r\n\r\n")),
+        error
     );
     let stamp = "2026-12-15T12:00:00.123Z";
     let success = format!(r#"{{"timestamp":"{stamp}","build":"{}"}}"#, "d".repeat(40));
-    assert_eq!(show(201, &format!("\r\n{success}")), success);
+    assert_eq!(show(201, "\r\n"), hidden);
+    assert_eq!(show(201, &format!("\r\n{success}\n")), success);
     assert_eq!(
         show(
             201,
-            &format!("\r\n{}", success.replace(stamp, "not-a-time"))
+            &format!("\r\n{}\n", success.replace(stamp, "not-a-time"))
         ),
         hidden
     );
     assert_eq!(
         show(
             201,
-            &format!("\r\n{}", success.replace(&"d".repeat(40), "private"))
+            &format!("\r\n{}\n", success.replace(&"d".repeat(40), "private"))
         ),
         hidden
     );

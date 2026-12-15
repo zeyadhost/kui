@@ -2,7 +2,7 @@
 //! Single boot-CPU session. No global NIC, socket descriptors, or task switch.
 //! The port can hold one frame in each direction. The driver polls the RX
 //! ring during synchronous TX and queues at most sixteen verified replies.
-use super::{firmware::Result, ipv4::DhcpMessage, Log, Timer};
+use super::{firmware::Result, ipv4::DhcpMessage, timing::HttpsDeadline, Log, Timer};
 use alloc::{vec, vec::Vec};
 use core::{ffi::c_void, slice};
 use smoltcp::{
@@ -13,7 +13,7 @@ use smoltcp::{
 use zeroize::Zeroizing;
 
 pub trait Link {
-    fn send(&mut self, frame: &[u8]) -> Result<()>;
+    fn send(&mut self, frame: &[u8], deadline: HttpsDeadline) -> Result<()>;
     fn recv(&mut self, buf: &mut [u8]) -> Result<usize>;
 }
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -74,7 +74,6 @@ impl Device for Port {
 
 use super::vault::{Vault, HOST};
 const ROOTS: &[u8] = include_bytes!(concat!(env!("LAB_TLS_DIR"), "/roots.der"));
-const MAX_MS: u64 = 15000;
 
 struct Session<'a> {
     link: &'a mut dyn Link,
@@ -83,14 +82,14 @@ struct Session<'a> {
     sockets: SocketSet<'static>,
     tcp: SocketHandle,
     timer: Timer,
-    start: u64,
+    deadline: HttpsDeadline,
     left: usize,
     error: Option<&'static str>,
 }
 impl Session<'_> {
     fn pump(&mut self) -> Result<()> {
-        let elapsed = self.timer.now().wrapping_sub(self.start) / self.timer.0 / 1000;
-        if elapsed >= MAX_MS || self.left == 0 {
+        let elapsed = self.deadline.elapsed_us(self.timer.now())? / 1000;
+        if self.left == 0 {
             return Err("HTTPS boot deadline");
         }
         self.left -= 1;
@@ -104,7 +103,7 @@ impl Session<'_> {
         );
         let len = core::mem::take(&mut self.port.tx.len);
         if len != 0 {
-            self.link.send(&self.port.tx.data[..len])?;
+            self.link.send(&self.port.tx.data[..len], self.deadline)?;
         }
         Ok(())
     }
@@ -161,12 +160,12 @@ unsafe extern "C" fn lab_send(ctx: *mut c_void, p: *const u8, n: usize) -> i32 {
     s.finish_io(r)
 }
 // BearSSL calls back while the same single-CPU connection is alive.
-// The output is the zero-initialized array supplied by request below.
+// HEAD passes a null output. Both methods must read the final header block.
 #[no_mangle]
-unsafe extern "C" fn lab_first_line(reader: *mut c_void, out: *mut [u8; 256]) {
+unsafe extern "C" fn lab_response(reader: *mut c_void, out: *mut [u8; 256]) -> i32 {
     let mut byte = Zeroizing::new(0u8);
     let read = || (br_sslio_read_all(reader, &mut *byte, 1) == 0).then_some(*byte);
-    super::reply::first_line(read, &mut *out);
+    super::reply::response(read, out.as_mut()).map_or(-3, i32::from)
 }
 
 extern "C" {
@@ -250,7 +249,10 @@ pub fn request(
         sockets,
         tcp,
         timer,
-        start: timer.now(),
+        deadline: HttpsDeadline {
+            start: timer.now(),
+            ticks_per_us: timer.0,
+        },
         left: 20_000_000,
         error: None,
     };
@@ -303,7 +305,7 @@ pub fn request(
         }
     }
     match status {
-        100..=599 => Ok(status as u16),
+        200..=599 => Ok(status as u16),
         -3 => Err("HTTPS response malformed"),
         _ => Err("TLS failed, check UTC and trust roots"),
     }

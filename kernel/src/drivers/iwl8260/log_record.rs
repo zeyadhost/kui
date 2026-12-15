@@ -43,12 +43,19 @@ pub fn provision(token: &[u8], phrase: &[u8], salt: [u8; 16]) -> Option<[u8; SIZ
     Some(data)
 }
 
-pub fn present(data: &[u8]) -> bool {
-    data.len() == SIZE && data.starts_with(MAGIC)
+// Only an absent module or the full, zero-filled placeholder means unconfigured.
+pub fn present(data: &[u8]) -> Result<bool, &'static str> {
+    if data.is_empty() || data == [0; SIZE] {
+        Ok(false)
+    } else if data.len() == SIZE && data.starts_with(MAGIC) {
+        Ok(true)
+    } else {
+        Err("invalid lab vault format, reprovision kui-log.vault")
+    }
 }
 
 pub fn unlock(data: &[u8], phrase: &[u8]) -> Option<Zeroizing<alloc::vec::Vec<u8>>> {
-    if !present(data) || !(12..=63).contains(&phrase.len()) {
+    if !present(data).ok()? || !(12..=63).contains(&phrase.len()) {
         return None;
     }
     let mut buf = Zeroizing::new([0u8; 80]);

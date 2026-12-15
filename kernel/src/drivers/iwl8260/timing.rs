@@ -22,3 +22,32 @@ pub fn tsc_hz(
         .filter(valid)
         .ok_or("no TSC frequency")
 }
+
+// Use one TSC origin and calibration for DNS, TCP, TLS and the radio wait.
+// The station may have been initialized with a different RTC sample.
+#[derive(Clone, Copy)]
+pub struct HttpsDeadline {
+    pub start: u64,
+    pub ticks_per_us: u64,
+}
+
+impl HttpsDeadline {
+    const LIMIT_US: u64 = 15_000_000;
+
+    pub fn elapsed_us(self, now: u64) -> Result<u64> {
+        let elapsed = now.wrapping_sub(self.start) / self.ticks_per_us;
+        if elapsed >= Self::LIMIT_US {
+            return Err("HTTPS boot deadline");
+        }
+        Ok(elapsed)
+    }
+
+    pub fn tx_wait(self, now: u64) -> Result<(u64, &'static str)> {
+        let remaining = Self::LIMIT_US - self.elapsed_us(now)?;
+        Ok(if remaining <= 400_000 {
+            (remaining, "HTTPS boot deadline")
+        } else {
+            (400_000, "CCMP TX timeout")
+        })
+    }
+}

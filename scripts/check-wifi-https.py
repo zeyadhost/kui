@@ -20,7 +20,7 @@ use crate::drivers::virtio_net as nic;
 use alloc::vec::Vec;
 struct TestLink(Vec<u8>);
 impl https::Link for TestLink {
-    fn send(&mut self, f:&[u8])->Result<()> {
+    fn send(&mut self, f:&[u8], _: timing::HttpsDeadline)->Result<()> {
         if f.len()>54 && f[12..14]==[8,0] && f[23]==17 && f[36..38]==[0,53] {
             let mut ans=f[42..].to_vec();
             ans[2..4].copy_from_slice(&[0x81,0x80]);
@@ -111,6 +111,8 @@ def image(tmp, port, build, record):
     (root/"kui-log.vault").write_bytes(record)
     cfg.write_text(cfg.read_text().rstrip()+"\n    module_path: boot():/kui-log.vault\n")
     pack(tmp, "post")
+    (root/"kui-log.vault").write_bytes(b"!" + record[1:])
+    pack(tmp, "damaged")
 
 
 def pack(tmp, name):
@@ -181,7 +183,7 @@ def serve(server, tmp, host, received, status, credential, build, phrase):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(tmp/(host+".pem"), tmp/(host+".key"))
-    if status == "missing":
+    if status in ("missing", "damaged"):
         type_hidden(tmp, "")
         return
     if credential:
@@ -213,6 +215,13 @@ def serve(server, tmp, host, received, status, credential, build, phrase):
                 assert len(body) == size and b"CCMP RX DHCP ACK verified" in body
                 assert b"[redacted]" in body
                 assert all(x not in body for x in [credential.encode(), b"testinput", b"private-canary"])
+                if status in ("short-headers", "short-body"):
+                    received.append(status)
+                    if status == "short-headers":
+                        tls.sendall(b"HTTP/1.1 201 Created\r\nX-Trace: cut\r\n")
+                    else:
+                        tls.sendall(b'HTTP/1.1 401 Unauthorized\r\nContent-Length: 20\r\n\r\n{"error":401}')
+                    return
                 if status == 502:
                     response = "Bearer " + credential
                 elif directory := os.getenv("KUI_PAGES_DIR"):
@@ -232,6 +241,8 @@ def serve(server, tmp, host, received, status, credential, build, phrase):
             else:
                 raw = response.encode()
                 framing = f"Content-Length: {len(raw)}"
+            if status == 201:
+                tls.sendall(b"HTTP/1.1 103 Early Hints\r\nLink: </file>\r\n\r\n")
             tls.sendall(f"HTTP/1.1 {status} Fixture\r\n{framing}\r\nConnection: close\r\n\r\n".encode()+raw)
     except (ssl.SSLError, ConnectionError):
         received.append(None)
@@ -257,15 +268,18 @@ with tempfile.TemporaryDirectory() as folder, socket.socket() as server:
         ("kernelui.pages.dev", 201, "online upload accepted (HTTP 201)"),
         ("kernelui.pages.dev", 401, 'ERROR upload authentication failed (HTTP 401) {"error":401}'),
         ("kernelui.pages.dev", 502, "ERROR upload failed (HTTP 502) [response unavailable or redacted]"),
+        ("kernelui.pages.dev", "short-headers", "lab-log: ERROR upload failed:"),
+        ("kernelui.pages.dev", "short-body", "HTTP 401) [response unavailable or redacted]"),
+        ("kernelui.pages.dev", "damaged", "invalid lab vault format"),
         ("kernelui.pages.dev", "missing", "lab-log: ERROR no stored token, upload skipped"),
     ]:
         received = []
-        credential = token if status in (201, 401, 502) else ""
+        credential = token if status in (201, 401, 502, "short-headers", "short-body") else ""
         (tmp/"tls.log").unlink(missing_ok=True)
         (tmp/"keys").unlink(missing_ok=True)
         thread = threading.Thread(target=serve, args=(server,tmp,host,received,status,credential,build,phrase),daemon=True)
         thread.start()
-        iso = "post.iso" if credential else ("missing.iso" if status=="missing" else "lab.iso")
+        iso = "post.iso" if credential else (f"{status}.iso" if status in ("missing", "damaged") else "lab.iso")
         with boot(tmp, "tls", captures=tmp, boot_iso=tmp/iso,
                   devices=("-netdev","user,id=test","-device","virtio-net-pci,netdev=test,disable-legacy=on",
                            "-monitor",f"unix:{tmp/'keys'},server=on,wait=off")):
@@ -274,15 +288,19 @@ with tempfile.TemporaryDirectory() as folder, socket.socket() as server:
             assert token not in log and phrase not in log
             assert "testinput" not in log and "private-canary" not in log
             assert "[home] RAM only" in log and "lab-log: discovery" not in log
-            if status == "missing":
+            if status in ("missing", "damaged"):
                 import select
                 assert not select.select([server], [], [], 0)[0]
                 assert log.count(expected) == 1 and "Unlock lab vault" not in log
+                if status == "damaged":
+                    assert "no stored token" not in log and "DHCP ACK" not in log
             else:
                 assert received == [status]
             if status == 201:
                 assert "lab-log: ERROR" not in log
                 assert '(HTTP 201) {"timestamp":"' in log and '"build":"'+build+'"}' in log
+            if status == "short-headers":
+                assert "upload accepted" not in log and "HTTP 201" not in log
             if expected:
                 assert expected in log
             else:

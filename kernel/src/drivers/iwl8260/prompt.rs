@@ -88,7 +88,7 @@ impl Session {
         if crate::boot_argument(b"wifi-log=online") && self.vault.is_none() {
             use super::log_record;
             let data = crate::boot_asset(b"kui-log.vault").unwrap_or_default();
-            if log_record::present(data) {
+            if log_record::present(data)? {
                 log("lab-log: Unlock lab vault (hidden). Esc cancels.");
                 let phrase = hidden(timer, 63, "invalid unlock phrase")?;
                 let token = log_record::unlock(data, &phrase).ok_or("lab vault unlock failed")?;
