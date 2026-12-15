@@ -41,10 +41,9 @@ impl volume::Media for xhci::Volume {
     }
 }
 
-fn export(record: record::Record) -> Result<Option<usize>> {
-    let drives = xhci::volumes();
+fn export(record: record::Record, drives: &[xhci::Volume]) -> Result<Option<usize>> {
     let mut target = None;
-    for stick in drives.iter().filter(|s| s.removable) {
+    for stick in drives.iter().filter(|s| s.removable == Some(true)) {
         for (base, sectors) in super::block::log_spans(*stick) {
             if let Some(file) = volume::find(stick, base, sectors)? {
                 if target.replace(file).is_some() {
@@ -66,34 +65,87 @@ fn export(record: record::Record) -> Result<Option<usize>> {
     .map(Some)
 }
 
+// Only on a failed lab export. Never buffer volume names in a boot record.
+fn inventory(drives: &[xhci::Volume], mut report: impl FnMut(&str)) {
+    let usb = xhci::info();
+    report(&format!(
+        "seeking FAT32 label=\"KUI-LOG\" on removable USB. xHCI running={} connected={} storage={}",
+        usb.running,
+        usb.connected_ports,
+        drives.len()
+    ));
+    if drives.is_empty() {
+        report("no USB mass storage identified before export");
+    }
+    for (index, &stick) in drives.iter().enumerate() {
+        let id = index + 1;
+        match stick.removable {
+            None => {
+                report(&format!("USB {id}: INQUIRY failed, skipped"));
+                continue;
+            }
+            Some(false) => {
+                report(&format!("USB {id}: fixed media, skipped"));
+                continue;
+            }
+            Some(true) => report(&format!("USB {id}: removable, {} sectors", stick.sectors)),
+        }
+        let Some(spans) = super::block::usb_inventory(stick) else {
+            report("partition table unreadable or invalid");
+            continue;
+        };
+        if spans.is_empty() {
+            report("no partition spans found");
+        }
+        for (base, sectors) in spans {
+            let description = volume::describe(&stick, base, sectors).unwrap_or_else(|e| e.into());
+            report(&format!("USB {id} LBA {base}: {description}"));
+        }
+    }
+}
+
 pub fn finish(fb: &mut crate::gfx::Framebuffer, row: &mut i32) {
     let Some(record) = RECORD.lock().take() else {
         return;
     };
-    let result = match export(record) {
-        Ok(None) => return,
-        Ok(Some(n)) => Ok(n),
-        Err(e) => Err(e),
+    let drives = xhci::volumes();
+    let reason = match export(record, &drives) {
+        Ok(Some(n)) => {
+            if *row + 16 > fb.height {
+                fb.clear(0);
+                *row = 8;
+            }
+            crate::boot_log(fb, row, &format!("lab-log: KUIBOOT.LOG appended {n} bytes"));
+            return;
+        }
+        Ok(None) => "log export failed, no volume matched",
+        Err(e) => e,
     };
-    if *row + 16 > fb.height {
+    // Keep the last few radio messages visible when there is room. Reserve
+    // the error banner even if the inventory fills a page.
+    if *row + 8 * 16 > fb.height {
         fb.clear(0);
         *row = 8;
     }
-    match result {
-        Ok(n) => crate::boot_log(fb, row, &format!("lab-log: KUIBOOT.LOG appended {n} bytes")),
-        Err(e) => {
-            crate::boot_log(
-                fb,
-                row,
-                &format!("lab-log: ERROR {e}; continuing to desktop"),
-            );
-            let start = crate::arch::pic_pit::uptime_ms();
-            for _ in 0..150_000_000 {
-                if crate::arch::pic_pit::uptime_ms().saturating_sub(start) >= 3000 {
-                    break;
-                }
-                core::hint::spin_loop();
-            }
+    inventory(&drives, |line| {
+        if *row + 48 > fb.height {
+            fb.clear(0);
+            *row = 8;
         }
+        crate::boot_log(fb, row, &format!("lab-log: {line}"));
+    });
+    let message = format!("lab-log: ERROR {reason}");
+    fb.fill_rect(0, *row, fb.width, 24, 0x9c1515);
+    fb.draw_text(8, *row + 4, &message, 0xffffff, true);
+    fb.present();
+    crate::serial_println!("{}", message);
+    *row += 24;
+    crate::boot_log(fb, row, "lab-log: continuing to desktop in 5 seconds");
+    let start = crate::arch::pic_pit::uptime_ms();
+    for _ in 0..500_000_000 {
+        if crate::arch::pic_pit::uptime_ms().saturating_sub(start) >= 5000 {
+            break;
+        }
+        core::hint::spin_loop();
     }
 }

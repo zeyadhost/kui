@@ -105,7 +105,7 @@ def boot(temp, image, home, readonly=False, removable=True, internal=None, secon
     assert "[block] home=" not in log and home.read_bytes() == before
     if internal:
         assert internal.read_bytes() == esp
-    print(next((line for line in log.splitlines() if line.startswith("lab-log:")), "silent"), flush=True)
+    print("\n".join(line for line in log.splitlines() if line.startswith("lab-log:")), flush=True)
     return log
 
 
@@ -127,16 +127,21 @@ def record(image, before, slot):
 def separate_usb(temp, internal, home):
     print("internal virtio boot without USB", flush=True)
     log = boot(temp, None, home, internal=internal)
-    assert "lab-log:" not in log and TRACE[-1] in log
+    assert TRACE[-1] in log and 'seeking FAT32 label="KUI-LOG"' in log
+    assert "no USB mass storage identified" in log and "log export failed, no volume matched" in log
 
     # Nonbootable removable disk, unrelated first partition, FAT32 second.
     stick = temp / "carrier.img"
     fat = temp / "partition.img"
-    offset = 4096 * 512
+    data_part = temp / "data.img"
+    with data_part.open("xb") as f:
+        f.truncate(16 * 1024**2)
+    subprocess.run(["mkfs.exfat", "-L", "COS_DATA", data_part], check=True)
+    offset = 34816 * 512
     with stick.open("xb") as f:
         f.truncate(offset + 64 * 1024**2)
     subprocess.run(["sfdisk", "--quiet", stick], check=True, input=(
-        b"label: dos\nstart=2048, size=2048, type=83\nstart=4096, type=c\n"))
+        b"label: dos\nstart=2048, size=32768, type=7\nstart=34816, type=c\n"))
     with fat.open("xb") as f:
         f.truncate(64 * 1024**2)
     subprocess.run(["mkfs.fat", "-F", "32", "-n", "KUI-LOG", fat], check=True)
@@ -144,9 +149,20 @@ def separate_usb(temp, internal, home):
     sentinel.write_bytes(b"unrelated data")
     subprocess.run(["mcopy", "-i", fat, sentinel, "::/"], check=True)
     with stick.open("r+b") as f, fat.open("rb") as source:
+        f.seek(2048 * 512)
+        with data_part.open("rb") as data_source:
+            shutil.copyfileobj(data_source, f)
         f.seek(offset)
         shutil.copyfileobj(source, f)
     before = stick.read_bytes()
+    print("mislabeled partition 2 beside an exFAT data volume", flush=True)
+    subprocess.run(["mlabel", "-i", f"{stick}@@{offset}", "::KUI_LOG"], check=True)
+    wrong = stick.read_bytes()
+    log = boot(temp, stick, home, internal=internal)
+    assert 'exFAT label="COS_DATA" (unsupported)' in log
+    assert 'FAT32 label="KUI_LOG" (label mismatch)' in log
+    assert "log export failed, no volume matched" in log and stick.read_bytes() == wrong
+    stick.write_bytes(before)
     print("internal virtio boot with separate USB partition 2", flush=True)
     assert "KUIBOOT.LOG appended" in boot(temp, stick, home, internal=internal)
     after = stick.read_bytes()
@@ -178,7 +194,8 @@ def check(temp):
     saved = image.read_bytes()
     assert "lab-log: ERROR" in boot(temp, image, home, readonly=True)
     assert image.read_bytes() == saved
-    assert "lab-log:" not in boot(temp, image, home, removable=False)
+    log = boot(temp, image, home, removable=False)
+    assert "fixed media, skipped" in log and "log export failed, no volume matched" in log
     assert image.read_bytes() == saved
 
     fixture = temp / "fixture.img"

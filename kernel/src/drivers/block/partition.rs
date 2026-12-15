@@ -13,13 +13,26 @@ fn u64le(b: &[u8], i: usize) -> u64 {
 }
 
 pub(super) fn candidates(disk: &mut Disk) -> Option<Vec<Span>> {
-    spans(disk, false)
+    spans(disk, Purpose::Import)
 }
 
-pub(super) fn spans(disk: &mut Disk, lab: bool) -> Option<Vec<Span>> {
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Purpose {
+    Import,
+    #[cfg(feature = "wifi-probe")]
+    Log,
+    Inventory,
+}
+
+pub(super) fn spans(disk: &mut Disk, purpose: Purpose) -> Option<Vec<Span>> {
+    let lab = purpose != Purpose::Import;
+    let inventory = purpose == Purpose::Inventory;
     let mut first = [0; 512];
     if disk.sectors == 0 || !disk.io(0, Request::Read(&mut first)) || first[510..] != [0x55, 0xaa] {
         return None;
+    }
+    if inventory && &first[3..11] == b"EXFAT   " {
+        return Some(vec![(0, disk.sectors)]);
     }
     if first[11..13] == [0, 2]
         && (if lab {
@@ -40,7 +53,7 @@ pub(super) fn spans(disk: &mut Disk, lab: bool) -> Option<Vec<Span>> {
         if lab && entries.count() != 1 {
             return None;
         } // hybrid partition table
-        return gpt(disk, lab);
+        return gpt(disk, lab, inventory);
     }
     let mut spans = Vec::new();
     let mut all = Vec::new();
@@ -55,7 +68,7 @@ pub(super) fn spans(disk: &mut Disk, lab: bool) -> Option<Vec<Span>> {
             return None;
         }
         all.push((start, count));
-        if eligible {
+        if eligible || inventory {
             spans.push((start, count));
         }
     }
@@ -73,7 +86,7 @@ fn disjoint(spans: &mut [Span]) -> Option<()> {
         .then_some(())
 }
 
-fn gpt(disk: &mut Disk, lab: bool) -> Option<Vec<Span>> {
+fn gpt(disk: &mut Disk, lab: bool, inventory: bool) -> Option<Vec<Span>> {
     let mut header = [0; 512];
     if disk.sectors < 3
         || !disk.io(1, Request::Read(&mut header))
@@ -129,7 +142,7 @@ fn gpt(disk: &mut Disk, lab: bool) -> Option<Vec<Span>> {
         }
         all.push((start, end - start + 1));
         // Do not write GPT read-only, hidden or platform-reserved volumes.
-        if !lab || u64le(slot, 48) & ((1 << 60) | (1 << 62) | 1) == 0 {
+        if !lab || inventory || u64le(slot, 48) & ((1 << 60) | (1 << 62) | 1) == 0 {
             spans.push((start, end - start + 1));
         }
     }

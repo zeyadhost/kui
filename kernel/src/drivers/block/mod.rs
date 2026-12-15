@@ -167,7 +167,15 @@ impl Dma {
 #[cfg(feature = "wifi-probe")]
 pub(super) fn log_spans(usb: super::xhci::Volume) -> alloc::vec::Vec<(u64, u64)> {
     let mut disk = Disk::new(usb.sectors, Transport::Usb(usb));
-    partition::spans(&mut disk, true).unwrap_or_default()
+    partition::spans(&mut disk, partition::Purpose::Log).unwrap_or_default()
+}
+
+// Read-only diagnostics include non-candidates such as an exFAT data partition.
+// Never feed this broader list into the writer.
+#[cfg(feature = "wifi-probe")]
+pub(super) fn usb_inventory(usb: super::xhci::Volume) -> Option<alloc::vec::Vec<(u64, u64)>> {
+    let mut disk = Disk::new(usb.sectors, Transport::Usb(usb));
+    partition::spans(&mut disk, partition::Purpose::Inventory)
 }
 
 pub fn init() {

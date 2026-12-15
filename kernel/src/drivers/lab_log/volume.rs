@@ -1,7 +1,7 @@
 //! Small FAT32 writer for one root file. Discovery never writes. Publish a
 //! new entry only after flushing its zeroed data and mirrored allocation chain.
 //! Later boots change only the unused record they are appending.
-use alloc::{vec, vec::Vec};
+use alloc::{format, string::String, vec, vec::Vec};
 
 pub const SLOT: usize = 64 * 1024;
 const SLOTS: usize = 16;
@@ -200,6 +200,15 @@ pub struct Target<'a, M> {
 }
 
 pub fn find<M: Media>(media: &M, base: u64, sectors: u64) -> Result<Option<Target<'_, M>>> {
+    inspect(media, base, sectors, &mut None)
+}
+
+fn inspect<'a, M: Media>(
+    media: &'a M,
+    base: u64,
+    sectors: u64,
+    seen: &mut Option<[u8; 11]>,
+) -> Result<Option<Target<'a, M>>> {
     let mut b = [0; BLOCK];
     if sectors < 65525 || base.checked_add(sectors).is_none() {
         return Ok(None);
@@ -275,6 +284,7 @@ pub fn find<M: Media>(media: &M, base: u64, sectors: u64) -> Result<Option<Targe
                         check_terminator = true;
                     }
                 } else if e[11] == 8 {
+                    *seen = Some(e[..11].try_into().unwrap());
                     if label.replace(&e[..11] == LABEL).is_some() {
                         conflict = true;
                     }
@@ -353,4 +363,71 @@ impl<M: Media> Target<'_, M> {
         }
         Err("KUIBOOT.LOG full; archive it and remove the file")
     }
+}
+
+// Label bytes are untrusted. Keep one line per volume on screen and serial.
+fn printable(value: u16) -> char {
+    match value {
+        32..=126 if value != 34 && value != 92 => value as u8 as char,
+        _ => '?',
+    }
+}
+
+// Diagnostic only. Microsoft exFAT specification, boot sector (section 3)
+// and Volume Label Directory Entry (7.3). Bound the read to the first
+// root cluster and never follow a link or write to this filesystem.
+fn exfat_label(media: &impl Media, base: u64, sectors: u64, b: &Sector) -> Result<String> {
+    if b[108] != 9 || b[109] > 16 || dword(b, 96) < 2 {
+        return Err("exFAT label unavailable");
+    }
+    let count = 1u64 << b[109];
+    let root = u64::from(dword(b, 88)) + u64::from(dword(b, 96) - 2) * count;
+    if root + count > sectors {
+        return Err("exFAT root out of bounds");
+    }
+    let mut sector = [0; BLOCK];
+    for offset in 0..count.min(64) {
+        media.read(base + root + offset, &mut sector)?;
+        for e in sector.chunks_exact(32) {
+            if e[0] == 0 {
+                return Ok("<none>".into());
+            }
+            if e[0] == 0x83 && e[1] <= 11 {
+                return Ok((0..usize::from(e[1]))
+                    .map(|i| printable(word(e, 2 + i * 2)))
+                    .collect());
+            }
+        }
+    }
+    Err("exFAT label outside scan")
+}
+
+pub fn describe(media: &impl Media, base: u64, sectors: u64) -> Result<String> {
+    if sectors == 0 || base.checked_add(sectors).is_none() {
+        return Err("invalid span");
+    }
+    let mut b = [0; BLOCK];
+    media.read(base, &mut b)?;
+    if &b[3..11] == b"EXFAT   " {
+        let name = exfat_label(media, base, sectors, &b)?;
+        return Ok(format!("exFAT label=\"{name}\" (unsupported)"));
+    }
+    if &b[3..11] == b"NTFS    " {
+        return Ok("NTFS label unavailable (unsupported)".into());
+    }
+    let mut seen = None;
+    let matched = inspect(media, base, sectors, &mut seen)?.is_some();
+    if let Some(name) = seen {
+        let text: String = name.iter().map(|&c| printable(c.into())).collect();
+        let reason = if matched {
+            "label matches"
+        } else {
+            "label mismatch"
+        };
+        return Ok(format!("FAT32 label=\"{}\" ({reason})", text.trim_end()));
+    }
+    if &b[82..90] == b"FAT32   " {
+        return Ok("FAT32 (no root label or unsupported layout)".into());
+    }
+    Ok("unknown filesystem, label unavailable".into())
 }
