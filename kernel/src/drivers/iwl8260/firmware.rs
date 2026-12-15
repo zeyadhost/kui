@@ -62,6 +62,7 @@ pub fn parse(bytes: &[u8]) -> Result<Firmware<'_>> {
         return Err("bad TLV header");
     }
     let mut fw = Firmware::default();
+    let mut key_api = None;
     let mut tail = &bytes[88..];
     let (mut channels, mut paging, mut ncpu, mut caps, mut scan_api) = (0, 0, 0, 0, 0);
     while !tail.is_empty() {
@@ -79,6 +80,7 @@ pub fn parse(bytes: &[u8]) -> Result<Firmware<'_>> {
             },
             23 => fw.phy = word(data, 0)?,
             27 => ncpu = word(data, 0)?,
+            29 if word(data, 0)? == 0 => key_api = Some(word(data, 4)?),
             29 if word(data, 0)? == 1 => scan_api = word(data, 4)?,
             30 if word(data, 0)? == 0 => caps = word(data, 4)?,
             31 => channels = word(data, 0)?,
@@ -93,6 +95,9 @@ pub fn parse(bytes: &[u8]) -> Result<Firmware<'_>> {
         || fw.phy != 0x330018
         || channels != 52
         || caps & 0x1004 != 0x1004
+        // Linux fw/file.h IWL_UCODE_TLV_API_TKIP_MIC_KEYS (bit 29).
+        // This pinned image uses ADD_STA_KEY v1 only.
+        || key_api.is_none_or(|flags| flags & (1 << 29) != 0)
         || scan_api & 0x4000401 != 1
         || paging != 38 * 4096
     {

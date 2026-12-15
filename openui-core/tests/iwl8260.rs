@@ -1,8 +1,13 @@
 extern crate alloc;
 #[path = "../../kernel/src/drivers/iwl8260/association.rs"]
 mod association;
+#[path = "../../kernel/src/drivers/iwl8260/ccmp.rs"]
+mod ccmp;
 #[path = "../../kernel/src/drivers/iwl8260/firmware.rs"]
 mod firmware;
+#[allow(dead_code)]
+#[path = "../../kernel/src/net/ipv4.rs"]
+mod ipv4;
 #[path = "../../kernel/src/drivers/iwl8260/survey.rs"]
 mod survey;
 #[path = "../../kernel/src/drivers/iwl8260/wire.rs"]
@@ -1111,3 +1116,6 @@ fn scan_passes_share_selection_but_reset_completion_and_filter_late_traffic() {
         }));
     }
 }
+
+#[path = "iwl8260/protected_data.rs"]
+mod protected_data;

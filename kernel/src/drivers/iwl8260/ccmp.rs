@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: MIT
+//! One associated station, two protected broadcasts, no persistent interface.
+//! CCMP runs in the 8260. The host owns PN allocation and RX replay checks.
+use super::{
+    association::{checked_frame, Beacon, Tx},
+    firmware::{word, Result},
+    ipv4::{self, DhcpMessage, DHCP_ACK, DHCP_NAK, DHCP_OFFER, IP_PROTO_UDP},
+    wpa::DataKeys,
+};
+use alloc::vec::Vec;
+use zeroize::Zeroizing;
+
+const LLC_IP: [u8; 8] = [0xaa, 0xaa, 3, 0, 0, 0, 8, 0];
+const BROADCAST: [u8; 4] = [255; 4];
+
+// Linux v6.12 fw/api/sta.h iwl_mvm_add_sta_key_cmd_v1 and mvm/sta.c
+// iwl_mvm_send_sta_key. Station 0, independent firmware key slots 0 and 1.
+// The v1 sequence field has a two-byte hole after the first two PN bytes.
+pub fn install(keys: &DataKeys, group: bool) -> Zeroizing<[u8; 64]> {
+    let mut b = Zeroizing::new([0u8; 64]);
+    b[1] = u8::from(group);
+    b[2] = 2 | 8; // CCM, key mapping
+    if group {
+        b[3] = 0x40 | keys.id;
+        b[4..20].copy_from_slice(&*keys.group);
+        let pn = keys.rsc.to_le_bytes();
+        b[36..38].copy_from_slice(&pn[..2]);
+        b[40..44].copy_from_slice(&pn[2..6]);
+    } else {
+        b[4..20].copy_from_slice(&*keys.pair);
+    }
+    b
+}
+
+// OpenBSD if_iwmreg.h iwm_mcast_filter_cmd. Allow broadcast replies on
+// this BSS. Only the matching DHCP transaction can enter the receive slot.
+pub fn multicast(ap: &Beacon) -> [u8; 12] {
+    let mut cmd = [0; 12];
+    cmd[0] = 1;
+    cmd[3] = 1;
+    cmd[4..10].copy_from_slice(&ap.bssid);
+    cmd
+}
+
+pub struct Probe {
+    ap: [u8; 6],
+    local: [u8; 6],
+    channel: u16,
+    xid: u32,
+    group_id: u8,
+    // Non-QoS and QoS priority zero share counter zero.
+    pn: [[u64; 16]; 2],
+    slot: u8,
+    offer: Option<DhcpMessage>,
+    pub status: Option<u8>,
+    pub reply: Option<DhcpMessage>,
+}
+
+impl Probe {
+    pub fn new(ap: &Beacon, local: [u8; 6], xid: u32, keys: &DataKeys) -> Self {
+        Self {
+            ap: ap.bssid,
+            local,
+            channel: ap.channel,
+            xid,
+            group_id: keys.id,
+            pn: [[0; 16], [keys.rsc; 16]],
+            slot: 3,
+            offer: None,
+            status: None,
+            reply: None,
+        }
+    }
+
+    // OpenBSD if_iwm.c iwm_tx and Linux fw/api/tx.h iwl_tx_cmd. Q5 TID 8
+    // (non-QoS) to the AP. Even broadcast IP uses the pairwise key to the AP.
+    // Only slots 4 and 5 ever transmit under this fresh TK, with PN 1 and 2.
+    pub fn transmit(&mut self, ap: &Beacon, keys: &DataKeys, slot: u8, addr: u32) -> Result<Tx> {
+        if slot != self.slot + 1 || ap.bssid != self.ap {
+            return Err("invalid CCMP TX order");
+        }
+        let dhcp = match slot {
+            4 => ipv4::build_dhcp_discover(self.local, self.xid),
+            5 => {
+                let offer = self
+                    .reply
+                    .filter(|r| r.msg_type == DHCP_OFFER)
+                    .ok_or("missing DHCP offer")?;
+                if !matches!(self.status, Some(1 | 2)) {
+                    return Err("DISCOVER TX incomplete");
+                }
+                self.offer = Some(offer);
+                ipv4::build_dhcp_request(self.local, self.xid, offer.yiaddr, offer.server_id)
+            }
+            _ => return Err("CCMP probe finished"),
+        };
+        let udp = ipv4::build_udp([0; 4], BROADCAST, 68, 67, &dhcp);
+        let ip = ipv4::build_ipv4([0; 4], BROADCAST, IP_PROTO_UDP, slot.into(), &udp);
+        let mut frame = Vec::with_capacity(40 + ip.len());
+        frame.extend([8, 0x41, 0, 0]); // protected ToDS data
+        frame.extend(self.ap);
+        frame.extend(self.local);
+        frame.extend([255; 6]);
+        frame.extend([0, 0]);
+        frame.extend([slot - 3, 0, 0, 0x20, 0, 0, 0, 0]);
+        frame.extend(LLC_IP);
+        frame.extend(ip);
+        let mut tx = ap.descriptor(&frame, slot, 0, addr)?;
+        tx.cmd[21] = 2;
+        tx.cmd[24..40].copy_from_slice(&*keys.pair);
+        // SCD includes the eight-byte MIC supplied by the device.
+        tx.count = (u16::from_le_bytes(tx.count) + 2).to_le_bytes();
+        self.slot = slot;
+        self.status = None;
+        self.reply = None;
+        Ok(tx)
+    }
+
+    pub fn completion(&mut self, slot: u8, data: &[u8]) -> Result<()> {
+        if slot == self.slot && self.status.is_none() {
+            if data.len() < 44 || data[0] != 1 {
+                return Err("invalid CCMP TX status");
+            }
+            self.status = Some(data[36]);
+        }
+        Ok(())
+    }
+
+    pub fn receive(&mut self, data: &[u8], channel: u16) {
+        if self.channel != channel || self.slot < 4 || self.reply.is_some() {
+            return;
+        }
+        if let Some(payload) = self.open(data) {
+            self.reply = self.parse_reply(payload);
+        }
+    }
+
+    // OpenBSD if_iwmreg.h IWM_RX_MPDU_RES_STATUS_* and iwm_ccmp_decap.
+    // Require hardware decryption and integrity verification. IV stays in
+    // the RX frame. IPv4 total length excludes any trailing MIC or padding.
+    fn open<'a>(&mut self, data: &'a [u8]) -> Option<&'a [u8]> {
+        let f = checked_frame(data)?;
+        let status = word(data, 4 + f.len()).ok()?;
+        if status & 0xf40 != 0xa40
+            || f.len() < 32
+            || f[1] & !0x38 != 0x42
+            || f[10..16] != self.ap
+            || f[22] & 15 != 0
+        {
+            return None;
+        }
+        let (off, tid) = match f[0] {
+            8 => (24, 0),
+            0x88 if f[24] & 0x80 == 0 => (26, usize::from(f[24] & 15)),
+            _ => return None,
+        };
+        let group = f[4..10] == [255; 6];
+        if !group && f[4..10] != self.local {
+            return None;
+        }
+        let iv = f.get(off..off + 8)?;
+        let id = if group { self.group_id } else { 0 };
+        if iv[2] != 0 || iv[3] != (0x20 | id << 6) {
+            return None;
+        }
+        let pn = u64::from_le_bytes([iv[0], iv[1], iv[4], iv[5], iv[6], iv[7], 0, 0]);
+        let last = &mut self.pn[usize::from(group)][tid];
+        if pn <= *last {
+            return None;
+        }
+        *last = pn;
+        f[off + 8..].strip_prefix(&LLC_IP)
+    }
+
+    fn parse_reply(&self, ip: &[u8]) -> Option<DhcpMessage> {
+        let (h, udp) = ipv4::parse_ipv4(ip)?;
+        if h.protocol != IP_PROTO_UDP
+            || ip[6] & 0xbf != 0
+            || ip[7] != 0
+            || ipv4::checksum(&ip[..usize::from(h.ihl) * 4]) != 0
+        {
+            return None;
+        }
+        let (u, b) = ipv4::parse_udp(udp)?;
+        if (u.src_port, u.dst_port) != (67, 68) || usize::from(u.length) != udp.len() {
+            return None;
+        }
+        let sum = ipv4::pseudo_header_sum(h.src, h.dst, h.protocol, u.length);
+        if u.checksum != 0 && ipv4::checksum_finish(ipv4::checksum_partial(sum, udp)) != 0 {
+            return None;
+        }
+        let msg = ipv4::parse_dhcp(b)?;
+        if b[1..3] != [1, 6]
+            || b[28..34] != self.local
+            || msg.xid != self.xid
+            || !valid_options(&b[240..])
+            || !unicast(msg.server_id)
+        {
+            return None;
+        }
+        if msg.msg_type != DHCP_NAK
+            && (!unicast(msg.yiaddr) || (h.dst != BROADCAST && h.dst != msg.yiaddr))
+        {
+            return None;
+        }
+        match self.offer {
+            None if msg.msg_type == DHCP_OFFER => Some(msg),
+            Some(o)
+                if msg.server_id == o.server_id
+                    && (msg.msg_type == DHCP_NAK
+                        || (msg.msg_type == DHCP_ACK && msg.yiaddr == o.yiaddr)) =>
+            {
+                Some(msg)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn unicast(ip: [u8; 4]) -> bool {
+    matches!(ip[0],1..=126|128..=223)
+}
+
+// RFC 2131 §4.4.1. Require an explicit server identifier, never siaddr
+// (the next boot server), and reject truncated or duplicate selectors.
+fn valid_options(mut b: &[u8]) -> bool {
+    let mut kind = false;
+    let mut server = false;
+    while let Some((&code, rest)) = b.split_first() {
+        b = rest;
+        match code {
+            0 => continue,
+            255 => return kind && server,
+            _ => {}
+        }
+        let Some((&len, rest)) = b.split_first() else {
+            return false;
+        };
+        let Some(tail) = rest.get(usize::from(len)..) else {
+            return false;
+        };
+        match code {
+            53 if !kind && len == 1 => kind = true,
+            54 if !server && len == 4 => server = true,
+            53 | 54 => return false,
+            _ => {}
+        }
+        b = tail;
+    }
+    false
+}

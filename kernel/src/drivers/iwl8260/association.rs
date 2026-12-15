@@ -409,10 +409,10 @@ impl Beacon {
         self.descriptor(&frame, slot, 0, addr)
     }
 
-    fn descriptor(&self, frame: &[u8], slot: u8, timeout: u8, addr: u32) -> Result<Tx> {
+    pub(super) fn descriptor(&self, frame: &[u8], slot: u8, timeout: u8, addr: u32) -> Result<Tx> {
         addr.checked_add(59 + frame.len() as u32)
             .ok_or("TX beyond DMA32")?;
-        let mut cmd = [0; 256];
+        let mut cmd = [0; SLOT_BYTES];
         cmd[..4].copy_from_slice(&[0x1c, 0, slot, QUEUE]);
         cmd[4..6].copy_from_slice(&(frame.len() as u16).to_le_bytes());
         put(&mut cmd, 8, 0x3008); // ACK, BT disable, firmware sequence
@@ -447,8 +447,9 @@ impl Drop for Tx {
         zeroize::Zeroize::zeroize(&mut self.cmd);
     }
 }
+pub const SLOT_BYTES: usize = 512;
 pub struct Tx {
-    pub cmd: [u8; 256],
+    pub cmd: [u8; SLOT_BYTES],
     pub tfd: [u8; 128],
     pub count: [u8; 2],
 }

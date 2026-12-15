@@ -189,6 +189,7 @@ pub struct Events {
     pub survey: Survey,
     pub exchange: Option<Exchange>,
     pub keys: Option<KeyEvents>,
+    pub data: Option<super::ccmp::Probe>,
     phy_gp2: u32,
     pub session_active: bool,
     session_uid: Option<u32>,
@@ -292,6 +293,10 @@ impl Events {
         let Some((channel, dbm)) = self.phy.take() else {
             return Ok(());
         };
+        if let Some(probe) = &mut self.data {
+            probe.receive(data, channel);
+            return Ok(());
+        }
         if self.scanning {
             if Band::for_channel(channel) == Some(self.scan_band) {
                 self.survey.observe(data, channel, dbm, self.phy_gp2);
@@ -326,6 +331,9 @@ impl Events {
                 return Err("firmware error response");
             }
             if page[7] == 0 && self.pending == Some((id, page[6])) {
+                if id == 0x17 && (data.len() != 4 || self.status != 1) {
+                    return Err("CCMP station key rejected");
+                }
                 if id == 0x18 && (data.len() < 4 || self.status & 0xff != 1) {
                     return Err("station status");
                 }
@@ -337,7 +345,9 @@ impl Events {
                 }
                 self.pending = None;
             } else if id == 0x1c && page[7] == association::QUEUE {
-                if let Some(exchange) = &mut self.exchange {
+                if let Some(probe) = &mut self.data {
+                    probe.completion(page[6], data)?;
+                } else if let Some(exchange) = &mut self.exchange {
                     exchange.completion(page[6], data)?;
                 } else if let Some(keys) = &mut self.keys {
                     if keys.slot == Some(page[6]) && keys.status.is_none() {
@@ -363,7 +373,11 @@ impl Events {
                         self.calibration
                             .push(data.get(..size).ok_or("calibration length")?.to_vec());
                     }
-                    0xc0 if self.scanning || self.exchange.is_some() || self.keys.is_some() => {
+                    0xc0 if self.scanning
+                        || self.exchange.is_some()
+                        || self.keys.is_some()
+                        || self.data.is_some() =>
+                    {
                         self.phy = signal(data);
                         self.phy_gp2 = word(data, 4).unwrap_or(0);
                     }
