@@ -179,6 +179,17 @@ impl<M: Media> Fat<'_, M> {
             self.media.write(sector, &info)?;
         }
         self.media.flush()?;
+        // A successful USB completion alone does not prove flash retained
+        // the FAT writes. Re-read both copies before publishing the name.
+        self.page = None;
+        if self.chain(chain[0], count)? != chain {
+            return Err("FAT32 allocation readback failed");
+        }
+        let mut check = [0; BLOCK];
+        self.media.read(dir, &mut check)?;
+        if check != entry {
+            return Err("FAT32 root changed before publication");
+        }
         let item = &mut entry[offset..offset + 32];
         item.fill(0);
         item[..11].copy_from_slice(NAME);
@@ -188,6 +199,10 @@ impl<M: Media> Fat<'_, M> {
         item[28..32].copy_from_slice(&(BYTES as u32).to_le_bytes());
         self.media.write(dir, &entry)?;
         self.media.flush()?;
+        self.media.read(dir, &mut check)?;
+        if check != entry {
+            return Err("FAT32 directory readback failed");
+        }
         Ok(chain)
     }
 }

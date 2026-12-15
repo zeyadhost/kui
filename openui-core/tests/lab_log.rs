@@ -68,6 +68,7 @@ struct Usb {
     bytes: RefCell<Vec<u8>>,
     writes: Cell<usize>,
     fail_flush: Cell<bool>,
+    corrupt_at: Cell<Option<usize>>,
 }
 impl Usb {
     fn new() -> Self {
@@ -98,6 +99,7 @@ impl Usb {
             bytes: RefCell::new(b),
             writes: Cell::new(0),
             fail_flush: Cell::new(false),
+            corrupt_at: Cell::new(None),
         }
     }
     fn blank() -> Self {
@@ -128,6 +130,9 @@ impl Media for Usb {
         assert!(start >= FAT && data.len() <= SLOT);
         let mut b = self.bytes.borrow_mut();
         b[start..start + data.len()].copy_from_slice(data);
+        if self.corrupt_at.get() == Some(start) {
+            b[start + 12] ^= 1;
+        }
         self.writes.set(self.writes.get() + 1);
         Ok(())
     }
@@ -279,4 +284,16 @@ fn inventory_rejects_exfat_root_outside_its_partition() {
         Err("exFAT root out of bounds")
     );
     assert_eq!(usb.writes.get(), 0);
+}
+
+#[test]
+fn silent_corruption_does_not_report_success_or_publish_a_bad_chain() {
+    let usb = Usb::blank();
+    usb.corrupt_at.set(Some(FAT + SIZE));
+    assert_eq!(usb.save(), Err("FAT32 copies disagree"));
+    assert_eq!(usb.bytes.borrow()[ROOT + 32], 0);
+    let usb = Usb::blank();
+    usb.corrupt_at.set(Some(ROOT));
+    assert_eq!(usb.save(), Err("FAT32 directory readback failed"));
+    assert_eq!(usb.bytes.borrow()[LOG], 0);
 }
