@@ -25,7 +25,8 @@ if [[ ${KUI_WIFI_PROBE:-0} == 1 ]]; then
   export KUI_BUILD_SHA
   ISO_ROOT=build/wifi-root
   OUT_ISO=build/kui-wifi.iso
-  features=(--features wifi-probe --target-dir ../build/wifi-target)
+  bash scripts/build-lab-tls.sh
+  features=(--features lab-https --target-dir ../build/wifi-target)
   KERNEL_ELF=build/wifi-target/x86_64-unknown-none/release/kui-kernel
   python3 - <<'VERIFY'
 import hashlib, json, pathlib
@@ -85,6 +86,7 @@ cp -r gpu "$ISO_ROOT/userspace-source/"
 cp build/tools/{busybox.tar.bz2,musl.tar.gz,tcc.tar.bz2} scripts/build-tools.sh scripts/pack-sdk.py userspace/{hello.c,paint.c,kui.h} "$ISO_ROOT/userspace-source/"
 cp build/tools/{bearssl.tar.gz,cacert-2026-12-03.pem} userspace/{fetch.c,https.h,esp_at.h,monid.c,monid.h,resolve.c,gateway.c,pair.h,gateway-json.h,gateway-stream.h} build/gateway-prompt.h "$ISO_ROOT/userspace-source/"
 cp build/tools/bearssl-0.6/LICENSE.txt "$ISO_ROOT/userspace-source/bearssl-LICENSE"
+if [[ ${KUI_WIFI_PROBE:-0} == 1 ]]; then cp assets/smoltcp-LICENSE "$ISO_ROOT/userspace-source/"; fi
 cp build/tools/musl-1.2.5/COPYRIGHT "$ISO_ROOT/userspace-source/musl-COPYRIGHT"
 cp build/tools/busybox-1.36.1/{LICENSE,.config} "$ISO_ROOT/userspace-source/"
 cp build/tools/tcc-0.9.27/COPYING "$ISO_ROOT/userspace-source/tcc-COPYING"

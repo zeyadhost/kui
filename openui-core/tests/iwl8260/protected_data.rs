@@ -174,3 +174,50 @@ fn reject_unverified_mpdu_and_wrong_transaction() {
     e.page(&response(6, true, 13, |_| {})).unwrap();
     assert_eq!(e.data.unwrap().reply.unwrap().msg_type, ipv4::DHCP_NAK);
 }
+
+#[test]
+fn ethernet_starts_only_after_ack_and_keeps_pn_across_protocols() {
+    let (ap, k, mut e) = setup();
+    assert!(e.data.as_mut().unwrap().start_link().is_err());
+    for (slot, kind) in [(4, 2), (5, 5)] {
+        e.data
+            .as_mut()
+            .unwrap()
+            .transmit(&ap, &k, slot, 0x1000)
+            .unwrap();
+        e.page(&done(slot)).unwrap();
+        e.page(&response(kind, slot == 4, 5, |_| {})).unwrap();
+    }
+    let p = e.data.as_mut().unwrap();
+    assert_eq!(p.start_link().unwrap().yiaddr, IP);
+    assert!(p.start_link().is_err());
+    let mut bytes = vec![255; 42];
+    bytes[6..12].copy_from_slice(&LOCAL);
+    bytes[12..14].copy_from_slice(&[8, 6]);
+    let tx = p.ethernet(&ap, &k, 0x4000, &bytes).unwrap();
+    assert_eq!(&tx.cmd[84..92], &[3, 0, 0, 32, 0, 0, 0, 0]);
+    assert_eq!(&tx.cmd[98..100], &[8, 6]);
+    assert!(p.next_slot().is_err());
+    e.page(&done(6)).unwrap();
+    e.page(&response(5, false, 5, |_| {})).unwrap();
+    assert!(e.data.as_ref().unwrap().incoming.is_empty());
+    e.page(&response(5, false, 6, |_| {})).unwrap();
+    let p = e.data.as_mut().unwrap();
+    let frame = p.incoming.pop_front().unwrap();
+    assert_eq!(&frame[..6], &LOCAL);
+    assert_eq!(&frame[6..12], &AP);
+    assert_eq!(&frame[12..14], &[8, 0]);
+    bytes.resize(1514, 0);
+    bytes[0..6].copy_from_slice(&AP);
+    bytes[13] = 0;
+    for slot in 7..=254 {
+        let tx = p.ethernet(&ap, &k, 0x4000, &bytes).unwrap();
+        assert_eq!(&tx.cmd[76..82], &AP);
+        assert_eq!(tx.cmd[84], slot - 3);
+        let mut ack = [0; 44];
+        ack[0] = 1;
+        ack[36] = 1;
+        p.completion(slot, &ack).unwrap();
+    }
+    assert!(p.next_slot().is_err());
+}

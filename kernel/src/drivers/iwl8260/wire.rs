@@ -263,6 +263,12 @@ impl Events {
         if status == 0 {
             return Err("time event not executed");
         }
+        // A successful END retires the temporary association protection.
+        // Once DHCP is complete the associated MAC owns the channel.
+        if action == 2 && self.data.as_ref().is_some_and(|p| p.online()) {
+            self.session_uid = None;
+            return Ok(());
+        }
         if action & 2 != 0 {
             return Err("time event ended");
         }

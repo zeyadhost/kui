@@ -31,11 +31,11 @@ const CMD: usize = KEEP + PAGE;
 const STAGE: usize = CMD + PAGE;
 const CHUNK: usize = 128 * 1024;
 const CSS: usize = STAGE + CHUNK;
-// Q5 follows the paging blocks. Six 512-byte slots hold auth, association,
-// M2, M4, DISCOVER and REQUEST independently of commands and firmware staging.
+// Q5 follows paging. One 2 KiB frame per TFD, enough for the 1500-byte MTU.
+// No command or payload slot is recycled during the bounded boot exchange.
 const MGMT: usize = CSS + (1 + 5 * 8) * PAGE;
 const FRAMES: usize = MGMT + 8 * PAGE;
-pub const PAGES: usize = FRAMES / PAGE + 1;
+pub const PAGES: usize = (FRAMES + 256 * association::SLOT_BYTES) / PAGE;
 
 // Linux v6.12 iwl-csr.h CSR_INT*, CSR_GP_CNTRL and CSR_RESET;
 // iwl-prph.h FH_UCODE_LOAD_STATUS, iwl-fh.h FH_RSCSR_CHNL0_WPTR.
@@ -362,32 +362,36 @@ impl<'a> Radio<'a> {
         ready: impl Fn(&Events) -> bool,
     ) -> Result<()> {
         let timer = self.timer;
-        let mut data = Zeroizing::new([0; PAGE]);
         timer.poll(us, why, || {
             self.healthy()?;
             if ready(&self.events) {
                 return Ok(true);
             }
-            let closed = self.closed() & 0xfff;
-            if closed >= 256 {
-                return Err("invalid RX closed index");
-            }
-            if self.rx != closed as u8 {
-                fence(Ordering::Acquire);
-                let page = self.mem(usize::from(self.rx) * PAGE);
-                unsafe {
-                    ptr::copy_nonoverlapping(page, data.as_mut_ptr(), PAGE);
-                    ptr::write_bytes(page, 0, PAGE);
-                }
-                self.events.page(&data[..])?;
-                self.rx = self.rx.wrapping_add(1);
-                fence(Ordering::SeqCst);
-                self.write(RX_WRITE, wire::replenish(self.rx));
-                self.write(FH, 0x40030000);
-                self.write(INT, 0x90000009);
-            }
+            self.poll_page()?;
             Ok(ready(&self.events))
         })
+    }
+    fn poll_page(&mut self) -> Result<()> {
+        let closed = self.closed() & 0xfff;
+        if closed >= 256 {
+            return Err("invalid RX closed index");
+        }
+        if self.rx != closed as u8 {
+            fence(Ordering::Acquire);
+            let mut data = Zeroizing::new([0; PAGE]);
+            let page = self.mem(usize::from(self.rx) * PAGE);
+            unsafe {
+                ptr::copy_nonoverlapping(page, data.as_mut_ptr(), PAGE);
+                ptr::write_bytes(page, 0, PAGE);
+            }
+            self.events.page(&data[..])?;
+            self.rx = self.rx.wrapping_add(1);
+            fence(Ordering::SeqCst);
+            self.write(RX_WRITE, wire::replenish(self.rx));
+            self.write(FH, 0x40030000);
+            self.write(INT, 0x90000009);
+        }
+        Ok(())
     }
     fn command(&mut self, id: u16, data: &[u8]) -> Result<()> {
         let (bytes, tfd) = wire::command(id, self.tx, self.address(CMD), data)?;
@@ -665,7 +669,9 @@ impl<'a> Radio<'a> {
         // iwlagn_scd_bc_tbl: 256 LE16 entries plus the first 64 mirrored.
         let count = SCHED + 2 * (320 * usize::from(association::QUEUE) + slot);
         self.store(count, &tx.count);
-        self.store(count + 512, &tx.count);
+        if slot < 64 {
+            self.store(count + 512, &tx.count);
+        }
         fence(Ordering::SeqCst);
         self.write(
             0x460,
@@ -784,12 +790,70 @@ impl<'a> Radio<'a> {
                 super::ipv4::DHCP_ACK => {
                     let [a, b, c, d] = reply.yiaddr;
                     log(&format!(
-                        "wifi: CCMP RX DHCP ACK verified, address {a}.{b}.{c}.{d}, stopping"
+                        "wifi: CCMP RX DHCP ACK verified, address {a}.{b}.{c}.{d}"
                     ));
                 }
                 _ => return Err("DHCP NAK"),
             }
         }
+        #[cfg(feature = "lab-https")]
+        if crate::boot_argument(b"wifi-https=check") {
+            self.stage = "HTTPS";
+            let lease = self.events.data.as_mut().unwrap().start_link()?;
+            let mut link = Station {
+                radio: self,
+                ap,
+                keys: &keys,
+            };
+            super::https::check(&mut link, mac, lease, log)?;
+        }
         Ok(())
+    }
+}
+
+#[cfg(feature = "lab-https")]
+struct Station<'a, 'b> {
+    radio: &'a mut Radio<'b>,
+    ap: &'a Beacon,
+    keys: &'a DataKeys,
+}
+#[cfg(feature = "lab-https")]
+impl super::https::Link for Station<'_, '_> {
+    fn send(&mut self, frame: &[u8]) -> Result<()> {
+        let r = &mut self.radio;
+        let slot = r.events.data.as_ref().unwrap().next_slot()? as usize;
+        let addr = r.address(FRAMES + slot * association::SLOT_BYTES);
+        let tx = r
+            .events
+            .data
+            .as_mut()
+            .unwrap()
+            .ethernet(self.ap, self.keys, addr, frame)?;
+        r.submit(slot, &tx);
+        drop(tx);
+        r.receive(400_000, "CCMP TX timeout", |e| {
+            e.data.as_ref().unwrap().status.is_some()
+        })?;
+        match r.events.data.as_ref().unwrap().status {
+            Some(1 | 2) => Ok(()),
+            _ => Err("CCMP TX failed"),
+        }
+    }
+    fn recv(&mut self, buf: &mut [u8]) -> Result<usize> {
+        self.radio.healthy()?;
+        self.radio.poll_page()?;
+        let Some(f) = self
+            .radio
+            .events
+            .data
+            .as_mut()
+            .unwrap()
+            .incoming
+            .pop_front()
+        else {
+            return Ok(0);
+        };
+        buf[..f.len()].copy_from_slice(&f);
+        Ok(f.len())
     }
 }
