@@ -23,6 +23,12 @@ make demo
 
 Choose **Start → Examples → Hardware**. The demo bridge streams a built-in OpenUI program without an API key. The guest shows heap use, uptime, interrupts and PCI devices.
 
+### Read the boot console
+
+The console scrolls as messages arrive. From the desktop, press **F1** to see the newest boot messages. **Page Up** and **Page Down** move a page at a time. **Home** and **End** jump to the oldest and newest retained rows. **Esc** returns to the desktop.
+
+The last 512 display rows stay in RAM until reboot, even if USB export fails. Long lines wrap. The viewer omits local Wi-Fi names and uses the lab log’s redactions for probe messages. Run `make check-boot-console` with the lab test dependencies and ImageMagick to capture the live console and its history under KVM.
+
 ### Desktop and firmware clocks
 
 Open **System → Clock** in Compact to compare the raw RTC, local desktop time and UTC used for HTTPS. Adjust the offset with the hour and 15-minute buttons. Leave **RTC is UTC** selected when the firmware clock shows UTC. Select **RTC is local** only if the firmware stores local time. The controls apply immediately until reboot and leave the firmware clock untouched. Network Watch records the raw RTC time for each link change and measures downtime using uptime.

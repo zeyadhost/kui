@@ -145,6 +145,7 @@ struct DesktopShell {
 }
 
 pub struct KuiOs {
+    boot_console: crate::gfx::boot_console::BootConsole,
     terminal: terminal::Terminal,
     pub(crate) data: Result<&'static crate::drivers::data::Volume, &'static str>,
     file_request: u64,
@@ -221,8 +222,10 @@ impl KuiOs {
         ps2_ports: crate::drivers::ps2::Ports,
         serial_present: bool,
         chrome_style: ChromeStyle,
+        boot_console: crate::gfx::boot_console::BootConsole,
     ) -> Self {
         let mut os = Self {
+            boot_console,
             terminal: terminal::Terminal::new(),
             data: crate::drivers::data::mount(&pci_devices),
             file_request: 0,
@@ -1304,6 +1307,22 @@ impl KuiOs {
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
+        use crate::gfx::boot_console::Navigation;
+        if self.boot_console.visible() {
+            self.boot_console.navigate(match key {
+                KeyEvent::PageUp => Navigation::Older,
+                KeyEvent::PageDown => Navigation::Newer,
+                KeyEvent::Home => Navigation::First,
+                KeyEvent::End => Navigation::Last,
+                KeyEvent::Escape => Navigation::Close,
+                _ => return,
+            });
+            return;
+        }
+        if key == KeyEvent::F1 {
+            self.boot_console.navigate(Navigation::Open);
+            return;
+        }
         if self.menu_key(key) {
             return;
         }
@@ -1697,6 +1716,11 @@ impl KuiOs {
     }
 
     pub fn render_and_interact(&mut self, fb: &mut Framebuffer) {
+        if self.boot_console.visible() {
+            self.shell.prev_left = ps2::mouse_state().left;
+            self.boot_console.render(fb);
+            return;
+        }
         fb.set_text_face(match self.chrome_style {
             ChromeStyle::Classic => TextFace::Bitmap,
             ChromeStyle::Compact => TextFace::Compact,

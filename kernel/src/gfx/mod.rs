@@ -1,3 +1,4 @@
+pub mod boot_console;
 pub mod controls;
 pub mod font;
 pub mod framebuffer;

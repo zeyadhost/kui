@@ -30,7 +30,7 @@ TRACE = [
 ]
 
 
-def synthetic(temp):
+def synthetic(temp, fixture=None):
     # Replace only the absent-device message in a disposable kernel source
     # tree. No synthetic command-line switch or test credentials ship.
     kernel = temp / "kernel"
@@ -46,7 +46,7 @@ def synthetic(temp):
     private = [f"wifi: SSID={CANARIES[0]} BSSID={CANARIES[1]}", f"i219: MAC {CANARIES[2]}",
                f"wifi: passphrase={CANARIES[3]}", f"wifi: SNonce={CANARIES[4]}"]
     calls = "\n".join(f"output({json.dumps(line)}, None);" for line in private + TRACE)
-    source.write_text(code.replace(marker, calls))
+    source.write_text(code.replace(marker, fixture or calls))
     target = temp / "target"
     subprocess.run(["cargo", "build", "--locked", "--release", "--features", "wifi-probe",
                     "--target-dir", target], cwd=kernel, check=True,
@@ -57,7 +57,7 @@ def synthetic(temp):
     return root
 
 
-def boot(temp, image, home, readonly=False, removable=True, internal=None, second=None, late=False):
+def boot(temp, image, home, readonly=False, removable=True, internal=None, second=None, late=False, observe=None):
     firmware = Path(os.getenv("OVMF_DIR", "/usr/share/edk2/x64"))
     nvram = temp / "vars.fd"
     shutil.copyfile(firmware / "OVMF_VARS.4m.fd", nvram)
@@ -68,7 +68,7 @@ def boot(temp, image, home, readonly=False, removable=True, internal=None, secon
     # backend intermittently timed out inside OVMF/Limine before entry.
     cmd = [
         "qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", "2",
-        "-m", "1024M", "-display", "none", "-nic", "none", "-no-reboot", "-monitor", "stdio" if late else "none",
+        "-m", "1024M", "-display", "none", "-nic", "none", "-no-reboot", "-monitor", "stdio" if late or observe else "none",
         "-drive", f"if=pflash,format=raw,readonly=on,file={firmware}/OVMF_CODE.4m.fd",
         "-drive", f"if=pflash,format=raw,file={nvram}", "-serial", f"file:{serial}",
         "-device", "qemu-xhci,id=x",
@@ -91,6 +91,8 @@ def boot(temp, image, home, readonly=False, removable=True, internal=None, secon
             deadline = time.monotonic() + 50
             while time.monotonic() < deadline and proc.poll() is None:
                 trace = serial.read_bytes()
+                if observe:
+                    observe(proc.stdin, trace)
                 if late and b"discovery 1/4 storage=0 no matching volume" in trace:
                     proc.stdin.write(b"device_add usb-storage,bus=x.0,drive=stick,removable=on\n")
                     proc.stdin.flush()

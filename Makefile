@@ -47,6 +47,10 @@ lab-usb: wifi-probe
 check-lab-log: wifi-probe
 	python3 scripts/check-lab-log.py
 
+.PHONY: check-boot-console
+check-boot-console: wifi-probe
+	python3 scripts/check-boot-console.py
+
 check-wifi-boot: wifi-probe
 	python3 scripts/check-wifi-boot.py
 
