@@ -245,7 +245,9 @@ On a Dell Latitude 5450 (`8086:24f3`, build `1065dd0`), the Intel 8260 completed
 
 **The lab entry now transmits.** Use a controlled radio environment where you have permission to test the strongest AP. `make wifi-probe` builds `build/kui-wifi.iso`. Select **kui (8260 probe)** to pass `intel-wifi=probe`. Only the opt-in kernel includes the [experiment](kernel/src/drivers/iwl8260/mod.rs).
 
-With only `intel-wifi=probe`, a single passive scan of channels 1–11 selects the strongest eligible infrastructure beacon with a visible SSID and compatible basic rates. It uses the lowest basic rate for Open System authentication, then sends an association request only after a successful local TX completion and a matching transaction 2 response with status zero. It stops after the response or a bounded failure. There is no second AP attempt.
+The lab probe passively scans channels 1–11 on 2.4 GHz, then 36, 40, 44, 48, 149, 153, 157, 161 and 165 on 5 GHz. Each pass waits up to five seconds for completion. A missing name only rules out hearing it during these passes. The 5 GHz scan and association path still needs a physical test. Use only an access point and channels you are permitted to use.
+
+With only `intel-wifi=probe`, the probe selects the strongest eligible infrastructure beacon with a visible SSID and compatible basic rates. It uses the lowest basic rate for Open System authentication, then sends an association request only after a successful local TX completion and a matching transaction 2 response with status zero. It stops after the response or a bounded failure. There is no second AP attempt.
 
 Open System replies are unauthenticated. A matching response with status zero does not prove who sent it or whether it belongs to this exchange. Check the AP log independently before claiming that the AP accepted the station.
 
@@ -285,9 +287,9 @@ Press **F2**, type the SSID (1–32 printable ASCII characters) and press **Ente
 
 You have three passphrase attempts in total. A mismatch discards both entries and asks again without transmitting. If the four-way exchange fails, including a missing message 3, kui first verifies DMA is off and releases the old buffers. If an attempt remains, press **F2** for one fresh exchange or **Esc** to stop. Enter the passphrase twice again. Only the SSID carries over. The probe repeats the scan and association with a fresh nonce. Setup and shutdown failures never trigger a retry.
 
-In WPA2 mode, kui first matches the exact SSID on channels 1–11, including spaces and case. It then selects the strongest matching infrastructure AP with compatible basic rates, valid beacon timing and WPA2-PSK with CCMP and no mandatory management frame protection. If the network is missing or none of its APs qualify, kui tells you which happened and stops before authentication. It never switches to a different name.
+In WPA2 mode, kui first matches the exact SSID across both passes, including spaces and case. It reports which bands heard the name, including incompatible beacons. It then selects the strongest matching infrastructure AP with compatible basic rates, valid beacon timing and WPA2-PSK with CCMP and no mandatory management frame protection. If the network is missing or none of its APs qualify, kui tells you which happened and stops before authentication. It never switches to a different name.
 
-The screen shows up to eight distinct visible names, each with its strongest observed channel and RSSI. A heard target always gets a row, even if eight neighbours are louder. The selected AP can be weaker than the strongest observation for its name. Serial diagnostics record the row number, channel, RSSI and whether the name matched. Network names stay on the local display. Redact them before sharing photos.
+The scan list shows up to eight rows with channel, RSSI and match status. A heard target always gets a row, even if eight neighbours are louder. The selected AP can be weaker than the strongest observation for its name. Network names stay on the local display. Redact them before sharing photos.
 
 The probe uses RDRAND for a fresh station nonce. After association it accepts only EAPOL-Key traffic from that AP to this station. It checks the replay counter, nonce and message 3 MIC, verifies the wrapped RSN element and group key field, and stops after the message 4 TX result. It installs no keys. The prompt and handshake use temporary buffers that are wiped on drop.
 

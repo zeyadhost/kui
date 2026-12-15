@@ -7,6 +7,29 @@ use super::wpa;
 use alloc::{format, vec::Vec};
 use zeroize::Zeroizing;
 
+// One channel policy for the scan command, RX metadata and beacon parser.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Band {
+    #[default]
+    Low,
+    High,
+}
+impl Band {
+    pub const ALL: [Self; 2] = [Self::Low, Self::High];
+
+    pub fn channels(self) -> &'static [u8] {
+        match self {
+            Self::Low => &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            Self::High => &[36, 40, 44, 48, 149, 153, 157, 161, 165],
+        }
+    }
+
+    pub fn for_channel(channel: u16) -> Option<Self> {
+        let n = u8::try_from(channel).ok()?;
+        Self::ALL.into_iter().find(|b| b.channels().contains(&n))
+    }
+}
+
 pub const QUEUE: u8 = 5; // IWM_DQA_MIN_MGMT_QUEUE
 pub const QUEUE_CFG: [u8; 12] = [0, 0, 0, QUEUE, 1, 0, 1, 64, 0, 0, 0, 0];
 
@@ -120,7 +143,7 @@ pub fn advertisement(data: &[u8], channel: u16) -> Option<Advertisement<'_>> {
         || bssid[0] & 1 != 0
         || bssid == [0; 6]
         || f[10..16] != bssid
-        || !(1..=11).contains(&channel)
+        || Band::for_channel(channel).is_none()
     {
         return None;
     }
@@ -187,6 +210,16 @@ impl Advertisement<'_> {
             }
             Some(())
         })?;
+        // Legacy 5 GHz management traffic uses OFDM only. Never
+        // discard an unsupported *mandatory* rate to make an AP fit.
+        let supported = if Band::for_channel(channel)? == Band::High {
+            if basic & 15 != 0 {
+                return None;
+            }
+            supported & !15
+        } else {
+            supported
+        };
         let rate_index = (0..RATES.len())
             .filter(|i| basic & (1 << i) != 0)
             .min_by_key(|&i| RATES[i])?;
@@ -222,11 +255,12 @@ impl Beacon {
     }
 
     // OpenBSD iwm_phy_ctxt_cmd_data, iwm_mac_ctxt_cmd_common and
-    // iwm_add_sta_cmd. PHY/MAC/binding/station ID 0, 2.4 GHz HT20, one stream.
+    // iwm_add_sta_cmd. PHY/MAC/binding/station ID 0, HT20, one stream.
     pub fn phy(&self) -> [u8; 36] {
         let mut b = [0; 36];
         b[4] = 1;
-        b[16] = 1;
+        // OpenBSD if_iwmreg.h IWM_PHY_BAND_24=1 and IWM_PHY_BAND_5=0.
+        b[16] = u8::from(self.channel <= 11);
         b[17] = self.channel as u8;
         put(&mut b, 20, 3);
         put(&mut b, 24, (3 << 1) | (1 << 10) | (1 << 12));
@@ -238,9 +272,15 @@ impl Beacon {
         b[8] = 5; // managed station
         b[16..22].copy_from_slice(&local);
         b[24..30].copy_from_slice(&self.bssid);
-        b[32] = ack_mask((self.basic & 15) as u8, 0x0f); // CCK 1, 2, 5.5, 11 Mb/s
+        if self.channel <= 11 {
+            b[32] = ack_mask((self.basic & 15) as u8, 0x0f); // CCK
+        }
         b[36] = ack_mask((self.basic >> 4) as u8, 0x15); // OFDM 6, 12, 24 Mb/s
-        b[44] = (self.caps & 0x20) as u8;
+        b[44] = if self.channel <= 11 {
+            (self.caps & 0x20) as u8
+        } else {
+            0
+        };
         b[48] = if self.caps & 0x400 != 0 { 16 } else { 0 };
         b[52] = 0x44; // group traffic and beacons while unassociated
         for (fifo, aifs) in [7, 3, 2, 2].into_iter().enumerate() {
@@ -316,7 +356,8 @@ impl Beacon {
             f.extend([0, 0, 1, 0, 0, 0]); // Open System, transaction 1, status 0
             return f;
         }
-        f.extend((1 | (self.caps & 0x420) | if self.secured { 16 } else { 0 }).to_le_bytes());
+        let mask = if self.channel <= 11 { 0x420 } else { 0x400 };
+        f.extend((1 | (self.caps & mask) | if self.secured { 16 } else { 0 }).to_le_bytes());
         f.extend(10u16.to_le_bytes()); // listen interval in beacons
         f.extend([0, self.ssid.len() as u8]);
         f.extend(&self.ssid);
