@@ -121,7 +121,7 @@ impl BootConsole {
         let count = self.history.len();
         let end = (top + self.page()).min(count);
         let title = format!(
-            "Boot log  {}-{end} of {count}     PgUp / PgDn   Home / End   Esc to return",
+            "Boot log  {}-{end} of {count}     Up / Down   Home / End   Esc to return",
             (top + 1).min(count)
         );
         fb.draw_text(MARGIN, MARGIN, &title, 0x90ece0, true);

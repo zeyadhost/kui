@@ -86,6 +86,8 @@ def observe(monitor, trace):
             assert has_row(screen, "wifi: console test scan complete")
             assert not has_row(screen, "wifi: console test scan complete private-canary")
             assert not has_row(screen, "wifi: requested name hint-canary")
+        check_row(capture(monitor, "older-arrow", "up"), "wifi: console test row 0531")
+        check_row(capture(monitor, "newer-arrow", "down"), last)
         previous = capture(monitor, "previous", "pgup")
         # The first live row immediately precedes the 43-row viewer tail.
         check_row(out / "live.png", "wifi: console test row 0531", y=8)
