@@ -894,9 +894,9 @@ fn requested_network_beats_louder_neighbour_in_either_order() {
         let (result, lines) = lab_scan(b"my ap", &frames);
         let ap = result.unwrap();
         assert_eq!((ap.bssid, ap.dbm), (AP, -79));
-        assert_eq!(lines[1].1, r#""neighbour""#);
-        assert_eq!(lines[2].1, r#""my ap""#);
-        assert!(lines[2].0.contains("channel=6 RSSI=-79 dBm requested=yes"));
+        assert_eq!(lines[2].1, r#""neighbour""#);
+        assert_eq!(lines[3].1, r#""my ap""#);
+        assert!(lines[3].0.contains("channel=6 RSSI=-79 dBm requested=yes"));
         assert!(lines
             .iter()
             .all(|(line, _)| !line.contains("my ap") && !line.contains("neighbour")));
@@ -917,9 +917,9 @@ fn missing_network_never_falls_back_or_logs_names() {
         result.err(),
         Some("requested network not found on scanned 2.4 or 5 GHz channels")
     );
-    assert_eq!(lines[2].1, "0x6576696c0aff");
-    assert!(lines.last().unwrap().0.contains("absent from both"));
-    assert!(lines[1..3]
+    assert_eq!(lines[3].1, "0x6576696c0aff");
+    assert!(lines[1].0.contains("absent from both"));
+    assert!(lines[2..4]
         .iter()
         .all(|(line, _)| line.contains("requested=no")
             && !line.contains("Wanted")
@@ -934,8 +934,8 @@ fn same_name_selects_strongest_eligible_bssid() {
     let (winner, lines) = lab_scan(b"same", &[(a.clone(), 65), (b, 42), (a, 70)]);
     assert_eq!(winner.unwrap().bssid, LOCAL);
     assert_eq!(lines.len(), 3);
-    assert!(lines[1].0.contains("RSSI=-42"));
-    assert!(lines[2].0.contains("2.4 GHz only"));
+    assert!(lines[2].0.contains("RSSI=-42"));
+    assert!(lines[1].0.contains("2.4 GHz only"));
 }
 
 #[test]
@@ -953,7 +953,7 @@ fn single_requested_ap_and_incompatible_lookalikes() {
     let mut frames = vec![(open, 30), (rates, 25), (ibss, 35)];
     let (bad, lines) = lab_scan(b"same", &frames);
     assert!(bad.err().unwrap().contains("heard but no compatible"));
-    assert!(lines[1].0.contains("requested=yes"));
+    assert!(lines[2].0.contains("requested=yes"));
     frames.push((good, 65));
     assert_eq!(lab_scan(b"same", &frames).0.unwrap().bssid, AP);
 }
@@ -968,8 +968,8 @@ fn requested_ap_beyond_eight_names_still_wins_and_is_shown() {
     assert_eq!(winner.unwrap().dbm, -80);
     assert_eq!(lines.len(), 10);
     assert!(lines[0].0.contains("limit 8"));
-    assert_eq!(lines[8].1, r#""wanted""#);
-    assert!(lines[8].0.contains("requested=yes"));
+    assert_eq!(lines[9].1, r#""wanted""#);
+    assert!(lines[9].0.contains("requested=yes"));
 }
 
 #[test]
@@ -1068,7 +1068,7 @@ fn scan_passes_share_selection_but_reset_completion_and_filter_late_traffic() {
         assert!(lines
             .iter()
             .any(|s| s.contains("channel=149 RSSI=-40 dBm requested=yes")));
-        assert!(lines.last().unwrap().contains(if low_present {
+        assert!(lines[1].contains(if low_present {
             "both 2.4 GHz and 5 GHz"
         } else {
             "5 GHz only"

@@ -287,7 +287,7 @@ You have three passphrase attempts in total. A mismatch discards both entries an
 
 In WPA2 mode, kui first matches the exact SSID across both passes, including spaces and case. It reports which bands heard the name, including incompatible beacons. It then selects the strongest matching infrastructure AP with compatible basic rates, valid beacon timing and WPA2-PSK with CCMP and no mandatory management frame protection. If the network is missing or none of its APs qualify, kui tells you which happened and stops before authentication. It never switches to a different name.
 
-The screen shows up to eight name and band pairs, each with its strongest observed channel and RSSI. A heard target always gets a row, even if eight neighbours are louder. The selected AP can be weaker than the strongest observation for its name. Serial diagnostics record the row number, channel, RSSI and whether the name matched. Network names stay on the local display. Redact them before sharing photos.
+The scan list shows up to eight rows with channel, RSSI and match status. A heard target always gets a row, even if eight neighbours are louder. The selected AP can be weaker than the strongest observation for its name. Network names stay on the local display. Redact them before sharing photos.
 
 The probe uses RDRAND for a fresh station nonce. After association it accepts only EAPOL-Key traffic from that AP to this station. It checks the replay counter, nonce and message 3 MIC, verifies the wrapped RSN element and group key field, and stops after the message 4 TX result. It installs no keys. The prompt and handshake use temporary buffers that are wiped on drop.
 
