@@ -241,3 +241,42 @@ fn failed_flush_torn_records_and_full_file_never_reuse_a_slot() {
     assert!(usb.save().unwrap_err().contains("full"));
     assert_eq!(usb.writes.get(), 2);
 }
+
+#[test]
+fn inventory_reports_the_actual_root_label_and_never_writes() {
+    let usb = Usb::new();
+    assert_eq!(
+        volume::describe(&usb, 2048, 131072).unwrap(),
+        r#"FAT32 label="KUI-LOG" (label matches)"#
+    );
+    // The BPB still says KUI-LOG. The root entry controls selection.
+    for (raw, displayed) in [
+        (b"KUI_LOG    ", "KUI_LOG"),
+        (b"kui-log    ", "kui-log"),
+        (b"\n\r\x1b\"\\      ", "?????"),
+    ] {
+        usb.bytes.borrow_mut()[ROOT..ROOT + 11].copy_from_slice(raw);
+        assert!(find(&usb, 2048, 131072).unwrap().is_none());
+        assert_eq!(
+            volume::describe(&usb, 2048, 131072).unwrap(),
+            format!(r#"FAT32 label="{displayed}" (label mismatch)"#)
+        );
+    }
+    assert_eq!(usb.writes.get(), 0);
+}
+
+#[test]
+fn inventory_rejects_exfat_root_outside_its_partition() {
+    let usb = Usb::new();
+    {
+        let mut b = usb.bytes.borrow_mut();
+        b[PART + 3..PART + 11].copy_from_slice(b"EXFAT   ");
+        b[PART + 108] = 9;
+        b[PART + 96..PART + 100].copy_from_slice(&u32::MAX.to_le_bytes());
+    }
+    assert_eq!(
+        volume::describe(&usb, 2048, 131072),
+        Err("exFAT root out of bounds")
+    );
+    assert_eq!(usb.writes.get(), 0);
+}
