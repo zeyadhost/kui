@@ -30,9 +30,11 @@ static void wipe(void *p, size_t n) {
 extern int lab_receive(void *, unsigned char *, size_t);
 extern int lab_send(void *, const unsigned char *, size_t);
 
-// Return only a validated HTTP status. No response body or headers reach logs.
+// Rust handles HTTP framing and filters the first response line before display.
+extern void lab_first_line(void *reader, unsigned char *out);
 int lab_request(void *stream, const char *host, const unsigned char *roots, size_t len,
-                const unsigned char *seed, uint64_t now, const unsigned char *req, size_t size) {
+                const unsigned char *seed, uint64_t now, const unsigned char *req, size_t size,
+                unsigned char *body) {
     size_t count = 0;
     while (len >= 2 && count < 256) {
         size_t n = roots[0] + 256u * roots[1];
@@ -69,10 +71,14 @@ int lab_request(void *stream, const char *host, const unsigned char *roots, size
             if (line[j]<'0' || line[j]>'9') goto end;
             status=status*10+line[j]-'0';
         }
-        if (status>=100 && status<=599) result=status;
+        if (status>=100 && status<=599) {
+            result=status;
+            if (body) lab_first_line(&io,body);
+        }
         break;
     }
 end:
+    wipe(line,sizeof line);
     wipe(buf,sizeof buf);
     wipe(&io,sizeof io);
     wipe(&client,sizeof client);

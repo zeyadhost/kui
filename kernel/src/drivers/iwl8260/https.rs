@@ -160,7 +160,17 @@ unsafe extern "C" fn lab_send(ctx: *mut c_void, p: *const u8, n: usize) -> i32 {
     let r = s.transfer(Some(slice::from_raw_parts(p, n)), None);
     s.finish_io(r)
 }
+// BearSSL calls back while the same single-CPU connection is alive.
+// The output is the zero-initialized array supplied by request below.
+#[no_mangle]
+unsafe extern "C" fn lab_first_line(reader: *mut c_void, out: *mut [u8; 256]) {
+    let mut byte = Zeroizing::new(0u8);
+    let read = || (br_sslio_read_all(reader, &mut *byte, 1) == 0).then_some(*byte);
+    super::reply::first_line(read, &mut *out);
+}
+
 extern "C" {
+    fn br_sslio_read_all(ctx: *mut c_void, buf: *mut u8, n: usize) -> i32;
     fn lab_request(
         ctx: *mut c_void,
         host: *const u8,
@@ -170,6 +180,7 @@ extern "C" {
         utc: u64,
         request: *const u8,
         size: usize,
+        body: *mut [u8; 256],
     ) -> i32;
 }
 
@@ -178,6 +189,7 @@ pub fn request(
     mac: [u8; 6],
     lease: DhcpMessage,
     request: &[u8],
+    first: Option<&mut [u8; 256]>,
 ) -> Result<u16> {
     if request.is_empty() || request.len() > 65536 {
         return Err("HTTPS request size");
@@ -280,12 +292,15 @@ pub fn request(
             utc,
             request.as_ptr(),
             request.len(),
+            first.map_or(core::ptr::null_mut(), |b| b),
         )
     };
     s.sockets.get_mut::<tcp::Socket>(tcp).close();
     let _ = s.pump();
-    if let Some(e) = s.error {
-        return Err(e);
+    if status < 0 {
+        if let Some(e) = s.error {
+            return Err(e);
+        }
     }
     match status {
         100..=599 => Ok(status as u16),
@@ -296,7 +311,7 @@ pub fn request(
 
 pub fn check(link: &mut dyn Link, mac: [u8; 6], lease: DhcpMessage, log: &mut Log) -> Result<()> {
     let req = alloc::format!("HEAD / HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n");
-    let status = request(link, mac, lease, req.as_bytes())?;
+    let status = request(link, mac, lease, req.as_bytes(), None)?;
     log(&alloc::format!("wifi: HTTPS HEAD {HOST} HTTP {status}"));
     Ok(())
 }
@@ -310,17 +325,27 @@ pub(super) fn upload(
     vault: Option<Vault>,
     log: &mut Log,
 ) {
+    let Some(vault) = vault else {
+        log(super::log_record::MISSING);
+        return;
+    };
+    let sha = option_env!("KUI_BUILD_SHA").unwrap_or("");
+    let mut first = Zeroizing::new([0u8; 256]);
     let send = || {
         let body = crate::drivers::lab_log::online_body().ok_or("empty boot log")?;
-        let req = vault
-            .ok_or("lab vault empty")?
-            .post(option_env!("KUI_BUILD_SHA").unwrap_or(""), &body)?;
-        request(link, mac, lease, &req)
+        let req = vault.post(sha, &body)?;
+        request(link, mac, lease, &req, Some(&mut first))
     };
     match send() {
-        Ok(201) => log("lab-log: online upload accepted (HTTP 201)"),
-        Ok(401) => log("lab-log: ERROR upload authentication failed (HTTP 401)"),
-        Ok(code) => log(&alloc::format!("lab-log: ERROR upload HTTP {code}")),
+        Ok(code) => {
+            let status = match code {
+                201 => "online upload accepted",
+                401 => "ERROR upload authentication failed",
+                _ => "ERROR upload failed",
+            };
+            let detail = super::reply::diagnostic(code, sha, &first);
+            log(&alloc::format!("lab-log: {status} (HTTP {code}) {detail}"));
+        }
         Err(why) => log(&alloc::format!("lab-log: ERROR upload failed: {why}")),
     }
 }

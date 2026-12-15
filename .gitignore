@@ -14,3 +14,6 @@
 __pycache__/
 *.pyc
 .env
+
+# Encrypted lab credentials belong only on the local ESP.
+kui-log.vault

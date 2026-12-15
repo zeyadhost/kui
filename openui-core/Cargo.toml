@@ -9,6 +9,7 @@ libm = "0.2"
 sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
 
 [dev-dependencies]
+vault-sha2 = { package = "sha2", version = "0.11", default-features = false, features = ["zeroize"] }
 sha1 = { version = "0.11", default-features = false, features = ["zeroize"] }
 hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
 pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }

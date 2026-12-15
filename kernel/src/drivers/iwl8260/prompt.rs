@@ -86,11 +86,16 @@ impl Session {
             self.passphrase(log, || hidden(timer, MAX_PASSPHRASE, PASSPHRASE_ERROR))?;
         #[cfg(feature = "lab-https")]
         if crate::boot_argument(b"wifi-log=online") && self.vault.is_none() {
-            log("lab-log: Enter the Pages upload token (hidden, RAM only). Esc cancels.");
-            let token = hidden(timer, 64, super::vault::INVALID)?;
-            let mut key = Zeroizing::new([0u8; 32]);
-            random(&mut key[..])?;
-            self.vault = Some(super::vault::Vault::seal(&token, key)?);
+            use super::log_record;
+            let data = crate::boot_asset(b"kui-log.vault").unwrap_or_default();
+            if log_record::present(data) {
+                log("lab-log: Unlock lab vault (hidden). Esc cancels.");
+                let phrase = hidden(timer, 63, "invalid unlock phrase")?;
+                let token = log_record::unlock(data, &phrase).ok_or("lab vault unlock failed")?;
+                let mut key = Zeroizing::new([0u8; 32]);
+                random(&mut key[..])?;
+                self.vault = Some(super::vault::Vault::seal(&token, key)?);
+            }
         }
         let ssid = self.ssid.as_ref().ok_or("empty SSID")?;
         credentials(ssid.clone(), &mut password)

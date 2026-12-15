@@ -8,6 +8,10 @@ mod firmware;
 #[allow(dead_code)]
 #[path = "../../kernel/src/net/ipv4.rs"]
 mod ipv4;
+#[path = "../../kernel/src/drivers/iwl8260/log_record.rs"]
+mod log_record;
+#[path = "../../kernel/src/drivers/iwl8260/reply.rs"]
+mod reply;
 #[path = "../../kernel/src/drivers/iwl8260/survey.rs"]
 mod survey;
 #[path = "../../kernel/src/drivers/iwl8260/vault.rs"]
@@ -1155,4 +1159,76 @@ fn one_shot_upload_requires_clean_build_and_valid_credential() {
         assert!(header.contains("Content-Length: 61440\r\n"));
         assert!(header.contains(&format!("X-Kui-Build: {build}\r\n")));
     }
+}
+
+#[test]
+fn lab_record_is_fixed_size_and_rejects_missing_or_modified_data() {
+    use log_record::{present, provision, unlock, MISSING, SIZE};
+    assert_eq!(MISSING, "lab-log: ERROR no stored token, upload skipped");
+    assert!(!present(&[]));
+    assert!(!present(&[0; SIZE]));
+    assert!(!present(&[0; SIZE - 1]));
+    let phrase = b"synthetic unlock phrase";
+    let credential = [b'x'; 43];
+    let mut record = provision(&credential, phrase, [7; 16]).unwrap();
+    assert_eq!(record.len(), 104);
+    assert!(!record.windows(credential.len()).any(|w| w == credential));
+    assert!(unlock(&record, phrase).is_some_and(|p| *p == credential));
+    record[55] ^= 1;
+    assert!(unlock(&record, phrase).is_none());
+}
+
+#[test]
+fn lab_response_never_displays_arbitrary_headers_or_body() {
+    fn show(code: u16, message: &str) -> String {
+        let mut bytes = message.bytes();
+        let mut out = [0; 256];
+        reply::first_line(|| bytes.next(), &mut out);
+        reply::diagnostic(code, &"d".repeat(40), &out).into()
+    }
+    let hidden = "[response unavailable or redacted]";
+    let error = r#"{"error":401}"#;
+    assert_eq!(
+        show(401, &format!("Content-Length: 13\r\n\r\n{error}")),
+        error
+    );
+    assert_eq!(
+        show(
+            401,
+            "Transfer-Encoding: chunked\r\n\r\n4\r\n{\"er\r\n9\r\nror\":401}\r\n0\r\n\r\n"
+        ),
+        error
+    );
+    assert_eq!(show(401, &format!("\r\n{error}\nprivate")), error);
+    assert_eq!(show(401, "\r\nBearer private"), hidden);
+    assert_eq!(show(401, &format!("\r\n{error}private")), hidden);
+    assert_eq!(show(403, &format!("\r\n{error}")), hidden);
+    assert_eq!(
+        show(
+            401,
+            &format!("Content-Length: 13\r\nTransfer-Encoding: chunked\r\n\r\n{error}")
+        ),
+        hidden
+    );
+    assert_eq!(
+        show(401, &format!("{}\r\n{error}", "X: header\r\n".repeat(1000))),
+        hidden
+    );
+    let stamp = "2026-12-15T12:00:00.123Z";
+    let success = format!(r#"{{"timestamp":"{stamp}","build":"{}"}}"#, "d".repeat(40));
+    assert_eq!(show(201, &format!("\r\n{success}")), success);
+    assert_eq!(
+        show(
+            201,
+            &format!("\r\n{}", success.replace(stamp, "not-a-time"))
+        ),
+        hidden
+    );
+    assert_eq!(
+        show(
+            201,
+            &format!("\r\n{}", success.replace(&"d".repeat(40), "private"))
+        ),
+        hidden
+    );
 }

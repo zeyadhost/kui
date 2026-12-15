@@ -78,7 +78,7 @@ def certs(tmp):
     return len(ca).to_bytes(2, "little") + ca
 
 
-def image(tmp, port, build):
+def image(tmp, port, build, record):
     kernel = tmp/"kernel"
     shutil.copytree("kernel", kernel, ignore=shutil.ignore_patterns("target"))
     for name in ("assets", "openui-core", "userspace"):
@@ -107,6 +107,9 @@ def image(tmp, port, build):
     cfg.write_text("timeout: 0\n\n/kui (8260 probe)" + cfg.read_text().split("/kui (8260 probe)")[1])
     pack(tmp, "lab")
     cfg.write_text(cfg.read_text().replace("intel-wifi=probe", "intel-wifi=probe wifi-wpa2=prompt wifi-log=online"))
+    pack(tmp, "missing")
+    (root/"kui-log.vault").write_bytes(record)
+    cfg.write_text(cfg.read_text().rstrip()+"\n    module_path: boot():/kui-log.vault\n")
     pack(tmp, "post")
 
 
@@ -117,17 +120,19 @@ def pack(tmp, name):
                    check=True, stderr=subprocess.PIPE)
 
 
-def type_hidden(tmp, credential):
+def type_hidden(tmp, phrase):
     # Drive the real pre-DMA keyboard code. No input is embedded in the ISO,
     # passed on a process command line, or echoed to a test log.
     with socket.socket(socket.AF_UNIX) as monitor:
-        for prompt, keys in [
+        prompts = [
             (b"F2 confirms", ["f2"]),
             (b"type the SSID", list("fixture") + ["ret"]),
             (b"type passphrase (", list("testinput") + ["ret"]),
             (b"retype passphrase", list("testinput") + ["ret"]),
-            (b"Enter the Pages", list(credential) + ["ret"]),
-        ]:
+        ]
+        if phrase:
+            prompts.append((b"Unlock lab vault", list(phrase) + ["ret"]))
+        for prompt, keys in prompts:
             for _ in range(200):
                 if (tmp/"tls.log").is_file() and prompt in (tmp/"tls.log").read_bytes():
                     break
@@ -163,21 +168,25 @@ def pages_status(directory, headers, body, secret):
       if (rows.length !== 1 || rows[0].log !== body || rows[0].build !== headers['X-Kui-Build'])
         throw Error('log retrieval failed');
     } else if (kv.size) throw Error('unauthorized write');
-    console.log(response.status);
+    console.log(JSON.stringify([response.status,await response.text()]));
     """
     data = dict(headers={k.decode(): v.decode() for k, v in headers.items()},
                 body=body.decode(), secret=secret)
-    return int(subprocess.check_output(["node", "--experimental-default-type=module",
+    return json.loads(subprocess.check_output(["node", "--experimental-default-type=module",
                 "--input-type=module", "-e", handler], text=True, input=json.dumps(data),
                 cwd=directory, timeout=5))
 
 
-def serve(server, tmp, host, received, status, credential, build):
+def serve(server, tmp, host, received, status, credential, build, phrase):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(tmp/(host+".pem"), tmp/(host+".key"))
+    if status == "missing":
+        type_hidden(tmp, "")
+        return
     if credential:
-        type_hidden(tmp, credential)
+        type_hidden(tmp, phrase)
+    response = ""
     conn, _ = server.accept()
     conn.settimeout(10)
     try:
@@ -204,13 +213,26 @@ def serve(server, tmp, host, received, status, credential, build):
                 assert len(body) == size and b"CCMP RX DHCP ACK verified" in body
                 assert b"[redacted]" in body
                 assert all(x not in body for x in [credential.encode(), b"testinput", b"private-canary"])
-                if directory := os.getenv("KUI_PAGES_DIR"):
+                if status == 502:
+                    response = "Bearer " + credential
+                elif directory := os.getenv("KUI_PAGES_DIR"):
                     secret = credential if status == 201 else secrets.token_hex(16)
-                    status = pages_status(directory, headers, body, secret)
+                    status, response = pages_status(directory, headers, body, secret)
+                elif status == 201:
+                    response = '{"timestamp":"2026-12-15T00:00:00.000Z","build":"' + build + '"}'
+                else:
+                    response = '{"error":401}'
             else:
                 assert data.startswith(b"HEAD / HTTP/1.1\r\nHost: kernelui.pages.dev\r\n")
             received.append(status)
-            tls.sendall(f"HTTP/1.1 {status} Fixture\r\nConnection: close\r\n\r\n".encode())
+            if status == 401:
+                payload = response.encode()+b"\n"+credential.encode()
+                raw = b"4\r\n" + payload[:4] + b"\r\n" + f"{len(payload)-4:x}\r\n".encode() + payload[4:] + b"\r\n0\r\n\r\n"
+                framing = "Transfer-Encoding: chunked"
+            else:
+                raw = response.encode()
+                framing = f"Content-Length: {len(raw)}"
+            tls.sendall(f"HTTP/1.1 {status} Fixture\r\n{framing}\r\nConnection: close\r\n\r\n".encode()+raw)
     except (ssl.SSLError, ConnectionError):
         received.append(None)
 
@@ -222,31 +244,45 @@ with tempfile.TemporaryDirectory() as folder, socket.socket() as server:
     server.listen(1)
     server.settimeout(22)
     build = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    image(tmp, server.getsockname()[1], build)
+    provision = runpy.run_path("scripts/setup-lab-log.py")
+    provision["build"]()
+    token = secrets.token_hex(16)
+    phrase = secrets.token_hex(8)
+    record = provision["seal"](token.encode(), phrase.encode())
+    assert token.encode() not in record and phrase.encode() not in record
+    image(tmp, server.getsockname()[1], build, record)
     for host, status, expected in [
         ("kernelui.pages.dev", 204, "HTTPS HEAD kernelui.pages.dev HTTP 204"),
         ("wrong.test", None, None),
         ("kernelui.pages.dev", 201, "online upload accepted (HTTP 201)"),
-        ("kernelui.pages.dev", 401, "ERROR upload authentication failed (HTTP 401)"),
+        ("kernelui.pages.dev", 401, 'ERROR upload authentication failed (HTTP 401) {"error":401}'),
+        ("kernelui.pages.dev", 502, "ERROR upload failed (HTTP 502) [response unavailable or redacted]"),
+        ("kernelui.pages.dev", "missing", "lab-log: ERROR no stored token, upload skipped"),
     ]:
         received = []
-        credential = secrets.token_hex(16) if status in (201, 401) else ""
+        credential = token if status in (201, 401, 502) else ""
         (tmp/"tls.log").unlink(missing_ok=True)
         (tmp/"keys").unlink(missing_ok=True)
-        thread = threading.Thread(target=serve, args=(server,tmp,host,received,status,credential,build),daemon=True)
+        thread = threading.Thread(target=serve, args=(server,tmp,host,received,status,credential,build,phrase),daemon=True)
         thread.start()
-        iso = "post.iso" if credential else "lab.iso"
+        iso = "post.iso" if credential else ("missing.iso" if status=="missing" else "lab.iso")
         with boot(tmp, "tls", captures=tmp, boot_iso=tmp/iso,
                   devices=("-netdev","user,id=test","-device","virtio-net-pci,netdev=test,disable-legacy=on",
                            "-monitor",f"unix:{tmp/'keys'},server=on,wait=off")):
             log = (tmp/"tls.log").read_text()
             thread.join(2)
-            assert not credential or credential not in log
+            assert token not in log and phrase not in log
             assert "testinput" not in log and "private-canary" not in log
             assert "[home] RAM only" in log and "lab-log: discovery" not in log
-            assert received == [status]
+            if status == "missing":
+                import select
+                assert not select.select([server], [], [], 0)[0]
+                assert log.count(expected) == 1 and "Unlock lab vault" not in log
+            else:
+                assert received == [status]
             if status == 201:
                 assert "lab-log: ERROR" not in log
+                assert '(HTTP 201) {"timestamp":"' in log and '"build":"'+build+'"}' in log
             if expected:
                 assert expected in log
             else:

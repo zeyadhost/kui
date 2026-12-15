@@ -8,7 +8,7 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 - Page through F1 boot history with Up and Down. Page Up and Page Down still work.
 
-- Add `wifi-log=online` for one authenticated, redacted HTTPS upload after a WPA2 lab lease. The token prompt uses a separate RAM-only vault. The default is local history.
+- Add `wifi-log=online` for one authenticated, redacted HTTPS upload after a WPA2 lab lease. Provision a separate encrypted lab vault once with `python3 scripts/setup-lab-log.py`. The guest asks only for its unlock phrase and displays the HTTP status and recognized Pages JSON. The default is local history.
 - With `wifi-log=usb`, both 8260 lab entries append redacted records to `KUIBOOT.LOG` on a removable FAT32 volume labelled `KUI-LOG`, even when booting from NVMe. The optional `make lab-usb` image still works. The internal ESP stays untouched. An unconfirmed DMA stop still halts before USB starts.
 
 - Call one fixed-price Monid tool from Terminal with `monid`. The guest caps requests at $0.002 and reserves up to $0.01 per boot. The separate `make monid-smoke` host check can spend credit.

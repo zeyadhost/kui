@@ -6,7 +6,10 @@ mod ccmp;
 mod https;
 use crate::net::ipv4;
 mod firmware;
+mod log_record;
 mod prompt;
+#[cfg(feature = "lab-https")]
+mod reply;
 mod retry;
 mod shutdown;
 mod survey;

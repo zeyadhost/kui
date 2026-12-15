@@ -6,6 +6,7 @@ rustflags = [
     # Ring 0 cannot borrow userspace SIMD registers.
     "--cfg", "curve25519_dalek_backend=\"serial\"",
     "--cfg", "sha1_backend=\"soft\"",
+    "--cfg", "sha2_backend=\"soft\"",
     "--cfg", "aes_backend=\"soft\"",
     "-C", "link-arg=-Tlinker.ld",
     "-C", "relocation-model=static",
