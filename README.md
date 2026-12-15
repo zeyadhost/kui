@@ -31,7 +31,9 @@ Choose **Start → Examples → Hardware**. The demo bridge streams a built-in O
 
 The console scrolls as messages arrive. From the desktop, press **F1** to see the newest boot messages. **Page Up** and **Page Down** move a page at a time. **Home** and **End** jump to the oldest and newest retained rows. **Esc** returns to the desktop.
 
-The last 512 display rows stay in RAM until reboot, even if USB export fails. Long lines wrap. The viewer omits local Wi-Fi names and uses the lab log’s redactions for probe messages. Run `make check-boot-console` with the lab test dependencies and ImageMagick to capture the live console and its history under KVM.
+The last 512 display rows stay in RAM until reboot, even if USB export fails. Long lines wrap. The viewer hides Wi-Fi names by default. Only the lab flag `wifi-ssid=show` enables them on screen and in local F1 history. Run `make check-boot-console` with the lab test dependencies and ImageMagick to capture the live console and its history under KVM.
+
+To compare names, press **E** on a lab entry, append `wifi-ssid=show` to its existing `cmdline:` and press **F10**. The live display and **F1** history now show quoted names (hex for binary names) until reboot. On a miss they show the requested length in bytes, first and last characters and the nearest observed length minus the requested length, including observations outside the list. A difference of zero means equal lengths only. Serial and `KUIBOOT.LOG` omit names and hints. Redact the screen before sharing photos.
 
 ### Desktop and firmware clocks
 

@@ -469,11 +469,21 @@ fn wifi_lab() -> bool {
 fn wifi_probe(devices: &[pci::PciDevice], fb: &mut Framebuffer, console: &mut BootConsole) {
     if wifi_lab() {
         boot_log(fb, console, "wifi: lab boot uses RAM home only. Saved files and vault stay offline.");
+        let show_names = boot_argument(b"wifi-ssid=show");
+        if show_names {
+            boot_log(fb, console, "wifi: names and name hints on screen and F1 only. Serial and KUIBOOT.LOG omit them.");
+        }
         if let Err(fault) = iwl8260::probe(devices, &mut |line, local_name| {
-            boot_log(fb, console, line);
-            if let Some(name) = local_name {
-                console.local_name(fb, name);
+            if let Some(name) = local_name.filter(|_| show_names) {
+                // Only the public prefix can reach the two external sinks.
+                if !line.is_empty() {
+                    let _ = drivers::lab_log::line(line);
+                    serial_println!("{}", line);
+                }
+                console.local_name(fb, line, name);
                 fb.present();
+            } else if !line.is_empty() {
+                boot_log(fb, console, line);
             }
         }) {
             fault.report(|line| boot_log(fb, console, line));

@@ -1,5 +1,5 @@
 //! The live console owns the framebuffer until the desktop takes over.
-//! Retain only message text, never pixels or the scan's display-only names.
+//! F1 replays local text only. The lab caller gates private scan rows.
 use super::{
     font::{CHAR_H, CHAR_W},
     typography::TextFace,
@@ -81,12 +81,15 @@ impl BootConsole {
         }
     }
 
-    pub fn local_name(&self, fb: &mut Framebuffer, name: &str) {
-        if let Some(last) = self.history.back() {
-            let x = MARGIN + (last.chars().count() as i32 + 1) * CHAR_W;
-            let y = MARGIN + (self.history.len().min(self.rows) - 1) as i32 * CHAR_H;
-            fb.draw_text(x, y, name, 0xc0c0c0, false);
-        }
+    // Private suffixes belong to the local framebuffer and F1 only. The
+    // regular push path wraps long escaped names on narrow displays.
+    pub fn local_name(&mut self, fb: &mut Framebuffer, public: &str, name: &str) {
+        let prefix = if public.is_empty() {
+            "wifi: requested name"
+        } else {
+            public
+        };
+        self.push(fb, &format!("{prefix} {name}"), None);
     }
 
     fn page(&self) -> usize {
