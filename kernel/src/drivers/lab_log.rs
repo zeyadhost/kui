@@ -176,7 +176,9 @@ pub fn finish(mut report: impl FnMut(&str)) {
                 attempted_append = true;
                 match append(file, record) {
                     Ok(n) => {
-                        report(&format!("lab-log: KUIBOOT.LOG appended {n} bytes"));
+                        report(&format!(
+                            "lab-log: KUIBOOT.LOG appended {n} bytes (reopened and verified)"
+                        ));
                         return;
                     }
                     Err(e) => break e,
@@ -193,7 +195,7 @@ pub fn finish(mut report: impl FnMut(&str)) {
         }
     }
     if attempted_append {
-        report("lab-log: append failed after volume discovery. Check the stick before reuse.");
+        report("lab-log: ERROR append unverified. Check the stick before reuse.");
     } else {
         inventory(&drives, |line| report(&format!("lab-log: {line}")));
     }

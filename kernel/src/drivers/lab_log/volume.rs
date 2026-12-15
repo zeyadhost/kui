@@ -208,6 +208,9 @@ impl<M: Media> Fat<'_, M> {
 }
 
 pub struct Target<'a, M> {
+    base: u64,
+    span: u64,
+    bpb: [u8; 53],
     fat: Fat<'a, M>,
     file: Option<u32>,
     vacant: Option<(u64, usize)>,
@@ -328,7 +331,23 @@ fn inspect<'a, M: Media>(
     if fat.link(0)? != (0x0fff_ff00 | b[21] as u32) || fat.link(1)? != MASK {
         return Err("unclean KUI-LOG; check filesystem");
     }
+    // Only check the selected volume. The BPB can declare that no backup
+    // exists. Never trust an out-of-range backup index or compare boot code.
+    let backup = u64::from(word(&b, 50));
+    if !matches!(backup, 0 | 0xffff) {
+        if backup >= reserved {
+            return Err("FAT32 backup sector outside reserved area");
+        }
+        let mut copy = [0; BLOCK];
+        media.read(base + backup, &mut copy)?;
+        if copy[510..] != [0x55, 0xaa] || copy[11..64] != b[11..64] {
+            return Err("FAT32 backup boot sector mismatch; use another stick");
+        }
+    }
     Ok(Some(Target {
+        base,
+        span: sectors,
+        bpb: b[11..64].try_into().unwrap(),
         fat,
         file,
         vacant,
@@ -369,10 +388,28 @@ impl<M: Media> Target<'_, M> {
             let bytes = data.len();
             data.resize(bytes.next_multiple_of(BLOCK), 0);
             fat.ranges(slot, data.len(), |lba, r| fat.media.write(lba, &data[r]))?;
+            // create() already wrote through both FATs and the directory.
+            // Flush the device, then discard the original lookup and cached FAT
+            // page. Reading the original LBAs alone misses a lost directory
+            // entry or a changed chain. Never allocate or retry during verify.
             fat.media.flush()?;
-            fat.ranges(slot, data.len(), |lba, r| fat.media.read(lba, &mut buf[r]))?;
-            if buf[..data.len()] != data {
-                return Err("log readback failed");
+            let mut reopened =
+                find(fat.media, self.base, self.span)?.ok_or("KUI-LOG missing on reopen")?;
+            if reopened.bpb != self.bpb || reopened.root != self.root {
+                return Err("FAT32 layout changed on reopen");
+            }
+            let first = reopened.file.ok_or("KUIBOOT.LOG missing on reopen")?;
+            let fresh = reopened.fat.chain(first, count)?;
+            if fresh != chain {
+                return Err("KUIBOOT.LOG chain changed on reopen");
+            }
+            let saved = &fresh[i * per_slot..(i + 1) * per_slot];
+            buf.fill(0xff);
+            reopened.fat.ranges(saved, SLOT, |lba, r| {
+                reopened.fat.media.read(lba, &mut buf[r])
+            })?;
+            if buf[..data.len()] != data || buf[data.len()..].iter().any(|&v| v != 0) {
+                return Err("KUIBOOT.LOG slot readback failed");
             }
             return Ok(bytes);
         }

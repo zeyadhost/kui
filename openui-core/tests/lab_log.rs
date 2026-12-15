@@ -297,3 +297,97 @@ fn silent_corruption_does_not_report_success_or_publish_a_bad_chain() {
     assert_eq!(usb.save(), Err("FAT32 directory readback failed"));
     assert_eq!(usb.bytes.borrow()[LOG], 0);
 }
+
+// Read the published short entry and follow the on-image FAT one cluster at
+// a time. Do not use the writer's geometry, cluster walker or range helpers.
+fn read_root_log(image: &[u8], start: usize) -> Vec<u8> {
+    let b = &image[start..];
+    let half = |at| u16::from_le_bytes([b[at], b[at + 1]]) as usize;
+    let word = |at| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let bytes = half(11);
+    let cluster_size = bytes * usize::from(b[13]);
+    let fat = half(14) * bytes;
+    let data = fat + usize::from(b[16]) * word(36) * bytes;
+    let cluster = |n: usize| &b[data + (n - 2) * cluster_size..][..cluster_size];
+    let dir = cluster(word(44));
+    let entry = dir
+        .chunks_exact(32)
+        .take_while(|item| item[0] != 0)
+        .find(|item| &item[..11] == b"KUIBOOT LOG")
+        .unwrap();
+    let size = u32::from_le_bytes(entry[28..32].try_into().unwrap()) as usize;
+    assert_eq!(size, 1 << 20);
+    let mut next = u32::from_le_bytes([entry[26], entry[27], entry[20], entry[21]]) as usize;
+    let mut out = Vec::with_capacity(size);
+    while out.len() < size {
+        out.extend_from_slice(cluster(next));
+        next = word(fat + 4 * next) & 0x0fff_ffff;
+    }
+    assert!(next >= 0x0fff_fff8);
+    out.truncate(size);
+    out
+}
+
+#[test]
+fn independent_reader_finds_new_and_existing_records_across_fragmentation() {
+    let usb = Usb::blank();
+    for base in [FAT, FAT + SIZE] {
+        usb.bytes.borrow_mut()[base + 16..base + 20].copy_from_slice(&0x0fff_ffffu32.to_le_bytes());
+    }
+    let mut expected = vec![0u8; 1 << 20];
+    for (idx, n) in [3725, 65536].into_iter().enumerate() {
+        let record: Vec<u8> = (0..n).map(|i| (i % 251 + 1) as u8).collect();
+        expected[idx * 65536..idx * 65536 + n].copy_from_slice(&record);
+        let file = find(&usb, 2048, 131072).unwrap().unwrap();
+        assert_eq!(
+            file.append(|seq| {
+                assert_eq!(seq, idx + 1);
+                record
+            }),
+            Ok(n)
+        );
+        assert_eq!(read_root_log(&usb.bytes.borrow(), PART), expected);
+    }
+}
+
+// Model a device that acknowledges the data write but loses the directory,
+// changes both FAT copies, or writes beyond the requested record on flush.
+struct LostOnFlush(Usb, usize);
+impl Media for LostOnFlush {
+    fn read(&self, lba: u64, b: &mut [u8]) -> Result<()> {
+        self.0.read(lba, b)
+    }
+    fn write(&self, lba: u64, b: &[u8]) -> Result<()> {
+        self.0.write(lba, b)
+    }
+    fn flush(&self) -> Result<()> {
+        self.0.flush()?;
+        let mut bytes = self.0.bytes.borrow_mut();
+        bytes[self.1] ^= 1;
+        if self.1 == FAT + 12 {
+            bytes[self.1 + SIZE] ^= 1;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn acknowledged_writes_must_reopen_by_name_and_recheck_the_whole_slot() {
+    for offset in [ROOT + 32, FAT + 12, LOG, LOG + SLOT - 1] {
+        let usb = LostOnFlush(Usb::new(), offset);
+        let file = find(&usb, 2048, 131072).unwrap().unwrap();
+        assert!(
+            file.append(|_| vec![42; 3725]).is_err(),
+            "lost byte {offset}"
+        );
+        assert_eq!(usb.0.writes.get(), 1);
+    }
+}
+
+#[test]
+fn damaged_declared_backup_boot_sector_prevents_writes() {
+    let usb = Usb::new();
+    usb.bytes.borrow_mut()[PART + 50] = 6;
+    assert!(usb.save().is_err());
+    assert_eq!(usb.writes.get(), 0);
+}

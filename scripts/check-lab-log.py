@@ -164,6 +164,15 @@ def separate_usb(temp, internal, home):
         f.seek(offset)
         shutil.copyfileobj(source, f)
     before = stick.read_bytes()
+    print("damaged backup boot sector refuses export before any write", flush=True)
+    bad = bytearray(before)
+    backup = struct.unpack_from("<H", bad, offset + 50)[0]
+    assert backup == 6
+    bad[offset + backup * 512 + 11] ^= 1
+    stick.write_bytes(bad)
+    log = boot(temp, stick, home, internal=internal)
+    assert "backup boot sector mismatch" in log and "KUIBOOT.LOG appended" not in log
+    assert stick.read_bytes() == bad
     print("invalid signature retains raw entries and never writes", flush=True)
     bad = bytearray(before)
     bad[510:512] = bytes([0x12, 0x34])
@@ -184,7 +193,7 @@ def separate_usb(temp, internal, home):
     stick.write_bytes(before)
     print("internal virtio boot with separate USB partition 2", flush=True)
     log = boot(temp, stick, home, internal=internal)
-    assert "KUIBOOT.LOG appended" in log and "reported sector size=512 B" in log
+    assert "reopened and verified" in log and "reported sector size=512 B" in log
     assert "signature[510..512]=55 aa 0x55AA=true" in log and "LBA 1 EFI PART=false" in log
     for i, (kind, start, size) in enumerate(((7, 2048, 32768), (12, 34816, 131072),
                                               (0, 0, 0), (0, 0, 0)), 1):
@@ -226,7 +235,8 @@ def check(temp):
     saved = image.read_bytes()
     log = boot(temp, image, home, readonly=True)
     assert "lab-log: ERROR" in log and log.count("lab-log: discovery ") == 1
-    assert "append failed after volume discovery" in log and "failed transfer LBA=" in log
+    assert "append unverified" in log and "failed transfer LBA=" in log
+    assert "KUIBOOT.LOG appended" not in log
     assert "partition table unreadable" not in log
     assert image.read_bytes() == saved
     log = boot(temp, image, home, removable=False)
