@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! IEEE 802.11-2012 §§11.6.1, 11.6.6 and Annex M. One pairwise
-//! WPA2-PSK/CCMP exchange. Never install a key or open a controlled port.
+//! WPA2-PSK/CCMP exchange. Release only data keys to the lab after M4 TX.
 use super::firmware::Result;
 use aes_kw::KwAes128;
 use alloc::{format, vec, vec::Vec};
@@ -154,9 +154,16 @@ fn valid_framing(b: &[u8]) -> bool {
         && usize::from(u16::from_be_bytes([b[97], b[98]])) + FIXED == b.len()
 }
 
-fn inspect_data(mut bytes: &[u8], beacon: &[u8]) -> Result<&'static str> {
+pub struct DataKeys {
+    pub pair: Zeroizing<[u8; 16]>,
+    pub group: Zeroizing<[u8; 16]>,
+    pub id: u8,
+    pub rsc: u64,
+}
+
+fn inspect_data<'a>(mut bytes: &'a [u8], beacon: &[u8]) -> Result<&'a [u8]> {
     let mut rsn = false;
-    let mut gtk = false;
+    let mut gtk = None;
     while !bytes.is_empty() {
         if bytes.len() < 8 && bytes[0] == 0xdd && bytes[1..].iter().all(|&x| x == 0) {
             break;
@@ -167,19 +174,19 @@ fn inspect_data(mut bytes: &[u8], beacon: &[u8]) -> Result<&'static str> {
             48 if !rsn && ie == beacon => rsn = true,
             48 => return Err("M3 RSNE mismatch"),
             221 if ie.get(2..6) == Some(&[0, 15, 172, 1]) => {
-                if gtk || len != 24 {
+                if gtk.is_some() || len != 24 || ie[6] & !7 != 0 || ie[7] != 0 {
                     return Err("M3 invalid GTK KDE");
                 }
-                gtk = true;
+                gtk = Some(ie);
             }
             _ => {}
         }
         bytes = &bytes[len..];
     }
-    if !rsn || !gtk {
+    if !rsn {
         return Err("M3 missing RSNE or GTK");
     }
-    Ok("RSNE+GTK")
+    gtk.ok_or("M3 missing RSNE or GTK")
 }
 
 pub struct Handshake<'a> {
@@ -191,6 +198,7 @@ pub struct Handshake<'a> {
     anonce: Zeroizing<Vec<u8>>,
     replay: Option<u64>,
     finished: bool,
+    data_keys: Option<DataKeys>,
 }
 impl<'a> Handshake<'a> {
     pub fn new(ap: [u8; 6], sta: [u8; 6], rsne: &'a [u8], keys: Credentials) -> Result<Self> {
@@ -206,7 +214,12 @@ impl<'a> Handshake<'a> {
             anonce: Zeroizing::new(vec![0; 32]),
             replay: None,
             finished: false,
+            data_keys: None,
         })
+    }
+
+    pub fn into_data_keys(mut self) -> Result<DataKeys> {
+        self.data_keys.take().ok_or("M3 keys unavailable")
     }
 
     // A parse or verification failure consumes the attempt. Never retry with
@@ -248,8 +261,23 @@ impl<'a> Handshake<'a> {
             let decoded = kw
                 .unwrap_key(data, &mut plain)
                 .map_err(|_| "M3 unwrap failed")?;
-            let kind = inspect_data(decoded, self.rsne)?;
-            log(&format!("wifi: EAPOL M3 data={kind}"));
+            let gtk = inspect_data(decoded, self.rsne)?;
+            // IEEE 802.11 EAPOL-Key RSC, low six octets in PN0..PN5 order.
+            let rsc = u64::from_le_bytes(b[65..73].try_into().unwrap());
+            if rsc >> 48 != 0 {
+                return Err("M3 invalid group counter");
+            }
+            let mut pair = Zeroizing::new([0; 16]);
+            pair.copy_from_slice(&self.ptk[32..48]);
+            let mut group = Zeroizing::new([0; 16]);
+            group.copy_from_slice(&gtk[8..]);
+            self.data_keys = Some(DataKeys {
+                pair,
+                group,
+                id: gtk[6] & 3,
+                rsc,
+            });
+            log("wifi: EAPOL M3 data=RSNE+GTK");
             (0x030au16, &[][..])
         } else {
             if info != 0x008a
@@ -420,6 +448,30 @@ mod tests {
     fn start() -> Handshake<'static> {
         Handshake::new(AA, SPA, RSNE, sample()).unwrap()
     }
+    #[test]
+    fn release_only_verified_temporal_keys() {
+        let mut quiet = |_: &str| {};
+        let mut h = start();
+        h.reply(&incoming(false), &mut quiet).unwrap();
+        assert!(h.into_data_keys().is_err());
+        let mut h = start();
+        h.reply(&incoming(false), &mut quiet).unwrap();
+        let mut bad = incoming(true);
+        bad[81] ^= 1;
+        assert!(h.reply(&bad, &mut quiet).is_err());
+        assert!(h.into_data_keys().is_err());
+        let mut h = start();
+        h.reply(&incoming(false), &mut quiet).unwrap();
+        h.reply(&incoming(true), &mut quiet).unwrap();
+        let keys = h.into_data_keys().unwrap();
+        assert_eq!(
+            keys.pair.as_slice(),
+            hex("b2360c79e9710fdd58bea93deaf06599")
+        );
+        assert_eq!(*keys.group, [0; 16]);
+        assert_eq!(keys.rsc, 0);
+    }
+
     #[test]
     fn complete_exchange_exact_mics_and_no_reinstall() {
         let mut h = start();

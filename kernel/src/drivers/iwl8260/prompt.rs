@@ -53,6 +53,7 @@ impl Session {
             log("wifi: We recommend an isolated test AP and a disposable passphrase.");
             log("wifi: Check Caps Lock and US layout. Only Shift makes capitals here.");
             log("wifi: In plain kui, press F3 to test sample characters. Never type a secret there.");
+            log("wifi: After M4 the radio will request a DHCP lease over CCMP, then stop.");
             log("wifi: F2 confirms the WPA2 lab test. Esc cancels.");
         } else {
             log("wifi: Handshake failed. F2 retries once with the same SSID. Esc cancels.");

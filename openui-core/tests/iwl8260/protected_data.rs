@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: MIT
+use super::*;
+use zeroize::Zeroizing;
+const IP: [u8; 4] = [192, 0, 2, 49];
+const SERVER: [u8; 4] = [192, 0, 2, 1];
+const XID: u32 = 0x12345678;
+
+fn setup() -> (association::Beacon, wpa::DataKeys, wire::Events) {
+    let mut ap = beacon(&wrap(&lab_beacon(AP, b"test")), (6, -50)).unwrap();
+    ap.enable_wpa(b"test").unwrap();
+    let keys = wpa::DataKeys {
+        pair: Zeroizing::new([17; 16]),
+        group: Zeroizing::new([34; 16]),
+        id: 2,
+        rsc: 4,
+    };
+    let mut e = wire::Events::default();
+    e.data = Some(ccmp::Probe::new(&ap, LOCAL, XID, &keys));
+    (ap, keys, e)
+}
+
+#[test]
+fn key_commands_are_separate_and_fail_closed() {
+    let (ap, mut k, mut e) = setup();
+    k.rsc = 0x060504030201;
+    let p = ccmp::install(&k, false);
+    let g = ccmp::install(&k, true);
+    assert_eq!(&p[..4], &[0, 0, 10, 0]);
+    assert_eq!(&p[4..20], &[17; 16]);
+    assert!(p[20..].iter().all(|&v| v == 0));
+    assert_eq!(&g[..4], &[0, 1, 10, 0x42]);
+    assert_eq!(&g[4..20], &[34; 16]);
+    assert_eq!(&g[36..44], &[1, 2, 0, 0, 3, 4, 5, 6]);
+    assert_eq!(&ccmp::multicast(&ap)[4..10], &AP);
+    for status in [&[][..], &[0; 4], &[1, 0, 1, 0], &[1, 0, 0, 0]] {
+        e.pending = Some((0x17, 9));
+        let mut pkt = packet(0x17, status);
+        pkt[6] = 9;
+        pkt[7] = 0;
+        let ok = e.page(&pkt).is_ok();
+        assert_eq!(ok, status == [1, 0, 0, 0]);
+        assert_eq!(ok, e.pending.is_none());
+    }
+}
+
+// Model an MPDU after firmware decryption. No synthetic status bit
+// establishes that a radio generated or checked a real MIC.
+fn response(kind: u8, group: bool, pn: u8, change: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let mut b = ipv4::build_dhcp_discover(LOCAL, XID);
+    b[0] = 2;
+    b[16..20].copy_from_slice(&IP);
+    b.truncate(240);
+    b.extend([53, 1, kind, 54, 4]);
+    b.extend(SERVER);
+    b.push(255);
+    change(&mut b);
+    let dst = if group { [255; 4] } else { IP };
+    let udp = ipv4::build_udp(SERVER, dst, 67, 68, &b);
+    let ip = ipv4::build_ipv4(SERVER, dst, 17, 7, &udp);
+    let mut f = vec![0x88, 0x42, 0, 0];
+    f.extend(if group { [255; 6] } else { LOCAL });
+    f.extend(AP);
+    f.extend(AP);
+    f.extend([0, 0, 0, 0]); // sequence, QoS
+    f.extend([pn, 0, 0, if group { 0xa0 } else { 0x20 }, 0, 0, 0, 0]);
+    f.extend([0xaa, 0xaa, 3, 0, 0, 0, 8, 0]);
+    f.extend(ip);
+    let mut pkt = over_air(&f, 40);
+    let end = 128 + 8 + 4 + f.len();
+    pkt[end..end + 4].copy_from_slice(&0xa43u32.to_le_bytes());
+    pkt
+}
+
+fn done(slot: u8) -> Vec<u8> {
+    let mut data = [0; 44];
+    data[0] = 1;
+    data[36] = 1;
+    let mut p = packet(0x1c, &data);
+    p[6] = slot;
+    p[7] = 5;
+    p
+}
+
+#[test]
+fn protected_discovery_accepts_early_offer_then_matched_ack() {
+    let (ap, k, mut e) = setup();
+    for (slot, kind) in [(4, ipv4::DHCP_OFFER), (5, ipv4::DHCP_ACK)] {
+        let tx = e
+            .data
+            .as_mut()
+            .unwrap()
+            .transmit(&ap, &k, slot, 0x1000)
+            .unwrap();
+        assert_eq!(tx.cmd[21], 2);
+        assert_eq!(&tx.cmd[24..40], &[17; 16]);
+        assert_eq!(&tx.cmd[60..62], &[8, 0x41]);
+        assert_eq!(&tx.cmd[64..70], &AP);
+        assert_eq!(&tx.cmd[70..76], &LOCAL);
+        assert_eq!(&tx.cmd[76..82], &[255; 6]);
+        assert_eq!(&tx.cmd[84..92], &[slot - 3, 0, 0, 32, 0, 0, 0, 0]);
+        assert_eq!(u16::from_le_bytes(tx.count), 96);
+        let (_, udp) = ipv4::parse_ipv4(&tx.cmd[100..]).unwrap();
+        let (_, request) = ipv4::parse_udp(udp).unwrap();
+        assert_eq!(request[242], if slot == 4 { 1 } else { 3 });
+        if slot == 5 {
+            assert_eq!(&request[245..249], &IP);
+            assert_eq!(&request[251..255], &SERVER);
+        }
+        assert!(e
+            .data
+            .as_mut()
+            .unwrap()
+            .transmit(&ap, &k, slot, 0x1000)
+            .is_err());
+        e.page(&response(kind, slot == 4, 5, |_| {})).unwrap();
+        let d = e.data.as_ref().unwrap();
+        assert_eq!(d.reply.unwrap().msg_type, kind);
+        assert_eq!(d.status, None);
+        e.page(&done(slot)).unwrap();
+        assert_eq!(e.data.as_ref().unwrap().status, Some(1));
+    }
+}
+
+#[test]
+fn reject_unverified_mpdu_and_wrong_transaction() {
+    let (ap, k, mut e) = setup();
+    e.data
+        .as_mut()
+        .unwrap()
+        .transmit(&ap, &k, 4, 0x1000)
+        .unwrap();
+    let p = response(2, true, 5, |_| {});
+    let at = 128 + 8 + 4;
+    let status = at + word(&p, at - 4).unwrap() as usize;
+    for (i, mask) in [
+        (30, 1),
+        (at + 1, 64),
+        (at + 4, 1),
+        (at + 10, 2),
+        (at + 22, 1),
+        (at + 24, 128),
+        (at + 29, 64),
+        (status, 64),
+        (status + 1, 8),
+        (status + 1, 2),
+        (status, 1),
+    ] {
+        let mut bad = p.clone();
+        bad[i] ^= mask;
+        e.page(&bad).unwrap();
+        assert!(e.data.as_ref().unwrap().reply.is_none(), "{i}");
+    }
+    e.page(&response(2, true, 4, |_| {})).unwrap();
+    assert!(e.data.as_ref().unwrap().reply.is_none());
+    for (i, off) in [4, 28, 242, 243, 249].into_iter().enumerate() {
+        e.page(&response(2, true, 5 + i as u8, |b| b[off] ^= 1))
+            .unwrap();
+        assert!(e.data.as_ref().unwrap().reply.is_none());
+    }
+    e.page(&p).unwrap(); // replay
+    assert!(e.data.as_ref().unwrap().reply.is_none());
+    e.page(&response(2, true, 10, |_| {})).unwrap();
+    e.page(&done(4)).unwrap();
+    e.data
+        .as_mut()
+        .unwrap()
+        .transmit(&ap, &k, 5, 0x1200)
+        .unwrap();
+    for (i, off) in [16, 245].into_iter().enumerate() {
+        e.page(&response(5, true, 11 + i as u8, |b| b[off] ^= 1))
+            .unwrap();
+        assert!(e.data.as_ref().unwrap().reply.is_none());
+    }
+    e.page(&response(6, true, 13, |_| {})).unwrap();
+    assert_eq!(e.data.unwrap().reply.unwrap().msg_type, ipv4::DHCP_NAK);
+}

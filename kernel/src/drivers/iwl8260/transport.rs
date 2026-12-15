@@ -7,7 +7,7 @@ use super::{
     retry::Session,
     shutdown::{Readback, Shutdown, StopError},
     wire::{self, Events},
-    wpa::{Credentials, Handshake},
+    wpa::{Credentials, DataKeys, Handshake},
     Log, Outcome, Output, Timer,
 };
 use crate::{drivers::pci::PciDevice, mm::phys_to_virt};
@@ -31,8 +31,8 @@ const CMD: usize = KEEP + PAGE;
 const STAGE: usize = CMD + PAGE;
 const CHUNK: usize = 128 * 1024;
 const CSS: usize = STAGE + CHUNK;
-// Q5 follows the paging blocks. Four 256-byte slots hold auth, association,
-// M2 and M4 independently of commands and firmware staging.
+// Q5 follows the paging blocks. Six 512-byte slots hold auth, association,
+// M2, M4, DISCOVER and REQUEST independently of commands and firmware staging.
 const MGMT: usize = CSS + (1 + 5 * 8) * PAGE;
 const FRAMES: usize = MGMT + 8 * PAGE;
 pub const PAGES: usize = FRAMES / PAGE + 1;
@@ -391,6 +391,7 @@ impl<'a> Radio<'a> {
     }
     fn command(&mut self, id: u16, data: &[u8]) -> Result<()> {
         let (bytes, tfd) = wire::command(id, self.tx, self.address(CMD), data)?;
+        let bytes = Zeroizing::new(bytes);
         self.store(CMD, &bytes);
         self.store(TX + 128 * usize::from(self.tx), &tfd);
         self.events.pending = Some((id, self.tx));
@@ -590,9 +591,11 @@ impl<'a> Radio<'a> {
         if let Some(keys) = keys {
             self.stage = "associated MAC";
             self.setup(0x28, &ap.associated_mac(mac, aid)?, log)?;
-            if let Err(why) = self.handshake(mac, ap, keys, log) {
-                return Ok(Outcome::HandshakeFailed(why));
-            }
+            let data_keys = match self.handshake(mac, ap, keys, log) {
+                Ok(keys) => keys,
+                Err(why) => return Ok(Outcome::HandshakeFailed(why)),
+            };
+            self.dhcp(mac, ap, data_keys, log)?;
         } else {
             log("wifi: observed matching association response with status 0, stopping");
         }
@@ -602,7 +605,7 @@ impl<'a> Radio<'a> {
     fn exchange(&mut self, mac: [u8; 6], ap: &Beacon, step: Step, log: &mut Log) -> Result<u16> {
         self.stage = step.label();
         let slot = usize::from(step.slot());
-        let offset = FRAMES + slot * 256;
+        let offset = FRAMES + slot * association::SLOT_BYTES;
         let tx = ap.tx(mac, step, self.address(offset))?;
         self.events.begin_exchange(Exchange::new(step, mac, ap));
         match step {
@@ -656,7 +659,7 @@ impl<'a> Radio<'a> {
     }
 
     fn submit(&self, slot: usize, tx: &association::Tx) {
-        let offset = FRAMES + slot * 256;
+        let offset = FRAMES + slot * association::SLOT_BYTES;
         self.store(offset, &tx.cmd);
         self.store(MGMT + slot * 128, &tx.tfd);
         // iwlagn_scd_bc_tbl: 256 LE16 entries plus the first 64 mirrored.
@@ -676,7 +679,7 @@ impl<'a> Radio<'a> {
         ap: &Beacon,
         keys: Credentials,
         log: &mut Log,
-    ) -> Result<()> {
+    ) -> Result<DataKeys> {
         let mut session = Handshake::new(ap.bssid, mac, &ap.rsne, keys)?;
         for (slot, message, timeout) in [(2u8, 2, "M1 timeout"), (3, 4, "M3 timeout")] {
             self.stage = "WPA2";
@@ -689,7 +692,7 @@ impl<'a> Radio<'a> {
             let count = u64::from_be_bytes(reply[9..17].try_into().unwrap());
             events.slot = Some(slot);
             events.status = None;
-            let offset = FRAMES + usize::from(slot) * 256;
+            let offset = FRAMES + usize::from(slot) * association::SLOT_BYTES;
             let tx = ap.key_tx(mac, slot, &reply, self.address(offset))?;
             if !self.events.session_active {
                 return Err("session ended before EAPOL TX");
@@ -713,7 +716,80 @@ impl<'a> Radio<'a> {
                 return Err("EAPOL TX failed");
             }
         }
-        log("wifi: M3 confirmed PTK locally, M4 transmitted. No key installed, stopping");
+        log("wifi: M3 verified, M4 transmitted");
+        session.into_data_keys()
+    }
+
+    fn dhcp(&mut self, mac: [u8; 6], ap: &Beacon, keys: DataKeys, log: &mut Log) -> Result<()> {
+        use super::ccmp;
+        use core::arch::x86_64::_rdrand32_step;
+        // The prompt already checked RDRAND support. Do not reuse any
+        // nonce or key bytes for the public DHCP transaction identifier.
+        let mut xid = 0;
+        if !(0..10).any(|_| unsafe { _rdrand32_step(&mut xid) == 1 }) {
+            return Err("DHCP transaction randomness unavailable");
+        }
+        self.events.keys = None;
+        for (group, stage) in [(false, "CCMP pairwise"), (true, "CCMP group")] {
+            self.stage = stage;
+            // Never send key commands through setup payload diagnostics.
+            self.command(0x17, &ccmp::install(&keys, group)[..])?;
+            log(&format!("wifi: {stage} installed"));
+        }
+        self.stage = "multicast filter";
+        self.command(0xd0, &ccmp::multicast(ap))?;
+        self.events.data = Some(ccmp::Probe::new(ap, mac, xid, &keys));
+        for (slot, stage, timeout) in [
+            (4, "DHCP DISCOVER", "DHCP OFFER timeout"),
+            (5, "DHCP REQUEST", "DHCP ACK timeout"),
+        ] {
+            self.stage = stage;
+            let offset = FRAMES + usize::from(slot) * association::SLOT_BYTES;
+            let addr = self.address(offset);
+            let tx = self
+                .events
+                .data
+                .as_mut()
+                .ok_or("DHCP state")?
+                .transmit(ap, &keys, slot, addr)?;
+            if !self.events.session_active {
+                return Err("session ended before CCMP TX");
+            }
+            self.submit(usize::from(slot), &tx);
+            drop(tx);
+            self.receive(400_000, "CCMP TX timeout", |e| {
+                e.data.as_ref().is_some_and(|d| d.status.is_some())
+            })?;
+            let code = self
+                .events
+                .data
+                .as_ref()
+                .and_then(|d| d.status)
+                .ok_or("missing CCMP completion")?;
+            log(&format!("wifi: {stage} CCMP TX status={code:#04x}"));
+            if !matches!(code, 1 | 2) {
+                return Err("CCMP TX failed");
+            }
+            self.receive(1_500_000, timeout, |e| {
+                e.data.as_ref().is_some_and(|d| d.reply.is_some())
+            })?;
+            let reply = self
+                .events
+                .data
+                .as_ref()
+                .and_then(|d| d.reply)
+                .ok_or("missing DHCP reply")?;
+            match reply.msg_type {
+                super::ipv4::DHCP_OFFER => log("wifi: CCMP RX DHCP OFFER verified"),
+                super::ipv4::DHCP_ACK => {
+                    let [a, b, c, d] = reply.yiaddr;
+                    log(&format!(
+                        "wifi: CCMP RX DHCP ACK verified, address {a}.{b}.{c}.{d}, stopping"
+                    ));
+                }
+                _ => return Err("DHCP NAK"),
+            }
+        }
         Ok(())
     }
 }

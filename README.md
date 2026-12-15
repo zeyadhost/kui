@@ -277,7 +277,7 @@ The optional [lab image builder](scripts/make-lab-usb.py) still produces a boota
 
 The probe runs before storage initialization. With `intel-wifi=probe` the lab kernel uses a RAM-only `/home` for the entire session, even if the radio is absent. It skips the saved Gateway vault and refuses later USB home mounts. Reboot into plain **kui** to use your saved files. The probe has no IOMMU isolation.
 
-Ordinary probe failures return to the desktop. If two attempts to disable PCI bus mastering cannot confirm that DMA is off, the lab kernel keeps the ring and firmware pages reserved and halts before networking starts. This halt precedes USB initialization, so the register dump is available only on screen and serial. Power off and select plain **kui** on the next boot to skip the probe.
+Ordinary probe failures return to the desktop. If two attempts to disable PCI bus mastering cannot confirm that DMA is off, the lab kernel keeps the ring and firmware pages reserved and halts before desktop networking starts. This halt precedes USB initialization, so the register dump is available only on screen and serial. Power off and select plain **kui** on the next boot to skip the probe.
 
 On `ae6e3f7` the Latitude reported a matching START, TX status `0x01` for both management frames, Open System transaction 2 with status zero, association status zero with AID 1 and a clean DMA stop.
 
@@ -293,9 +293,13 @@ In WPA2 mode, kui first matches the exact SSID across both passes, including spa
 
 The scan list shows up to eight rows with channel, RSSI and match status. A heard target always gets a row, even if eight neighbours are louder. The selected AP can be weaker than the strongest observation for its name. Network names stay on the local display. Redact them before sharing photos.
 
-The probe uses RDRAND for a fresh station nonce. After association it accepts only EAPOL-Key traffic from that AP to this station. It checks the replay counter, nonce and message 3 MIC, verifies the wrapped RSN element and group key field, and stops after the message 4 TX result. It installs no keys. The prompt and handshake use temporary buffers that are wiped on drop.
+The probe uses RDRAND for a fresh station nonce. During the exchange it accepts only EAPOL-Key traffic from that AP to this station. It checks the replay counter, nonce and message 3 MIC, then verifies the wrapped RSN element and group key field. The prompt and handshake use temporary buffers that are wiped on drop.
 
-The [host tests](openui-core/tests/iwl8260.rs) use synthetic frames. On a [Latitude 5450 with a phone hotspot](assets/probe/latitude-5450-8260-wpa2.txt), the operator saw the message 3 MIC verify and message 4 transmit successfully on build `05d857e`. The screen reported a log append, but the file read back empty. A message 4 TX completion cannot confirm that the AP accepted it. Check the AP log separately. This probe has no encrypted data path, DHCP or IP networking.
+The [host tests](openui-core/tests/iwl8260.rs) use synthetic frames. On a [Latitude 5450 with a phone hotspot](assets/probe/latitude-5450-8260-wpa2.txt), the operator saw the message 3 MIC verify and message 4 transmit successfully on build `05d857e`. The screen reported a log append, but the file read back empty. A message 4 TX completion cannot confirm that the AP accepted it. Check the AP log separately. The following step still needs a physical test.
+
+**CCMP and DHCP lab.** With the same WPA2 flags, a successful message 4 transmit result now starts a [single DHCP transaction](kernel/src/drivers/iwl8260/ccmp.rs). The driver submits the pairwise temporal key and group key to the 8260. It asks the device to encrypt DISCOVER and REQUEST and requires CCMP decryption and MIC success on replies. It rejects replayed packet numbers. A matching OFFER triggers REQUEST. Only a matching ACK prints the assigned address. The probe then shuts down without configuring a desktop interface or renewing the lease.
+
+The [fixture tests](openui-core/tests/iwl8260/protected_data.rs) supply packets and firmware status bits. QEMU has no 8260. On the Latitude, check F1 for both key installation results, the two TX statuses, a verified OFFER and ACK, and DMA shutdown. Only a physical run can establish whether firmware accepts the keys, protects traffic and receives an answer from the hotspot.
 
 ## Processes and memory
 
