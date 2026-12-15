@@ -8,7 +8,8 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 - Page through F1 boot history with Up and Down. Page Up and Page Down still work.
 
-- Both 8260 lab entries append redacted records to `KUIBOOT.LOG` on a removable FAT32 volume labelled `KUI-LOG`, even when booting from NVMe. The optional `make lab-usb` image still works. The internal ESP stays untouched. An unconfirmed DMA stop still halts before USB starts.
+- Add `wifi-log=online` for one authenticated, redacted HTTPS upload after a WPA2 lab lease. The token prompt uses a separate RAM-only vault. The default is local history.
+- With `wifi-log=usb`, both 8260 lab entries append redacted records to `KUIBOOT.LOG` on a removable FAT32 volume labelled `KUI-LOG`, even when booting from NVMe. The optional `make lab-usb` image still works. The internal ESP stays untouched. An unconfirmed DMA stop still halts before USB starts.
 
 - Call one fixed-price Monid tool from Terminal with `monid`. The guest caps requests at $0.002 and reserves up to $0.01 per boot. The separate `make monid-smoke` host check can spend credit.
 - Pair an OpenUI Gateway key from a phone in **Start → Gateway setup**. Run and `gateway ask` can stream OpenUI directly over guest HTTPS. The sealed vault persists with a writable home disk. Unpaired guests can use local examples or the QEMU serial bridge.
@@ -18,7 +19,7 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 ### Fixed
 
-- Both 8260 lab entries now show a red warning and serial diagnostics when no removable FAT32 volume matches `KUI-LOG`. The desktop still starts.
+- Lab boots with `wifi-log=usb` show a red warning and serial diagnostics when no removable FAT32 volume matches `KUI-LOG`. The desktop still starts.
 - The opt-in Intel 8260 probe now waits for the matching START notification after a zero-status time-event reply. It logs the request fields and both firmware responses separately. The Latitude on `ae6e3f7` reported successful management TX, Open System status zero, association status zero with AID 1 and DMA off.
 - Add `wifi-wpa2=prompt` to the 8260 lab entry for an optional WPA2-PSK/CCMP four-way exchange. The hidden keyboard prompt asks for the passphrase twice (8–63 printable ASCII characters, including spaces). Three entry attempts cover local corrections and one optional retry after a failed handshake. The probe checks message 3 before sending message 4. The [Latitude 5450 transcript](assets/probe/latitude-5450-8260-wpa2.txt) records a verified message 3 MIC and successful message 4 transmission on `05d857e`. That build stopped before installing keys.
 - Extend the WPA2 lab with 8260 hardware CCMP commands and one DHCP DISCOVER, OFFER, REQUEST and ACK exchange. Only a matching ACK reports an address. The lab leaves desktop networking unchanged. Build `8da3ff7` received a [verified DHCP ACK](assets/probe/latitude-5450-8260-dhcp.txt) over CCMP on the Latitude 5450.

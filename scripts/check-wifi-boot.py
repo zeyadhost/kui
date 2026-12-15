@@ -47,6 +47,7 @@ with tempfile.TemporaryDirectory() as folder:
         assert "[home] RAM only" in log, log
         assert log.index("wifi: 8086:24f3 absent, skipped") < log.index("[home] RAM only"), log
         assert "[block] home=" not in log, log
+        assert "lab-log:" not in log, log
 
     # A later explicit mount can also bind a tagged USB disk.
     for label, image in [("usb-plain", plain_iso), ("usb-lab", lab)]:

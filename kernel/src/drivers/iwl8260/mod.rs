@@ -12,6 +12,8 @@ mod shutdown;
 mod survey;
 mod timing;
 mod transport;
+#[cfg_attr(not(feature = "lab-https"), allow(dead_code))]
+mod vault;
 mod wire;
 mod wpa;
 
@@ -189,9 +191,25 @@ fn attempt(
 }
 
 pub fn probe(devices: &[PciDevice], output: &mut Output) -> core::result::Result<(), DmaFault> {
+    let online = crate::boot_argument(b"wifi-log=online");
+    if online
+        && (!cfg!(feature = "lab-https")
+            || !crate::boot_argument(b"wifi-wpa2=prompt")
+            || crate::boot_argument(b"wifi-log=usb")
+            || crate::boot_argument(b"wifi-https=check"))
+    {
+        output(
+            "lab-log: ERROR use wifi-log=online with WPA2 and HTTPS support, without USB or HEAD",
+            None,
+        );
+        return Ok(());
+    }
     let Some(dev) = devices.iter().find(|p| {
         (p.vendor_id, p.device_id, p.class_code, p.subclass) == (0x8086, 0x24f3, 2, 0x80)
     }) else {
+        if online {
+            output("lab-log: ERROR upload unavailable, 8260 absent", None);
+        }
         output("wifi: 8086:24f3 absent, skipped", None);
         return Ok(());
     };
@@ -201,7 +219,15 @@ pub fn probe(devices: &[PciDevice], output: &mut Output) -> core::result::Result
         .and_then(|t| run(dev, t, output))
     {
         Ok(()) => output("wifi: probe stopped, DMA off", None),
-        Err(StopError::Contained(why)) => output(&format!("wifi: stopped: {why}"), None),
+        Err(StopError::Contained(why)) => {
+            output(&format!("wifi: stopped: {why}"), None);
+            if online {
+                output(
+                    "lab-log: ERROR probe stopped, check F1 for upload state",
+                    None,
+                );
+            }
+        }
         Err(StopError::Unconfirmed(fault)) => return Err(fault),
     }
     // Give the operator time to photograph the transient boot log.

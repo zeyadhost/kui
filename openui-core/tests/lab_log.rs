@@ -297,3 +297,25 @@ fn silent_corruption_does_not_report_success_or_publish_a_bad_chain() {
     assert_eq!(usb.save(), Err("FAT32 directory readback failed"));
     assert_eq!(usb.bytes.borrow()[LOG], 0);
 }
+
+#[test]
+fn online_snapshot_redacts_before_capping_on_a_line_boundary() {
+    let mut r = Record::default();
+    for prefix in [
+        "SSID=",
+        "token=",
+        "Authorization: Bearer ",
+        "passphrase=",
+        "nonce=",
+    ] {
+        r.line(&format!("wifi: {prefix}private"));
+    }
+    for _ in 0..3500 {
+        r.line("wifi: EAPOL M3 MIC verified");
+    }
+    let body = String::from_utf8(r.online()).unwrap();
+    assert!(body.len() <= 60 * 1024);
+    assert!(body.len() > 60 * 1024 - 32);
+    assert!(!body.contains("private"));
+    assert!(body.ends_with("wifi: EAPOL M3 MIC verified\n[boot log truncated]\n"));
+}

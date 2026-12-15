@@ -30,7 +30,7 @@ def create(root, output, timeout="no", default_entry=1):
         entries = []
         for label, flag in [("probe", ""), ("wpa2", " wifi-wpa2=prompt")]:
             entries.append(entry.replace("(8260 probe)", f"(8260 {label})").replace(
-                "intel-wifi=probe", f"intel-wifi=probe{flag}"))
+                "intel-wifi=probe", f"intel-wifi=probe wifi-log=usb{flag}"))
         cfg = tmp / "limine.conf"
         cfg.write_text(f"timeout: {timeout}\ndefault_entry: {default_entry}\n\n" + "\n\n".join(entries) + "\n")
         boot = tmp / "boot"

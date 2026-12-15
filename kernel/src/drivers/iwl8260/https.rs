@@ -72,7 +72,7 @@ impl Device for Port {
     }
 }
 
-const HOST: &str = "kernelui.pages.dev";
+use super::vault::{Vault, HOST};
 const ROOTS: &[u8] = include_bytes!(concat!(env!("LAB_TLS_DIR"), "/roots.der"));
 const MAX_MS: u64 = 15000;
 
@@ -299,4 +299,28 @@ pub fn check(link: &mut dyn Link, mac: [u8; 6], lease: DhcpMessage, log: &mut Lo
     let status = request(link, mac, lease, req.as_bytes())?;
     log(&alloc::format!("wifi: HTTPS HEAD {HOST} HTTP {status}"));
     Ok(())
+}
+
+// Last chance to send before the radio is stopped. Do not retry POST on
+// timeout: the service might have committed the record before the timeout.
+pub(super) fn upload(
+    link: &mut dyn Link,
+    mac: [u8; 6],
+    lease: DhcpMessage,
+    vault: Option<Vault>,
+    log: &mut Log,
+) {
+    let send = || {
+        let body = crate::drivers::lab_log::online_body().ok_or("empty boot log")?;
+        let req = vault
+            .ok_or("lab vault empty")?
+            .post(option_env!("KUI_BUILD_SHA").unwrap_or(""), &body)?;
+        request(link, mac, lease, &req)
+    };
+    match send() {
+        Ok(201) => log("lab-log: online upload accepted (HTTP 201)"),
+        Ok(401) => log("lab-log: ERROR upload authentication failed (HTTP 401)"),
+        Ok(code) => log(&alloc::format!("lab-log: ERROR upload HTTP {code}")),
+        Err(why) => log(&alloc::format!("lab-log: ERROR upload failed: {why}")),
+    }
 }

@@ -1,6 +1,10 @@
 """Boot the lab HTTPS client over a disposable virtio link and a local CA."""
 from pathlib import Path
+import json
+import os
 import runpy
+import secrets
+import time
 import shutil
 import socket
 import ssl
@@ -40,8 +44,21 @@ impl https::Link for TestLink {
 let mac=nic::init(devices).unwrap();
 let lease=ipv4::DhcpMessage {xid:1,msg_type:5,yiaddr:[10,0,2,15],subnet_mask:[255,255,255,0],
     server_id:[10,0,2,2],router:[10,0,2,2],dns:[10,0,2,2]};
-let result=https::check(&mut TestLink(Vec::new()),mac,lease,&mut |s|output(s,None));
-if let Err(e)=result {output(e,None);}
+let mut link = TestLink(Vec::new());
+if online {
+    let mut session = retry::Session::default();
+    let mut log = |s:&str|output(s,None);
+    match session.read(Timer::new().unwrap(), &mut log) {
+        Ok(_) => {
+            crate::drivers::lab_log::line("wifi: SSID=private-canary");
+            log("wifi: CCMP RX DHCP ACK verified, address 10.0.2.15");
+            https::upload(&mut link,mac,lease,session.vault.take(),&mut log);
+        }
+        Err(e) => log(e),
+    }
+} else if let Err(e) = https::check(&mut link,mac,lease,&mut |s|output(s,None)) {
+    output(e,None);
+}
 """
 
 
@@ -61,7 +78,7 @@ def certs(tmp):
     return len(ca).to_bytes(2, "little") + ca
 
 
-def image(tmp, port):
+def image(tmp, port, build):
     kernel = tmp/"kernel"
     shutil.copytree("kernel", kernel, ignore=shutil.ignore_patterns("target"))
     for name in ("assets", "openui-core", "userspace"):
@@ -74,6 +91,7 @@ def image(tmp, port):
         f.write("\n[workspace]\n")
     for name, marker, new in [
         ("mod.rs", 'output("wifi: 8086:24f3 absent, skipped", None);', fixture),
+        ("mod.rs", 'output("lab-log: ERROR upload unavailable, 8260 absent", None);', ''),
         ("https.rs", "(addr, 443)", f"(addr, {port})"),
     ]:
         p = kernel/"src/drivers/iwl8260"/name
@@ -81,21 +99,85 @@ def image(tmp, port):
         assert s.count(marker) == 1
         p.write_text(s.replace(marker, new))
     subprocess.run(["cargo", "build", "--release", "--locked", "--features", "lab-https"],
-                   cwd=kernel, check=True)
+                   cwd=kernel, check=True, env=dict(os.environ, KUI_BUILD_SHA=build))
     root = tmp/"root"
     shutil.copytree("build/wifi-root", root)
     shutil.copyfile(kernel/"target/x86_64-unknown-none/release/kui-kernel", root/"boot/kui-kernel")
     cfg = root/"boot/limine/limine.conf"
     cfg.write_text("timeout: 0\n\n/kui (8260 probe)" + cfg.read_text().split("/kui (8260 probe)")[1])
+    pack(tmp, "lab")
+    cfg.write_text(cfg.read_text().replace("intel-wifi=probe", "intel-wifi=probe wifi-wpa2=prompt wifi-log=online"))
+    pack(tmp, "post")
+
+
+def pack(tmp, name):
+    root = tmp/"root"
     subprocess.run(["xorriso","-as","mkisofs","-R","-r","-J","-b","boot/limine/limine-bios-cd.bin",
-                    "-no-emul-boot","-boot-load-size","4","-boot-info-table",root,"-o",tmp/"lab.iso"],
+                    "-no-emul-boot","-boot-load-size","4","-boot-info-table",root,"-o",tmp/(name+".iso")],
                    check=True, stderr=subprocess.PIPE)
 
 
-def serve(server, tmp, host, received):
+def type_hidden(tmp, credential):
+    # Drive the real pre-DMA keyboard code. No input is embedded in the ISO,
+    # passed on a process command line, or echoed to a test log.
+    with socket.socket(socket.AF_UNIX) as monitor:
+        for prompt, keys in [
+            (b"F2 confirms", ["f2"]),
+            (b"type the SSID", list("fixture") + ["ret"]),
+            (b"type passphrase (", list("testinput") + ["ret"]),
+            (b"retype passphrase", list("testinput") + ["ret"]),
+            (b"Enter the Pages", list(credential) + ["ret"]),
+        ]:
+            for _ in range(200):
+                if (tmp/"tls.log").is_file() and prompt in (tmp/"tls.log").read_bytes():
+                    break
+                time.sleep(.04)
+            else:
+                raise RuntimeError("missing hidden input prompt")
+            if keys == ["f2"]:
+                monitor.connect(str(tmp/"keys"))
+            for key in keys:
+                monitor.sendall(f"sendkey {key} 30\n".encode())
+                time.sleep(.085)
+
+
+def pages_status(directory, headers, body, secret):
+    # Optional cross-repo contract check. Only ephemeral fixture data passes
+    # through stdin. Keep bearer headers out of process arguments and errors.
+    handler = """
+    import { onRequest } from './functions/api/lab-logs.js';
+    import { readFileSync } from 'node:fs';
+    const {headers, body, secret} = JSON.parse(readFileSync(0, 'utf8'));
+    const kv = new Map();
+    const env = {KUI_LOG_TOKEN:secret, KUI_PAIR:{
+      async put(k,v){ kv.set(k,v) },
+      async list(){ return {list_complete:true,keys:[...kv.keys()].map(name=>({name}))} },
+      async get(k){ return JSON.parse(kv.get(k)) }
+    }};
+    const url = 'https://kernelui.pages.dev/api/lab-logs';
+    const request = new Request(url, {method:'POST',headers,body});
+    const response = await onRequest({request,env});
+    if (response.status === 201) {
+      const get = new Request(url+'?limit=1',{headers:{Authorization:headers.Authorization}});
+      const rows = await (await onRequest({request:get,env})).json();
+      if (rows.length !== 1 || rows[0].log !== body || rows[0].build !== headers['X-Kui-Build'])
+        throw Error('log retrieval failed');
+    } else if (kv.size) throw Error('unauthorized write');
+    console.log(response.status);
+    """
+    data = dict(headers={k.decode(): v.decode() for k, v in headers.items()},
+                body=body.decode(), secret=secret)
+    return int(subprocess.check_output(["node", "--experimental-default-type=module",
+                "--input-type=module", "-e", handler], text=True, input=json.dumps(data),
+                cwd=directory, timeout=5))
+
+
+def serve(server, tmp, host, received, status, credential, build):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(tmp/(host+".pem"), tmp/(host+".key"))
+    if credential:
+        type_hidden(tmp, credential)
     conn, _ = server.accept()
     conn.settimeout(10)
     try:
@@ -105,8 +187,30 @@ def serve(server, tmp, host, received):
                 part = tls.recv(2048)
                 assert part and len(data) < 4096
                 data += part
-            received.append(data)
-            tls.sendall(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            if credential:
+                head, body = data.split(b"\r\n\r\n", 1)
+                assert head.startswith(b"POST /api/lab-logs HTTP/1.1\r\n")
+                headers = dict(line.split(b": ", 1) for line in head.split(b"\r\n")[1:])
+                assert headers[b"Host"] == b"kernelui.pages.dev"
+                assert headers[b"Content-Type"] == b"text/plain"
+                assert headers[b"Authorization"] == b"Bearer " + credential.encode()
+                assert headers[b"X-Kui-Build"] == build.encode()
+                size = int(headers[b"Content-Length"])
+                assert 0 < size <= 61440
+                while len(body) < size:
+                    chunk = tls.recv(2048)
+                    assert chunk
+                    body += chunk
+                assert len(body) == size and b"CCMP RX DHCP ACK verified" in body
+                assert b"[redacted]" in body
+                assert all(x not in body for x in [credential.encode(), b"testinput", b"private-canary"])
+                if directory := os.getenv("KUI_PAGES_DIR"):
+                    secret = credential if status == 201 else secrets.token_hex(16)
+                    status = pages_status(directory, headers, body, secret)
+            else:
+                assert data.startswith(b"HEAD / HTTP/1.1\r\nHost: kernelui.pages.dev\r\n")
+            received.append(status)
+            tls.sendall(f"HTTP/1.1 {status} Fixture\r\nConnection: close\r\n\r\n".encode())
     except (ssl.SSLError, ConnectionError):
         received.append(None)
 
@@ -117,18 +221,34 @@ with tempfile.TemporaryDirectory() as folder, socket.socket() as server:
     server.bind(("127.0.0.1", 0))
     server.listen(1)
     server.settimeout(22)
-    image(tmp, server.getsockname()[1])
-    for host in ("kernelui.pages.dev", "wrong.test"):
+    build = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    image(tmp, server.getsockname()[1], build)
+    for host, status, expected in [
+        ("kernelui.pages.dev", 204, "HTTPS HEAD kernelui.pages.dev HTTP 204"),
+        ("wrong.test", None, None),
+        ("kernelui.pages.dev", 201, "online upload accepted (HTTP 201)"),
+        ("kernelui.pages.dev", 401, "ERROR upload authentication failed (HTTP 401)"),
+    ]:
         received = []
-        thread = threading.Thread(target=serve, args=(server,tmp,host,received),daemon=True)
+        credential = secrets.token_hex(16) if status in (201, 401) else ""
+        (tmp/"tls.log").unlink(missing_ok=True)
+        (tmp/"keys").unlink(missing_ok=True)
+        thread = threading.Thread(target=serve, args=(server,tmp,host,received,status,credential,build),daemon=True)
         thread.start()
-        with boot(tmp, "tls", captures=tmp, boot_iso=tmp/"lab.iso",
-                  devices=("-netdev","user,id=test","-device","virtio-net-pci,netdev=test,disable-legacy=on")):
+        iso = "post.iso" if credential else "lab.iso"
+        with boot(tmp, "tls", captures=tmp, boot_iso=tmp/iso,
+                  devices=("-netdev","user,id=test","-device","virtio-net-pci,netdev=test,disable-legacy=on",
+                           "-monitor",f"unix:{tmp/'keys'},server=on,wait=off")):
             log = (tmp/"tls.log").read_text()
             thread.join(2)
-            if host == "wrong.test":
-                assert received == [None] and "HTTP 204" not in log, log[-1400:]
+            assert not credential or credential not in log
+            assert "testinput" not in log and "private-canary" not in log
+            assert "[home] RAM only" in log and "lab-log: discovery" not in log
+            assert received == [status]
+            if status == 201:
+                assert "lab-log: ERROR" not in log
+            if expected:
+                assert expected in log
             else:
-                assert "HTTPS HEAD kernelui.pages.dev HTTP 204" in log, log[-1400:]
-                assert received[0].startswith(b"HEAD / HTTP/1.1\r\nHost: kernelui.pages.dev\r\n")
-            print(host, "passed")
+                assert "HTTP 204" not in log
+            print(host, status, "passed", flush=True)

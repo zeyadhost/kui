@@ -1,4 +1,4 @@
-//! Opt-in, one-shot export after the probe has relinquished DMA. Never
+//! Online takes a snapshot before shutdown. USB runs only after DMA stops. Never
 //! enumerate internal controllers or follow the boot device.
 mod record;
 mod volume;
@@ -136,10 +136,19 @@ fn inventory(drives: &[Drive], mut report: impl FnMut(&str)) {
     }
 }
 
+#[cfg(feature = "lab-https")]
+pub fn online_body() -> Option<alloc::vec::Vec<u8>> {
+    let record = RECORD.lock().take()?;
+    Some(record.online())
+}
+
 pub fn finish(mut report: impl FnMut(&str)) {
     let Some(record) = RECORD.lock().take() else {
         return;
     };
+    if !crate::boot_argument(b"wifi-log=usb") || crate::boot_argument(b"wifi-log=online") {
+        return;
+    }
     // Retry discovery only. Even an unsuccessful write may have touched
     // the FAT or a record, so never replay the append.
     const ATTEMPTS: usize = 4;

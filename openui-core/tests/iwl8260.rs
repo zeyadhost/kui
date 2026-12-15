@@ -10,6 +10,8 @@ mod firmware;
 mod ipv4;
 #[path = "../../kernel/src/drivers/iwl8260/survey.rs"]
 mod survey;
+#[path = "../../kernel/src/drivers/iwl8260/vault.rs"]
+mod vault;
 #[path = "../../kernel/src/drivers/iwl8260/wire.rs"]
 mod wire;
 #[path = "../../kernel/src/drivers/iwl8260/wpa.rs"]
@@ -1119,3 +1121,38 @@ fn scan_passes_share_selection_but_reset_completion_and_filter_late_traffic() {
 
 #[path = "iwl8260/protected_data.rs"]
 mod protected_data;
+
+#[test]
+fn one_shot_upload_requires_clean_build_and_valid_credential() {
+    use zeroize::Zeroizing;
+    let seal = |input: &[u8]| vault::Vault::seal(input, Zeroizing::new([7; 32]));
+    let build = "a".repeat(40);
+    for len in [31, 65] {
+        assert!(seal(&vec![b'x'; len]).is_err());
+    }
+    let mut bad = vec![b'x'; 32];
+    bad[19] = b'\r';
+    assert!(seal(&bad).is_err());
+    for len in [32, 43, 64] {
+        let mut credential = vec![b'x'; len];
+        credential[1] = b'_';
+        credential[3] = b'-';
+        let new = || seal(&credential).unwrap();
+        assert!(new().post("dirty", b"x").is_err());
+        assert!(new().post(&build, &credential).is_err());
+        assert!(new().post(&build, &[]).is_err());
+        assert!(new().post(&build, &vec![b'x'; 61441]).is_err());
+        let body = vec![b'f'; 61440];
+        let mut session = retry::Session::default();
+        session.vault = Some(new());
+        let req = session.vault.take().unwrap().post(&build, &body).unwrap();
+        assert!(session.vault.is_none());
+        assert!(req.len() <= 65536);
+        let cut = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        assert!(req[..cut].ends_with(&credential));
+        assert!(req[cut + 4..] == body);
+        let header = std::str::from_utf8(&req[..cut]).unwrap();
+        assert!(header.contains("Content-Length: 61440\r\n"));
+        assert!(header.contains(&format!("X-Kui-Build: {build}\r\n")));
+    }
+}
