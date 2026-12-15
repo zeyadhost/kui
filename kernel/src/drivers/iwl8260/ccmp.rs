@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! One associated station, two protected broadcasts, no persistent interface.
+//! One associated station, bounded protected frames, no persistent interface.
 //! CCMP runs in the 8260. The host owns PN allocation and RX replay checks.
 use super::{
     association::{checked_frame, Beacon, Tx},
@@ -7,7 +7,7 @@ use super::{
     ipv4::{self, DhcpMessage, DHCP_ACK, DHCP_NAK, DHCP_OFFER, IP_PROTO_UDP},
     wpa::DataKeys,
 };
-use alloc::vec::Vec;
+use alloc::{collections::VecDeque, vec::Vec};
 use zeroize::Zeroizing;
 
 const LLC_IP: [u8; 8] = [0xaa, 0xaa, 3, 0, 0, 0, 8, 0];
@@ -51,6 +51,8 @@ pub struct Probe {
     // Non-QoS and QoS priority zero share counter zero.
     pn: [[u64; 16]; 2],
     slot: u8,
+    online: bool,
+    pub incoming: VecDeque<Vec<u8>>,
     offer: Option<DhcpMessage>,
     pub status: Option<u8>,
     pub reply: Option<DhcpMessage>,
@@ -66,6 +68,8 @@ impl Probe {
             group_id: keys.id,
             pn: [[0; 16], [keys.rsc; 16]],
             slot: 3,
+            online: false,
+            incoming: VecDeque::new(),
             offer: None,
             status: None,
             reply: None,
@@ -74,9 +78,9 @@ impl Probe {
 
     // OpenBSD if_iwm.c iwm_tx and Linux fw/api/tx.h iwl_tx_cmd. Q5 TID 8
     // (non-QoS) to the AP. Even broadcast IP uses the pairwise key to the AP.
-    // Only slots 4 and 5 ever transmit under this fresh TK, with PN 1 and 2.
+    // Slots 4 and 5 start the fresh TK at PN 1 and 2. No slot wraps.
     pub fn transmit(&mut self, ap: &Beacon, keys: &DataKeys, slot: u8, addr: u32) -> Result<Tx> {
-        if slot != self.slot + 1 || ap.bssid != self.ap {
+        if !(4..=5).contains(&slot) || slot != self.slot + 1 || ap.bssid != self.ap {
             return Err("invalid CCMP TX order");
         }
         let dhcp = match slot {
@@ -96,14 +100,77 @@ impl Probe {
         };
         let udp = ipv4::build_udp([0; 4], BROADCAST, 68, 67, &dhcp);
         let ip = ipv4::build_ipv4([0; 4], BROADCAST, IP_PROTO_UDP, slot.into(), &udp);
+        self.protect(ap, keys, slot, addr, &[255; 6], &[8, 0], &ip)
+    }
+
+    pub fn online(&self) -> bool {
+        self.online
+    }
+
+    pub fn start_link(&mut self) -> Result<DhcpMessage> {
+        let lease = self
+            .reply
+            .filter(|r| r.msg_type == DHCP_ACK)
+            .ok_or("missing DHCP ACK")?;
+        if self.slot != 5 || !matches!(self.status, Some(1 | 2)) || self.online {
+            return Err("invalid link transition");
+        }
+        self.online = true;
+        Ok(lease)
+    }
+
+    pub fn next_slot(&self) -> Result<u8> {
+        if !self.online || !matches!(self.status, Some(1 | 2)) || self.slot >= 254 {
+            return Err("CCMP packet budget or incomplete TX");
+        }
+        Ok(self.slot + 1)
+    }
+
+    pub fn ethernet(
+        &mut self,
+        ap: &Beacon,
+        keys: &DataKeys,
+        addr: u32,
+        bytes: &[u8],
+    ) -> Result<Tx> {
+        let slot = self.next_slot()?;
+        if ap.bssid != self.ap
+            || !(14..=1514).contains(&bytes.len())
+            || bytes[6..12] != self.local
+            || !matches!(&bytes[12..14], [8, 0] | [8, 6])
+        {
+            return Err("invalid Ethernet frame");
+        }
+        self.protect(
+            ap,
+            keys,
+            slot,
+            addr,
+            &bytes[..6],
+            &bytes[12..14],
+            &bytes[14..],
+        )
+    }
+
+    fn protect(
+        &mut self,
+        ap: &Beacon,
+        keys: &DataKeys,
+        slot: u8,
+        addr: u32,
+        dst: &[u8],
+        kind: &[u8],
+        ip: &[u8],
+    ) -> Result<Tx> {
         let mut frame = Vec::with_capacity(40 + ip.len());
         frame.extend([8, 0x41, 0, 0]); // protected ToDS data
         frame.extend(self.ap);
         frame.extend(self.local);
-        frame.extend([255; 6]);
+        frame.extend(dst);
         frame.extend([0, 0]);
         frame.extend([slot - 3, 0, 0, 0x20, 0, 0, 0, 0]);
-        frame.extend(LLC_IP);
+        frame.extend(&LLC_IP[..6]);
+        frame.extend(kind);
         frame.extend(ip);
         let mut tx = ap.descriptor(&frame, slot, 0, addr)?;
         tx.cmd[21] = 2;
@@ -127,10 +194,43 @@ impl Probe {
     }
 
     pub fn receive(&mut self, data: &[u8], channel: u16) {
+        if self.online {
+            if self.channel != channel || self.incoming.len() >= 16 {
+                return;
+            }
+            if let Some((mac, llc)) = self.open(data) {
+                if !(8..=1508 + 8).contains(&llc.len())
+                    || llc[..6] != LLC_IP[..6]
+                    || !matches!(&llc[6..8], [8, 0] | [8, 6])
+                {
+                    return;
+                }
+                // The receiver may retain an 8-byte MIC. Strip only trailing
+                // padding beyond the IPv4 or Ethernet/IPv4 ARP packet.
+                let size = if llc[7] == 6 {
+                    28
+                } else if llc.len() >= 28 {
+                    usize::from(u16::from_be_bytes([llc[10], llc[11]]))
+                } else {
+                    return;
+                };
+                if size > 1500 || size + 8 > llc.len() {
+                    return;
+                }
+                let mut frame = Vec::with_capacity(size + 14);
+                frame.extend(mac);
+                frame.extend(&llc[6..8 + size]);
+                self.incoming.push_back(frame);
+            }
+            return;
+        }
         if self.channel != channel || self.slot < 4 || self.reply.is_some() {
             return;
         }
-        if let Some(payload) = self.open(data) {
+        if let Some(payload) = self
+            .open(data)
+            .and_then(|(_, llc)| llc.strip_prefix(&LLC_IP))
+        {
             self.reply = self.parse_reply(payload);
         }
     }
@@ -138,7 +238,7 @@ impl Probe {
     // OpenBSD if_iwmreg.h IWM_RX_MPDU_RES_STATUS_* and iwm_ccmp_decap.
     // Require hardware decryption and integrity verification. IV stays in
     // the RX frame. IPv4 total length excludes any trailing MIC or padding.
-    fn open<'a>(&mut self, data: &'a [u8]) -> Option<&'a [u8]> {
+    fn open<'a>(&mut self, data: &'a [u8]) -> Option<([u8; 12], &'a [u8])> {
         let f = checked_frame(data)?;
         let status = word(data, 4 + f.len()).ok()?;
         if status & 0xf40 != 0xa40
@@ -169,7 +269,10 @@ impl Probe {
             return None;
         }
         *last = pn;
-        f[off + 8..].strip_prefix(&LLC_IP)
+        let mut mac = [0; 12];
+        mac[..6].copy_from_slice(&f[4..10]);
+        mac[6..].copy_from_slice(&f[16..22]);
+        Some((mac, &f[off + 8..]))
     }
 
     fn parse_reply(&self, ip: &[u8]) -> Option<DhcpMessage> {

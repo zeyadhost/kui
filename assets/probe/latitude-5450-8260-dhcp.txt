@@ -1,0 +1,11 @@
+Dell Latitude 5450, Intel 8260, phone hotspot, build 8da3ff7
+Operator transcript. Local address redacted.
+
+wifi: M3 verified, M4 transmitted
+wifi: CCMP pairwise installed
+wifi: CCMP group installed
+wifi: DHCP DISCOVER CCMP TX status=0x01
+wifi: CCMP RX DHCP OFFER verified
+wifi: DHCP REQUEST CCMP TX status=0x01
+wifi: CCMP RX DHCP ACK verified, address <redacted>, stopping
+wifi: probe stopped, DMA off

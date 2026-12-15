@@ -2,6 +2,8 @@
 //! Disposable 8086:24f3 experiment. No driver registration or NIC handle.
 mod association;
 mod ccmp;
+#[cfg(feature = "lab-https")]
+mod https;
 use crate::net::ipv4;
 mod firmware;
 mod prompt;

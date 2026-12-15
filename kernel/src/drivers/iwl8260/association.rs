@@ -447,7 +447,7 @@ impl Drop for Tx {
         zeroize::Zeroize::zeroize(&mut self.cmd);
     }
 }
-pub const SLOT_BYTES: usize = 512;
+pub const SLOT_BYTES: usize = 2048;
 pub struct Tx {
     pub cmd: [u8; SLOT_BYTES],
     pub tfd: [u8; 128],
