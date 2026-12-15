@@ -1,0 +1,36 @@
+Dell Latitude 5450, Intel Wireless 8260, phone hotspot, 2026-12-15
+kui (8260 wpa2), build 05d857e
+
+Operator transcript, selected lines. Network identifiers, addresses, nonces
+and key material omitted. The station verified M3 and reported M4 transmit
+success. AP acceptance and encrypted traffic were not observed.
+
+wifi: assoc RX status=0 AID=1
+wifi: EAPOL M1 RX replay=1 data=none
+wifi: EAPOL M2 TX replay=1 MIC computed data=RSNE
+wifi: EAPOL M2 TX status=0x01
+wifi: EAPOL M3 RX replay=2 data=wrapped
+wifi: EAPOL M3 MIC verified
+wifi: EAPOL M3 data=RSNA+GTK
+wifi: EAPOL M4 TX replay=2 MIC computed data=none
+wifi: EAPOL M4 TX status=0x01
+wifi: M3 confirmed PTK locally, M4 transmitted. No key installed, stopping
+
+Screen diagnostics, as transcribed
+
+lab-log: LBA 0 signature=55 aa 0x55AA=true
+lab-log: MBR #1 type=0x07 start=2048 sectors=30193664
+lab-log: MBR #2 type=0x0c start=30195712 sectors=524288
+lab-log: LBA 1 EFI PART=false
+lab-log: USB 1 LBA 30195712: FAT32 KUI-LOG selected
+lab-log: KUIBOOT.LOG appended 3725 bytes
+
+The transcript abbreviates the MBR fields. The build prints RSNE+GTK
+where the transcription says RSNA+GTK. The lab-log diagnostics go to the
+console after capture ends. They are absent from exported records by design.
+
+Linux readback confirmed a 30,720,000-sector MBR stick, 512 bytes per sector.
+Partition 1 is exFAT. Partition 2 is 256 MiB FAT32 labelled KUI-LOG.
+KUIBOOT.LOG was preallocated to 1 MiB and read back entirely zero.
+A direct read of partition 2 found no boot header. The reported append
+could not be verified against a saved record.

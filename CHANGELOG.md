@@ -6,6 +6,8 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 ### Added
 
+- Page through F1 boot history with Up and Down. Page Up and Page Down still work.
+
 - Both 8260 lab entries append redacted records to `KUIBOOT.LOG` on a removable FAT32 volume labelled `KUI-LOG`, even when booting from NVMe. The optional `make lab-usb` image still works. The internal ESP stays untouched. An unconfirmed DMA stop still halts before USB starts.
 
 - Call one fixed-price Monid tool from Terminal with `monid`. The guest caps requests at $0.002 and reserves up to $0.01 per boot. The separate `make monid-smoke` host check can spend credit.
@@ -18,7 +20,7 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 - Both 8260 lab entries now show a red warning and serial diagnostics when no removable FAT32 volume matches `KUI-LOG`. The desktop still starts.
 - The opt-in Intel 8260 probe now waits for the matching START notification after a zero-status time-event reply. It logs the request fields and both firmware responses separately. The Latitude on `ae6e3f7` reported successful management TX, Open System status zero, association status zero with AID 1 and DMA off.
-- Add `wifi-wpa2=prompt` to the 8260 lab entry for an optional WPA2-PSK/CCMP four-way exchange. The hidden keyboard prompt asks for the passphrase twice (8–63 printable ASCII characters, including spaces). Three entry attempts cover local corrections and one optional retry after a failed handshake. The probe checks message 3 and stops after sending message 4 or exhausting retries. Hardware verification is pending. No key installation, encrypted data or DHCP.
+- Add `wifi-wpa2=prompt` to the 8260 lab entry for an optional WPA2-PSK/CCMP four-way exchange. The hidden keyboard prompt asks for the passphrase twice (8–63 printable ASCII characters, including spaces). Three entry attempts cover local corrections and one optional retry after a failed handshake. The probe checks message 3 and stops after sending message 4 or exhausting retries. The [Latitude 5450 transcript](assets/probe/latitude-5450-8260-wpa2.txt) records a verified message 3 MIC and successful message 4 transmission on `05d857e`. No key installation, encrypted data or DHCP.
 - Match the requested SSID before ranking eligible 8260 access points in the WPA2 lab. Show up to eight names locally and log channel, signal and match status without network identifiers. A missing or incompatible network stops the probe before authentication.
 - Gateway pairing reports adapter, link, DHCP, DNS, TLS and date errors separately. A desktop offset leaves HTTPS time unchanged on UTC firmware.
 

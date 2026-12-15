@@ -29,7 +29,7 @@ Choose **Start → Examples → Hardware**. The demo bridge streams a built-in O
 
 ### Read the boot console
 
-The console scrolls as messages arrive. From the desktop, press **F1** to see the newest boot messages. **Page Up** and **Page Down** move a page at a time. **Home** and **End** jump to the oldest and newest retained rows. **Esc** returns to the desktop.
+The console scrolls as messages arrive. From the desktop, press **F1** to see the newest boot messages. **Up** and **Down** move a page at a time while history is open. **Page Up** and **Page Down** also work. **Home** and **End** jump to the oldest and newest retained rows. **Esc** returns to the desktop.
 
 The last 512 display rows stay in RAM until reboot, even if USB export fails. Long lines wrap. The viewer hides Wi-Fi names by default. Only the lab flag `wifi-ssid=show` enables them on screen and in local F1 history. Run `make check-boot-console` with the lab test dependencies and ImageMagick to capture the live console and its history under KVM.
 
@@ -295,7 +295,7 @@ The scan list shows up to eight rows with channel, RSSI and match status. A hear
 
 The probe uses RDRAND for a fresh station nonce. After association it accepts only EAPOL-Key traffic from that AP to this station. It checks the replay counter, nonce and message 3 MIC, verifies the wrapped RSN element and group key field, and stops after the message 4 TX result. It installs no keys. The prompt and handshake use temporary buffers that are wiped on drop.
 
-The [host tests](openui-core/tests/iwl8260.rs) use synthetic frames. The 8260 has yet to complete this exchange on hardware. A message 4 TX completion cannot confirm that the AP accepted it. Check the AP log separately. This probe has no encrypted data path, DHCP or IP networking.
+The [host tests](openui-core/tests/iwl8260.rs) use synthetic frames. On a [Latitude 5450 with a phone hotspot](assets/probe/latitude-5450-8260-wpa2.txt), the operator saw the message 3 MIC verify and message 4 transmit successfully on build `05d857e`. The screen reported a log append, but the file read back empty. A message 4 TX completion cannot confirm that the AP accepted it. Check the AP log separately. This probe has no encrypted data path, DHCP or IP networking.
 
 ## Processes and memory
 

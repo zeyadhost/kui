@@ -1310,8 +1310,8 @@ impl KuiOs {
         use crate::gfx::boot_console::Navigation;
         if self.boot_console.visible() {
             self.boot_console.navigate(match key {
-                KeyEvent::PageUp => Navigation::Older,
-                KeyEvent::PageDown => Navigation::Newer,
+                KeyEvent::Up | KeyEvent::PageUp => Navigation::Older,
+                KeyEvent::Down | KeyEvent::PageDown => Navigation::Newer,
                 KeyEvent::Home => Navigation::First,
                 KeyEvent::End => Navigation::Last,
                 KeyEvent::Escape => Navigation::Close,
