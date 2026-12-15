@@ -25,10 +25,64 @@ pub(super) enum Purpose {
 }
 
 pub(super) fn spans(disk: &mut Disk, purpose: Purpose) -> Option<Vec<Span>> {
+    let mut first = [0; 512];
+    if disk.sectors == 0 || !disk.io(0, Request::Read(&mut first)) {
+        return None;
+    }
+    parse(disk, purpose, &first, None)
+}
+
+// Report the exact sectors used for selection before any write. A later
+// transport failure can make even a valid MBR impossible to read again.
+#[cfg(feature = "wifi-probe")]
+pub(super) fn lab_spans(disk: &mut Disk, report: &mut dyn FnMut(&str)) -> Option<Vec<Span>> {
+    use alloc::format;
+    let mut first = [0; 512];
+    let mut second = [0; 512];
+    if disk.sectors == 0 || !disk.io(0, Request::Read(&mut first)) {
+        report("LBA 0 unreadable, signature and entries unavailable, LBA 1 not attempted");
+        return None;
+    }
+    report(&format!(
+        "LBA 0 signature[510..512]={:02x} {:02x} 0x55AA={}",
+        first[510],
+        first[511],
+        first[510..] == [0x55, 0xaa]
+    ));
+    for (i, e) in first[446..510].chunks_exact(16).enumerate() {
+        report(&format!(
+            "MBR #{} boot=0x{:02x} type=0x{:02x} start={} sectors={}",
+            i + 1,
+            e[0],
+            e[4],
+            u32le(e, 8),
+            u32le(e, 12)
+        ));
+    }
+    if disk.sectors < 2 || !disk.io(1, Request::Read(&mut second)) {
+        report("LBA 1 unreadable, EFI PART unknown");
+        return None;
+    }
+    report(&format!("LBA 1 EFI PART={}", &second[..8] == b"EFI PART"));
+    let found = parse(disk, Purpose::Log, &first, Some(&second));
+    match &found {
+        None if disk.failed => report("partition table I/O failed"),
+        None => report("partition table invalid"),
+        Some(v) if v.is_empty() => report("no eligible partition spans"),
+        _ => {}
+    }
+    found
+}
+
+fn parse(
+    disk: &mut Disk,
+    purpose: Purpose,
+    first: &[u8; 512],
+    second: Option<&[u8; 512]>,
+) -> Option<Vec<Span>> {
     let lab = purpose != Purpose::Import;
     let inventory = purpose == Purpose::Inventory;
-    let mut first = [0; 512];
-    if disk.sectors == 0 || !disk.io(0, Request::Read(&mut first)) || first[510..] != [0x55, 0xaa] {
+    if first[510..] != [0x55, 0xaa] {
         return None;
     }
     if inventory && &first[3..11] == b"EXFAT   " {
@@ -41,7 +95,7 @@ pub(super) fn spans(disk: &mut Disk, purpose: Purpose) -> Option<Vec<Span>> {
                 && first[16] != 0
                 && first[17..19] == [0, 0]
                 && first[22..24] == [0, 0]
-                && u32le(&first, 36) != 0
+                && u32le(first, 36) != 0
         } else {
             &first[71..82] == b"KUIIMPORT  "
         })
@@ -53,7 +107,7 @@ pub(super) fn spans(disk: &mut Disk, purpose: Purpose) -> Option<Vec<Span>> {
         if lab && entries.count() != 1 {
             return None;
         } // hybrid partition table
-        return gpt(disk, lab, inventory);
+        return gpt(disk, lab, inventory, second);
     }
     let mut spans = Vec::new();
     let mut all = Vec::new();
@@ -86,10 +140,15 @@ fn disjoint(spans: &mut [Span]) -> Option<()> {
         .then_some(())
 }
 
-fn gpt(disk: &mut Disk, lab: bool, inventory: bool) -> Option<Vec<Span>> {
-    let mut header = [0; 512];
+fn gpt(
+    disk: &mut Disk,
+    lab: bool,
+    inventory: bool,
+    second: Option<&[u8; 512]>,
+) -> Option<Vec<Span>> {
+    let mut header = second.copied().unwrap_or([0; 512]);
     if disk.sectors < 3
-        || !disk.io(1, Request::Read(&mut header))
+        || (second.is_none() && !disk.io(1, Request::Read(&mut header)))
         || &header[..8] != b"EFI PART"
         || u64le(&header, 24) != 1
         // A lab image may occupy only the prefix of a larger USB stick.
@@ -141,6 +200,14 @@ fn gpt(disk: &mut Disk, lab: bool, inventory: bool) -> Option<Vec<Span>> {
             return None;
         }
         all.push((start, end - start + 1));
+        // FAT32 has no exclusive GPT type. Permit Basic Data and the
+        // removable ESP made by make-lab-usb.py, then check the FAT root.
+        const BASIC: u128 = 0xc79926b7b668c087_4433b9e5ebd0a0a2;
+        const ESP: u128 = 0x3bc93ec9a0004bba_11d2f81fc12a7328;
+        let guid = u128::from_le_bytes(slot[..16].try_into().unwrap());
+        if lab && !inventory && !matches!(guid, BASIC | ESP) {
+            continue;
+        }
         // Do not write GPT read-only, hidden or platform-reserved volumes.
         if !lab || inventory || u64le(slot, 48) & ((1 << 60) | (1 << 62) | 1) == 0 {
             spans.push((start, end - start + 1));

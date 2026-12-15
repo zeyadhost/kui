@@ -21,10 +21,16 @@ pub fn line(msg: &str) -> Option<&str> {
     None
 }
 
-impl volume::Media for xhci::Volume {
+struct Drive {
+    usb: xhci::Volume,
+    failed: core::cell::Cell<Option<(u64, usize)>>,
+}
+
+impl volume::Media for Drive {
     fn read(&self, start: u64, bytes: &mut [u8]) -> Result<()> {
         for (i, chunk) in bytes.chunks_mut(4096).enumerate() {
-            if !self.io(start + i as u64 * 8, Request::Read(chunk)) {
+            if !self.usb.io(start + i as u64 * 8, Request::Read(chunk)) {
+                self.failed.set(Some((start + i as u64 * 8, chunk.len())));
                 return Err("log USB read failed");
             }
         }
@@ -32,24 +38,43 @@ impl volume::Media for xhci::Volume {
     }
     fn write(&self, start: u64, bytes: &[u8]) -> Result<()> {
         for (i, chunk) in bytes.chunks(4096).enumerate() {
-            if !self.io(start + i as u64 * 8, Request::Write(chunk)) {
+            if !self.usb.io(start + i as u64 * 8, Request::Write(chunk)) {
+                self.failed.set(Some((start + i as u64 * 8, chunk.len())));
                 return Err("log USB read-only or write failed");
             }
         }
         Ok(())
     }
     fn flush(&self) -> Result<()> {
-        self.io(0, Request::Flush)
+        self.usb
+            .io(0, Request::Flush)
             .then_some(())
             .ok_or("log USB flush failed")
     }
 }
 
-fn discover(drives: &[xhci::Volume]) -> Result<Option<volume::Target<'_, xhci::Volume>>> {
+fn discover<'a>(
+    drives: &'a [Drive],
+    mut report: impl FnMut(&str),
+) -> Result<Option<volume::Target<'a, Drive>>> {
     let mut target = None;
-    for stick in drives.iter().filter(|s| s.removable == Some(true)) {
-        for (base, sectors) in super::block::log_spans(*stick) {
+    for (index, stick) in drives
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.usb.removable == Some(true))
+    {
+        report(&format!(
+            "USB {}: {} sectors, reported sector size={} B",
+            index + 1,
+            stick.usb.sectors,
+            stick.usb.block_size
+        ));
+        for (base, sectors) in super::block::log_spans(stick.usb, &mut report) {
             if let Some(file) = volume::find(stick, base, sectors)? {
+                report(&format!(
+                    "USB {} LBA {base}: FAT32 KUI-LOG selected",
+                    index + 1
+                ));
                 if target.replace(file).is_some() {
                     return Err("multiple KUI-LOG volumes; attach only one");
                 }
@@ -59,7 +84,7 @@ fn discover(drives: &[xhci::Volume]) -> Result<Option<volume::Target<'_, xhci::V
     Ok(target)
 }
 
-fn append(file: volume::Target<'_, xhci::Volume>, record: record::Record) -> Result<usize> {
+fn append(file: volume::Target<'_, Drive>, record: record::Record) -> Result<usize> {
     let time = super::rtc::unix_seconds();
     file.append(|seq| {
         record.finish(
@@ -72,7 +97,7 @@ fn append(file: volume::Target<'_, xhci::Volume>, record: record::Record) -> Res
 }
 
 // Only on a failed lab export. Never buffer volume names in a boot record.
-fn inventory(drives: &[xhci::Volume], mut report: impl FnMut(&str)) {
+fn inventory(drives: &[Drive], mut report: impl FnMut(&str)) {
     let usb = xhci::info();
     report(&format!(
         "seeking FAT32 label=\"KUI-LOG\" on removable USB. xHCI running={} connected={} storage={}",
@@ -83,7 +108,8 @@ fn inventory(drives: &[xhci::Volume], mut report: impl FnMut(&str)) {
     if drives.is_empty() {
         report("no USB mass storage identified before export");
     }
-    for (index, &stick) in drives.iter().enumerate() {
+    for (index, drive) in drives.iter().enumerate() {
+        let stick = drive.usb;
         let id = index + 1;
         match stick.removable {
             None => {
@@ -104,7 +130,7 @@ fn inventory(drives: &[xhci::Volume], mut report: impl FnMut(&str)) {
             report("no partition spans found");
         }
         for (base, sectors) in spans {
-            let description = volume::describe(&stick, base, sectors).unwrap_or_else(|e| e.into());
+            let description = volume::describe(drive, base, sectors).unwrap_or_else(|e| e.into());
             report(&format!("USB {id} LBA {base}: {description}"));
         }
     }
@@ -119,13 +145,20 @@ pub fn finish(mut report: impl FnMut(&str)) {
     const ATTEMPTS: usize = 4;
     let mut drives;
     let mut attempt = 1;
+    let mut attempted_append = false;
     let reason = loop {
         if attempt > 1 {
             pause_ms(350);
             xhci::rescan_for_lab_log();
         }
-        drives = xhci::volumes();
-        let found = discover(&drives);
+        drives = xhci::volumes()
+            .into_iter()
+            .map(|usb| Drive {
+                usb,
+                failed: Default::default(),
+            })
+            .collect::<alloc::vec::Vec<_>>();
+        let found = discover(&drives, |line| report(&format!("lab-log: {line}")));
         let outcome = match &found {
             Ok(Some(_)) => "KUI-LOG found",
             Ok(None) => "no matching volume",
@@ -139,16 +172,31 @@ pub fn finish(mut report: impl FnMut(&str)) {
             Ok(None) if attempt < ATTEMPTS => attempt += 1,
             Ok(None) => break "log export failed, no volume matched",
             Err(e) => break e,
-            Ok(Some(file)) => match append(file, record) {
-                Ok(n) => {
-                    report(&format!("lab-log: KUIBOOT.LOG appended {n} bytes"));
-                    return;
+            Ok(Some(file)) => {
+                attempted_append = true;
+                match append(file, record) {
+                    Ok(n) => {
+                        report(&format!("lab-log: KUIBOOT.LOG appended {n} bytes"));
+                        return;
+                    }
+                    Err(e) => break e,
                 }
-                Err(e) => break e,
-            },
+            }
         }
     };
-    inventory(&drives, |line| report(&format!("lab-log: {line}")));
+    for (i, drive) in drives.iter().enumerate() {
+        if let Some((lba, len)) = drive.failed.get() {
+            report(&format!(
+                "lab-log: USB {} failed transfer LBA={lba} bytes={len}",
+                i + 1
+            ));
+        }
+    }
+    if attempted_append {
+        report("lab-log: append failed after volume discovery. Check the stick before reuse.");
+    } else {
+        inventory(&drives, |line| report(&format!("lab-log: {line}")));
+    }
     report(&format!("lab-log: ERROR {reason}"));
     report("lab-log: continuing to desktop in 5 seconds. Press F1 there to review the boot log.");
     pause_ms(5000);

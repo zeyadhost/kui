@@ -12,6 +12,8 @@ pub(in crate::drivers) struct Volume {
     id: u64,
     #[cfg(feature = "wifi-probe")]
     pub(in crate::drivers) removable: Option<bool>,
+    #[cfg(feature = "wifi-probe")]
+    pub(in crate::drivers) block_size: u32,
     pub(in crate::drivers) sectors: u64,
 }
 
@@ -274,6 +276,8 @@ impl MassStorage {
         self.volume = Some(Volume {
             #[cfg(feature = "wifi-probe")]
             removable,
+            #[cfg(feature = "wifi-probe")]
+            block_size,
             id: NEXT_VOLUME.fetch_add(1, Ordering::Relaxed),
             sectors,
         });

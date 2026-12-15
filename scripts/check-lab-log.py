@@ -164,6 +164,16 @@ def separate_usb(temp, internal, home):
         f.seek(offset)
         shutil.copyfileobj(source, f)
     before = stick.read_bytes()
+    print("invalid signature retains raw entries and never writes", flush=True)
+    bad = bytearray(before)
+    bad[510:512] = bytes([0x12, 0x34])
+    stick.write_bytes(bad)
+    log = boot(temp, stick, home, internal=internal)
+    assert "signature[510..512]=12 34 0x55AA=false" in log
+    assert "LBA 1 EFI PART=false" in log and "partition table invalid" in log
+    assert "MBR #2 boot=0x00 type=0x0c start=34816 sectors=131072" in log
+    assert "no volume matched" in log and stick.read_bytes() == bad
+    stick.write_bytes(before)
     print("mislabeled partition 2 beside an exFAT data volume", flush=True)
     subprocess.run(["mlabel", "-i", f"{stick}@@{offset}", "::KUI_LOG"], check=True)
     wrong = stick.read_bytes()
@@ -173,7 +183,12 @@ def separate_usb(temp, internal, home):
     assert "log export failed, no volume matched" in log and stick.read_bytes() == wrong
     stick.write_bytes(before)
     print("internal virtio boot with separate USB partition 2", flush=True)
-    assert "KUIBOOT.LOG appended" in boot(temp, stick, home, internal=internal)
+    log = boot(temp, stick, home, internal=internal)
+    assert "KUIBOOT.LOG appended" in log and "reported sector size=512 B" in log
+    assert "signature[510..512]=55 aa 0x55AA=true" in log and "LBA 1 EFI PART=false" in log
+    for i, (kind, start, size) in enumerate(((7, 2048, 32768), (12, 34816, 131072),
+                                              (0, 0, 0), (0, 0, 0)), 1):
+        assert f"MBR #{i} boot=0x00 type=0x{kind:02x} start={start} sectors={size}" in log
     assert stick.read_bytes()[:offset] == before[:offset]
     print("attach USB after the first unsuccessful discovery", flush=True)
     stick.write_bytes(before)
@@ -204,11 +219,15 @@ def check(temp):
     image = temp / "usb.img"
     builder["create"](Path("build/wifi-root"), image, timeout=0)
     original = image.read_bytes()
-    assert "KUIBOOT.LOG appended" in boot(temp, image, home)
+    log = boot(temp, image, home)
+    assert "KUIBOOT.LOG appended" in log and "LBA 1 EFI PART=true" in log
+    assert "MBR #1 boot=0x00 type=0xee start=1" in log
     assert "wifi: 8086:24f3 absent, skipped" in record(image, original, 0)
     saved = image.read_bytes()
     log = boot(temp, image, home, readonly=True)
     assert "lab-log: ERROR" in log and log.count("lab-log: discovery ") == 1
+    assert "append failed after volume discovery" in log and "failed transfer LBA=" in log
+    assert "partition table unreadable" not in log
     assert image.read_bytes() == saved
     log = boot(temp, image, home, removable=False)
     assert "fixed media, skipped" in log and "log export failed, no volume matched" in log
@@ -218,6 +237,19 @@ def check(temp):
     builder["create"](synthetic(temp), fixture, timeout=0, default_entry=2)
     # The internal virtio image is itself a labelled ESP with a preallocated log, so
     # the byte comparison also catches accidental writes to the boot device.
+    # Keep the FAT contents identical. Only a permitted partition type
+    # with valid checksums may qualify, even if the root label matches.
+    gpt = temp / "gpt.img"
+    for kind, allowed in (("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", True),
+                          ("0FC63DAF-8483-4772-8E79-3D69D8477DE4", False)):
+        gpt.write_bytes(original)
+        subprocess.run(["sfdisk", "--part-type", gpt, "1", kind], check=True)
+        before = gpt.read_bytes()
+        log = boot(temp, gpt, home, internal=fixture)
+        assert "LBA 1 EFI PART=true" in log
+        assert ("KUIBOOT.LOG appended" in log) == allowed
+        if not allowed:
+            assert "no volume matched" in log and gpt.read_bytes() == before
     separate_usb(temp, fixture, home)
     for slot in range(2):
         before = fixture.read_bytes()

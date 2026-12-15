@@ -165,9 +165,12 @@ impl Dma {
 // Lab discovery is deliberately passed a USB handle. Never enumerate
 // general disk controllers or bind HOME, even if the boot disk is NVMe.
 #[cfg(feature = "wifi-probe")]
-pub(super) fn log_spans(usb: super::xhci::Volume) -> alloc::vec::Vec<(u64, u64)> {
+pub(super) fn log_spans(
+    usb: super::xhci::Volume,
+    report: &mut dyn FnMut(&str),
+) -> alloc::vec::Vec<(u64, u64)> {
     let mut disk = Disk::new(usb.sectors, Transport::Usb(usb));
-    partition::spans(&mut disk, partition::Purpose::Log).unwrap_or_default()
+    partition::lab_spans(&mut disk, report).unwrap_or_default()
 }
 
 // Read-only diagnostics include non-candidates such as an exFAT data partition.
