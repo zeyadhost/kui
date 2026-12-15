@@ -8,9 +8,13 @@
 
 kui is an experimental x86-64 Rust kernel with a framebuffer desktop. It reads OpenUI Lang, draws the controls and connects them to kernel data.
 
-**Release v0.2.1** · Download the 28.3 MB BIOS and UEFI ISO from [GitHub Releases](https://github.com/zeyadhost/kui/releases). Limine starts Compact by default and also offers Classic.
+**[Release v0.2.1](https://github.com/zeyadhost/kui/releases/tag/v0.2.1)** · [Download the 28.3 MB BIOS and UEFI ISO](https://github.com/zeyadhost/kui/releases/download/v0.2.1/kui-v0.2.1-x86_64.iso) · [SHA256SUMS](https://github.com/zeyadhost/kui/releases/download/v0.2.1/SHA256SUMS)
 
-The v0.2.0 ISO grew from 5.35 MB to 28.30 MB. Of the 14.75 MB in `/userspace-source`, 9.37 MB is the glmark2 archive with the models. The SDK adds 3.92 MB, the program archive 1.45 MB and Intel firmware 0.32 MB.
+Save both files in the same directory and run `sha256sum -c --ignore-missing SHA256SUMS` there. Check for `kui-v0.2.1-x86_64.iso: OK` before booting. Limine starts Compact by default and also offers Classic.
+
+The rest of this guide covers `main`. Build from source for guest Gateway pairing, the Monid client or the Intel 8260 lab probe.
+
+In v0.2.0, the ISO grew from 5.35 MB to 28.30 MB. Of the 14.75 MB in `/userspace-source`, 9.37 MB is the glmark2 archive with the models. The SDK adds 3.92 MB, the program archive 1.45 MB and Intel firmware 0.32 MB.
 
 ## Run from source
 
