@@ -12,7 +12,7 @@ pub struct Record {
 // Probe producers log typed status fields, never network names or key
 // material. Drop the entire line on a sensitive label (SSIDs may contain
 // spaces), except known fixed prompts and errors that have no value.
-fn sanitize(line: &str) -> &str {
+pub(super) fn sanitize(line: &str) -> &str {
     if !line.bytes().all(|b| (b' '..=b'~').contains(&b)) {
         return "[redacted]";
     }

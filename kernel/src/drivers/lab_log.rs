@@ -8,13 +8,17 @@ use volume::Result;
 
 static RECORD: spin::Mutex<Option<record::Record>> = spin::Mutex::new(None);
 
-pub fn line(msg: &str) {
+// A redacted replay must not obscure instructions on the live prompt.
+pub fn line(msg: &str) -> Option<&str> {
     if crate::wifi_lab() && !msg.starts_with("lab-log:") {
         RECORD
             .lock()
             .get_or_insert_with(record::Record::default)
             .line(msg);
+        let safe = record::sanitize(msg);
+        return (safe != msg).then_some(safe);
     }
+    None
 }
 
 impl volume::Media for xhci::Volume {
@@ -106,7 +110,7 @@ fn inventory(drives: &[xhci::Volume], mut report: impl FnMut(&str)) {
     }
 }
 
-pub fn finish(fb: &mut crate::gfx::Framebuffer, row: &mut i32) {
+pub fn finish(mut report: impl FnMut(&str)) {
     let Some(record) = RECORD.lock().take() else {
         return;
     };
@@ -127,55 +131,26 @@ pub fn finish(fb: &mut crate::gfx::Framebuffer, row: &mut i32) {
             Ok(None) => "no matching volume",
             Err(e) => e,
         };
-        if *row + 16 > fb.height {
-            fb.clear(0);
-            *row = 8;
-        }
-        crate::boot_log(
-            fb,
-            row,
-            &format!(
-                "lab-log: discovery {attempt}/{ATTEMPTS} storage={} {outcome}",
-                drives.len()
-            ),
-        );
+        report(&format!(
+            "lab-log: discovery {attempt}/{ATTEMPTS} storage={} {outcome}",
+            drives.len()
+        ));
         match found {
             Ok(None) if attempt < ATTEMPTS => attempt += 1,
             Ok(None) => break "log export failed, no volume matched",
             Err(e) => break e,
             Ok(Some(file)) => match append(file, record) {
                 Ok(n) => {
-                    if *row + 16 > fb.height {
-                        fb.clear(0);
-                        *row = 8;
-                    }
-                    crate::boot_log(fb, row, &format!("lab-log: KUIBOOT.LOG appended {n} bytes"));
+                    report(&format!("lab-log: KUIBOOT.LOG appended {n} bytes"));
                     return;
                 }
                 Err(e) => break e,
             },
         }
     };
-    // Keep the last few radio messages visible when there is room. Reserve
-    // the error banner even if the inventory fills a page.
-    if *row + 8 * 16 > fb.height {
-        fb.clear(0);
-        *row = 8;
-    }
-    inventory(&drives, |line| {
-        if *row + 48 > fb.height {
-            fb.clear(0);
-            *row = 8;
-        }
-        crate::boot_log(fb, row, &format!("lab-log: {line}"));
-    });
-    let message = format!("lab-log: ERROR {reason}");
-    fb.fill_rect(0, *row, fb.width, 24, 0x9c1515);
-    fb.draw_text(8, *row + 4, &message, 0xffffff, true);
-    fb.present();
-    crate::serial_println!("{}", message);
-    *row += 24;
-    crate::boot_log(fb, row, "lab-log: continuing to desktop in 5 seconds");
+    inventory(&drives, |line| report(&format!("lab-log: {line}")));
+    report(&format!("lab-log: ERROR {reason}"));
+    report("lab-log: continuing to desktop in 5 seconds. Press F1 there to review the boot log.");
     pause_ms(5000);
 }
 

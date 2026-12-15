@@ -32,6 +32,7 @@ mod vfs;
 use crate::arch::{gdt_idt, pic_pit, smp};
 use crate::drivers::{ac97, acpi, battery, pci, power, ps2, serial, touchpad, xhci};
 use crate::gfx::win95::ChromeStyle;
+use crate::gfx::boot_console::BootConsole;
 use crate::gfx::Framebuffer;
 use crate::mm::allocator;
 use crate::os::KuiOs;
@@ -121,12 +122,13 @@ fn boot_asset(name: &[u8]) -> Option<&'static [u8]> {
 #[link_section = ".requests_end_marker"]
 static _END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
 
-fn boot_log(fb: &mut Framebuffer, row: &mut i32, msg: &str) {
+fn boot_log(fb: &mut Framebuffer, console: &mut BootConsole, msg: &str) {
     #[cfg(feature = "wifi-probe")]
-    drivers::lab_log::line(msg);
+    let redaction = drivers::lab_log::line(msg);
+    #[cfg(not(feature = "wifi-probe"))]
+    let redaction = None;
     serial_println!("{}", msg);
-    fb.draw_text(8, *row, msg, 0xc0c0c0, false);
-    *row += 16;
+    console.push(fb, msg, redaction);
     fb.present();
 }
 
@@ -168,13 +170,13 @@ pub extern "C" fn _start() -> ! {
 
     let mut fb = unsafe { Framebuffer::new(fb_addr, width, height, pitch) };
     fb.clear(0);
-    let mut row = 8;
+    let mut console = BootConsole::new(&fb);
     if let Some(response) = EXECUTABLE_FILE_REQUEST.get_response() {
         let file = response.file();
         if let Some(clock) = drivers::rtc::Clock::parse(file.string().to_bytes()) {
             drivers::rtc::configure(clock);
         } else {
-            boot_log(&mut fb, &mut row, "Invalid rtc or utc-offset. Using UTC.");
+            boot_log(&mut fb, &mut console, "Invalid rtc or utc-offset. Using UTC.");
         }
     }
     let (clock, raw) = drivers::rtc::snapshot();
@@ -182,12 +184,12 @@ pub extern "C" fn _start() -> ! {
         clock.utc(raw), clock.local(raw), if clock.local_rtc { "local" } else { "utc" });
     boot_log(
         &mut fb,
-        &mut row,
+        &mut console,
         &format!("fb: {width}x{height}x{} pitch={pitch}", fb_info.bpp()),
     );
     boot_log(
         &mut fb,
-        &mut row,
+        &mut console,
         &format!(
             "mm: {} MiB usable, {} MiB heap, {} page frames",
             ram_kb / 1024,
@@ -204,21 +206,21 @@ pub extern "C" fn _start() -> ! {
     let Some(timer) = pic_pit::start_timer() else {
         boot_log(
             &mut fb,
-            &mut row,
+            &mut console,
             "timer: no interrupts from PIT or local APIC",
         );
         halt_forever();
     };
     boot_log(
         &mut fb,
-        &mut row,
+        &mut console,
         &format!("timer: {timer} at {} Hz", pic_pit::timer_hz()),
     );
 
     let smp = smp::init(MP_REQUEST.get_response());
     boot_log(
         &mut fb,
-        &mut row,
+        &mut console,
         &format!(
             "smp: {}/{} CPUs online, kernel workers + BSP APIC ID {}",
             smp.online_cpus, smp.total_cpus, smp.bsp_lapic_id
@@ -240,23 +242,23 @@ pub extern "C" fn _start() -> ! {
     ) {
         if intel.wopcm_requested {
             let message = format!("intel-gpu: {}", intel.probe_summary());
-            boot_log(&mut fb, &mut row, &message);
+            boot_log(&mut fb, &mut console, &message);
         } else {
             boot_log(
                 &mut fb,
-                &mut row,
+                &mut console,
                 "intel-gpu: Meteor Lake detected; CPU rendering active",
             );
         }
     }
     #[cfg(feature = "wifi-probe")]
-    wifi_probe(&pci_devs, &mut fb, &mut row);
+    wifi_probe(&pci_devs, &mut fb, &mut console);
     let usb = xhci::init(&pci_devs);
     crate::drivers::block::init();
     crate::home::init();
     boot_log(
         &mut fb,
-        &mut row,
+        &mut console,
         &format!(
             "i8042: keyboard={}, mouse={}",
             ps2_ports.keyboard, ps2_ports.mouse
@@ -267,11 +269,11 @@ pub extern "C" fn _start() -> ! {
         .as_ref()
         .and_then(|tables| touchpad::init(tables, memmap, &pci_devs))
     {
-        boot_log(&mut fb, &mut row, status);
+        boot_log(&mut fb, &mut console, status);
     }
     boot_log(
         &mut fb,
-        &mut row,
+        &mut console,
         &format!(
             "xhci: {} ports, {} connected at probe",
             usb.max_ports, usb.connected_ports
@@ -281,7 +283,7 @@ pub extern "C" fn _start() -> ! {
     let audio = ac97::init(&pci_devs);
     boot_log(
         &mut fb,
-        &mut row,
+        &mut console,
         if crate::drivers::hda::present() {
             "hda: 48 kHz stereo initialized"
         } else if audio.present {
@@ -292,18 +294,18 @@ pub extern "C" fn _start() -> ! {
     );
     boot_log(
         &mut fb,
-        &mut row,
+        &mut console,
         if serial_present {
             "com1: initialized"
         } else {
             "com1: unavailable"
         },
     );
-    net::init(&pci_devs, &mut |msg| boot_log(&mut fb, &mut row, msg));
+    net::init(&pci_devs, &mut |msg| boot_log(&mut fb, &mut console, msg));
     home::set_resolver(net::stats().dns);
-    boot_log(&mut fb, &mut row, "desktop: initializing");
+    boot_log(&mut fb, &mut console, "desktop: initializing");
     #[cfg(feature = "wifi-probe")]
-    drivers::lab_log::finish(&mut fb, &mut row);
+    drivers::lab_log::finish(|msg| boot_log(&mut fb, &mut console, msg));
     if let Some(icons) = boot_asset(b"kui-icons.rgba") {
         gfx::icons::load_pack(icons);
     }
@@ -316,6 +318,7 @@ pub extern "C" fn _start() -> ! {
         ps2_ports,
         serial_present,
         chrome_style(),
+        console,
     );
     if let Ok(volume) = desktop.data {
         if home::with(|fs|fs.attach_data(volume)).is_err(){
@@ -463,35 +466,17 @@ fn wifi_lab() -> bool {
 }
 
 #[cfg(feature = "wifi-probe")]
-fn wifi_probe(devices: &[pci::PciDevice], fb: &mut Framebuffer, row: &mut i32) {
+fn wifi_probe(devices: &[pci::PciDevice], fb: &mut Framebuffer, console: &mut BootConsole) {
     if wifi_lab() {
-        boot_log(fb, row, "wifi: lab boot uses RAM home only. Saved files and vault stay offline.");
+        boot_log(fb, console, "wifi: lab boot uses RAM home only. Saved files and vault stay offline.");
         if let Err(fault) = iwl8260::probe(devices, &mut |line, local_name| {
-            // Keep the list and the reason for a failed selection on one screen.
-            let rows = if line.starts_with("wifi: scan list") {
-                16
-            } else if line.starts_with("wifi: EAPOL M1") {
-                12
-            } else {
-                1
-            };
-            if *row + rows * 16 > fb.height {
-                fb.clear(0);
-                *row = 8;
-            }
-            boot_log(fb, row, line);
+            boot_log(fb, console, line);
             if let Some(name) = local_name {
-                // Never pass a broadcast network name to serial or boot_log.
-                fb.draw_text(8 + (line.len() as i32 + 1) * 8, *row - 16, name, 0xc0c0c0, false);
+                console.local_name(fb, name);
                 fb.present();
             }
         }) {
-            // Preserve the diagnostic even if the earlier boot log filled the display.
-            if *row + 5 * 16 > fb.height {
-                fb.clear(0);
-                *row = 8;
-            }
-            fault.report(|line| boot_log(fb, row, line));
+            fault.report(|line| boot_log(fb, console, line));
             halt_forever();
         }
     }

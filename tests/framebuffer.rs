@@ -624,3 +624,65 @@ fn clipped_labels_reserve_the_suffix_and_restore_the_parent_clip() {
         }
     }
 }
+
+#[test]
+fn boot_console_scrolls_and_pages_the_last_512_rows() {
+    use gfx::boot_console::{BootConsole, Navigation::*};
+    let mut screen = fb();
+    screen.clear(0);
+    let mut console = BootConsole::new(&screen);
+    for n in 1..=600 {
+        console.push(&mut screen, &format!("line {n}"), None);
+    }
+    let mut expected = fb();
+    expected.clear(0);
+    // Seven 16px rows fit between the margins. The last six also fit in
+    // the viewer, which uses the first row for keyboard hints.
+    for n in 594..=600 {
+        expected.draw_text(8, 8 + (n - 594) * 16, &format!("line {n}"), 0xc0c0c0, false);
+    }
+    assert_eq!(screen.back, expected.back);
+    for (action, first) in [
+        (Open, 595),
+        (Older, 589),
+        (Newer, 595),
+        (First, 89),
+        (Older, 89),
+        (Last, 595),
+    ] {
+        console.navigate(action);
+        console.render(&mut screen);
+        expected.clear(0);
+        for n in first..first + 6 {
+            expected.draw_text(
+                8,
+                24 + (n - first) * 16,
+                &format!("line {n}"),
+                0xc0c0c0,
+                false,
+            );
+        }
+        assert_eq!(&screen.back[24 * 256..], &expected.back[24 * 256..]);
+    }
+    console.navigate(Close);
+    assert!(!console.visible());
+}
+
+#[test]
+fn boot_console_wraps_and_keeps_scan_names_out_of_history() {
+    use gfx::boot_console::{BootConsole, Navigation};
+    let mut screen = fb();
+    let mut console = BootConsole::new(&screen);
+    console.push(&mut screen, "123456789012345678901234567890end\nscan", None);
+    console.local_name(&mut screen, "display only");
+    console.push(&mut screen, "confirm again", Some("[redacted]"));
+    console.navigate(Navigation::Open);
+    console.render(&mut screen);
+    let mut expected = fb();
+    expected.clear(0);
+    expected.draw_text(8, 24, "123456789012345678901234567890", 0xc0c0c0, false);
+    expected.draw_text(8, 40, "end", 0xc0c0c0, false);
+    expected.draw_text(8, 56, "scan", 0xc0c0c0, false);
+    expected.draw_text(8, 72, "[redacted]", 0xc0c0c0, false);
+    assert_eq!(&screen.back[24 * 256..], &expected.back[24 * 256..]);
+}
