@@ -669,12 +669,12 @@ fn boot_console_scrolls_and_pages_the_last_512_rows() {
 }
 
 #[test]
-fn boot_console_wraps_and_keeps_scan_names_out_of_history() {
+fn boot_console_wraps_local_rows_and_preserves_public_redactions() {
     use gfx::boot_console::{BootConsole, Navigation};
     let mut screen = fb();
     let mut console = BootConsole::new(&screen);
-    console.push(&mut screen, "123456789012345678901234567890end\nscan", None);
-    console.local_name(&mut screen, "display only");
+    console.push(&mut screen, "123456789012345678901234567890end", None);
+    console.local_name(&mut screen, "scan", "display only");
     console.push(&mut screen, "confirm again", Some("[redacted]"));
     console.navigate(Navigation::Open);
     console.render(&mut screen);
@@ -682,7 +682,7 @@ fn boot_console_wraps_and_keeps_scan_names_out_of_history() {
     expected.clear(0);
     expected.draw_text(8, 24, "123456789012345678901234567890", 0xc0c0c0, false);
     expected.draw_text(8, 40, "end", 0xc0c0c0, false);
-    expected.draw_text(8, 56, "scan", 0xc0c0c0, false);
+    expected.draw_text(8, 56, "scan display only", 0xc0c0c0, false);
     expected.draw_text(8, 72, "[redacted]", 0xc0c0c0, false);
     assert_eq!(&screen.back[24 * 256..], &expected.back[24 * 256..]);
 }

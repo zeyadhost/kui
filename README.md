@@ -31,7 +31,9 @@ Choose **Start → Examples → Hardware**. The demo bridge streams a built-in O
 
 The console scrolls as messages arrive. From the desktop, press **F1** to see the newest boot messages. **Page Up** and **Page Down** move a page at a time. **Home** and **End** jump to the oldest and newest retained rows. **Esc** returns to the desktop.
 
-The last 512 display rows stay in RAM until reboot, even if USB export fails. Long lines wrap. The viewer omits local Wi-Fi names and uses the lab log’s redactions for probe messages. Run `make check-boot-console` with the lab test dependencies and ImageMagick to capture the live console and its history under KVM.
+The last 512 display rows stay in RAM until reboot, even if USB export fails. Long lines wrap. The viewer hides Wi-Fi names by default. Only the lab flag `wifi-ssid=show` enables them on screen and in local F1 history. Run `make check-boot-console` with the lab test dependencies and ImageMagick to capture the live console and its history under KVM.
+
+To compare names, press **E** on a lab entry, append `wifi-ssid=show` to its existing `cmdline:` and press **F10**. The live display and **F1** history now show quoted names (hex for binary names) until reboot. On a miss they show the requested length in bytes, first and last characters and the nearest observed length minus the requested length, including observations outside the list. A difference of zero means equal lengths only. Serial and `KUIBOOT.LOG` omit names and hints. Redact the screen before sharing photos.
 
 ### Desktop and firmware clocks
 
@@ -285,7 +287,7 @@ You have three passphrase attempts in total. A mismatch discards both entries an
 
 In WPA2 mode, kui first matches the exact SSID on channels 1–11, including spaces and case. It then selects the strongest matching infrastructure AP with compatible basic rates, valid beacon timing and WPA2-PSK with CCMP and no mandatory management frame protection. If the network is missing or none of its APs qualify, kui tells you which happened and stops before authentication. It never switches to a different name.
 
-The screen shows up to eight distinct visible names, each with its strongest observed channel and RSSI. A heard target always gets a row, even if eight neighbours are louder. The selected AP can be weaker than the strongest observation for its name. Serial diagnostics record the row number, channel, RSSI and whether the name matched. Network names stay on the local display. Redact them before sharing photos.
+The scan list shows up to eight rows with channel, RSSI and match status. A heard target always gets a row, even if eight neighbours are louder. The selected AP can be weaker than the strongest observation for its name. Network names stay on the local display. Redact them before sharing photos.
 
 The probe uses RDRAND for a fresh station nonce. After association it accepts only EAPOL-Key traffic from that AP to this station. It checks the replay counter, nonce and message 3 MIC, verifies the wrapped RSN element and group key field, and stops after the message 4 TX result. It installs no keys. The prompt and handshake use temporary buffers that are wiped on drop.
 

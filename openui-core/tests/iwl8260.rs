@@ -837,6 +837,39 @@ fn retry_only_one_failed_handshake_after_clean_teardown() {
     .unwrap();
 }
 
+#[test]
+fn local_hints_include_unlisted_names_and_never_enter_public_text() {
+    let mut scan = survey::Survey::for_network(b"Z a!");
+    for n in 0..9 {
+        scan.observe(&wrap(&lab_beacon(AP, &[b'a' + n])), 6, -20, 0);
+    }
+    scan.observe(&wrap(&lab_beacon(AP, b"abcde")), 6, -87, 0);
+    let mut hint = String::new();
+    let _ = scan.finish(&mut |line, name| {
+        assert!(!line.contains("first=") && !line.contains("length="));
+        if line.is_empty() {
+            hint = name.unwrap().to_owned();
+        }
+    });
+    assert_eq!(
+        hint,
+        "length=4 first='Z' last='!' closest length minus requested=+1"
+    );
+    let mut plain = survey::Survey::default();
+    plain.observe(&wrap(&advertisement(AP)), 6, -40, 0);
+    let mut row = false;
+    plain
+        .finish(&mut |line, name| {
+            if name.is_some() {
+                assert!(line.ends_with("requested=n/a"));
+                assert_eq!(name, Some("0x78ff"));
+                row = true;
+            }
+        })
+        .unwrap();
+    assert!(row);
+}
+
 fn lab_beacon(peer: [u8; 6], name: &[u8]) -> Vec<u8> {
     let mut f = advertisement(peer);
     f[32] = 100;
@@ -864,7 +897,9 @@ fn lab_scan(
     assert!(rx.complete);
     let mut lines = Vec::new();
     let selected = rx.survey.finish(&mut |line, display| {
-        lines.push((line.to_owned(), display.unwrap_or_default().to_owned()))
+        if !line.is_empty() {
+            lines.push((line.to_owned(), display.unwrap_or_default().to_owned()))
+        }
     });
     (selected, lines)
 }
@@ -969,7 +1004,8 @@ fn hidden_off_channel_and_out_of_band_frames_are_neither_listed_nor_selected() {
         scan.observe(&wrap(&frame), channel, -20, 0);
     }
     let mut names = 0;
-    let result = scan.finish(&mut |_, name| names += usize::from(name.is_some()));
+    let result =
+        scan.finish(&mut |line, name| names += usize::from(!line.is_empty() && name.is_some()));
     assert_eq!(names, 0);
     assert_eq!(
         result.err(),

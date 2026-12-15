@@ -22,6 +22,7 @@ pub struct Survey {
     target: Option<Zeroizing<Vec<u8>>>,
     rows: Vec<Row>,
     truncated: bool,
+    nearest: Option<i16>,
     pub result: Option<Beacon>,
 }
 
@@ -38,11 +39,18 @@ impl Survey {
             return;
         };
         if let Some(target) = &self.target {
+            // Include observations displaced by the eight-row display limit.
+            let delta = ad.ssid.len() as i16 - target.len() as i16;
+            if self.nearest.is_none_or(|old| delta.abs() < old.abs()) {
+                self.nearest = Some(delta);
+            }
             let requested = target.as_slice() == ad.ssid;
             self.record(ad.ssid, channel, dbm, requested);
             if !requested {
                 return;
             }
+        } else {
+            self.record(ad.ssid, channel, dbm, false);
         }
         if self.result.as_ref().is_some_and(|old| old.dbm >= dbm) {
             return;
@@ -93,12 +101,7 @@ impl Survey {
         });
     }
 
-    // The first argument is safe for serial and log export. The second
-    // is a local framebuffer suffix only. Escape control and non-ASCII bytes.
-    pub fn finish(mut self, output: &mut dyn FnMut(&str, Option<&str>)) -> Result<Beacon> {
-        if self.target.is_none() {
-            return self.result.ok_or("no eligible infrastructure beacon");
-        }
+    fn print_rows(&mut self, output: &mut dyn FnMut(&str, Option<&str>)) {
         self.rows
             .sort_unstable_by_key(|r| core::cmp::Reverse(r.dbm));
         output(
@@ -134,10 +137,45 @@ impl Survey {
                     i + 1,
                     row.channel,
                     row.dbm,
-                    if row.requested { "yes" } else { "no" }
+                    if self.target.is_none() {
+                        "n/a"
+                    } else if row.requested {
+                        "yes"
+                    } else {
+                        "no"
+                    }
                 ),
                 Some(&name),
             );
+        }
+        if let Some(target) = &self.target {
+            if !target.is_empty() && !self.rows.iter().any(|r| r.requested) {
+                let mut hint = Zeroizing::new(String::with_capacity(96));
+                let _ = write!(
+                    hint,
+                    "length={} first='{}' last='{}' ",
+                    target.len(),
+                    target[0].escape_ascii(),
+                    target[target.len() - 1].escape_ascii()
+                );
+                if let Some(delta) = self.nearest {
+                    let _ = write!(hint, "closest length minus requested={delta:+}");
+                } else {
+                    hint.push_str("no visible candidate");
+                }
+                // Empty public text marks a wholly local line. No identifying
+                // character or length is ever passed to boot_log.
+                output("", Some(&hint));
+            }
+        }
+    }
+
+    // The first argument is safe for serial and log export. The second
+    // is a local framebuffer suffix only. Escape control and non-ASCII bytes.
+    pub fn finish(mut self, output: &mut dyn FnMut(&str, Option<&str>)) -> Result<Beacon> {
+        self.print_rows(output);
+        if self.target.is_none() {
+            return self.result.ok_or("no eligible infrastructure beacon");
         }
         self.result.ok_or(if self.rows.iter().any(|r| r.requested) {
             "requested network heard but no compatible WPA2 AP"
