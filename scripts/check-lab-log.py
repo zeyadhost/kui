@@ -57,7 +57,7 @@ def synthetic(temp):
     return root
 
 
-def boot(temp, image, home, readonly=False, removable=True, internal=None, second=None):
+def boot(temp, image, home, readonly=False, removable=True, internal=None, second=None, late=False):
     firmware = Path(os.getenv("OVMF_DIR", "/usr/share/edk2/x64"))
     nvram = temp / "vars.fd"
     shutil.copyfile(firmware / "OVMF_VARS.4m.fd", nvram)
@@ -68,7 +68,7 @@ def boot(temp, image, home, readonly=False, removable=True, internal=None, secon
     # backend intermittently timed out inside OVMF/Limine before entry.
     cmd = [
         "qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", "2",
-        "-m", "1024M", "-display", "none", "-nic", "none", "-no-reboot", "-monitor", "none",
+        "-m", "1024M", "-display", "none", "-nic", "none", "-no-reboot", "-monitor", "stdio" if late else "none",
         "-drive", f"if=pflash,format=raw,readonly=on,file={firmware}/OVMF_CODE.4m.fd",
         "-drive", f"if=pflash,format=raw,file={nvram}", "-serial", f"file:{serial}",
         "-device", "qemu-xhci,id=x",
@@ -80,16 +80,22 @@ def boot(temp, image, home, readonly=False, removable=True, internal=None, secon
                 "-device", "virtio-blk-pci,drive=esp,bootindex=1"]
     if image:
         cmd += ["-drive", f"if=none,id=stick,aio=io_uring,format=raw,file={image}"
-                + (",readonly=on" if readonly else ""),
-                "-device", "usb-storage,bus=x.0,drive=stick,removable=" + ("on" if removable else "off")]
+                + (",readonly=on" if readonly else "")]
+        if not late:
+            cmd += ["-device", "usb-storage,bus=x.0,drive=stick,removable=" + ("on" if removable else "off")]
     if second:
         cmd += ["-drive", f"if=none,id=extra,aio=io_uring,format=raw,file={second}",
                 "-device", "usb-storage,bus=x.0,drive=extra,removable=on"]
-    with subprocess.Popen(cmd) as proc:
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as proc:
         try:
             deadline = time.monotonic() + 50
             while time.monotonic() < deadline and proc.poll() is None:
-                if b"[wm] userspace compositor pid=" in serial.read_bytes():
+                trace = serial.read_bytes()
+                if late and b"discovery 1/4 storage=0 no matching volume" in trace:
+                    proc.stdin.write(b"device_add usb-storage,bus=x.0,drive=stick,removable=on\n")
+                    proc.stdin.flush()
+                    late = False
+                if b"[wm] userspace compositor pid=" in trace:
                     break
                 time.sleep(.1)
             else:
@@ -127,6 +133,7 @@ def record(image, before, slot):
 def separate_usb(temp, internal, home):
     print("internal virtio boot without USB", flush=True)
     log = boot(temp, None, home, internal=internal)
+    assert log.count("lab-log: discovery ") == 4
     assert TRACE[-1] in log and 'seeking FAT32 label="KUI-LOG"' in log
     assert "no USB mass storage identified" in log and "log export failed, no volume matched" in log
 
@@ -165,6 +172,12 @@ def separate_usb(temp, internal, home):
     stick.write_bytes(before)
     print("internal virtio boot with separate USB partition 2", flush=True)
     assert "KUIBOOT.LOG appended" in boot(temp, stick, home, internal=internal)
+    assert stick.read_bytes()[:offset] == before[:offset]
+    print("attach USB after the first unsuccessful discovery", flush=True)
+    stick.write_bytes(before)
+    log = boot(temp, stick, home, internal=internal, late=True)
+    assert "discovery 1/4 storage=0 no matching volume" in log
+    assert "storage=1 KUI-LOG found" in log and log.count("KUIBOOT.LOG appended") == 1
     after = stick.read_bytes()
     assert before[:offset] == after[:offset]
     fat.write_bytes(after[offset:])
@@ -192,7 +205,8 @@ def check(temp):
     assert "KUIBOOT.LOG appended" in boot(temp, image, home)
     assert "wifi: 8086:24f3 absent, skipped" in record(image, original, 0)
     saved = image.read_bytes()
-    assert "lab-log: ERROR" in boot(temp, image, home, readonly=True)
+    log = boot(temp, image, home, readonly=True)
+    assert "lab-log: ERROR" in log and log.count("lab-log: discovery ") == 1
     assert image.read_bytes() == saved
     log = boot(temp, image, home, removable=False)
     assert "fixed media, skipped" in log and "log export failed, no volume matched" in log

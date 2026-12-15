@@ -505,6 +505,13 @@ fn firmware_handoff(base: u64, hcc: u32) -> bool {
     true
 }
 
+#[cfg(feature = "wifi-probe")]
+pub(super) fn rescan_for_lab_log() {
+    for controller in STATE.lock().iter_mut() {
+        controller.retry_unbound();
+    }
+}
+
 /// Service input endpoints and look for root-port hotplug.
 pub fn poll() {
     // A filesystem syscall can also need STATE. Do not preempt a lock holder.

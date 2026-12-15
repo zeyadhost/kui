@@ -594,6 +594,28 @@ impl XhciState {
         }
     }
 
+    // The first scan marks a port probed before attach succeeds. Only rearm
+    // unbound ports. Never reset an existing device or reuse a stopped slot.
+    #[cfg(feature = "wifi-probe")]
+    pub(super) fn retry_unbound(&mut self) {
+        if !self.running || self.stopped {
+            return;
+        }
+        let connected = self.scan_ports();
+        for index in 0..self.port_count {
+            if !self.devices.iter().any(|d| d.port == self.ports[index].port) {
+                self.probed[index] = false;
+            }
+        }
+        // Each poll attempts at most one new attachment.
+        for _ in 0..connected.max(1) {
+            self.poll_devices();
+            if !self.running || self.stopped {
+                break;
+            }
+        }
+    }
+
     pub(super) fn poll_devices(&mut self) -> u8 {
         self.running = unsafe { mmio_read32(self.op_base + OP_USBSTS) } & STS_HCH == 0;
         if !self.running {

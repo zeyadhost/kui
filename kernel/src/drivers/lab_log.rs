@@ -41,7 +41,7 @@ impl volume::Media for xhci::Volume {
     }
 }
 
-fn export(record: record::Record, drives: &[xhci::Volume]) -> Result<Option<usize>> {
+fn discover(drives: &[xhci::Volume]) -> Result<Option<volume::Target<'_, xhci::Volume>>> {
     let mut target = None;
     for stick in drives.iter().filter(|s| s.removable == Some(true)) {
         for (base, sectors) in super::block::log_spans(*stick) {
@@ -52,7 +52,10 @@ fn export(record: record::Record, drives: &[xhci::Volume]) -> Result<Option<usiz
             }
         }
     }
-    let Some(file) = target else { return Ok(None) };
+    Ok(target)
+}
+
+fn append(file: volume::Target<'_, xhci::Volume>, record: record::Record) -> Result<usize> {
     let time = super::rtc::unix_seconds();
     file.append(|seq| {
         record.finish(
@@ -62,7 +65,6 @@ fn export(record: record::Record, drives: &[xhci::Volume]) -> Result<Option<usiz
             time,
         )
     })
-    .map(Some)
 }
 
 // Only on a failed lab export. Never buffer volume names in a boot record.
@@ -108,18 +110,51 @@ pub fn finish(fb: &mut crate::gfx::Framebuffer, row: &mut i32) {
     let Some(record) = RECORD.lock().take() else {
         return;
     };
-    let drives = xhci::volumes();
-    let reason = match export(record, &drives) {
-        Ok(Some(n)) => {
-            if *row + 16 > fb.height {
-                fb.clear(0);
-                *row = 8;
-            }
-            crate::boot_log(fb, row, &format!("lab-log: KUIBOOT.LOG appended {n} bytes"));
-            return;
+    // Retry discovery only. Even an unsuccessful write may have touched
+    // the FAT or a record, so never replay the append.
+    const ATTEMPTS: usize = 4;
+    let mut drives;
+    let mut attempt = 1;
+    let reason = loop {
+        if attempt > 1 {
+            pause_ms(350);
+            xhci::rescan_for_lab_log();
         }
-        Ok(None) => "log export failed, no volume matched",
-        Err(e) => e,
+        drives = xhci::volumes();
+        let found = discover(&drives);
+        let outcome = match &found {
+            Ok(Some(_)) => "KUI-LOG found",
+            Ok(None) => "no matching volume",
+            Err(e) => e,
+        };
+        if *row + 16 > fb.height {
+            fb.clear(0);
+            *row = 8;
+        }
+        crate::boot_log(
+            fb,
+            row,
+            &format!(
+                "lab-log: discovery {attempt}/{ATTEMPTS} storage={} {outcome}",
+                drives.len()
+            ),
+        );
+        match found {
+            Ok(None) if attempt < ATTEMPTS => attempt += 1,
+            Ok(None) => break "log export failed, no volume matched",
+            Err(e) => break e,
+            Ok(Some(file)) => match append(file, record) {
+                Ok(n) => {
+                    if *row + 16 > fb.height {
+                        fb.clear(0);
+                        *row = 8;
+                    }
+                    crate::boot_log(fb, row, &format!("lab-log: KUIBOOT.LOG appended {n} bytes"));
+                    return;
+                }
+                Err(e) => break e,
+            },
+        }
     };
     // Keep the last few radio messages visible when there is room. Reserve
     // the error banner even if the inventory fills a page.
@@ -141,9 +176,13 @@ pub fn finish(fb: &mut crate::gfx::Framebuffer, row: &mut i32) {
     crate::serial_println!("{}", message);
     *row += 24;
     crate::boot_log(fb, row, "lab-log: continuing to desktop in 5 seconds");
+    pause_ms(5000);
+}
+
+fn pause_ms(ms: u64) {
     let start = crate::arch::pic_pit::uptime_ms();
-    for _ in 0..500_000_000 {
-        if crate::arch::pic_pit::uptime_ms().saturating_sub(start) >= 5000 {
+    for _ in 0..ms * 100_000 {
+        if crate::arch::pic_pit::uptime_ms().saturating_sub(start) >= ms {
             break;
         }
         core::hint::spin_loop();
