@@ -119,6 +119,15 @@ def image(tmp, port, build, record, monid=False):
         assert s.count(marker) == 1
         p.write_text(s.replace(marker, new))
     if monid:
+        # Inspect the actual userspace ledger after /tmp is populated.
+        main = kernel/"src/main.rs"
+        marker = "crate::home::init();"
+        assert main.read_text().count(marker) == 1
+        main.write_text(main.read_text().replace(marker, marker + """
+    let reserved = crate::home::with(|fs| fs.stat("/tmp/.monid-call-0", 0)).is_ok();
+    assert_eq!(reserved, crate::monid::reserved());
+    crate::serial_println!("fixture-reserved {}", reserved);
+"""))
         surface = kernel/"src/drivers/iwl8260/monid.rs"
         surface.write_text(surface.read_text().replace("fixture: false", "fixture: true"))
     subprocess.run(["cargo", "build", "--release", "--locked", "--features", "lab-https"],

@@ -79,13 +79,18 @@ pub(super) fn run(
         let key = vault
             .and_then(|v| v.open(crate::boot_asset(b"kui-monid.vault")?))
             .ok_or("no unlocked Monid key")?;
-        if !monid::reserve() {
+        // A spent slot blocks even the free inspection. Only claim the slot
+        // once the quote matches and we are ready to attempt the paid POST.
+        if monid::reserved() {
             return Err("boot reservation already used");
         }
         if post(link, mac, lease, &key, true)?[0] != QUOTE {
             return Err("price changed, run refused");
         }
         let timer = Timer::new()?;
+        if !monid::reserve() {
+            return Err("boot reservation already used");
+        }
         log(monid::PENDING);
         let start = timer.now();
         let [cost, billed, release] = post(link, mac, lease, &key, false)?;

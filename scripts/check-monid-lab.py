@@ -72,7 +72,9 @@ def test(tmp, server):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(tmp / "api.monid.ai.pem", tmp / "api.monid.ai.key")
     offline = None
-    for case in ["nolease", "meter", "expensive", "failed", "spent", "nokey"]:
+    # Exercise both a changed quote within the client cap and a price above it.
+    refusals = {"changed": 0.000151, "expensive": 0.003}
+    for case in ["nolease", "meter", *refusals, "failed", "spent", "nokey"]:
         calls = []
 
         def serve():
@@ -82,10 +84,10 @@ def test(tmp, server):
             if case in ("spent", "nokey", "nolease"):
                 return
             exchange(
-                server, context, token, "inspect", 0.003 if case == "expensive" else 0.00015, False
+                server, context, token, "inspect", refusals.get(case, 0.00015), False
             )
             calls.append("inspect")
-            if case != "expensive":
+            if case not in refusals:
                 exchange(server, context, token, "run", None, case == "failed", tmp / "tls.log")
                 calls.append("run")
 
@@ -117,6 +119,10 @@ def test(tmp, server):
             if case in ("meter", "failed"):
                 expected.append("run")
             assert calls == expected
+            reserved = case in ("meter", "failed", "spent")
+            assert f"fixture-reserved {str(reserved).lower()}" in log
+            if case == "changed":
+                assert "price changed, run refused" in log
             assert ("Monid: pending" in log) == ("run" in calls)
             assert ("Monid: COMPLETED" in log) == (case == "meter")
             code = re.search(r"fixture-code ([A-Z2-7]{8})", log)[1]
