@@ -41,6 +41,22 @@ Open **System → Clock** in Compact to compare the raw RTC, local desktop time 
 
 For a persistent setting, add `utc-offset=+2` to the Limine entry’s `cmdline:` for a UTC clock and a desktop two hours ahead. With local-time firmware use `rtc=local utc-offset=+2` instead. The default is `rtc=utc utc-offset=+00:00`. Signed offsets range from `-12:00` to `+14:00`, including `-03:30` and `+05:45`. Adjust manually for daylight saving. Invalid clock arguments reset both settings to UTC. Run `make check-clock` for the QEMU comparison.
 
+## Run a window in a libretro frontend
+
+The `openui-libretro` workspace member renders trusted local `.oui` programs with kui's Compact controls. It sends a 640×480 software framebuffer at 60 Hz. On Linux, build it and run the Python standard-library host from the repository root.
+
+```sh
+cargo build --locked --release -p openui-libretro
+python3 openui-libretro/host.py target/release/libopenui_libretro.so --check
+python3 openui-libretro/host.py target/release/libopenui_libretro.so openui-libretro/practice.oui --frames 60 --out build/practice
+```
+
+`--check` drives the [practice log](openui-libretro/practice.oui) for 14 frames, writes a PNG per frame under `build/libretro/` and compares rendered pixels with known frames. The second invocation captures 60 idle frames. For RetroArch (tested headlessly with 1.22.2 and SDL2), run `retroarch -L target/release/libopenui_libretro.so openui-libretro/practice.oui`.
+
+**Up / Down** or **Tab / Shift+Tab** moves focus and scrolls it into view. **A / Enter** activates a button, toggle or tab. **Left / Right** adjusts a slider or moves the caret. Type directly into a focused bound `TextField` or `Input`. **L / R** or **Page Up / Page Down** scrolls by a viewport with 32 pixels of overlap and clears focus.
+
+`@Set` and `@Reset` edit local variables. `@Run` can call a named `Mutation("retro.increment", {})` to increment the session counter, read by `Query("retro.count", {}, 0)`. Resetting or unloading the core clears the session. Unknown queries use their defaults. Other mutations, kernel declarations, direct `@Syscall` and desktop or assistant actions have no effect. There is no network or saved state.
+
 ## OpenUI Gateway from source
 
 The AI layer is thin. The guest sends the prompt and kernel context to OpenUI Gateway over HTTPS. The desktop evaluates the streamed OpenUI Lang as the reply arrives. Guest pairing requires a build newer than v0.2.1.
@@ -69,6 +85,34 @@ In kui, provide `MONID_API_KEY` through a trusted launcher or provision `/home/m
 Each guest invocation reserves **$0.002** before contacting Monid. The [catalog](https://api.monid.ai/public/v1/endpoints?provider=scrapecreators&q=reddit) listed the example at $0.00188. The client accepts only fixed USD prices within the cap and always sends `maxCost`. [Monid applies that field to estimates](https://monid.ai/openapi.json), so the client refuses metered pricing. Five attempts use the **$0.01 per-boot budget**. Failures and timeouts retain their slots. Check Monid runs before retrying. Processes share exclusive reservation files in RAM under `/tmp`. This assumes a trusted operator who leaves those files intact. Set workspace controls separately to cover other clients or price changes.
 
 The [client](userspace/monid.c) allows 45 seconds total and buffers up to 64 KiB per response. Its [JSON reader](userspace/gateway-json.h) accepts up to 4096 tokens and 20 levels below the root. It checks the status, provider HTTP errors, `output.success` and billing. It skips tool-specific interpretation and never retries or polls. Run `make check` for offline fixtures and `make check-monid` for a local QEMU test with real TLS and an emulated ESP-AT module. Both tests use synthetic credentials.
+
+## Print a session receipt
+
+The host-only Rust example evaluates a trusted local OpenUI file and writes one 600 dpi PWG Raster page. The [sample](openui-core/examples/openui-paper/receipt.oui) prints a practice summary, a note and a large eight-character session code. Supply an existing handle with `--code` (uppercase A–Z and 2–7), or omit it to generate one from the host's random source. This tool does not register a session.
+
+```sh
+cargo build --locked -p openui-core --example openui-paper
+paper=target/debug/examples/openui-paper
+sample=openui-core/examples/openui-paper/receipt.oui
+"$paper" "$sample" --media letter --code KUI7V2PM --file receipt.pwg
+cargo test --locked -p openui-core --example openui-paper
+```
+
+`--file` never contacts a printer. Match `--media` to the loaded paper (`letter` by default, `a4` or `a5`). The receipt is compact, but the raster always covers the entire selected sheet. The tool uses kui's 8×16 bitmap glyphs with integer scaling and only black and white samples in `sgray_8`. It prints ASCII text, headers, stats and dividers, stacking rows and containers vertically. It rejects unsupported components and page overflow.
+
+For the CachyOS queue, get the device URI and check the printer's advertised formats, media and resolution before printing. Use an `ipp://` or `ipps://` URI that accepts `image/pwg-raster`, `sgray_8` and 600 dpi.
+
+```sh
+uri=$(LC_ALL=C lpstat -v HP_LaserJet_M15w | awk '{print $NF}')
+ipptool -T 5 -tv "$uri" get-printer-attributes.test
+```
+
+Choose **one** command below per sheet. The first uses the tool's IPP Print-Job client with curl for HTTP transport. The second sends the saved bytes independently with CUPS. Use the same media and code for a comparison. An accepted job ID means the printer received a job. Check the queue before retrying a timeout.
+
+```sh
+"$paper" "$sample" --media letter --code KUI7V2PM --printer "$uri"
+ipptool -tv -d filetype=image/pwg-raster -f receipt.pwg "$uri" print-job.test
+```
 
 ## Use the shell
 

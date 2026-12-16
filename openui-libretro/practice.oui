@@ -1,0 +1,20 @@
+$drill = "Wall jumps"
+$reps = 4
+$note = ""
+record = Mutation("retro.increment", {})
+takes = Query("retro.count", {}, 0)
+root = Window("Practice log", 640, 480, [
+  TextField("Drill", $drill),
+  Row([Stat("Current drill", $drill, "Practice mode"), Stat("Repetitions", $reps + " of 10", "Current set"), Stat("Logged sets", takes, "This session")]),
+  BarChart(["Set 1", "Set 2", "Set 3", "Set 4", "Set 5", "Current"], [3, 6, 5, 8, 7, $reps]),
+  Progress("Set progress", $reps, 10),
+  Buttons([
+    Button("Add rep", @Set($reps, $reps < 10 ? $reps + 1 : 10), "primary"),
+    Button("Log set", Action([@Run(record), @Set($reps, 0)])),
+    Button("Reset drill", @Reset($drill, $reps, $note))
+  ]),
+  Divider(),
+  Input("notes", "Session notes", null, null, $note),
+  Text("Notes: " + $note),
+  Callout("info", "Practice data", "The first five bars are examples. Only the current set changes. Logged sets last until you reset or unload the core.")
+])
