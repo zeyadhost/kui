@@ -1,4 +1,4 @@
 [workspace]
 resolver = "2"
-members = ["openui-core"]
+members = ["openui-core", "openui-libretro"]
 exclude = ["kernel"]
