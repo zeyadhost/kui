@@ -51,7 +51,7 @@ python3 openui-libretro/host.py target/release/libopenui_libretro.so --check
 python3 openui-libretro/host.py target/release/libopenui_libretro.so openui-libretro/practice.oui --frames 60 --out build/practice
 ```
 
-`--check` drives the [practice log](openui-libretro/practice.oui) for 14 frames, writes a PNG per frame under `build/libretro/` and compares rendered pixels with known frames. The second invocation captures 60 idle frames. With RetroArch installed, run `retroarch -L target/release/libopenui_libretro.so openui-libretro/practice.oui`.
+`--check` drives the [practice log](openui-libretro/practice.oui) for 14 frames, writes a PNG per frame under `build/libretro/` and compares rendered pixels with known frames. The second invocation captures 60 idle frames. For RetroArch (tested headlessly with 1.22.2 and SDL2), run `retroarch -L target/release/libopenui_libretro.so openui-libretro/practice.oui`.
 
 **Up / Down** or **Tab / Shift+Tab** moves focus and scrolls it into view. **A / Enter** activates a button, toggle or tab. **Left / Right** adjusts a slider or moves the caret. Type directly into a focused bound `TextField` or `Input`. **L / R** or **Page Up / Page Down** scrolls by a viewport with 32 pixels of overlap and clears focus.
 
