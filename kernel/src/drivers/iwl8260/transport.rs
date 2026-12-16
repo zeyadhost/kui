@@ -455,11 +455,11 @@ impl<'a> Radio<'a> {
         fw: &Firmware,
         rev: u32,
         l1: bool,
-        input: Option<&mut Session>,
+        mut input: Option<&mut Session>,
         output: &mut Output,
     ) -> Result<Outcome> {
         let log = &mut |s: &str| output(s, None);
-        let keys = if let Some(input) = input {
+        let keys = if let Some(input) = input.as_deref_mut() {
             self.stage = "local WPA2 input";
             Some(input.read(self.timer, log)?)
         } else {
@@ -508,9 +508,14 @@ impl<'a> Radio<'a> {
         self.write(0x460, 0x100);
         self.command(0x1d, &wire::AUX_QUEUE)?;
         self.command(0x18, &wire::aux())?;
-        self.scan(output, keys)
+        self.scan(output, keys, input)
     }
-    fn scan(&mut self, output: &mut Output, keys: Option<Credentials>) -> Result<Outcome> {
+    fn scan(
+        &mut self,
+        output: &mut Output,
+        keys: Option<Credentials>,
+        input: Option<&mut Session>,
+    ) -> Result<Outcome> {
         self.stage = "scan config";
         // OpenBSD if_iwm.c IWM_WFMP_MAC_ADDR_0/1 fallback byte order.
         let [a, b, c, d] = self.peripheral(0xa03080).to_be_bytes();
@@ -543,7 +548,7 @@ impl<'a> Radio<'a> {
             "wifi: scan complete, strongest channel={} RSSI={} dBm",
             ap.channel, ap.dbm
         ));
-        self.associate(mac, &ap, log, keys)
+        self.associate(mac, &ap, log, keys, input)
     }
 
     fn setup(&mut self, id: u16, data: &[u8], log: &mut Log) -> Result<()> {
@@ -563,6 +568,7 @@ impl<'a> Radio<'a> {
         ap: &Beacon,
         log: &mut Log,
         keys: Option<Credentials>,
+        input: Option<&mut Session>,
     ) -> Result<Outcome> {
         let q = u32::from(association::QUEUE);
         self.stage = "PHY context";
@@ -599,7 +605,7 @@ impl<'a> Radio<'a> {
                 Ok(keys) => keys,
                 Err(why) => return Ok(Outcome::HandshakeFailed(why)),
             };
-            self.dhcp(mac, ap, data_keys, log)?;
+            self.dhcp(mac, ap, data_keys, log, input.and_then(|s| s.vault.take()))?;
         } else {
             log("wifi: observed matching association response with status 0, stopping");
         }
@@ -726,7 +732,16 @@ impl<'a> Radio<'a> {
         session.into_data_keys()
     }
 
-    fn dhcp(&mut self, mac: [u8; 6], ap: &Beacon, keys: DataKeys, log: &mut Log) -> Result<()> {
+    fn dhcp(
+        &mut self,
+        mac: [u8; 6],
+        ap: &Beacon,
+        keys: DataKeys,
+        log: &mut Log,
+        vault: Option<super::vault::Vault>,
+    ) -> Result<()> {
+        #[cfg(not(feature = "lab-https"))]
+        let _ = vault;
         use super::ccmp;
         use core::arch::x86_64::_rdrand32_step;
         // The prompt already checked RDRAND support. Do not reuse any
@@ -797,7 +812,7 @@ impl<'a> Radio<'a> {
             }
         }
         #[cfg(feature = "lab-https")]
-        if crate::boot_argument(b"wifi-https=check") {
+        if crate::boot_argument(b"wifi-https=check") || crate::boot_argument(b"wifi-log=online") {
             self.stage = "HTTPS";
             let lease = self.events.data.as_mut().unwrap().start_link()?;
             let mut link = Station {
@@ -805,7 +820,11 @@ impl<'a> Radio<'a> {
                 ap,
                 keys: &keys,
             };
-            super::https::check(&mut link, mac, lease, log)?;
+            if crate::boot_argument(b"wifi-log=online") {
+                super::https::upload(&mut link, mac, lease, vault, log);
+            } else {
+                super::https::check(&mut link, mac, lease, log)?;
+            }
         }
         Ok(())
     }
@@ -819,7 +838,7 @@ struct Station<'a, 'b> {
 }
 #[cfg(feature = "lab-https")]
 impl super::https::Link for Station<'_, '_> {
-    fn send(&mut self, frame: &[u8]) -> Result<()> {
+    fn send(&mut self, frame: &[u8], deadline: super::timing::HttpsDeadline) -> Result<()> {
         let r = &mut self.radio;
         let slot = r.events.data.as_ref().unwrap().next_slot()? as usize;
         let addr = r.address(FRAMES + slot * association::SLOT_BYTES);
@@ -829,11 +848,12 @@ impl super::https::Link for Station<'_, '_> {
             .as_mut()
             .unwrap()
             .ethernet(self.ap, self.keys, addr, frame)?;
+        deadline.elapsed_us(r.timer.now())?;
         r.submit(slot, &tx);
         drop(tx);
-        r.receive(400_000, "CCMP TX timeout", |e| {
-            e.data.as_ref().unwrap().status.is_some()
-        })?;
+        let (wait, reason) = deadline.tx_wait(r.timer.now())?;
+        r.receive(wait, reason, |e| e.data.as_ref().unwrap().status.is_some())?;
+        deadline.elapsed_us(r.timer.now())?;
         match r.events.data.as_ref().unwrap().status {
             Some(1 | 2) => Ok(()),
             _ => Err("CCMP TX failed"),

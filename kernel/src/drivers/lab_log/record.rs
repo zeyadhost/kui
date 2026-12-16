@@ -62,6 +62,9 @@ pub(super) fn sanitize(line: &str) -> &str {
                     word,
                     "ssid"
                         | "bssid"
+                        | "token"
+                        | "authorization"
+                        | "bearer"
                         | "password"
                         | "passphrase"
                         | "nonce"
@@ -94,7 +97,36 @@ pub(super) fn sanitize(line: &str) -> &str {
     }
 }
 
+pub struct Checkpoint {
+    len: usize,
+    full: bool,
+}
+
 impl Record {
+    pub fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            len: self.lines.len(),
+            full: self.full,
+        }
+    }
+
+    pub fn rewind(&mut self, mark: Checkpoint) {
+        self.lines.truncate(mark.len);
+        self.full = mark.full;
+    }
+
+    pub fn online(self) -> Vec<u8> {
+        let mut bytes = self.lines.into_bytes();
+        const LIMIT: usize = 60 * 1024;
+        const END: &[u8] = b"[boot log truncated]\n";
+        if bytes.len() > LIMIT {
+            let last = bytes[..LIMIT - END.len()].iter().rposition(|&b| b == b'\n');
+            bytes.truncate(last.map_or(0, |i| i + 1));
+            bytes.extend_from_slice(END);
+        }
+        bytes
+    }
+
     pub fn line(&mut self, msg: &str) {
         if self.full {
             return;

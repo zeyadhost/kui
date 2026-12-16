@@ -30,9 +30,11 @@ static void wipe(void *p, size_t n) {
 extern int lab_receive(void *, unsigned char *, size_t);
 extern int lab_send(void *, const unsigned char *, size_t);
 
-// Return only a validated HTTP status. No response body or headers reach logs.
+// Rust handles HTTP framing and filters the first response line before display.
+extern int lab_response(void *reader, unsigned char *out);
 int lab_request(void *stream, const char *host, const unsigned char *roots, size_t len,
-                const unsigned char *seed, uint64_t now, const unsigned char *req, size_t size) {
+                const unsigned char *seed, uint64_t now, const unsigned char *req, size_t size,
+                unsigned char *body) {
     size_t count = 0;
     while (len >= 2 && count < 256) {
         size_t n = roots[0] + 256u * roots[1];
@@ -57,21 +59,7 @@ int lab_request(void *stream, const char *host, const unsigned char *roots, size
     if (!br_ssl_client_reset(&client,host,0)) goto end;
     br_sslio_init(&io,&client.eng,lab_receive,stream,lab_send,stream);
     if (br_sslio_write_all(&io,req,size) < 0 || br_sslio_flush(&io) < 0) goto end;
-    unsigned char line[256];
-    result = -3;
-    for (size_t i=0; i<sizeof line; i++) {
-        if (br_sslio_read_all(&io,line+i,1)<0) goto end;
-        if (line[i]!='\n') continue;
-        if (i<13 || line[i-1]!='\r' || (memcmp(line,"HTTP/1.1 ",9) && memcmp(line,"HTTP/1.0 ",9))
-            || (line[12]!=' ' && line[12]!='\r')) goto end;
-        int status = 0;
-        for (int j=9; j<12; j++) {
-            if (line[j]<'0' || line[j]>'9') goto end;
-            status=status*10+line[j]-'0';
-        }
-        if (status>=100 && status<=599) result=status;
-        break;
-    }
+    result = lab_response(&io,body);
 end:
     wipe(buf,sizeof buf);
     wipe(&io,sizeof io);

@@ -8,8 +8,14 @@ mod firmware;
 #[allow(dead_code)]
 #[path = "../../kernel/src/net/ipv4.rs"]
 mod ipv4;
+#[path = "../../kernel/src/drivers/iwl8260/log_record.rs"]
+mod log_record;
+#[path = "../../kernel/src/drivers/iwl8260/reply.rs"]
+mod reply;
 #[path = "../../kernel/src/drivers/iwl8260/survey.rs"]
 mod survey;
+#[path = "../../kernel/src/drivers/iwl8260/vault.rs"]
+mod vault;
 #[path = "../../kernel/src/drivers/iwl8260/wire.rs"]
 mod wire;
 #[path = "../../kernel/src/drivers/iwl8260/wpa.rs"]
@@ -1119,3 +1125,169 @@ fn scan_passes_share_selection_but_reset_completion_and_filter_late_traffic() {
 
 #[path = "iwl8260/protected_data.rs"]
 mod protected_data;
+
+#[test]
+fn one_shot_upload_requires_clean_build_and_valid_credential() {
+    use zeroize::Zeroizing;
+    let seal = |input: &[u8]| vault::Vault::seal(input, Zeroizing::new([7; 32]));
+    let build = "a".repeat(40);
+    for len in [31, 65] {
+        assert!(seal(&vec![b'x'; len]).is_err());
+    }
+    let mut bad = vec![b'x'; 32];
+    bad[19] = b'\r';
+    assert!(seal(&bad).is_err());
+    for len in [32, 43, 64] {
+        let mut credential = vec![b'x'; len];
+        credential[1] = b'_';
+        credential[3] = b'-';
+        let new = || seal(&credential).unwrap();
+        assert!(new().post("dirty", b"x").is_err());
+        assert!(new().post(&build, &credential).is_err());
+        assert!(new().post(&build, &[]).is_err());
+        assert!(new().post(&build, &vec![b'x'; 61441]).is_err());
+        let body = vec![b'f'; 61440];
+        let mut session = retry::Session::default();
+        session.vault = Some(new());
+        let req = session.vault.take().unwrap().post(&build, &body).unwrap();
+        assert!(session.vault.is_none());
+        assert!(req.len() <= 65536);
+        let cut = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        assert!(req[..cut].ends_with(&credential));
+        assert!(req[cut + 4..] == body);
+        let header = std::str::from_utf8(&req[..cut]).unwrap();
+        assert!(header.contains("Content-Length: 61440\r\n"));
+        assert!(header.contains(&format!("X-Kui-Build: {build}\r\n")));
+    }
+}
+
+#[test]
+fn lab_record_is_fixed_size_and_rejects_missing_or_modified_data() {
+    use log_record::{present, provision, unlock, MISSING, SIZE};
+    assert_eq!(MISSING, "lab-log: ERROR no stored token, upload skipped");
+    assert_eq!(present(&[]), Ok(false));
+    assert_eq!(present(&[0; SIZE]), Ok(false));
+    assert!(present(&[0; SIZE - 1]).is_err());
+    assert!(present(&[1; SIZE + 1]).is_err());
+    let phrase = b"synthetic unlock phrase";
+    let credential = [b'x'; 43];
+    let mut record = provision(&credential, phrase, [7; 16]).unwrap();
+    assert_eq!(record.len(), 104);
+    assert_eq!(present(&record), Ok(true));
+    let mut damaged = record;
+    damaged[0] ^= 1;
+    assert!(present(&damaged).is_err());
+    assert!(!record.windows(credential.len()).any(|w| w == credential));
+    assert!(unlock(&record, phrase).is_some_and(|p| *p == credential));
+    record[55] ^= 1;
+    assert!(unlock(&record, phrase).is_none());
+}
+
+#[test]
+fn https_wait_shares_the_session_deadline_even_across_tsc_wrap() {
+    let start = u64::MAX - 20_000;
+    let deadline = timing::HttpsDeadline {
+        start,
+        ticks_per_us: 2400,
+    };
+    let at = |us: u64| start.wrapping_add(us * 2400);
+    assert_eq!(deadline.tx_wait(at(0)), Ok((400_000, "CCMP TX timeout")));
+    assert_eq!(
+        deadline.tx_wait(at(14_990_000)),
+        Ok((10_000, "HTTPS boot deadline"))
+    );
+    assert_eq!(
+        deadline.tx_wait(at(14_999_999)),
+        Ok((1, "HTTPS boot deadline"))
+    );
+    assert_eq!(
+        deadline.elapsed_us(at(15_000_000)),
+        Err("HTTPS boot deadline")
+    );
+    assert!(deadline.tx_wait(at(15_000_001)).is_err());
+}
+
+#[test]
+fn lab_http_requires_final_status_and_complete_headers() {
+    let head = |s: &str| {
+        let mut bytes = s.bytes();
+        reply::response(|| bytes.next(), None)
+    };
+    let early = "HTTP/1.1 103 Early Hints\r\nLink: </file>\r\n\r\n";
+    let accepted = "HTTP/1.1 201 Created\r\nContent-Length: 9\r\n\r\n";
+    assert_eq!(head(accepted), Some(201));
+    assert_eq!(
+        head(&format!("{early}HTTP/1.1 100 Continue\r\n\r\n{accepted}")),
+        Some(201)
+    );
+    assert_eq!(head("HTTP/1.0 204 No Content\r\n\r\n"), Some(204));
+    assert_eq!(head(&format!("{}{accepted}", early.repeat(300))), None);
+    for bad in [
+        early,
+        "HTTP/1.1 101 Switching Protocols\r\n\r\nHTTP/1.1 201 OK\r\n\r\n",
+        "HTTP/1.1 201 Created\r\n",
+        "HTTP/1.1 201 Created\r\nX: a\r\n",
+        "HTTP/1.1 201 Created\r\nmalformed\r\n\r\n",
+        "HTTP/1.1 201 Created\r\nContent-Length: 7\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 201 Created\r\nContent-Length: 7\r\nContent-Length: 7\r\n\r\n",
+        "HTTP/1.1 201 Created\n\n",
+        "HTTP/1.1 2010 Invalid\r\n\r\n",
+    ] {
+        assert_eq!(head(bad), None);
+    }
+}
+
+#[test]
+fn lab_response_never_displays_arbitrary_headers_or_body() {
+    fn show(code: u16, message: &str) -> String {
+        let response = format!("HTTP/1.1 {code} Fixture\r\n{message}");
+        let mut bytes = response.bytes();
+        let mut out = [0xff; 256];
+        assert_eq!(reply::response(|| bytes.next(), Some(&mut out)), Some(code));
+        reply::diagnostic(code, &"d".repeat(40), &out).into()
+    }
+    let hidden = "[response unavailable or redacted]";
+    let error = r#"{"error":401}"#;
+    assert_eq!(
+        show(401, &format!("Content-Length: 13\r\n\r\n{error}")),
+        error
+    );
+    assert_eq!(
+        show(401, &format!("Content-Length: 20\r\n\r\n{error}")),
+        hidden
+    );
+    assert_eq!(show(401, &format!("\r\n{error}")), hidden);
+    assert_eq!(show(401, &format!("\r\n{error}\r")), hidden);
+    assert_eq!(show(401, &format!("\r\n{error}\nprivate")), error);
+    assert_eq!(show(401, &format!("\r\n{error}\r\nprivate")), error);
+    assert_eq!(show(401, "\r\nBearer private\n"), hidden);
+    assert_eq!(show(401, &format!("\r\n{error}private\n")), hidden);
+    assert_eq!(show(403, &format!("\r\n{error}\n")), hidden);
+    let chunks = "Transfer-Encoding: chunked\r\n\r\n4\r\n{\"er\r\n9\r\nror\":401}";
+    for tail in ["", "\r\n", "\r\n0\r\n", "\r\n1\r\n", "\r\nxyz\r\n"] {
+        assert_eq!(show(401, &format!("{chunks}{tail}")), hidden);
+    }
+    assert_eq!(show(401, &format!("{chunks}\r\n0\r\n\r\n")), error);
+    assert_eq!(
+        show(401, &format!("{chunks}\r\n0\r\nX: private\r\n\r\n")),
+        error
+    );
+    let stamp = "2026-12-15T12:00:00.123Z";
+    let success = format!(r#"{{"timestamp":"{stamp}","build":"{}"}}"#, "d".repeat(40));
+    assert_eq!(show(201, "\r\n"), hidden);
+    assert_eq!(show(201, &format!("\r\n{success}\n")), success);
+    assert_eq!(
+        show(
+            201,
+            &format!("\r\n{}\n", success.replace(stamp, "not-a-time"))
+        ),
+        hidden
+    );
+    assert_eq!(
+        show(
+            201,
+            &format!("\r\n{}\n", success.replace(&"d".repeat(40), "private"))
+        ),
+        hidden
+    );
+}

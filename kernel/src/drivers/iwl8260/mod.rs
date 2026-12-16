@@ -6,12 +6,17 @@ mod ccmp;
 mod https;
 use crate::net::ipv4;
 mod firmware;
+mod log_record;
 mod prompt;
+#[cfg(feature = "lab-https")]
+mod reply;
 mod retry;
 mod shutdown;
 mod survey;
 mod timing;
 mod transport;
+#[cfg_attr(not(feature = "lab-https"), allow(dead_code))]
+mod vault;
 mod wire;
 mod wpa;
 
@@ -123,10 +128,22 @@ fn reset(dev: &PciDevice, t: Timer, log: &mut Log) -> Result<bool> {
 }
 
 fn run(dev: &PciDevice, t: Timer, output: &mut Output) -> core::result::Result<(), StopError> {
+    run_attempts(|input| attempt(dev, t, input, output))
+}
+
+fn run_attempts(
+    mut attempt: impl FnMut(Option<&mut retry::Session>) -> core::result::Result<Outcome, StopError>,
+) -> core::result::Result<(), StopError> {
     // A human retry outlasts the association time event. Start fresh with
     // a new radio, DMA arena, firmware session and nonce after teardown.
     retry::run(crate::boot_argument(b"wifi-wpa2=prompt"), |input| {
-        attempt(dev, t, input, output)
+        let mark = crate::drivers::lab_log::online_checkpoint();
+        let result = attempt(input);
+        // A later ACK must not publish this failed attempt or its teardown.
+        if matches!(result, Ok(Outcome::HandshakeFailed(_))) {
+            crate::drivers::lab_log::rewind_online(mark);
+        }
+        result
     })
 }
 
@@ -189,9 +206,25 @@ fn attempt(
 }
 
 pub fn probe(devices: &[PciDevice], output: &mut Output) -> core::result::Result<(), DmaFault> {
+    let online = crate::boot_argument(b"wifi-log=online");
+    if online
+        && (!cfg!(feature = "lab-https")
+            || !crate::boot_argument(b"wifi-wpa2=prompt")
+            || crate::boot_argument(b"wifi-log=usb")
+            || crate::boot_argument(b"wifi-https=check"))
+    {
+        output(
+            "lab-log: ERROR use wifi-log=online with WPA2 and HTTPS support, without USB or HEAD",
+            None,
+        );
+        return Ok(());
+    }
     let Some(dev) = devices.iter().find(|p| {
         (p.vendor_id, p.device_id, p.class_code, p.subclass) == (0x8086, 0x24f3, 2, 0x80)
     }) else {
+        if online {
+            output("lab-log: ERROR upload unavailable, 8260 absent", None);
+        }
         output("wifi: 8086:24f3 absent, skipped", None);
         return Ok(());
     };
@@ -201,7 +234,15 @@ pub fn probe(devices: &[PciDevice], output: &mut Output) -> core::result::Result
         .and_then(|t| run(dev, t, output))
     {
         Ok(()) => output("wifi: probe stopped, DMA off", None),
-        Err(StopError::Contained(why)) => output(&format!("wifi: stopped: {why}"), None),
+        Err(StopError::Contained(why)) => {
+            output(&format!("wifi: stopped: {why}"), None);
+            if online {
+                output(
+                    "lab-log: ERROR probe stopped, check F1 for upload state",
+                    None,
+                );
+            }
+        }
         Err(StopError::Unconfirmed(fault)) => return Err(fault),
     }
     // Give the operator time to photograph the transient boot log.

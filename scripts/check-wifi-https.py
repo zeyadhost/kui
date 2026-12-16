@@ -1,6 +1,10 @@
 """Boot the lab HTTPS client over a disposable virtio link and a local CA."""
 from pathlib import Path
+import json
+import os
 import runpy
+import secrets
+import time
 import shutil
 import socket
 import ssl
@@ -16,7 +20,7 @@ use crate::drivers::virtio_net as nic;
 use alloc::vec::Vec;
 struct TestLink(Vec<u8>);
 impl https::Link for TestLink {
-    fn send(&mut self, f:&[u8])->Result<()> {
+    fn send(&mut self, f:&[u8], _: timing::HttpsDeadline)->Result<()> {
         if f.len()>54 && f[12..14]==[8,0] && f[23]==17 && f[36..38]==[0,53] {
             let mut ans=f[42..].to_vec();
             ans[2..4].copy_from_slice(&[0x81,0x80]);
@@ -40,8 +44,28 @@ impl https::Link for TestLink {
 let mac=nic::init(devices).unwrap();
 let lease=ipv4::DhcpMessage {xid:1,msg_type:5,yiaddr:[10,0,2,15],subnet_mask:[255,255,255,0],
     server_id:[10,0,2,2],router:[10,0,2,2],dns:[10,0,2,2]};
-let result=https::check(&mut TestLink(Vec::new()),mac,lease,&mut |s|output(s,None));
-if let Err(e)=result {output(e,None);}
+let mut link = TestLink(Vec::new());
+if online {
+    let mut log = |s:&str|output(s,None);
+    let mut fail_first = crate::boot_argument(b"fixture-retry");
+    let result = run_attempts(|input| {
+        let session = input.unwrap();
+        session.read(Timer::new()?, &mut log)?;
+        if fail_first {
+            fail_first = false;
+            log("wifi: simulated M3 timeout");
+            log("wifi: handshake stopped, DMA off");
+            return Ok(Outcome::HandshakeFailed("M3 timeout"));
+        }
+        crate::drivers::lab_log::line("wifi: SSID=private-canary");
+        log("wifi: CCMP RX DHCP ACK verified, address 10.0.2.15");
+        https::upload(&mut link,mac,lease,session.vault.take(),&mut log);
+        Ok(Outcome::Complete)
+    });
+    if let Err(StopError::Contained(e)) = result { log(e); }
+} else if let Err(e) = https::check(&mut link,mac,lease,&mut |s|output(s,None)) {
+    output(e,None);
+}
 """
 
 
@@ -61,7 +85,7 @@ def certs(tmp):
     return len(ca).to_bytes(2, "little") + ca
 
 
-def image(tmp, port):
+def image(tmp, port, build, record):
     kernel = tmp/"kernel"
     shutil.copytree("kernel", kernel, ignore=shutil.ignore_patterns("target"))
     for name in ("assets", "openui-core", "userspace"):
@@ -74,6 +98,7 @@ def image(tmp, port):
         f.write("\n[workspace]\n")
     for name, marker, new in [
         ("mod.rs", 'output("wifi: 8086:24f3 absent, skipped", None);', fixture),
+        ("mod.rs", 'output("lab-log: ERROR upload unavailable, 8260 absent", None);', ''),
         ("https.rs", "(addr, 443)", f"(addr, {port})"),
     ]:
         p = kernel/"src/drivers/iwl8260"/name
@@ -81,21 +106,112 @@ def image(tmp, port):
         assert s.count(marker) == 1
         p.write_text(s.replace(marker, new))
     subprocess.run(["cargo", "build", "--release", "--locked", "--features", "lab-https"],
-                   cwd=kernel, check=True)
+                   cwd=kernel, check=True, env=dict(os.environ, KUI_BUILD_SHA=build))
     root = tmp/"root"
     shutil.copytree("build/wifi-root", root)
     shutil.copyfile(kernel/"target/x86_64-unknown-none/release/kui-kernel", root/"boot/kui-kernel")
     cfg = root/"boot/limine/limine.conf"
     cfg.write_text("timeout: 0\n\n/kui (8260 probe)" + cfg.read_text().split("/kui (8260 probe)")[1])
+    pack(tmp, "lab")
+    cfg.write_text(cfg.read_text().replace("intel-wifi=probe", "intel-wifi=probe wifi-wpa2=prompt wifi-log=online"))
+    pack(tmp, "missing")
+    (root/"kui-log.vault").write_bytes(record)
+    cfg.write_text(cfg.read_text().rstrip()+"\n    module_path: boot():/kui-log.vault\n")
+    pack(tmp, "post")
+    normal = cfg.read_text()
+    cfg.write_text(normal.replace("wifi-log=online", "wifi-log=online fixture-retry"))
+    pack(tmp, "retry")
+    cfg.write_text(normal)
+    (root/"kui-log.vault").write_bytes(bytes(len(record)))
+    pack(tmp, "placeholder")
+    (root/"kui-log.vault").write_bytes(b"!" * (2 * 1024 * 1024 + 1))
+    pack(tmp, "oversized")
+    (root/"kui-log.vault").write_bytes(b"!" + record[1:])
+    pack(tmp, "damaged")
+
+
+def pack(tmp, name):
+    root = tmp/"root"
     subprocess.run(["xorriso","-as","mkisofs","-R","-r","-J","-b","boot/limine/limine-bios-cd.bin",
-                    "-no-emul-boot","-boot-load-size","4","-boot-info-table",root,"-o",tmp/"lab.iso"],
+                    "-no-emul-boot","-boot-load-size","4","-boot-info-table",root,"-o",tmp/(name+".iso")],
                    check=True, stderr=subprocess.PIPE)
 
 
-def serve(server, tmp, host, received):
+def type_hidden(tmp, phrase, retry=False):
+    # Drive the real pre-DMA keyboard code. No input is embedded in the ISO,
+    # passed on a process command line, or echoed to a test log.
+    with socket.socket(socket.AF_UNIX) as monitor:
+        prompts = [
+            (b"F2 confirms", ["f2"]),
+            (b"type the SSID", list("fixture") + ["ret"]),
+            (b"type passphrase (", list("testinput") + ["ret"]),
+            (b"retype passphrase", list("testinput") + ["ret"]),
+        ]
+        if phrase:
+            prompts.append((b"Unlock lab vault", list(phrase) + ["ret"]))
+        if retry:
+            prompts.extend([(b"F2 retries", ["f2"]), *prompts[2:4]])
+        seen = {}
+        for prompt, keys in prompts:
+            seen[prompt] = seen.get(prompt, 0) + 1
+            for _ in range(200):
+                if (tmp/"tls.log").is_file() and (tmp/"tls.log").read_bytes().count(prompt) >= seen[prompt]:
+                    break
+                time.sleep(.04)
+            else:
+                raise RuntimeError("missing hidden input prompt")
+            if prompt == b"F2 confirms":
+                monitor.connect(str(tmp/"keys"))
+            for key in keys:
+                monitor.sendall(f"sendkey {key} 30\n".encode())
+                time.sleep(.085)
+
+
+def pages_status(directory, headers, body, secret):
+    # Optional cross-repo contract check. Only ephemeral fixture data passes
+    # through stdin. Keep bearer headers out of process arguments and errors.
+    handler = """
+    import { onRequest } from './functions/api/lab-logs.js';
+    import { readFileSync } from 'node:fs';
+    const {headers, body, secret} = JSON.parse(readFileSync(0, 'utf8'));
+    const kv = new Map();
+    const env = {KUI_LOG_TOKEN:secret, KUI_PAIR:{
+      async put(k,v){ kv.set(k,v) },
+      async list(){ return {list_complete:true,keys:[...kv.keys()].map(name=>({name}))} },
+      async get(k){ return JSON.parse(kv.get(k)) }
+    }};
+    const url = 'https://kernelui.pages.dev/api/lab-logs';
+    const request = new Request(url, {method:'POST',headers,body});
+    const response = await onRequest({request,env});
+    if (response.status === 201) {
+      const get = new Request(url+'?limit=1',{headers:{Authorization:headers.Authorization}});
+      const rows = await (await onRequest({request:get,env})).json();
+      if (rows.length !== 1 || rows[0].log !== body || rows[0].build !== headers['X-Kui-Build'])
+        throw Error('log retrieval failed');
+    } else if (kv.size) throw Error('unauthorized write');
+    console.log(JSON.stringify([response.status,await response.text()]));
+    """
+    data = dict(headers={k.decode(): v.decode() for k, v in headers.items()},
+                body=body.decode(), secret=secret)
+    return json.loads(subprocess.check_output(["node", "--experimental-default-type=module",
+                "--input-type=module", "-e", handler], text=True, input=json.dumps(data),
+                cwd=directory, timeout=5))
+
+
+INVALID_VAULT = ("damaged", "oversized")
+NO_CONNECTION = ("missing", "placeholder", *INVALID_VAULT)
+
+
+def serve(server, tmp, host, received, status, credential, build, phrase):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(tmp/(host+".pem"), tmp/(host+".key"))
+    if status in NO_CONNECTION:
+        type_hidden(tmp, "")
+        return
+    if credential:
+        type_hidden(tmp, phrase, retry=status == 201)
+    response = ""
     conn, _ = server.accept()
     conn.settimeout(10)
     try:
@@ -105,8 +221,55 @@ def serve(server, tmp, host, received):
                 part = tls.recv(2048)
                 assert part and len(data) < 4096
                 data += part
-            received.append(data)
-            tls.sendall(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            if credential:
+                head, body = data.split(b"\r\n\r\n", 1)
+                assert head.startswith(b"POST /api/lab-logs HTTP/1.1\r\n")
+                headers = dict(line.split(b": ", 1) for line in head.split(b"\r\n")[1:])
+                assert headers[b"Host"] == b"kernelui.pages.dev"
+                assert headers[b"Content-Type"] == b"text/plain"
+                assert headers[b"Authorization"] == b"Bearer " + credential.encode()
+                assert headers[b"X-Kui-Build"] == build.encode()
+                size = int(headers[b"Content-Length"])
+                assert 0 < size <= 61440
+                while len(body) < size:
+                    chunk = tls.recv(2048)
+                    assert chunk
+                    body += chunk
+                assert len(body) == size and b"CCMP RX DHCP ACK verified" in body
+                assert b"wifi: lab boot uses RAM home only" in body
+                assert b"[redacted]" in body
+                assert all(x not in body for x in (b"simulated M3 timeout", b"handshake stopped",
+                                                   b"F2 confirms", b"F2 retries", b"input hidden"))
+                assert all(x not in body for x in [credential.encode(), b"testinput", b"private-canary"])
+                if status in ("short-headers", "short-body"):
+                    received.append(status)
+                    if status == "short-headers":
+                        tls.sendall(b"HTTP/1.1 201 Created\r\nX-Trace: cut\r\n")
+                    else:
+                        tls.sendall(b'HTTP/1.1 401 Unauthorized\r\nContent-Length: 20\r\n\r\n{"error":401}')
+                    return
+                if status == 502:
+                    response = "Bearer " + credential
+                elif directory := os.getenv("KUI_PAGES_DIR"):
+                    secret = credential if status == 201 else secrets.token_hex(16)
+                    status, response = pages_status(directory, headers, body, secret)
+                elif status == 201:
+                    response = '{"timestamp":"2026-12-15T00:00:00.000Z","build":"' + build + '"}'
+                else:
+                    response = '{"error":401}'
+            else:
+                assert data.startswith(b"HEAD / HTTP/1.1\r\nHost: kernelui.pages.dev\r\n")
+            received.append(status)
+            if status == 401:
+                payload = response.encode()+b"\n"+credential.encode()
+                raw = b"4\r\n" + payload[:4] + b"\r\n" + f"{len(payload)-4:x}\r\n".encode() + payload[4:] + b"\r\n0\r\n\r\n"
+                framing = "Transfer-Encoding: chunked"
+            else:
+                raw = response.encode()
+                framing = f"Content-Length: {len(raw)}"
+            if status == 201:
+                tls.sendall(b"HTTP/1.1 103 Early Hints\r\nLink: </file>\r\n\r\n")
+            tls.sendall(f"HTTP/1.1 {status} Fixture\r\n{framing}\r\nConnection: close\r\n\r\n".encode()+raw)
     except (ssl.SSLError, ConnectionError):
         received.append(None)
 
@@ -117,18 +280,61 @@ with tempfile.TemporaryDirectory() as folder, socket.socket() as server:
     server.bind(("127.0.0.1", 0))
     server.listen(1)
     server.settimeout(22)
-    image(tmp, server.getsockname()[1])
-    for host in ("kernelui.pages.dev", "wrong.test"):
+    build = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    provision = runpy.run_path("scripts/setup-lab-log.py")
+    provision["build"]()
+    token = secrets.token_hex(16)
+    phrase = secrets.token_hex(8)
+    record = provision["seal"](token.encode(), phrase.encode())
+    assert token.encode() not in record and phrase.encode() not in record
+    image(tmp, server.getsockname()[1], build, record)
+    for host, status, expected in [
+        ("kernelui.pages.dev", 204, "HTTPS HEAD kernelui.pages.dev HTTP 204"),
+        ("wrong.test", None, None),
+        ("kernelui.pages.dev", 201, "online upload accepted (HTTP 201)"),
+        ("kernelui.pages.dev", 401, 'ERROR upload authentication failed (HTTP 401) {"error":401}'),
+        ("kernelui.pages.dev", 502, "ERROR upload failed (HTTP 502) [response unavailable or redacted]"),
+        ("kernelui.pages.dev", "short-headers", "lab-log: ERROR upload failed:"),
+        ("kernelui.pages.dev", "short-body", "HTTP 401) [response unavailable or redacted]"),
+        ("kernelui.pages.dev", "damaged", "invalid lab vault format"),
+        ("kernelui.pages.dev", "oversized", "invalid lab vault format"),
+        ("kernelui.pages.dev", "placeholder", "lab-log: ERROR no stored token, upload skipped"),
+        ("kernelui.pages.dev", "missing", "lab-log: ERROR no stored token, upload skipped"),
+    ]:
         received = []
-        thread = threading.Thread(target=serve, args=(server,tmp,host,received),daemon=True)
+        credential = token if status in (201, 401, 502, "short-headers", "short-body") else ""
+        (tmp/"tls.log").unlink(missing_ok=True)
+        (tmp/"keys").unlink(missing_ok=True)
+        thread = threading.Thread(target=serve, args=(server,tmp,host,received,status,credential,build,phrase),daemon=True)
         thread.start()
-        with boot(tmp, "tls", captures=tmp, boot_iso=tmp/"lab.iso",
-                  devices=("-netdev","user,id=test","-device","virtio-net-pci,netdev=test,disable-legacy=on")):
+        iso = "retry.iso" if status == 201 else "post.iso" if credential else "lab.iso"
+        if status in NO_CONNECTION:
+            iso = f"{status}.iso"
+        with boot(tmp, "tls", captures=tmp, boot_iso=tmp/iso,
+                  devices=("-netdev","user,id=test","-device","virtio-net-pci,netdev=test,disable-legacy=on",
+                           "-monitor",f"unix:{tmp/'keys'},server=on,wait=off")):
             log = (tmp/"tls.log").read_text()
             thread.join(2)
-            if host == "wrong.test":
-                assert received == [None] and "HTTP 204" not in log, log[-1400:]
+            assert token not in log and phrase not in log
+            assert "testinput" not in log and "private-canary" not in log
+            assert "[home] RAM only" in log and "lab-log: discovery" not in log
+            if status in NO_CONNECTION:
+                import select
+                assert not select.select([server], [], [], 0)[0]
+                assert log.count(expected) == 1 and "Unlock lab vault" not in log
+                if status in INVALID_VAULT:
+                    assert "no stored token" not in log and "DHCP ACK" not in log
             else:
-                assert "HTTPS HEAD kernelui.pages.dev HTTP 204" in log, log[-1400:]
-                assert received[0].startswith(b"HEAD / HTTP/1.1\r\nHost: kernelui.pages.dev\r\n")
-            print(host, "passed")
+                assert received == [status]
+            if status == 201:
+                assert "simulated M3 timeout" in log and "handshake stopped, DMA off" in log
+                assert "F2 retries" in log and log.count("Unlock lab vault") == 1
+                assert "lab-log: ERROR" not in log
+                assert '(HTTP 201) {"timestamp":"' in log and '"build":"'+build+'"}' in log
+            if status == "short-headers":
+                assert "upload accepted" not in log and "HTTP 201" not in log
+            if expected:
+                assert expected in log
+            else:
+                assert "HTTP 204" not in log
+            print(host, status, "passed", flush=True)

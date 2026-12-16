@@ -44,7 +44,11 @@ impl Session {
         if __cpuid(1).ecx & (1 << 30) == 0 {
             return Err("no hardware random source");
         }
-        ps2::with_boot_keys(|| self.read_fields(timer, log))
+        // Keep prompt and retry diagnostics local even on a successful attempt.
+        let mark = crate::drivers::lab_log::online_checkpoint();
+        let result = ps2::with_boot_keys(|| self.read_fields(timer, log));
+        crate::drivers::lab_log::rewind_online(mark);
+        result
     }
 
     fn read_fields(&mut self, timer: Timer, log: &mut Log) -> Result<Credentials> {
@@ -53,7 +57,13 @@ impl Session {
             log("wifi: We recommend an isolated test AP and a disposable passphrase.");
             log("wifi: Check Caps Lock and US layout. Only Shift makes capitals here.");
             log("wifi: In plain kui, press F3 to test sample characters. Never type a secret there.");
-            log("wifi: After M4 the radio will request a DHCP lease over CCMP, then stop.");
+            if crate::boot_argument(b"wifi-log=online") {
+                log("wifi: After DHCP send a redacted boot log to kernelui.pages.dev, then stop.");
+            } else if crate::boot_argument(b"wifi-https=check") {
+                log("wifi: After DHCP test HTTPS to kernelui.pages.dev, then stop.");
+            } else {
+                log("wifi: After M4 the radio will request a DHCP lease over CCMP, then stop.");
+            }
             log("wifi: F2 confirms the WPA2 lab test. Esc cancels.");
         } else {
             log("wifi: Handshake failed. F2 retries once with the same SSID. Esc cancels.");
@@ -78,6 +88,21 @@ impl Session {
         }
         let mut password =
             self.passphrase(log, || hidden(timer, MAX_PASSPHRASE, PASSPHRASE_ERROR))?;
+        #[cfg(feature = "lab-https")]
+        if crate::boot_argument(b"wifi-log=online") && self.vault.is_none() {
+            use super::log_record;
+            let data = crate::checked_boot_asset(b"kui-log.vault")
+                .map_err(|_| log_record::INVALID)?
+                .unwrap_or_default();
+            if log_record::present(data)? {
+                log("lab-log: Unlock lab vault (hidden). Esc cancels.");
+                let phrase = hidden(timer, 63, "invalid unlock phrase")?;
+                let token = log_record::unlock(data, &phrase).ok_or("lab vault unlock failed")?;
+                let mut key = Zeroizing::new([0u8; 32]);
+                random(&mut key[..])?;
+                self.vault = Some(super::vault::Vault::seal(&token, key)?);
+            }
+        }
         let ssid = self.ssid.as_ref().ok_or("empty SSID")?;
         credentials(ssid.clone(), &mut password)
     }
@@ -85,12 +110,17 @@ impl Session {
 
 fn credentials(ssid: Zeroizing<Vec<u8>>, password: &mut [u8]) -> Result<Credentials> {
     let mut keys = Credentials::new(ssid, password)?;
-    for chunk in keys.snonce.chunks_exact_mut(8) {
+    random(&mut keys.snonce)?;
+    Ok(keys)
+}
+
+fn random(bytes: &mut [u8]) -> Result<()> {
+    for chunk in bytes.chunks_exact_mut(8) {
         let mut word = Zeroizing::new(0u64);
         if !(0..10).any(|_| unsafe { _rdrand64_step(&mut word) == 1 }) {
             return Err("RDRAND failed");
         }
         chunk.copy_from_slice(&word.to_ne_bytes());
     }
-    Ok(keys)
+    Ok(())
 }

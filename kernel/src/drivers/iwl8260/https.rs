@@ -2,7 +2,7 @@
 //! Single boot-CPU session. No global NIC, socket descriptors, or task switch.
 //! The port can hold one frame in each direction. The driver polls the RX
 //! ring during synchronous TX and queues at most sixteen verified replies.
-use super::{firmware::Result, ipv4::DhcpMessage, Log, Timer};
+use super::{firmware::Result, ipv4::DhcpMessage, timing::HttpsDeadline, Log, Timer};
 use alloc::{vec, vec::Vec};
 use core::{ffi::c_void, slice};
 use smoltcp::{
@@ -13,7 +13,7 @@ use smoltcp::{
 use zeroize::Zeroizing;
 
 pub trait Link {
-    fn send(&mut self, frame: &[u8]) -> Result<()>;
+    fn send(&mut self, frame: &[u8], deadline: HttpsDeadline) -> Result<()>;
     fn recv(&mut self, buf: &mut [u8]) -> Result<usize>;
 }
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -72,9 +72,8 @@ impl Device for Port {
     }
 }
 
-const HOST: &str = "kernelui.pages.dev";
+use super::vault::{Vault, HOST};
 const ROOTS: &[u8] = include_bytes!(concat!(env!("LAB_TLS_DIR"), "/roots.der"));
-const MAX_MS: u64 = 15000;
 
 struct Session<'a> {
     link: &'a mut dyn Link,
@@ -83,14 +82,14 @@ struct Session<'a> {
     sockets: SocketSet<'static>,
     tcp: SocketHandle,
     timer: Timer,
-    start: u64,
+    deadline: HttpsDeadline,
     left: usize,
     error: Option<&'static str>,
 }
 impl Session<'_> {
     fn pump(&mut self) -> Result<()> {
-        let elapsed = self.timer.now().wrapping_sub(self.start) / self.timer.0 / 1000;
-        if elapsed >= MAX_MS || self.left == 0 {
+        let elapsed = self.deadline.elapsed_us(self.timer.now())? / 1000;
+        if self.left == 0 {
             return Err("HTTPS boot deadline");
         }
         self.left -= 1;
@@ -104,7 +103,7 @@ impl Session<'_> {
         );
         let len = core::mem::take(&mut self.port.tx.len);
         if len != 0 {
-            self.link.send(&self.port.tx.data[..len])?;
+            self.link.send(&self.port.tx.data[..len], self.deadline)?;
         }
         Ok(())
     }
@@ -160,7 +159,17 @@ unsafe extern "C" fn lab_send(ctx: *mut c_void, p: *const u8, n: usize) -> i32 {
     let r = s.transfer(Some(slice::from_raw_parts(p, n)), None);
     s.finish_io(r)
 }
+// BearSSL calls back while the same single-CPU connection is alive.
+// HEAD passes a null output. Both methods must read the final header block.
+#[no_mangle]
+unsafe extern "C" fn lab_response(reader: *mut c_void, out: *mut [u8; 256]) -> i32 {
+    let mut byte = Zeroizing::new(0u8);
+    let read = || (br_sslio_read_all(reader, &mut *byte, 1) == 0).then_some(*byte);
+    super::reply::response(read, out.as_mut()).map_or(-3, i32::from)
+}
+
 extern "C" {
+    fn br_sslio_read_all(ctx: *mut c_void, buf: *mut u8, n: usize) -> i32;
     fn lab_request(
         ctx: *mut c_void,
         host: *const u8,
@@ -170,6 +179,7 @@ extern "C" {
         utc: u64,
         request: *const u8,
         size: usize,
+        body: *mut [u8; 256],
     ) -> i32;
 }
 
@@ -178,6 +188,7 @@ pub fn request(
     mac: [u8; 6],
     lease: DhcpMessage,
     request: &[u8],
+    first: Option<&mut [u8; 256]>,
 ) -> Result<u16> {
     if request.is_empty() || request.len() > 65536 {
         return Err("HTTPS request size");
@@ -238,7 +249,10 @@ pub fn request(
         sockets,
         tcp,
         timer,
-        start: timer.now(),
+        deadline: HttpsDeadline {
+            start: timer.now(),
+            ticks_per_us: timer.0,
+        },
         left: 20_000_000,
         error: None,
     };
@@ -280,15 +294,18 @@ pub fn request(
             utc,
             request.as_ptr(),
             request.len(),
+            first.map_or(core::ptr::null_mut(), |b| b),
         )
     };
     s.sockets.get_mut::<tcp::Socket>(tcp).close();
     let _ = s.pump();
-    if let Some(e) = s.error {
-        return Err(e);
+    if status < 0 {
+        if let Some(e) = s.error {
+            return Err(e);
+        }
     }
     match status {
-        100..=599 => Ok(status as u16),
+        200..=599 => Ok(status as u16),
         -3 => Err("HTTPS response malformed"),
         _ => Err("TLS failed, check UTC and trust roots"),
     }
@@ -296,7 +313,41 @@ pub fn request(
 
 pub fn check(link: &mut dyn Link, mac: [u8; 6], lease: DhcpMessage, log: &mut Log) -> Result<()> {
     let req = alloc::format!("HEAD / HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n");
-    let status = request(link, mac, lease, req.as_bytes())?;
+    let status = request(link, mac, lease, req.as_bytes(), None)?;
     log(&alloc::format!("wifi: HTTPS HEAD {HOST} HTTP {status}"));
     Ok(())
+}
+
+// Last chance to send before the radio is stopped. Do not retry POST on
+// timeout: the service might have committed the record before the timeout.
+pub(super) fn upload(
+    link: &mut dyn Link,
+    mac: [u8; 6],
+    lease: DhcpMessage,
+    vault: Option<Vault>,
+    log: &mut Log,
+) {
+    let Some(vault) = vault else {
+        log(super::log_record::MISSING);
+        return;
+    };
+    let sha = option_env!("KUI_BUILD_SHA").unwrap_or("");
+    let mut first = Zeroizing::new([0u8; 256]);
+    let send = || {
+        let body = crate::drivers::lab_log::online_body().ok_or("empty boot log")?;
+        let req = vault.post(sha, &body)?;
+        request(link, mac, lease, &req, Some(&mut first))
+    };
+    match send() {
+        Ok(code) => {
+            let status = match code {
+                201 => "online upload accepted",
+                401 => "ERROR upload authentication failed",
+                _ => "ERROR upload failed",
+            };
+            let detail = super::reply::diagnostic(code, sha, &first);
+            log(&alloc::format!("lab-log: {status} (HTTP {code}) {detail}"));
+        }
+        Err(why) => log(&alloc::format!("lab-log: ERROR upload failed: {why}")),
+    }
 }

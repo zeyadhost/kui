@@ -10,7 +10,8 @@ type Hidden = Zeroizing<Vec<u8>>;
 
 #[derive(Default)]
 pub struct Session {
-    // The network name is the only input retained between attempts.
+    // The WPA2 passphrase is never retained across attempts.
+    pub vault: Option<super::vault::Vault>,
     pub ssid: Option<Hidden>,
     attempts: u8,
 }
