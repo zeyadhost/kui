@@ -391,7 +391,12 @@ impl KuiOs {
                     chrome.body.w - 10,
                     chrome.body.h - 8,
                 );
-                let save = if controls.is_compact() && !preview && !installed && !is_system && !streaming {
+                let partial = win.stream_error.is_some();
+                if let Some(error) = &win.stream_error {
+                    body.h = (body.h - 22).max(0);
+                    fb.draw_text_clipped(body.x, body.y + body.h + 3, body.w, error, p.err, false);
+                }
+                let save = if !partial && controls.is_compact() && !preview && !installed && !is_system && !streaming {
                     let y = body.y + body.h - compact::ACTION_HEIGHT;
                     let row = Rect::new(body.x, y, body.w, compact::ACTION_HEIGHT);
                     body.h = (body.h - compact::ACTION_HEIGHT - compact::ACTION_GAP).max(0);
@@ -399,8 +404,14 @@ impl KuiOs {
                 } else {
                     None
                 };
-                let result = self.shell.windows[index].evaluate(&mut self.state);
-                if let Some(root) = &result.root {
+                // A partial response is a read-only snapshot. Do not evaluate the
+                // failed program again or offer to save its incomplete source.
+                let result = if partial {
+                    Ok(None)
+                } else {
+                    self.shell.windows[index].evaluate(&mut self.state).map(|r| r.root)
+                };
+                if let Ok(Some(root)) = &result {
                     let win = &self.shell.windows[index];
                     if win.fit_content && !streaming && win.restore_rect.is_none() {
                         let height = estimate_height(root, body.w, fb.text_face()) + win.rect.h - body.h + 4;
@@ -412,6 +423,13 @@ impl KuiOs {
                         };
                         self.shell.windows[index].fit_content = false;
                     }
+                }
+                let root = if partial {
+                    self.shell.windows[index].stream_root.as_ref()
+                } else {
+                    result.as_ref().ok().and_then(Option::as_ref)
+                };
+                if let Some(root) = root {
                     let mut ctx = RenderCtx {
                         fb,
                         controls,
@@ -419,7 +437,9 @@ impl KuiOs {
                         mouse_x: mouse.x,
                         mouse_y: mouse.y,
                         hits: &mut native.hits,
-                        modules: &mut self.state.modules,
+                        // Never resolve a Canvas by name in a failed preview,
+                        // even if another program later replaces the module.
+                        modules: (!partial).then_some(&mut self.state.modules),
                         active_tabs: &self.shell.active_tabs,
                         ticks: pic_pit::ticks() as u32,
                         window_id: id,
@@ -428,6 +448,8 @@ impl KuiOs {
                             .map(|(_, name)| (name.as_str(), &self.shell.text_edit)),
                     };
                     render_node(&mut ctx, root, body);
+                } else if let Err(error) = result {
+                    fb.draw_text_clipped(body.x, body.y + 4, body.w, &format!("{error}"), p.text, false);
                 } else {
                     fb.draw_text_clipped(
                         body.x,
@@ -437,6 +459,9 @@ impl KuiOs {
                         p.muted,
                         false,
                     );
+                }
+                if partial {
+                    native.hits.clear();
                 }
                 if let Some(button) = save {
                     native.button(fb, button, if pinned { "Saved" } else { "Save" }, "@save",
@@ -449,6 +474,8 @@ impl KuiOs {
                     let left = Rect::new(status.x, status.y, keep.x - status.x - 4, status.h);
                     status_pane(fb, left, "Enter to keep  |  Esc to revert", style, &chrome_p);
                     native.preview(fb, keep, revert);
+                } else if partial {
+                    status_pane(fb, status, "Error: partial response", style, &chrome_p);
                 } else if is_system {
                     let (used_kb, _) = crate::mm::allocator::heap_stats_kb();
                     let right_w = 112;

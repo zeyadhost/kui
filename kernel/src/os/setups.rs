@@ -80,16 +80,16 @@ impl KuiOs {
     }
 
     pub(super) fn finish_setup(&mut self, result: Result<(String, String), String>) {
-        let status = result.map(|(status, app_id)| {
+        let status = result.and_then(|(status, app_id)| {
             if let Some(window) = self.installed_window(&app_id) {
                 if let Some(app) = self.state.installed_apps.get(&app_id) {
                     let layout = app.layout().clone();
-                    self.load_app_window(window, &app_id, &layout);
+                    self.load_app_window(window, &app_id, &layout)?;
                 } else {
                     self.close(window);
                 }
             }
-            status
+            Ok(status)
         });
         self.report_setup(status);
     }

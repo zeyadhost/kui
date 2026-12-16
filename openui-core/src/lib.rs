@@ -3,6 +3,8 @@
 extern crate alloc;
 
 pub mod ast;
+pub mod diagnostic;
+pub use diagnostic::{Diagnostic, ErrorCode};
 pub mod apps;
 pub mod desktop_setup;
 pub mod system_change;

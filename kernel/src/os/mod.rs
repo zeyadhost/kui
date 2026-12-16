@@ -322,9 +322,13 @@ impl KuiOs {
         let mut win = self.create_window(WindowKind::OpenUi, title, rect);
         win.raw_source = source.into();
         win.pinned_name = app.map(String::from);
-        win.parser.push_chunk(source);
-        win.parser.finish();
-        let result = win.evaluate(&mut self.state);
+        let result = match win.parser.push_chunk(source)
+            .and_then(|_| win.parser.finish())
+            .and_then(|_| win.evaluate(&mut self.state))
+        {
+            Ok(result) => result,
+            Err(error) => return self.openui_error(error),
+        };
         win.read_window_spec(&result, self.area);
         win.rect = self.place_app(win.rect);
         win.fit_content = true;
@@ -494,7 +498,7 @@ impl KuiOs {
         let Some(w) = self.shell.windows.iter_mut().find(|w| w.id == id) else {
             return;
         };
-        if w.streaming || w.kind != WindowKind::OpenUi {
+        if w.streaming || w.stream_error.is_some() || w.kind != WindowKind::OpenUi {
             return;
         }
         let slug = name.unwrap_or_else(|| {
@@ -879,7 +883,7 @@ impl KuiOs {
                     self.rx_line.clear();
                     self.rx_line_overflow = false;
                     if self.shell.in_stream {
-                        self.shell.hud_status = "Error: OpenUI line is too long".into();
+                        self.handle_ai_line("KUI_ERR:OpenUI line is too long");
                     }
                 }
                 Some(b'\n') => {
@@ -1011,12 +1015,54 @@ impl KuiOs {
         }
     }
 
+    fn openui_error(&mut self, error: openui_core::Diagnostic) {
+        self.shell.hud_status = format!("Error: {} @byte {}", error.code.as_str(), error.offset);
+        self.shell.hud_lines.push(format!("{error}"));
+    }
+
+    // Revoke cached input immediately. An event can arrive before the next
+    // paint, and a slider drag bypasses the normal widget dispatch path.
+    fn fail_stream(&mut self, id: usize, message: String) {
+        let shell = &mut self.shell;
+        if let Some(win) = shell.windows.iter_mut().find(|w| w.id == id) {
+            // A later transport error must not hide the original diagnostic.
+            shell.hud_status = win.stream_error.get_or_insert(message).clone();
+        }
+        if shell.control_hits.as_ref().is_some_and(|(owner, _)| *owner == id) {
+            shell.control_hits = None;
+        }
+        if shell.control_focus.as_ref().is_some_and(|(owner, _)| *owner == id) {
+            shell.control_focus = None;
+        }
+        if shell.text_focus.as_ref().is_some_and(|(owner, _)| *owner == id) {
+            shell.text_focus = None;
+        }
+        if shell.text_drag.as_ref().is_some_and(|drag| drag.id == id) {
+            shell.text_drag = None;
+        }
+        if shell.dragging_slider.as_ref().is_some_and(|drag| drag.id == id) {
+            shell.dragging_slider = None;
+        }
+        if shell.pressed.is_some_and(|(owner, _, _)| owner == id) {
+            shell.pressed = None;
+        }
+    }
+
+    fn stream_diagnostic(&mut self, id: usize, error: openui_core::Diagnostic) {
+        if error.code == openui_core::ErrorCode::BudgetExceeded {
+            self.shell.in_stream = false;
+        }
+        self.openui_error(error);
+        self.fail_stream(id, format!("Error: {error}"));
+    }
+
     fn handle_ai_line(&mut self, line: &str) {
         match line {
             "KUI_PONG" => {}
             "KUI_BEGIN" => {
                 // A fresh reply must not inherit a previously interrupted definition.
-                if self.shell.in_stream || self.shell.hud_status.starts_with("Error") {
+                if self.shell.in_stream || self.shell.windows.iter().any(|w|
+                    Some(w.id) == self.shell.stream_target && w.stream_error.is_some()) {
                     if let Some(id) = self.shell.stream_target.take() {
                         self.close(id);
                     }
@@ -1037,19 +1083,22 @@ impl KuiOs {
             "KUI_END" => {
                 self.shell.in_stream = false;
                 if let Some(id) = self.shell.stream_target.take() {
-                    if self.shell.hud_status.starts_with("Error") {
-                        if self
-                            .shell.windows
-                            .iter()
-                            .any(|w| w.id == id && w.widget_preview.is_some())
-                        {
-                            self.widget_error = Some(self.shell.hud_status.clone());
-                        }
-                        self.close(id);
-                        return;
-                    }
-                    self.shell.hud_status = "Done".into();
                     if let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == id) {
+                        // Monitor also displays unrelated file jobs. Only the
+                        // target owns the acceptance decision for this stream.
+                        if let Some(error) = &win.stream_error {
+                            self.shell.hud_status = error.clone();
+                            if win.widget_preview.is_some() {
+                                self.widget_error = Some(self.shell.hud_status.clone());
+                            }
+                            if win.stream_root.is_none() {
+                                self.close(id);
+                            } else {
+                                win.streaming = false;
+                            }
+                            return;
+                        }
+                        self.shell.hud_status = "Done".into();
                         if win.kind == WindowKind::SetupPreview || win.expect_setup {
                             let result = DesktopSetup::parse(&win.raw_source)
                                 .and_then(|setup| self.preview_setup(id, setup));
@@ -1102,11 +1151,31 @@ impl KuiOs {
                             self.close(id);
                             return;
                         }
-                        win.parser.finish();
                         win.streaming = false;
-                        let result = win.evaluate(&mut self.state);
+                        let result = match win.parser.finish().and_then(|_| win.evaluate(&mut self.state)) {
+                            Ok(result) => result,
+                            Err(error) => {
+                                let empty = win.stream_root.is_none();
+                                self.stream_diagnostic(id, error);
+                                if empty { self.close(id); }
+                                return;
+                            }
+                        };
+                        if result.root.is_none() && !win.parser.program.is_mutation_only_patch() {
+                            let offset = win.parser.program.find("root").map_or(win.stream_bytes, |s| s.offset);
+                            let error = openui_core::Diagnostic::new(openui_core::ErrorCode::NoRoot, "entry does not render")
+                                .at(offset);
+                            let empty = win.stream_root.is_none();
+                            self.stream_diagnostic(id, error);
+                            if empty { self.close(id); }
+                            return;
+                        }
+                        win.stream_root = None;
                         win.read_window_spec(&result, self.area);
                         win.fit_content = true;
+                        if let Some(warning) = win.parser.entry_warning() {
+                            self.shell.hud_lines.push(format!("Warning: {warning}"));
+                        }
                         if let Some(summary) = result.summary {
                             self.state.log(format!("[PATCH] {}", summary));
                         }
@@ -1120,42 +1189,62 @@ impl KuiOs {
                 let message = &line["KUI_ERR:".len()..];
                 self.shell.in_stream = false;
                 self.shell.hud_status = format!("Error: {}", message);
+                if let Some(id) = self.shell.stream_target {
+                    self.fail_stream(id, self.shell.hud_status.clone());
+                }
                 self.state.log(format!("[AI ERR] {}", message));
             }
             _ => {
                 let Some(raw) = line
                     .strip_prefix("OUI:")
-                    .filter(|_| self.shell.in_stream && !self.shell.hud_status.starts_with("Error"))
+                    .filter(|_| self.shell.in_stream)
                 else {
                     return;
                 };
                 let content = raw.trim();
-                if content.is_empty() || content.starts_with("```") {
-                    return;
-                }
-                if self.shell.hud_lines.len() >= 18 {
-                    self.shell.hud_lines.remove(1);
-                }
-                self.shell.hud_lines.push(raw.to_string());
                 if let Some(win) = self
                     .shell.windows
                     .iter_mut()
                     .find(|w| Some(w.id) == self.shell.stream_target)
                 {
+                    let id = win.id;
+                    let limit = openui_core::diagnostic::MAX_SOURCE_BYTES;
+                    // Include every OUI payload and newline, even trivia that
+                    // must be skipped before choosing the proposal dialect.
+                    if raw.len() + 1 > limit.saturating_sub(win.stream_bytes) {
+                        return self.stream_diagnostic(id, openui_core::Diagnostic::budget("source too large").at(limit));
+                    }
+                    win.stream_bytes += raw.len() + 1;
+                    if self.shell.hud_lines.len() >= 18 {
+                        self.shell.hud_lines.remove(1);
+                    }
+                    self.shell.hud_lines.push(raw.to_string());
                     let first_statement = win.raw_source.is_empty();
-                    if first_statement && (content.starts_with("//") || content.starts_with('#')) {
+                    if content.is_empty() || content.starts_with("```")
+                        || (first_statement && (content.starts_with("//") || content.starts_with('#'))) {
+                        // Preserve wire offsets without making a leading comment
+                        // count as an app, widget or system proposal.
+                        if let Err(error) = win.parser.push_chunk(&format!("{raw}\n")) {
+                            self.stream_diagnostic(id, error);
+                        }
                         return;
                     }
                     if first_statement && win.edit_app.is_some() && !starts_app_command(raw) {
                         self.report_app(Err("An app edit requires a DesktopApp reply".into()));
+                        self.shell.in_stream = false;
+                        self.fail_stream(id, self.shell.hud_status.clone());
                         return;
                     }
                     if first_statement && win.expect_control && !SystemChange::starts(raw) {
                         self.report_control("Error: Expected a SystemChange reply".into());
+                        self.shell.in_stream = false;
+                        self.fail_stream(id, self.shell.hud_status.clone());
                         return;
                     }
                     if first_statement && win.expect_setup && !DesktopSetup::starts(raw) {
                         self.report_setup(Err("Expected a DesktopSetup reply".into()));
+                        self.shell.in_stream = false;
+                        self.fail_stream(id, self.shell.hud_status.clone());
                         return;
                     }
                     if first_statement && starts_widget_command(raw) {
@@ -1183,7 +1272,8 @@ impl KuiOs {
                     };
                     if let Some(limit) = bounded {
                         if start + raw.len() + 1 > limit {
-                            self.shell.hud_status = "Error: Proposal is too long".into();
+                            self.shell.in_stream = false;
+                            self.fail_stream(id, "Error: Proposal is too long".into());
                         } else {
                             win.raw_source.push_str(raw);
                             win.raw_source.push('\n');
@@ -1191,7 +1281,8 @@ impl KuiOs {
                         return;
                     }
                     if win.widget_preview.is_some() && start + raw.len() + 1 > MAX_WIDGET_SOURCE {
-                        self.shell.hud_status = "Error: Widget definition is too long".into();
+                        self.shell.in_stream = false;
+                        self.fail_stream(id, "Error: Widget definition is too long".into());
                         return;
                     }
                     win.raw_source.push_str(raw);
@@ -1202,9 +1293,21 @@ impl KuiOs {
                         {
                             win.widget_preview = Some(preview);
                         }
-                    } else if !win.parser.push_chunk(&win.raw_source[start..]).is_empty() {
-                        let result = win.evaluate(&mut self.state);
-                        win.read_window_spec(&result, self.area);
+                    } else {
+                        let update = win.parser.push_chunk(&win.raw_source[start..])
+                            .and_then(|added| if added.is_empty() {
+                                Ok(None)
+                            } else {
+                                win.evaluate(&mut self.state).map(Some)
+                            });
+                        match update {
+                            Ok(Some(result)) if result.root.is_some() => {
+                                win.read_window_spec(&result, self.area);
+                                win.stream_root = result.root;
+                            }
+                            Ok(_) => {}
+                            Err(error) => self.stream_diagnostic(id, error),
+                        }
                     }
                 }
             }
@@ -1529,6 +1632,9 @@ impl KuiOs {
         let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == id) else {
             return;
         };
+        if win.stream_error.is_some() {
+            return;
+        }
         match hit {
             HitKind::File(target) => self.file_action(id, target),
             HitKind::Inspector(target) => self.inspector_action(id, target),
@@ -1537,10 +1643,15 @@ impl KuiOs {
                 let can_test_fault = stopwatch && win.kind == WindowKind::OpenUi;
                 let linux_tool = win.installed_id.as_deref() == Some(LINUX_TOOL_ID)
                     && win.kind == WindowKind::OpenUi;
-                for action in
-                    win.runtime
-                        .run_actions(&actions, &win.parser.program, &mut self.state)
-                {
+                let external = match win.runtime.run_actions(&actions, &win.parser.program, &mut self.state) {
+                    Ok(actions) => actions,
+                    Err(failure) => {
+                        self.openui_error(failure.diagnostic);
+                        self.shell.hud_lines.push(format!("Stopped after {} of {} actions", failure.completed, actions.len()));
+                        failure.external
+                    }
+                };
+                for action in external {
                     let arg = action.args.first().map(Value::to_display_string);
                     match action.name.as_str() {
                         "ToAssistant" => {

@@ -72,6 +72,8 @@ pub enum Expr {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Statement {
+    pub offset: usize,
+    pub source_len: usize,
     pub name: String,
     pub is_var: bool,
     pub expr: Expr,
@@ -89,7 +91,7 @@ impl Program {
             .iter_mut()
             .find(|s| s.name == stmt.name && s.is_var == stmt.is_var)
         {
-            existing.expr = stmt.expr;
+            *existing = stmt;
         } else {
             self.statements.push(stmt);
         }
@@ -103,9 +105,14 @@ impl Program {
         if let Some(s) = self.find("root") {
             return Some(s.name.as_str());
         }
+        self.first_window().map(|s| s.name.as_str())
+    }
+
+    pub(crate) fn first_window(&self) -> Option<&Statement> {
+        // Upsert keeps the old vector slot but replaces the source offset.
         self.statements
             .iter()
-            .find(|s| !s.is_var)
-            .map(|s| s.name.as_str())
+            .filter(|s| !s.is_var && matches!(&s.expr, Expr::Call { name, .. } if name == "Window"))
+            .min_by_key(|s| s.offset)
     }
 }

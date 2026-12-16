@@ -107,6 +107,10 @@ pub(super) struct OsWindow {
     pub runtime: Runtime,
     pub raw_source: String,
     pub streaming: bool,
+    // Keep the last usable frame even when a later definition fails preflight.
+    pub stream_root: Option<openui_core::UiNode>,
+    pub stream_error: Option<String>,
+    pub stream_bytes: usize,
     pub widget_preview: Option<String>,
     pub pinned_name: Option<String>,
     pub installed_id: Option<String>,
@@ -131,6 +135,9 @@ impl OsWindow {
             runtime: Runtime::new(),
             raw_source: String::new(),
             streaming: false,
+            stream_root: None,
+            stream_error: None,
+            stream_bytes: 0,
             widget_preview: None,
             pinned_name: None,
             installed_id: None,
@@ -142,12 +149,14 @@ impl OsWindow {
         }
     }
 
-    pub fn evaluate(&mut self, state: &mut KernelState) -> EvalResult {
-        let mut result = self.runtime.evaluate(&self.parser.program, state);
-        for change in result.new_mutations.drain(..) {
-            state.apply_mutation(change);
+    pub fn evaluate(&mut self, state: &mut KernelState) -> Result<EvalResult, openui_core::Diagnostic> {
+        let mut result = self.runtime.evaluate(&self.parser.program, state)?;
+        if self.stream_error.is_none() {
+            for change in result.new_mutations.drain(..) {
+                state.apply_mutation(change);
+            }
         }
-        result
+        Ok(result)
     }
 
     pub fn read_window_spec(&mut self, result: &EvalResult, area: Rect) {

@@ -11,7 +11,7 @@ use crate::text_edit::TextEdit;
 use openui_core::{eval::UiProp, KernelHost, Program, Runtime, StreamingParser, UiNode, Value};
 use std::{collections::BTreeMap, fs::File, io::Read};
 
-const MAX_SOURCE: u64 = 32 * 1024;
+const MAX_SOURCE: u64 = openui_core::diagnostic::MAX_SOURCE_BYTES as u64;
 const TOP: i32 = 52;
 const VIEW: i32 = 384;
 const MARGIN: i32 = 24;
@@ -80,8 +80,11 @@ impl App {
 
     fn parse(text: &str) -> Option<Self> {
         let mut parser = StreamingParser::new();
-        parser.push_chunk(text);
-        parser.finish();
+        parser
+            .push_chunk(text)
+            .and_then(|_| parser.finish())
+            .inspect_err(|e| eprintln!("OpenUI: {e}"))
+            .ok()?;
         Self::start(parser.program)
     }
 
@@ -178,8 +181,12 @@ impl App {
                     HitKind::Action(mut steps) if event == Enter => {
                         // No direct @Syscall or external desktop actions in this host.
                         steps.retain(|s| matches!(s.name.as_str(), "Set" | "Reset" | "Run"));
-                        self.runtime
-                            .run_actions(&steps, &self.program, &mut self.host);
+                        if let Err(e) =
+                            self.runtime
+                                .run_actions(&steps, &self.program, &mut self.host)
+                        {
+                            eprintln!("OpenUI: {} after {} actions", e.diagnostic, e.completed);
+                        }
                     }
                     HitKind::ToggleVar(name, value) if event == Enter => {
                         self.runtime.set_var(&name, Value::Bool(value));
@@ -205,7 +212,12 @@ impl App {
     fn draw(&mut self) -> Option<()> {
         // Only the visual tree crosses into the painter. No kernel declarations
         // are installed, no VM modules are loaded, and no disk state is saved.
-        let mut root = self.runtime.evaluate(&self.program, &mut self.host).root?;
+        let mut root = self
+            .runtime
+            .evaluate(&self.program, &mut self.host)
+            .inspect_err(|e| eprintln!("OpenUI: {e}"))
+            .ok()?
+            .root?;
         fields(&mut root);
         let style = ControlStyle::new(ChromeStyle::Compact, Default::default());
         let p = style.palette;
@@ -228,7 +240,7 @@ impl App {
                 mouse_x: -1,
                 mouse_y: -1,
                 hits: &mut hits,
-                modules: &mut BTreeMap::new(),
+                modules: None,
                 active_tabs: &self.tabs,
                 ticks: 0,
                 window_id: 0,

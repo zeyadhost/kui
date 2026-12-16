@@ -71,7 +71,7 @@ pub struct RenderCtx<'a> {
     pub mouse_x: i32,
     pub mouse_y: i32,
     pub hits: &'a mut Vec<HitTarget>,
-    pub modules: &'a mut BTreeMap<String, KuiVm>,
+    pub modules: Option<&'a mut BTreeMap<String, KuiVm>>,
     pub active_tabs: &'a BTreeMap<String, String>,
     pub ticks: u32,
     pub window_id: usize,
@@ -734,7 +734,9 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
             let cx = bounds.x + ((bounds.w - cw) / 2).max(0);
             let cy = bounds.y;
             ctx.fb.fill_rect(cx, cy, cw, ch, 0x05070B);
-            if let Some(vm) = ctx.modules.get_mut(&mod_name) {
+            if ctx.modules.is_none() {
+                ctx.fb.draw_text_clipped(cx + 10, cy + ch / 2 - 4, cw - 20, "Canvas paused", p.muted, false);
+            } else if let Some(vm) = ctx.modules.as_deref_mut().and_then(|modules| modules.get_mut(&mod_name)) {
                 let mut host = CanvasHost {
                     fb: ctx.fb,
                     ox: cx,

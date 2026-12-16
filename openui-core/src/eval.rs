@@ -4,7 +4,50 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::ast::{ActionExpr, BinaryOp, Expr, Program, UnaryOp};
+use crate::diagnostic::{preflight, Budget, Diagnostic};
 use crate::value::Value;
+
+// Host values do not exist during AST preflight. Charge them against the
+// remaining allowance before returning them to any expression. Latch the
+// first error so even a Query fallback cannot turn it into a successful UI.
+struct CheckedHost<'a> {
+    inner: &'a mut dyn KernelHost,
+    budget: Budget,
+    error: Option<Diagnostic>,
+}
+
+impl CheckedHost<'_> {
+    fn check(&self, offset: usize) -> Result<(), Diagnostic> {
+        self.error.map_or(Ok(()), |e| Err(e.at(offset)))
+    }
+}
+
+impl KernelHost for CheckedHost<'_> {
+    fn query(&mut self, name: &str, args: &Value) -> Option<Value> {
+        if self.error.is_some() {
+            return None;
+        }
+        let value = self.inner.query(name, args)?;
+        if let Err(e) = self.budget.value(&value, 1) {
+            self.error = Some(e);
+            return None;
+        }
+        Some(value)
+    }
+
+    fn syscall(&mut self, name: &str, args: &Value) -> Value {
+        self.inner.syscall(name, args)
+    }
+}
+
+/// Steps before the failing one have already run. Deliver their external
+/// actions exactly once and never automatically replay a completed syscall.
+#[derive(Debug)]
+pub struct ActionFailure {
+    pub diagnostic: Diagnostic,
+    pub completed: usize,
+    pub external: Vec<ResolvedAction>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedAction {
@@ -160,49 +203,87 @@ impl Runtime {
 
     /// Synchronizes `$var = default` statements and evaluates both newly-arrived
     /// KernelMutations and the live UI tree.
-    pub fn evaluate(&mut self, program: &Program, host: &mut dyn KernelHost) -> EvalResult {
+    pub fn evaluate(
+        &mut self,
+        program: &Program,
+        host: &mut dyn KernelHost,
+    ) -> Result<EvalResult, crate::Diagnostic> {
+        let budget = preflight(program, self)?;
+        let host = &mut CheckedHost {
+            inner: host,
+            budget,
+            error: None,
+        };
+        // Only copy the runtime on frames that introduce defaults. A failed
+        // host value must not leave defaults or applied mutation markers behind.
+        if program
+            .statements
+            .iter()
+            .any(|s| s.is_var && !self.defaults.contains_key(&s.name))
+        {
+            let mut staged = self.clone();
+            let result = staged.evaluate_checked(program, host)?;
+            *self = staged;
+            Ok(result)
+        } else {
+            self.evaluate_checked(program, host)
+        }
+    }
+
+    fn evaluate_checked(
+        &mut self,
+        program: &Program,
+        host: &mut CheckedHost<'_>,
+    ) -> Result<EvalResult, Diagnostic> {
         // 1. Register any new $var defaults without overwriting live user state
         for stmt in &program.statements {
             if stmt.is_var && !self.defaults.contains_key(&stmt.name) {
                 let val = self.eval_value(&stmt.expr, program, host, 0);
+                host.check(stmt.offset)?;
                 self.defaults.insert(stmt.name.clone(), val.clone());
                 self.vars.entry(stmt.name.clone()).or_insert(val);
+                // A new value may be referenced many times by the next default.
+                host.budget = preflight(program, self)?;
             }
         }
 
         // 2. Apply any newly-arrived kernel mutation statements exactly once
         let mut new_mutations = Vec::new();
         let mut summary = None;
+        let mut applied = Vec::new();
         for stmt in &program.statements {
             if stmt.is_var {
                 continue;
             }
             if let Expr::Call { name, args } = &stmt.expr {
                 if name == "KernelPatch" && args.len() >= 2 {
-                    let s = self.eval_value(&args[1], program, host, 0).to_display_string();
+                    let s = self
+                        .eval_value(&args[1], program, host, 0)
+                        .to_display_string();
                     if !s.is_empty() {
                         summary = Some(s);
                     }
                 }
                 if !self.applied_mutations.contains(&stmt.name) {
                     if let Some(m) = self.try_extract_mutation(name, args, program, host) {
-                        self.applied_mutations.insert(stmt.name.clone());
+                        applied.push(stmt.name.clone());
                         new_mutations.push(m);
                     }
                 }
             }
+            host.check(stmt.offset)?;
         }
 
         // 3. Resolve root UI tree (handles both root = Window(...) and root = KernelPatch([...], ...))
-        let root = program
-            .root_name()
-            .and_then(|rname| self.resolve_root_ui(rname, program, host));
-
-        EvalResult {
+        let entry = program.root_name().and_then(|name| program.find(name));
+        let root = entry.and_then(|s| self.resolve_root_ui(&s.name, program, host));
+        host.check(entry.map_or(0, |s| s.offset))?;
+        self.applied_mutations.extend(applied);
+        Ok(EvalResult {
             root,
             new_mutations,
             summary,
-        }
+        })
     }
 
     /// Executes an action sequence locally in Ring 0 (`@Set`, `@Reset`, `@Run`, `@Syscall`),
@@ -212,66 +293,103 @@ impl Runtime {
         steps: &[ResolvedAction],
         program: &Program,
         host: &mut dyn KernelHost,
-    ) -> Vec<ResolvedAction> {
+    ) -> Result<Vec<ResolvedAction>, ActionFailure> {
         let mut external = Vec::new();
-        for step in steps {
-            match step.name.as_str() {
-                "Set" => {
-                    if let Some(Expr::Var(var_name)) = step.raw_expr.args.first() {
-                        let val = step
-                            .raw_expr
-                            .args
-                            .get(1)
-                            .map(|e| self.eval_value(e, program, host, 0))
-                            .unwrap_or(Value::Null);
-                        self.vars.insert(var_name.clone(), val);
-                    }
+        for (completed, step) in steps.iter().enumerate() {
+            if let Err(diagnostic) = self.run_step(step, program, host, &mut external) {
+                return Err(ActionFailure {
+                    diagnostic,
+                    completed,
+                    external,
+                });
+            }
+        }
+        Ok(external)
+    }
+
+    fn run_step(
+        &mut self,
+        step: &ResolvedAction,
+        program: &Program,
+        inner: &mut dyn KernelHost,
+        external: &mut Vec<ResolvedAction>,
+    ) -> Result<(), Diagnostic> {
+        let host = &mut CheckedHost {
+            inner,
+            budget: preflight(program, self)?,
+            error: None,
+        };
+        let offset = program
+            .root_name()
+            .and_then(|n| program.find(n))
+            .map_or(0, |s| s.offset);
+        match step.name.as_str() {
+            "Set" => {
+                if let Some(Expr::Var(var_name)) = step.raw_expr.args.first() {
+                    let val = step
+                        .raw_expr
+                        .args
+                        .get(1)
+                        .map(|e| self.eval_value(e, program, host, 0))
+                        .unwrap_or(Value::Null);
+                    host.check(offset)?;
+                    let mut candidate = self.clone();
+                    candidate.vars.insert(var_name.clone(), val);
+                    preflight(program, &candidate)?;
+                    self.vars = candidate.vars;
                 }
-                "Reset" => {
-                    for arg in &step.raw_expr.args {
-                        if let Expr::Var(var_name) = arg {
-                            if let Some(def) = self.defaults.get(var_name).cloned() {
-                                self.vars.insert(var_name.clone(), def);
-                            }
+            }
+            "Reset" => {
+                let mut candidate = self.clone();
+                for arg in &step.raw_expr.args {
+                    if let Expr::Var(var_name) = arg {
+                        if let Some(def) = self.defaults.get(var_name).cloned() {
+                            candidate.vars.insert(var_name.clone(), def);
                         }
                     }
                 }
-                "Run" => {
-                    if let Some(Expr::Ident(ref_name)) = step.raw_expr.args.first() {
-                        if let Some(stmt) = program.find(ref_name) {
-                            if let Expr::Call { name, args } = &stmt.expr {
-                                if name == "Mutation" || name == "Query" {
-                                    let qname = args
-                                        .first()
-                                        .map(|e| self.eval_value(e, program, host, 0).to_display_string())
-                                        .unwrap_or_default();
-                                    let qargs = args
-                                        .get(1)
-                                        .map(|e| self.eval_value(e, program, host, 0))
-                                        .unwrap_or(Value::Null);
-                                    if name == "Mutation" {
-                                        host.syscall(&qname, &qargs);
-                                    } else {
-                                        host.query(&qname, &qargs);
-                                    }
+                preflight(program, &candidate)?;
+                self.vars = candidate.vars;
+            }
+            "Run" => {
+                if let Some(Expr::Ident(ref_name)) = step.raw_expr.args.first() {
+                    if let Some(stmt) = program.find(ref_name) {
+                        if let Expr::Call { name, args } = &stmt.expr {
+                            if name == "Mutation" || name == "Query" {
+                                let qname = args
+                                    .first()
+                                    .map(|e| {
+                                        self.eval_value(e, program, host, 0).to_display_string()
+                                    })
+                                    .unwrap_or_default();
+                                let qargs = args
+                                    .get(1)
+                                    .map(|e| self.eval_value(e, program, host, 0))
+                                    .unwrap_or(Value::Null);
+                                host.check(stmt.offset)?;
+                                if name == "Mutation" {
+                                    host.syscall(&qname, &qargs);
+                                } else {
+                                    host.query(&qname, &qargs);
+                                    host.check(stmt.offset)?;
                                 }
                             }
                         }
                     }
                 }
-                "Syscall" => {
-                    let sname = step
-                        .args
-                        .first()
-                        .map(|v| v.to_display_string())
-                        .unwrap_or_default();
-                    let sargs = step.args.get(1).cloned().unwrap_or(Value::Null);
-                    host.syscall(&sname, &sargs);
-                }
-                _ => external.push(step.clone()),
             }
+            "Syscall" => {
+                let sname = step
+                    .args
+                    .first()
+                    .map(|v| v.to_display_string())
+                    .unwrap_or_default();
+                let sargs = step.args.get(1).cloned().unwrap_or(Value::Null);
+                host.syscall(&sname, &sargs);
+            }
+            _ => external.push(step.clone()),
         }
-        external
+        Ok(())
     }
 
     fn try_extract_mutation(
@@ -389,12 +507,8 @@ impl Runtime {
                     }
                 }
                 // Fallback: look for a Window statement if KernelPatch referenced items still streaming
-                for s in &program.statements {
-                    if let Expr::Call { name, .. } = &s.expr {
-                        if name == "Window" {
-                            return self.eval_ui_node(&s.expr, &s.name, program, host, 0);
-                        }
-                    }
+                if let Some(s) = program.first_window() {
+                    return self.eval_ui_node(&s.expr, &s.name, program, host, 0);
                 }
                 return None;
             }
@@ -402,6 +516,8 @@ impl Runtime {
         self.eval_ui_node(&stmt.expr, root_name, program, host, 0)
     }
 
+    // One expression level can visit both eval_prop and eval_ui_node.
+    // Preflight enforces the smaller language limit before entering either.
     fn eval_ui_node(
         &self,
         expr: &Expr,
@@ -410,7 +526,7 @@ impl Runtime {
         host: &mut dyn KernelHost,
         depth: usize,
     ) -> Option<UiNode> {
-        if depth > 24 {
+        if depth > crate::diagnostic::MAX_DEPTH * 2 {
             return None;
         }
         match expr {
@@ -454,7 +570,7 @@ impl Runtime {
         host: &mut dyn KernelHost,
         depth: usize,
     ) -> UiProp {
-        if depth > 24 {
+        if depth > crate::diagnostic::MAX_DEPTH * 2 {
             return UiProp::Val(Value::Null);
         }
         match expr {
@@ -573,7 +689,7 @@ impl Runtime {
         host: &mut dyn KernelHost,
         depth: usize,
     ) -> Value {
-        if depth > 24 {
+        if depth > crate::diagnostic::MAX_DEPTH * 2 {
             return Value::Null;
         }
         match expr {
@@ -686,6 +802,24 @@ impl Runtime {
                 }
             }
         }
+    }
+}
+
+impl Program {
+    /// A patch with only declared effects intentionally has no visible tree.
+    pub fn is_mutation_only_patch(&self) -> bool {
+        let Some(Expr::Call { name, args }) = self.find("root").map(|s| &s.expr) else {
+            return false;
+        };
+        let Some(Expr::Array(items)) = args.first() else {
+            return false;
+        };
+        name == "KernelPatch"
+            && !items.is_empty()
+            && items.iter().all(|item| {
+                matches!(item, Expr::Ident(id) if self.find(id).is_some_and(|s|
+                matches!(&s.expr, Expr::Call { name, .. } if is_kernel_meta(name))))
+            })
     }
 }
 
