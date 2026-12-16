@@ -1,0 +1,63 @@
+# yaml-language-server: $schema=https://www.coderabbit.ai/integrations/schema.v2.json
+# V2 keeps the path instructions in this file. V3 requires separate Markdown files.
+tone_instructions: >-
+  Be concise and cite the code. Never suggest std, async runtimes, dynamic
+  linking, or C/C++ dependencies. Check README.md and CHANGELOG.md claims
+  against the implementation and flag unsupported claims.
+
+reviews:
+  profile: chill
+  # After the first eligible review, request another with @coderabbitai review.
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: false
+    auto_pause_after_reviewed_commits: 1
+  auto_approvals:
+    enabled: false
+  high_level_summary: true
+  changed_files_summary: true
+  collapse_walkthrough: true
+  poem: false
+  in_progress_fortune: false
+  sequence_diagrams: false
+
+  path_filters:
+    - "kernel/**"
+    - "openui-core/**"
+    - "userspace/**"
+    - "scripts/**"
+    - "bridge/**"
+    - "tests/**"
+    - "Makefile"
+    - "Cargo.toml"
+    - "README.md"
+    - "CHANGELOG.md"
+    - "!**/Cargo.lock"
+    - "!**/assets/**"
+    - "!**/reports/**"
+    - "!**/*.log"
+    - "!**/*.iso"
+    - "!**/*.img"
+    - "!**/*.bin"
+    - "!**/*.elf"
+    - "!**/*.efi"
+    - "!**/*.ucode"
+    - "!**/*.o"
+    - "!**/*.a"
+    - "!**/*.so"
+
+  path_instructions:
+    - path: "kernel/**"
+      instructions: >-
+        This is a no_std Ring-0 kernel. Flag unchecked indices and unwraps
+        that can panic during boot or in an IRQ handler. Trace streamed
+        programs through host calls to privileged mutations. Check that the
+        kernel validates arguments and enforces authorization before each
+        mutation, including when a program bypasses the UI.
+    - path: "openui-core/**"
+      instructions: >-
+        Check the parser and evaluator against OpenUI Lang 1.0. Verify entry
+        selection, @-function calls and structured errors. Check that the
+        stream size stays bounded across chunks, including an unterminated
+        node. Look for tests that split tokens across chunk boundaries.
