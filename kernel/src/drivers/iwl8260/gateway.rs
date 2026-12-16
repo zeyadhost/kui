@@ -42,9 +42,35 @@ struct Network<'a> {
     link: &'a mut dyn Link,
     mac: [u8; 6],
     lease: DhcpMessage,
+    timer: Timer,
+    ack_at: u64,
+}
+
+// All HTTPS connections and the wait between polls share one lease clock.
+// Bound the radio's TX completion wait by the earlier of the two deadlines.
+impl Link for Network<'_> {
+    fn send(&mut self, frame: &[u8], mut deadline: super::timing::HttpsDeadline) -> Result<()> {
+        let now = self.timer.now();
+        let left = self.remaining(now)?;
+        let end = deadline.elapsed_us(now)?.saturating_add(left);
+        deadline.limit_us = deadline.limit_us.min(end);
+        let result = self.link.send(frame, deadline);
+        self.remaining(self.timer.now())?;
+        result
+    }
+
+    fn recv(&mut self, buf: &mut [u8]) -> Result<usize> {
+        self.remaining(self.timer.now())?;
+        self.link.recv(buf)
+    }
 }
 
 impl Network<'_> {
+    fn remaining(&self, now: u64) -> Result<u64> {
+        let age = now.wrapping_sub(self.ack_at) / self.timer.0;
+        super::ccmp::lease_remaining_us(&self.lease, age)
+    }
+
     fn post(
         &mut self,
         path: &str,
@@ -71,19 +97,23 @@ impl Network<'_> {
         }
         wire.extend_from_slice(b"\r\n");
         wire.extend_from_slice(body);
-        https::exchange(
-            self.link,
-            self.mac,
-            self.lease,
+        self.remaining(self.timer.now())?;
+        let (mac, lease) = (self.mac, self.lease);
+        let result = https::exchange(
+            self,
+            mac,
+            lease,
             host,
             &wire,
             https::Target::Body(sink),
             limit,
-        )
+        );
+        self.remaining(self.timer.now())?;
+        result
     }
 
     fn pair(&mut self, out: &mut Output) -> Result<Bytes> {
-        let timer = Timer::new()?;
+        let timer = self.timer;
         let start = timer.now();
         let remaining = || PAIR_US.saturating_sub(timer.now().wrapping_sub(start) / timer.0);
         let exp = crate::drivers::rtc::unix_seconds().ok_or("cannot publish without UTC")? + 300;
@@ -137,7 +167,7 @@ impl Network<'_> {
                 // Keep consuming the RX ring during human think time.
                 let then = timer.now();
                 timer.poll(3_100_000, "relay wait stalled", || {
-                    self.link.recv(&mut scratch)?;
+                    self.recv(&mut scratch)?;
                     Ok(timer.now().wrapping_sub(then) / timer.0 >= 3_000_000)
                 })?;
                 json.0.fill(0);
@@ -263,24 +293,35 @@ pub(super) fn run(
     link: &mut dyn Link,
     mac: [u8; 6],
     lease: DhcpMessage,
+    timer: Timer,
+    ack_at: u64,
     out: &mut Output,
 ) -> Result<()> {
     let _scratch = Scratch;
-    let mut net = Network { link, mac, lease };
+    let mut net = Network {
+        link,
+        mac,
+        lease,
+        timer,
+        ack_at,
+    };
     // Two independent connections over the same DHCP lease. A non-2xx is
     // useful HTTP evidence, never proof of permission to use a model.
     let head =
         format!("HEAD /v1/models HTTP/1.1\r\nHost: {MODEL_HOST}\r\nConnection: close\r\n\r\n");
     for i in 1..=2 {
-        match https::exchange(
-            net.link,
+        net.remaining(timer.now())?;
+        let result = https::exchange(
+            &mut net,
             mac,
             lease,
             MODEL_HOST,
             head.as_bytes(),
             https::Target::Diagnostic(None),
             REQUEST_US,
-        ) {
+        );
+        net.remaining(timer.now())?;
+        match result {
             Ok(status) => out(
                 &format!("gateway: {MODEL_HOST} check {i}/2 DNS TCP TLS ok, HTTP {status}"),
                 None,
@@ -328,6 +369,7 @@ pub(super) fn run(
                 })
         }
         Ok(_) => Err("authorised but no reply. Check Gateway access and credit"),
+        Err(super::ccmp::LEASE_EXPIRED) => return Err(super::ccmp::LEASE_EXPIRED),
         Err(_) if model.malformed => Err(INVALID),
         Err(e) => {
             (model.out)(&format!("gateway: {e}"), None);

@@ -225,8 +225,7 @@ fn ethernet_starts_only_after_ack_and_keeps_pn_across_protocols() {
     assert!(p.next_slot().is_err());
 }
 
-#[test]
-fn desktop_uses_verified_lease_and_retires_on_ap_disconnect() {
+fn desktop_ack(mask: Option<[u8; 4]>) -> (association::Beacon, wpa::DataKeys, wire::Events) {
     let (ap, k, mut e) = setup();
     for (slot, kind) in [(4, 2), (5, 5)] {
         e.data
@@ -237,7 +236,16 @@ fn desktop_uses_verified_lease_and_retires_on_ap_disconnect() {
         e.page(&done(slot)).unwrap();
         e.page(&response(kind, slot == 4, 5, |b| {
             b.pop();
-            b.extend([1, 4, 255, 255, 255, 0, 3, 4]);
+            // A mask in the offer alone must never qualify the ACK.
+            if let Some(value) = if kind == 2 {
+                Some([255, 255, 255, 0])
+            } else {
+                mask
+            } {
+                b.extend([1, 4]);
+                b.extend(value);
+            }
+            b.extend([3, 4]);
             b.extend(SERVER);
             b.extend([6, 4]);
             b.extend(SERVER);
@@ -245,6 +253,39 @@ fn desktop_uses_verified_lease_and_retires_on_ap_disconnect() {
         }))
         .unwrap();
     }
+    (ap, k, e)
+}
+
+#[test]
+fn desktop_requires_an_explicit_ack_subnet() {
+    let (_, _, mut e) = desktop_ack(None);
+    let p = e.data.as_mut().unwrap();
+    assert_eq!(
+        p.start_desktop().unwrap_err(),
+        "DHCP ACK missing explicit subnet mask (option 1)"
+    );
+    assert!(!p.online());
+    for mask in [[255, 255, 0, 0], [255, 255, 255, 0]] {
+        let (_, _, mut e) = desktop_ack(Some(mask));
+        assert_eq!(
+            e.data
+                .as_mut()
+                .unwrap()
+                .start_desktop()
+                .unwrap()
+                .subnet_mask,
+            mask
+        );
+    }
+    for mask in [[0; 4], [255, 0, 255, 0]] {
+        let (_, _, mut e) = desktop_ack(Some(mask));
+        assert!(e.data.as_mut().unwrap().start_desktop().is_err());
+    }
+}
+
+#[test]
+fn desktop_uses_verified_lease_and_retires_on_ap_disconnect() {
+    let (ap, k, mut e) = desktop_ack(Some([255, 255, 255, 0]));
     let p = e.data.as_mut().unwrap();
     assert_eq!(p.reply.unwrap().lease_seconds, Some(60));
     p.reply.as_mut().unwrap().lease_seconds = None;
@@ -252,9 +293,9 @@ fn desktop_uses_verified_lease_and_retires_on_ap_disconnect() {
     assert!(!p.online());
     p.reply.as_mut().unwrap().lease_seconds = Some(60);
     let lease = p.start_desktop().unwrap();
-    assert_eq!(ccmp::check_lease(&lease, 59_999_999), Ok(()));
+    assert_eq!(ccmp::lease_remaining_us(&lease, 59_999_999), Ok(1));
     assert_eq!(
-        ccmp::check_lease(&lease, 60_000_000),
+        ccmp::lease_remaining_us(&lease, 60_000_000),
         Err("DHCP lease expired")
     );
     let mut arp = [255; 42];

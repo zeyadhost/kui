@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 import secrets
+import select
 import ssl
 import shutil
 import subprocess
@@ -104,6 +105,11 @@ def serve(tmp, server, mode):
                 status = 401
             raw = b"" if status == 204 else json.dumps(payload).encode()
             tls.sendall(f"HTTP/1.1 {status} Fixture\r\nContent-Length: {len(raw)}\r\n\r\n".encode()+raw)
+            # A five-second lease permits the first poll after three seconds.
+            # Return 204, then require expiry before the next poll.
+            if mode == "lease" and index == 3:
+                assert status == 204
+                return private
             if status >= 400:
                 return private
 
@@ -115,11 +121,13 @@ def check(tmp, server, boot):
             ("success", "gateway: first statement rendered, done"),
             ("publish", "cannot publish"),
             ("expiry", "code never authorised"),
+            ("lease", "DHCP lease expired"),
             ("denied", "authorised but no reply"),
             ("invalid", "reply is not a complete OpenUI"),
         ]:
             result = pool.submit(serve, tmp, server, mode)
-            with boot(tmp, "pair", captures=tmp, boot_iso=tmp/"gateway.iso",
+            image = "lease.iso" if mode == "lease" else "gateway.iso"
+            with boot(tmp, "pair", captures=tmp, boot_iso=tmp/image,
                       devices=("-netdev", "user,id=test", "-device",
                                "virtio-net-pci,netdev=test,disable-legacy=on")) as (_, snap):
                 log = (tmp/"pair.log").read_text()
@@ -128,6 +136,9 @@ def check(tmp, server, boot):
                 assert "check 2/2 DNS TCP TLS ok, HTTP 401" in log
                 assert log.count("prompt sent") == int(mode in ("success", "invalid", "denied"))
                 assert ("first statement rendered" in log) == (mode == "success")
+                if mode == "lease":
+                    assert "last fetch HTTP 204" in log
+                    assert not select.select([server], [], [], 0)[0], "connection after expiry"
                 if mode == "success":
                     assert "check 1/2 failed: TLS" in log and "first model chunk" in log
                     png = snap("reply")

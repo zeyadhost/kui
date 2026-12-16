@@ -48,7 +48,7 @@ impl https::Link for TestLink {
     }
 }
 let mac=nic::init(devices).unwrap();
-let lease=ipv4::DhcpMessage {xid:1,msg_type:5,lease_seconds:Some(3600),yiaddr:[10,0,2,15],subnet_mask:[255,255,255,0],
+let lease=ipv4::DhcpMessage {xid:1,msg_type:5,lease_seconds:Some(3600),subnet_supplied:true,yiaddr:[10,0,2,15],subnet_mask:[255,255,255,0],
     server_id:[10,0,2,2],router:[10,0,2,2],dns:[10,0,2,2]};
 let mut link = TestLink(Vec::new(),false);
 if crate::monid::enabled() {
@@ -73,8 +73,13 @@ if crate::monid::enabled() {
         output(https::request(&mut link,mac,lease,head,None).unwrap_err(),None);
         link.1=false;
         output(https::request(&mut link,mac,lease,head,None).unwrap_err(),None);
-    } else if let Err(why)=gateway::run(&mut link,mac,lease,output) {
-        output(why,None);
+    } else {
+        let timer=Timer::new().unwrap();
+        let mut lease=lease;
+        if crate::boot_argument(b"fixture-short-lease") { lease.lease_seconds=Some(5); }
+        if let Err(why)=gateway::run(&mut link,mac,lease,timer,timer.now(),output) {
+            output(why,None);
+        }
     }
 } else if online {
     let mut log = |s:&str|output(s,None);
@@ -172,8 +177,10 @@ def image(tmp, port, build, record, monid=False):
     if "--gateway" in sys.argv:
         cfg.write_text(cfg.read_text().replace("wifi-log=online", "wifi-gateway=pair"))
         pack(tmp, "gateway")
-        cfg.write_text(cfg.read_text().replace("wifi-gateway=pair","wifi-gateway=pair fixture-failures"))
-        pack(tmp, "failures")
+        gateway = cfg.read_text()
+        for name, flag in [("failures", "fixture-failures"), ("lease", "fixture-short-lease")]:
+            cfg.write_text(gateway.replace("wifi-gateway=pair", "wifi-gateway=pair " + flag))
+            pack(tmp, name)
         return
     pack(tmp, "missing")
     (root/"kui-log.vault").write_bytes(record)

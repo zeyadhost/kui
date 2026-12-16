@@ -238,7 +238,7 @@ def install_desktop_fixture(root):
                     fn stop(&mut self) -> core::result::Result<(), StopError> { Ok(()) }
                 }
                 let lease = ipv4::DhcpMessage {
-                    xid: 1, msg_type: 5, lease_seconds: Some(3600), yiaddr: [10,0,2,15],
+                    xid: 1, msg_type: 5, lease_seconds: Some(3600), subnet_supplied: true, yiaddr: [10,0,2,15],
                     subnet_mask: [255,255,255,0], server_id: [10,0,2,2],
                     router: [10,0,2,2], dns: [10,0,2,2],
                 };

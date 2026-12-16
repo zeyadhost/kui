@@ -148,6 +148,9 @@ impl Probe {
 
     pub fn start_desktop(&mut self) -> Result<DhcpMessage> {
         let lease = self.reply.ok_or("missing DHCP ACK")?;
+        if !lease.subnet_supplied {
+            return Err("DHCP ACK missing explicit subnet mask (option 1)");
+        }
         let mask = u32::from_be_bytes(lease.subnet_mask);
         if mask == 0
             || mask.leading_ones() != mask.count_ones()
@@ -385,12 +388,18 @@ impl Probe {
     }
 }
 
-pub fn check_lease(lease: &DhcpMessage, elapsed_us: u64) -> Result<()> {
-    let seconds = lease.lease_seconds.unwrap_or(0);
-    if seconds != u32::MAX && elapsed_us / 1_000_000 >= u64::from(seconds) {
-        return Err("DHCP lease expired");
+pub const LEASE_EXPIRED: &str = "DHCP lease expired";
+pub const NO_DURATION: &str = "DHCP ACK missing lease duration";
+
+pub fn lease_remaining_us(lease: &DhcpMessage, elapsed_us: u64) -> Result<u64> {
+    match lease.lease_seconds {
+        None | Some(0) => Err(NO_DURATION),
+        Some(u32::MAX) => Ok(u64::MAX),
+        Some(seconds) => (u64::from(seconds) * 1_000_000)
+            .checked_sub(elapsed_us)
+            .filter(|&left| left != 0)
+            .ok_or(LEASE_EXPIRED),
     }
-    Ok(())
 }
 
 fn unicast(ip: [u8; 4]) -> bool {
@@ -403,6 +412,7 @@ fn valid_options(mut b: &[u8]) -> bool {
     let mut kind = false;
     let mut server = false;
     let mut duration = false;
+    let mut subnet = false;
     while let Some((&code, rest)) = b.split_first() {
         b = rest;
         match code {
@@ -420,7 +430,8 @@ fn valid_options(mut b: &[u8]) -> bool {
             53 if !kind && len == 1 => kind = true,
             54 if !server && len == 4 => server = true,
             51 if !duration && len == 4 => duration = true,
-            51 | 53 | 54 => return false,
+            1 if !subnet && len == 4 => subnet = true,
+            1 | 51 | 53 | 54 => return false,
             _ => {}
         }
         b = tail;

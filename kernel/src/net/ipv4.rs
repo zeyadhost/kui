@@ -258,6 +258,8 @@ pub struct DhcpMessage {
     pub yiaddr: [u8; 4],
     pub server_id: [u8; 4],
     pub lease_seconds: Option<u32>,
+    // Distinguish DHCP option 1 from the legacy wired /24 fallback.
+    pub subnet_supplied: bool,
     pub subnet_mask: [u8; 4],
     pub router: [u8; 4],
     pub dns: [u8; 4],
@@ -337,6 +339,7 @@ pub fn parse_dhcp(data: &[u8]) -> Option<DhcpMessage> {
     let mut lease_seconds = None;
     let mut msg_type = 0u8;
     let mut subnet_mask = [255, 255, 255, 0];
+    let mut subnet_supplied = false;
     let mut router = [0, 0, 0, 0];
     let mut dns = [0, 0, 0, 0];
 
@@ -362,7 +365,10 @@ pub fn parse_dhcp(data: &[u8]) -> Option<DhcpMessage> {
         match opt {
             51 if len == 4 => lease_seconds = Some(u32::from_be_bytes(val.try_into().ok()?)),
             53 if len >= 1 => msg_type = val[0],
-            1 if len >= 4 => subnet_mask.copy_from_slice(&val[0..4]),
+            1 if len == 4 => {
+                subnet_mask.copy_from_slice(val);
+                subnet_supplied = true;
+            }
             3 if len >= 4 => router.copy_from_slice(&val[0..4]),
             6 if len >= 4 => dns.copy_from_slice(&val[0..4]),
             54 if len >= 4 => server_id.copy_from_slice(&val[0..4]),
@@ -381,6 +387,7 @@ pub fn parse_dhcp(data: &[u8]) -> Option<DhcpMessage> {
         yiaddr,
         server_id,
         lease_seconds,
+        subnet_supplied,
         subnet_mask,
         router,
         dns,

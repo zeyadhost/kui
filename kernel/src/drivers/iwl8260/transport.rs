@@ -52,6 +52,8 @@ pub struct Radio {
     dev: PciDevice,
     #[cfg(feature = "lab-https")]
     pub(super) handoff: Option<Handoff>,
+    #[cfg(feature = "lab-https")]
+    ack_at: Option<u64>,
     timer: Timer,
     base: u64,
     dma: u32,
@@ -69,6 +71,8 @@ impl Radio {
             dev: dev.clone(),
             #[cfg(feature = "lab-https")]
             handoff: None,
+            #[cfg(feature = "lab-https")]
+            ack_at: None,
             timer,
             base,
             dma,
@@ -389,6 +393,19 @@ impl Radio {
                 ptr::write_bytes(page, 0, PAGE);
             }
             self.events.page(&data[..])?;
+            // The ACK may precede the REQUEST's TX completion. Timestamp
+            // its first verified reception, before any logging or TLS work.
+            #[cfg(feature = "lab-https")]
+            if self.ack_at.is_none()
+                && self
+                    .events
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.reply)
+                    .is_some_and(|r| r.msg_type == super::ipv4::DHCP_ACK)
+            {
+                self.ack_at = Some(self.timer.now());
+            }
             self.rx = self.rx.wrapping_add(1);
             fence(Ordering::SeqCst);
             self.write(RX_WRITE, wire::replenish(self.rx));
@@ -618,6 +635,10 @@ impl Radio {
                 input,
             );
             if let Err(why) = result {
+                // Expiry ends this probe. Never offer a replay of the exchange.
+                if matches!(why, super::ccmp::LEASE_EXPIRED | super::ccmp::NO_DURATION) {
+                    return Err(why);
+                }
                 if crate::boot_argument(b"wifi-gateway=pair")
                     || crate::boot_argument(b"intel-wifi=desktop")
                 {
@@ -882,7 +903,7 @@ impl Radio {
                 ap: ap.clone(),
                 keys,
                 lease,
-                start: self.timer.now(),
+                start: self.ack_at.ok_or("missing DHCP ACK time")?,
             });
             return Ok(());
         }
@@ -899,13 +920,15 @@ impl Radio {
                 .as_mut()
                 .unwrap()
                 .start_link(crate::boot_argument(b"wifi-gateway=pair"))?;
+            let timer = self.timer;
+            let ack_at = self.ack_at.ok_or("missing DHCP ACK time")?;
             let mut link = Station {
                 radio: self,
                 ap,
                 keys: &keys,
             };
             if crate::boot_argument(b"wifi-gateway=pair") {
-                return super::gateway::run(&mut link, mac, lease, output);
+                return super::gateway::run(&mut link, mac, lease, timer, ack_at, output);
             }
             if crate::monid::enabled() {
                 super::monid::run(
@@ -995,7 +1018,7 @@ pub(super) struct Connected {
 impl Connected {
     fn station(&mut self) -> Result<Station<'_>> {
         let elapsed = self.radio.timer.now().wrapping_sub(self.link.start) / self.radio.timer.0;
-        super::ccmp::check_lease(&self.link.lease, elapsed)?;
+        super::ccmp::lease_remaining_us(&self.link.lease, elapsed)?;
         Ok(Station {
             radio: &mut self.radio,
             ap: &self.link.ap,
