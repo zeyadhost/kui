@@ -1,11 +1,13 @@
 // Phase 1. Keep all requests and decoded responses bounded, including
 // nested provider output. No provider text is suitable for diagnostics.
+#ifndef MONID_LAB
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 #define JSON_NODES 4096
 #include "gateway-json.h"
 
@@ -33,6 +35,7 @@ enum result {
     UNEXPECTED_COST
 };
 
+#ifndef MONID_LAB
 static const char *const message[] = {
     [DONE] = "COMPLETED",
     [NO_KEY] = "Check MONID_API_KEY or file.\nUse a private mode-600 key file.",
@@ -55,6 +58,7 @@ static const char *const message[] = {
     [INCOMPLETE] = "Run incomplete. Check Monid\nruns before retrying.",
     [UNEXPECTED_COST] = "Charge exceeds cap.\nCheck Monid billing."};
 
+#endif
 static struct {
     char data[MAX_REPLY + 1];
     size_t len;
@@ -242,6 +246,7 @@ static enum result decode(enum operation op, int status, const char *provider, c
     return DONE;
 }
 
+#ifndef MONID_LAB
 // O_EXCL is atomic in kui's RAM-only /tmp. Claim the full cap once,
 // without a refund on timeout, crash or an ambiguous provider response.
 static enum result reserve(const char *dir) {
@@ -358,3 +363,4 @@ static enum result execute(const char *provider, const char *endpoint, const cha
         return result;
     return post(RUN, request, provider, endpoint, cost);
 }
+#endif

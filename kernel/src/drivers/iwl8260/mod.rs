@@ -4,6 +4,8 @@ mod association;
 mod ccmp;
 #[cfg(feature = "lab-https")]
 mod https;
+#[cfg(feature = "lab-https")]
+mod monid;
 use crate::net::ipv4;
 mod firmware;
 mod log_record;
@@ -207,6 +209,18 @@ fn attempt(
 
 pub fn probe(devices: &[PciDevice], output: &mut Output) -> core::result::Result<(), DmaFault> {
     let online = crate::boot_argument(b"wifi-log=online");
+    if crate::boot_argument(b"wifi-monid=prompt")
+        && (online
+            || !cfg!(feature = "lab-https")
+            || crate::boot_argument(b"wifi-https=check")
+            || !crate::boot_argument(b"wifi-wpa2=prompt"))
+    {
+        output(
+            "Monid: use WPA2 and HTTPS support without HEAD or online upload",
+            None,
+        );
+        return Ok(());
+    }
     if online
         && (!cfg!(feature = "lab-https")
             || !crate::boot_argument(b"wifi-wpa2=prompt")

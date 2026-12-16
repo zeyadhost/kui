@@ -10,7 +10,10 @@ type Hidden = Zeroizing<Vec<u8>>;
 
 #[derive(Default)]
 pub struct Session {
-    // The WPA2 passphrase is never retained across attempts.
+    // The WPA2 passphrase is never retained across attempts. The two
+    // service credentials are independent and consumed only after DHCP.
+    #[cfg(feature = "lab-https")]
+    pub monid: Option<super::log_record::MonidKey>,
     pub vault: Option<super::vault::Vault>,
     pub ssid: Option<Hidden>,
     attempts: u8,

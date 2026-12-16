@@ -605,7 +605,7 @@ impl<'a> Radio<'a> {
                 Ok(keys) => keys,
                 Err(why) => return Ok(Outcome::HandshakeFailed(why)),
             };
-            self.dhcp(mac, ap, data_keys, log, input.and_then(|s| s.vault.take()))?;
+            self.dhcp(mac, ap, data_keys, log, input)?;
         } else {
             log("wifi: observed matching association response with status 0, stopping");
         }
@@ -738,10 +738,10 @@ impl<'a> Radio<'a> {
         ap: &Beacon,
         keys: DataKeys,
         log: &mut Log,
-        vault: Option<super::vault::Vault>,
+        input: Option<&mut Session>,
     ) -> Result<()> {
         #[cfg(not(feature = "lab-https"))]
-        let _ = vault;
+        let _ = input;
         use super::ccmp;
         use core::arch::x86_64::_rdrand32_step;
         // The prompt already checked RDRAND support. Do not reuse any
@@ -812,7 +812,10 @@ impl<'a> Radio<'a> {
             }
         }
         #[cfg(feature = "lab-https")]
-        if crate::boot_argument(b"wifi-https=check") || crate::boot_argument(b"wifi-log=online") {
+        if crate::boot_argument(b"wifi-https=check")
+            || crate::boot_argument(b"wifi-log=online")
+            || crate::monid::enabled()
+        {
             self.stage = "HTTPS";
             let lease = self.events.data.as_mut().unwrap().start_link()?;
             let mut link = Station {
@@ -820,7 +823,16 @@ impl<'a> Radio<'a> {
                 ap,
                 keys: &keys,
             };
-            if crate::boot_argument(b"wifi-log=online") {
+            if crate::monid::enabled() {
+                super::monid::run(
+                    &mut link,
+                    mac,
+                    lease,
+                    input.and_then(|s| s.monid.take()),
+                    log,
+                );
+            } else if crate::boot_argument(b"wifi-log=online") {
+                let vault = input.and_then(|s| s.vault.take());
                 super::https::upload(&mut link, mac, lease, vault, log);
             } else {
                 super::https::check(&mut link, mac, lease, log)?;

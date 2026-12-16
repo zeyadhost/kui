@@ -1,13 +1,16 @@
 //! Host-only receipt printer. No desktop actions, modules or hardware calls.
 #[path = "../../../kernel/src/gfx/font.rs"]
 mod font;
+extern crate alloc;
 mod ipp;
 mod pwg;
+#[path = "../../../kernel/src/monid/receipt.rs"]
+mod receipt;
 
 use openui_core::{KernelHost, Runtime, StreamingParser, UiNode, Value};
 use std::{env, fs, io::Read, process::ExitCode};
 
-const USAGE: &str = "openui-paper FILE.oui (--file PATH.pwg | --printer ipp://HOST/ipp/print) [--code KUI7V2PM] [--media letter|a4|a5]";
+const USAGE: &str = "openui-paper (FILE.oui | --monid CODE) (--file PATH.pwg | --printer ipp://HOST/ipp/print) [--code KUI7V2PM] [--media letter|a4|a5]";
 const BASE32: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const MAX_SOURCE: u64 = 32768;
 const BODY: usize = 7;
@@ -191,6 +194,12 @@ fn random_code() -> Result<String, String> {
 fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
     let input = args.next().ok_or(USAGE)?;
+    let monid = if input == "--monid" {
+        let code = args.next().ok_or(USAGE)?;
+        Some(receipt::Receipt::decode(&code).ok_or("invalid Monid receipt code")?)
+    } else {
+        None
+    };
     let (mut dest, mut handle, mut paper) = (None, None, None);
     while let Some(flag) = args.next() {
         let value = args.next().ok_or(USAGE)?;
@@ -203,17 +212,25 @@ fn run() -> Result<(), String> {
     }
     let (mode, output) = dest.ok_or(USAGE)?;
     let media = paper.unwrap_or(pwg::Media::LETTER);
-    let code = match handle {
-        Some(s) => s,
-        None => random_code()?,
+    let (code, source) = if let Some(r) = monid {
+        if handle.is_some() {
+            return Err(USAGE.into());
+        }
+        (r.code(), r.surface())
+    } else {
+        let code = match handle {
+            Some(s) => s,
+            None => random_code()?,
+        };
+        let mut source = String::new();
+        fs::File::open(&input)
+            .and_then(|f| f.take(MAX_SOURCE + 1).read_to_string(&mut source))
+            .map_err(|e| format!("{input}: {e}"))?;
+        if source.len() as u64 > MAX_SOURCE {
+            return Err("source exceeds 32 KiB".into());
+        }
+        (code, source)
     };
-    let mut source = String::new();
-    fs::File::open(&input)
-        .and_then(|f| f.take(MAX_SOURCE + 1).read_to_string(&mut source))
-        .map_err(|e| format!("{input}: {e}"))?;
-    if source.len() as u64 > MAX_SOURCE {
-        return Err("source exceeds 32 KiB".into());
-    }
     let sheet = Sheet::layout(&source, &code, media)?;
     let bytes = pwg::encode(&sheet, media);
     if mode == "--file" {
@@ -238,4 +255,30 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[test]
+fn printed_meter_matches_the_display_code() {
+    let record = receipt::Receipt::Completed {
+        fixture: true,
+        charge: Some(124),
+        ms: 520,
+        release: 33,
+    };
+    let code = record.code();
+    let source = receipt::Receipt::decode(&code).unwrap().surface();
+    let sheet = Sheet::layout(&source, &code, pwg::Media::LETTER).unwrap();
+    let text = format!("{:?}", sheet.bands);
+    for label in [
+        "litescrape /github/releases",
+        "$0.000150",
+        "$0.000124",
+        "Fixture",
+        "520 ms",
+        "v0.2.1",
+        &code,
+    ] {
+        assert!(text.contains(label), "{label}");
+    }
+    assert!(!text.contains("Authorization") && !text.contains("Bearer"));
 }

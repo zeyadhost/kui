@@ -13,7 +13,8 @@ flags="-Os -ffreestanding -fno-stack-protector -fno-pie -fno-pic -mno-red-zone -
 make -s -C bearssl-0.6 -j4 CFLAGS="$flags" lib
 cc $flags -Wall -Werror -Ibearssl-0.6/inc -c ../../kernel/src/drivers/iwl8260/tls.c -o tls.o
 cp bearssl-0.6/build/libbearssl.a liblabtls.a
-ar rcs liblabtls.a tls.o
+cc $flags -Wall -Werror -c ../../kernel/src/monid/decode.c -o monid.o
+ar rcs liblabtls.a tls.o monid.o
 python3 - <<'PY'
 import base64,re,struct,pathlib
 pem=pathlib.Path('../tools/cacert-2026-12-03.pem').read_bytes()
