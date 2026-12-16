@@ -8,8 +8,18 @@
 #include <fcntl.h>
 #include <sys/syscall.h>
 
-enum { LOAD = 0x4b10, STORE, FORGET, PERSISTENT, KEYPAIR, CANCELLED, NET_STATE };
+enum { LOAD = 0x4b10, STORE, FORGET, PERSISTENT, KEYPAIR, CANCELLED, NET_STATE, NET_INTERFACE };
 static int ai;
+static char adapter[32];
+static const char *route;
+static void select_route(void) {
+    long n = syscall(SYS_ioctl, ai, NET_INTERFACE, adapter);
+    if (n > 0 && n < (long)sizeof adapter)
+        adapter[n] = 0;
+    else
+        adapter[0] = 0;
+    route = adapter[0] ? adapter : "Unavailable";
+}
 static int frame(const char *s) {
     char buf[4097];
     size_t len = strlen(s);
@@ -42,7 +52,7 @@ static int collect(const byte *p, size_t n) {
 // presence of a resolver file. A configured static fallback may still work.
 enum { NO_DEVICE = 1, NO_LINK, NO_LEASE, INIT_FAILED, NO_DNS };
 static const char *network_error(const char *fallback, int explicit_dns) {
-    // Consult Ethernet only for a wired connection failure or absent COM2.
+    // Consult the primary NIC for socket failures or absent COM2.
     // An ESP-AT station failure and local TLS setup errors stand on their own.
     if (fallback != no_radio && fallback != dns_failure && fallback != tcp_failure)
         return fallback;
@@ -51,7 +61,9 @@ static const char *network_error(const char *fallback, int explicit_dns) {
         return fallback;
     switch (state) {
     case NO_DEVICE: return "No supported network device. Check the adapter.";
-    case NO_LINK: return "No Ethernet link. Connect the cable and reboot.";
+    case NO_LINK:
+        return !strcmp(adapter, "Intel 8260") ? "Wi-Fi link down. Check F1 and reboot."
+                                               : "No Ethernet link. Check the cable.";
     case NO_LEASE: return "No DHCP lease. Check router DHCP and reboot.";
     case INIT_FAILED: return "I219 setup failed. Check the i219 boot message.";
     case NO_DNS: return "No DNS server. Check router DHCP settings.";
@@ -105,11 +117,14 @@ static int post(const char *path, const char *json, const char *key) {
     char headers[KEY_MAX + 512];
     read_timeout = key ? 60000 : 12000;
     // With no LAN resolver, use the already associated ESP-AT station.
-    int radio = !server && access("/etc/resolv.conf", R_OK) != 0;
+    select_route();
+    int radio = strcmp(adapter, "Intel 8260") && !server && access("/etc/resolv.conf", R_OK) != 0;
     failure = NULL;
     // Try the selected transport first. Link state can change during DNS,
     // and an explicit resolver does not need the DHCP nameserver.
     const char *err = connect_tls(host, port, server, root, radio);
+    if (radio && err != no_radio)
+        route = "ESP-AT COM2";
     if (err) {
         failure = network_error(err, server != NULL);
         goto end;
@@ -202,6 +217,10 @@ static int pair(void) {
     const int lifetime = 300;
     const long long deadline = millis() + lifetime * 1000LL;
     time_t exp = time(NULL) + lifetime;
+    if (!strcmp(adapter, "Intel 8260") && syscall(SYS_ioctl, ai, PERSISTENT, 0) != 1) {
+        problem = "Missing tagged /home. Attach it and reboot.";
+        goto end;
+    }
     if (syscall(SYS_ioctl, ai, KEYPAIR, secret) != 0)
         goto end;
     identity(secret + 32, pub, code);
@@ -281,8 +300,14 @@ end:
     wipe(reply, sizeof reply);
     if (cancelled)
         notice("Pairing cancelled");
-    else if (!ok)
-        notice(problem);
+    else if (!ok) {
+        char diagnostic[132];
+        if (!strcmp(route, "Unavailable"))
+            snprintf(diagnostic, sizeof diagnostic, "%s", problem);
+        else
+            snprintf(diagnostic, sizeof diagnostic, "%s: %s", route, problem);
+        notice(diagnostic);
+    }
     return ok;
 }
 
@@ -331,13 +356,13 @@ static int ask(const char *prompt, const char *ctx, int n) {
         int status = post("/v1/chat/completions", request, (char *)plain);
         ok = status == 200 && finish_stream();
         if (!ok && !failure)
-            fprintf(stderr, "gateway: incomplete response (HTTP %d)\n", status);
+            fprintf(stderr, "gateway: incomplete response (HTTP %d) via %s\n", status, route);
     }
     if (!ok) {
         if (failure)
-            fprintf(stderr, "gateway: %s\n", failure);
+            fprintf(stderr, "gateway: %s via %s\n", failure, route);
         char line[144];
-        snprintf(line, sizeof line, "KUI_ERR:%s",
+        snprintf(line, sizeof line, "KUI_ERR:%s: %s", route,
                  failure ? failure : "Gateway request failed or incomplete");
         frame(line);
     }
@@ -353,6 +378,7 @@ int main(int argc, char **argv) {
         puts("Gateway busy or unavailable");
         return 1;
     }
+    select_route();
     int ok = 0;
     if (!strcmp(argv[1], "forget") && argc == 2) {
         ok = syscall(SYS_ioctl, ai, FORGET, 0) == 0;

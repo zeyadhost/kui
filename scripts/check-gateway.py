@@ -27,6 +27,9 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 live = "--live" in sys.argv
+desktop_wifi = "--desktop-wifi" in sys.argv
+if live and desktop_wifi:
+    raise SystemExit("The desktop Wi-Fi fixture is offline only")
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 rows = runpy.run_path("scripts/terminal-cells.py")["rows"]
 secret = secrets.token_hex(24).encode()
@@ -166,7 +169,7 @@ def guest_pair():
         keys("f3")
         time.sleep(.5)
         type_line("gateway status")
-        wait_for("Gateway key "+fingerprint, "paired")
+        wait_for("Gateway key "+fingerprint+r" \(persistent\)", "paired")
         return
     keys("f3")
     time.sleep(.5)
@@ -204,6 +207,53 @@ def openssl(*args):
     subprocess.run(["openssl", *args], cwd=temp, check=True, stderr=subprocess.PIPE)
 
 
+def install_desktop_fixture(root):
+    # Stand in only for the physical device and its already verified ACK.
+    # Use the production handoff, NIC registration, guest stack and vault.
+    kernel = temp/"kernel"
+    shutil.copytree("kernel", kernel, ignore=shutil.ignore_patterns("target"))
+    for name in ("assets", "openui-core", "userspace", "build"):
+        (temp/name).symlink_to(Path(name).resolve())
+    with (kernel/"Cargo.toml").open("a") as f:
+        f.write("\n[workspace]\n")
+    path = kernel/"src/drivers/iwl8260/mod.rs"
+    marker = 'output("wifi: 8086:24f3 absent, skipped", None);'
+    source = path.read_text()
+    assert source.count(marker) == 1
+    path.write_text(source.replace(marker, """
+        use crate::drivers::virtio_net as nic;
+        if crate::wifi_desktop() {
+            if let Some(mac) = nic::init(devices) {
+                struct TestRadio(Timer);
+                impl desktop::Device for TestRadio {
+                    fn send(&mut self, f: &[u8]) -> Result<()> {
+                        // The physical radio waits for completion. The fixture's
+                        // virtio ring can temporarily run out of free descriptors.
+                        self.0.poll(100_000, "fixture TX timeout", || Ok(nic::send_frame(f)))
+                    }
+                    fn recv(&mut self, f: &mut [u8]) -> Result<usize> {
+                        if !nic::link_up() { return Err("fixture disconnected"); }
+                        Ok(nic::recv_frame(f).unwrap_or(0))
+                    }
+                    fn stop(&mut self) -> core::result::Result<(), StopError> { Ok(()) }
+                }
+                let lease = ipv4::DhcpMessage {
+                    xid: 1, msg_type: 5, lease_seconds: Some(3600), subnet_supplied: true, yiaddr: [10,0,2,15],
+                    subnet_mask: [255,255,255,0], server_id: [10,0,2,2],
+                    router: [10,0,2,2], dns: [10,0,2,2],
+                };
+                desktop::attach(mac, lease, alloc::boxed::Box::new(TestRadio(Timer::new().unwrap())));
+            }
+        }
+    """))
+    subprocess.run(["cargo", "build", "--release", "--locked", "--features", "lab-https"],
+                   cwd=kernel, check=True, env=dict(os.environ, KUI_BUILD_SHA="0"*40))
+    shutil.copyfile(kernel/"target/x86_64-unknown-none/release/kui-kernel", root/"boot/kui-kernel")
+    cfg = root/"boot/limine/limine.conf"
+    cfg.write_text(cfg.read_text().replace("    protocol: limine",
+        "    protocol: limine\n    cmdline: intel-wifi=desktop wifi-wpa2=prompt", 1))
+
+
 def provision_tls():
     openssl("req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
             "-keyout", "root.key", "-out", "ca.pem", "-subj", "/CN=Test root",
@@ -236,6 +286,8 @@ def provision_tls():
     # Only the temporary ISO trusts this CA. Never replace build/kui.iso.
     root = temp/"iso_root"
     shutil.copytree("build/iso_root", root)
+    if desktop_wifi:
+        install_desktop_fixture(root)
     subprocess.run(["build/tools/sdk/bin/musl-gcc", "-Os", "-march=x86-64", "-mno-avx", "-static",
                     "-fno-pie", "-no-pie", "-Wl,-z,separate-code", "-Ibuild/tools/bearssl-0.6/inc", "-Ibuild",
                     f"-DGATEWAY_FIXTURE={tcp.getsockname()[1]}", f'-DFIXTURE_DNS="10.0.2.2:{udp.getsockname()[1]}"',
@@ -248,8 +300,8 @@ def provision_tls():
 
     def serve():
         token = encode(os.urandom(32))
-        for action in ["date", "dns", "tls", "skew", "publish", "cancel",
-                       "publish", "fetch", "fetch", "fetch", "dns", "ask", "desktop"]:
+        errors = [] if desktop_wifi else ["date", "dns", "tls", "skew", "publish", "cancel"]
+        for action in errors + ["publish", "fetch", "fetch", "fetch", "dns", "ask", "desktop"]:
             query, address = udp.recvfrom(1024)
             assert query[12:] == b"\x02ok\x04test\x00\x00\x01\x00\x01"
             if action == "dns":
@@ -408,7 +460,7 @@ def pairing_errors():
         keys("f3")
         time.sleep(.5)
         rpc("set_link", name="nic", up=False)
-        expect_pair_error("No Ethernet link", "down")
+        expect_pair_error("virtio-net: No Ethernet link", "down")
         rpc("set_link", name="nic", up=True)
         expect_pair_error("DNS failed", "dns")
         expect_pair_error("TLS failed", "tls")
@@ -422,7 +474,7 @@ def pairing_errors():
     with boot(temp, "isolated", boot_iso=image, devices=isolated, delay=.085, captures=temp) as (keys, snap):
         keys("f3")
         time.sleep(.5)
-        expect_pair_error("No DHCP lease", "lease")
+        expect_pair_error("virtio-net: No DHCP lease", "lease")
 
 
 def offline_demo():
@@ -431,7 +483,7 @@ def offline_demo():
     time.sleep(.5)
     type_line("gateway status")
     wait_for("No key. Demo mode", "forgotten")
-    expect_pair_error("No supported network device", "absent")
+    expect_pair_error("Intel 8260: Wi-Fi link down" if desktop_wifi else "No supported network device", "absent")
     keys("meta_l", "ret")
     time.sleep(.4)
     type_line("hardware")
@@ -467,13 +519,27 @@ if __name__ == "__main__":
         if live:
             shutil.copyfile("build/kui.iso", image)
             live_vector()
-        else:
+        elif not desktop_wifi:
             pairing_errors()
         for label, test in [("first", guest_pair), ("again", guest_check)]:
             with boot(temp, label, boot_iso=image, devices=devices, delay=.085, captures=temp) as (keys, snap):
                 test()
+            if desktop_wifi:
+                assert b"[net] Intel 8260 online, DHCP bound" in (temp/(label+".log")).read_bytes()
             if secret in disk.read_bytes() or secret in (temp/(label+".log")).read_bytes():
                 raise AssertionError("unexpected plaintext on disk or serial")
-        with boot(temp, "offline", devices=devices[:4], delay=.085, captures=temp) as (keys, snap):
+        if desktop_wifi:
+            with boot(temp, "disconnect", boot_iso=image, devices=devices, delay=.085,
+                      captures=temp, controls=True) as (keys, snap, rpc):
+                rpc("set_link", name="nic", up=False)
+                keys("f3")
+                time.sleep(.5)
+                expect_pair_error("Intel 8260: Wi-Fi link down", "lost")
+                history = (temp/"disconnect.log").read_text()
+                assert "Intel 8260 offline: fixture disconnected" in history
+                assert history.count("desktop disconnected, DMA off") == 1
+                print("Simulated disconnect retired the interface once.")
+        with boot(temp, "offline", boot_iso=image if desktop_wifi else None,
+                  devices=devices[:4], delay=.085, captures=temp) as (keys, snap):
             offline_demo()
         print("Guest forget, demo fallback and plaintext checks passed")

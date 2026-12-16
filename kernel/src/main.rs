@@ -262,7 +262,7 @@ pub extern "C" fn _start() -> ! {
         }
     }
     #[cfg(feature = "wifi-probe")]
-    wifi_probe(&pci_devs, &mut fb, &mut console);
+    let greeting = wifi_probe(&pci_devs, &mut fb, &mut console);
     let usb = xhci::init(&pci_devs);
     crate::drivers::block::init();
     crate::home::init();
@@ -311,6 +311,26 @@ pub extern "C" fn _start() -> ! {
             "com1: unavailable"
         },
     );
+    // Bring the desktop adapter up last, just before net starts polling.
+    // The disposable lab stays before disk discovery and never mounts home.
+    #[cfg(feature = "lab-https")]
+    if wifi_desktop() {
+        // A tagged but unmountable volume is not a persistent vault.
+        // Leave the selected NIC offline instead of pairing into a RAM home.
+        if home::with(|fs| Ok(fs.status() == "persistent")) != Ok(true) {
+            boot_log(&mut fb, &mut console,
+                "wifi: desktop mode requires a mounted tagged /home. Intel 8260 disabled.");
+        } else {
+            boot_log(&mut fb, &mut console,
+                "wifi: desktop mode. Tagged /home mounted. Gateway keys persist across reboots.");
+            if let Err(fault) = iwl8260::probe(&pci_devs, &mut |s, _| {
+                if !s.is_empty() { boot_log(&mut fb, &mut console, s); }
+            }) {
+                fault.report(|s| boot_log(&mut fb, &mut console, s));
+                halt_forever();
+            }
+        }
+    }
     net::init(&pci_devs, &mut |msg| boot_log(&mut fb, &mut console, msg));
     home::set_resolver(net::stats().dns);
     boot_log(&mut fb, &mut console, "desktop: initializing");
@@ -335,8 +355,16 @@ pub extern "C" fn _start() -> ! {
             serial_println!("[data] cannot publish the entire directory tree");
         }
     }
+    #[cfg(feature = "wifi-probe")]
+    if let Some(text) = greeting.as_deref() {
+        desktop.gateway_greeting(text);
+    }
     desktop.render_and_interact(&mut fb);
     fb.present();
+    #[cfg(feature = "wifi-probe")]
+    if greeting.is_some() {
+        desktop.gateway_rendered();
+    }
     #[cfg(feature = "gpu-profile")]
     gpu_profile::init();
     task::init();
@@ -475,16 +503,37 @@ fn wifi_lab() -> bool {
     *LAB.call_once(|| boot_argument(b"intel-wifi=probe"))
 }
 
+// Never upgrade an existing lab command line to a disk-enabled boot.
+#[cfg(feature = "lab-https")]
+pub(crate) fn wifi_desktop() -> bool {
+    !wifi_lab() && boot_argument(b"intel-wifi=desktop")
+}
+
 #[cfg(feature = "wifi-probe")]
-fn wifi_probe(devices: &[pci::PciDevice], fb: &mut Framebuffer, console: &mut BootConsole) {
+fn wifi_probe(devices: &[pci::PciDevice], fb: &mut Framebuffer, console: &mut BootConsole) -> Option<alloc::string::String> {
+    let mut greeting = None;
     if wifi_lab() {
+        boot_log(fb, console, "wifi: probe mode. Radio stops before the desktop.");
         boot_log(fb, console, "wifi: lab boot uses RAM home only. Saved files and vault stay offline.");
+        if boot_argument(b"intel-wifi=desktop") {
+            boot_log(fb, console, "wifi: conflicting modes. Storage stays offline. Radio disabled.");
+            return None;
+        }
         let show_names = boot_argument(b"wifi-ssid=show");
         if show_names {
             boot_log(fb, console, "wifi: names and name hints on screen and F1 only. Serial and KUIBOOT.LOG omit them.");
         }
         if let Err(fault) = iwl8260::probe(devices, &mut |line, local_name| {
-            if let Some(name) = local_name.filter(|_| show_names) {
+            // Transient local overlay only. Never enter serial, history or export.
+            if line == "gateway-code" {
+                fb.fill_rect(0, 0, fb.width, 96, 0);
+                if let Some(code) = local_name.filter(|s| s.len() == 8 && s.is_ascii()) {
+                    fb.draw_text_scaled(12, 8, &format!("{}-{}", &code[..4], &code[4..]), 0xffffff, 4);
+                }
+                fb.present();
+            } else if line == "gateway-text" {
+                greeting = local_name.map(alloc::string::String::from);
+            } else if let Some(name) = local_name.filter(|_| show_names) {
                 // Only the public prefix can reach the two external sinks.
                 if !line.is_empty() {
                     let _ = drivers::lab_log::line(line);
@@ -502,4 +551,5 @@ fn wifi_probe(devices: &[pci::PciDevice], fb: &mut Framebuffer, console: &mut Bo
             halt_forever();
         }
     }
+    greeting
 }

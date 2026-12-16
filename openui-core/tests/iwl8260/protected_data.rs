@@ -178,7 +178,7 @@ fn reject_unverified_mpdu_and_wrong_transaction() {
 #[test]
 fn ethernet_starts_only_after_ack_and_keeps_pn_across_protocols() {
     let (ap, k, mut e) = setup();
-    assert!(e.data.as_mut().unwrap().start_link().is_err());
+    assert!(e.data.as_mut().unwrap().start_link(true).is_err());
     for (slot, kind) in [(4, 2), (5, 5)] {
         e.data
             .as_mut()
@@ -189,8 +189,8 @@ fn ethernet_starts_only_after_ack_and_keeps_pn_across_protocols() {
         e.page(&response(kind, slot == 4, 5, |_| {})).unwrap();
     }
     let p = e.data.as_mut().unwrap();
-    assert_eq!(p.start_link().unwrap().yiaddr, IP);
-    assert!(p.start_link().is_err());
+    assert_eq!(p.start_link(true).unwrap().yiaddr, IP);
+    assert!(p.start_link(true).is_err());
     let mut bytes = vec![255; 42];
     bytes[6..12].copy_from_slice(&LOCAL);
     bytes[12..14].copy_from_slice(&[8, 6]);
@@ -210,14 +210,112 @@ fn ethernet_starts_only_after_ack_and_keeps_pn_across_protocols() {
     bytes.resize(1514, 0);
     bytes[0..6].copy_from_slice(&AP);
     bytes[13] = 0;
-    for slot in 7..=254 {
+    for pn in 4u16..=4096 {
+        let slot = (pn + 3) as u8;
+        assert_eq!(p.next_slot(), Ok(slot));
         let tx = p.ethernet(&ap, &k, 0x4000, &bytes).unwrap();
         assert_eq!(&tx.cmd[76..82], &AP);
-        assert_eq!(tx.cmd[84], slot - 3);
+        assert_eq!(tx.cmd[84..86], pn.to_le_bytes());
+        assert!(p.next_slot().is_err());
         let mut ack = [0; 44];
         ack[0] = 1;
         ack[36] = 1;
         p.completion(slot, &ack).unwrap();
     }
     assert!(p.next_slot().is_err());
+}
+
+fn desktop_ack(mask: Option<[u8; 4]>) -> (association::Beacon, wpa::DataKeys, wire::Events) {
+    let (ap, k, mut e) = setup();
+    for (slot, kind) in [(4, 2), (5, 5)] {
+        e.data
+            .as_mut()
+            .unwrap()
+            .transmit(&ap, &k, slot, 0x1000)
+            .unwrap();
+        e.page(&done(slot)).unwrap();
+        e.page(&response(kind, slot == 4, 5, |b| {
+            b.pop();
+            // A mask in the offer alone must never qualify the ACK.
+            if let Some(value) = if kind == 2 {
+                Some([255, 255, 255, 0])
+            } else {
+                mask
+            } {
+                b.extend([1, 4]);
+                b.extend(value);
+            }
+            b.extend([3, 4]);
+            b.extend(SERVER);
+            b.extend([6, 4]);
+            b.extend(SERVER);
+            b.extend([51, 4, 0, 0, 0, 60, 255]);
+        }))
+        .unwrap();
+    }
+    (ap, k, e)
+}
+
+#[test]
+fn desktop_requires_an_explicit_ack_subnet() {
+    let (_, _, mut e) = desktop_ack(None);
+    let p = e.data.as_mut().unwrap();
+    assert_eq!(
+        p.start_desktop().unwrap_err(),
+        "DHCP ACK missing explicit subnet mask (option 1)"
+    );
+    assert!(!p.online());
+    for mask in [[255, 255, 0, 0], [255, 255, 255, 0]] {
+        let (_, _, mut e) = desktop_ack(Some(mask));
+        assert_eq!(
+            e.data
+                .as_mut()
+                .unwrap()
+                .start_desktop()
+                .unwrap()
+                .subnet_mask,
+            mask
+        );
+    }
+    for mask in [[0; 4], [255, 0, 255, 0]] {
+        let (_, _, mut e) = desktop_ack(Some(mask));
+        assert!(e.data.as_mut().unwrap().start_desktop().is_err());
+    }
+}
+
+#[test]
+fn desktop_uses_verified_lease_and_retires_on_ap_disconnect() {
+    let (ap, k, mut e) = desktop_ack(Some([255, 255, 255, 0]));
+    let p = e.data.as_mut().unwrap();
+    assert_eq!(p.reply.unwrap().lease_seconds, Some(60));
+    p.reply.as_mut().unwrap().lease_seconds = None;
+    assert!(p.start_desktop().is_err());
+    assert!(!p.online());
+    p.reply.as_mut().unwrap().lease_seconds = Some(60);
+    let lease = p.start_desktop().unwrap();
+    assert_eq!(ccmp::lease_remaining_us(&lease, 59_999_999), Ok(1));
+    assert_eq!(
+        ccmp::lease_remaining_us(&lease, 60_000_000),
+        Err("DHCP lease expired")
+    );
+    let mut arp = [255; 42];
+    arp[6..12].copy_from_slice(&LOCAL);
+    arp[12..14].copy_from_slice(&[8, 6]);
+    let mut ack = [0; 44];
+    ack[0] = 1;
+    ack[36] = 1;
+    for pn in 3u32..=65_536 {
+        let tx = p.ethernet(&ap, &k, 0x4000, &arp).unwrap();
+        if pn == 65_536 {
+            assert_eq!(&tx.cmd[84..92], &[0, 0, 0, 32, 1, 0, 0, 0]);
+        }
+        p.completion((pn + 3) as u8, &ack).unwrap();
+    }
+    let mut f = [0; 26];
+    f[0] = 0xc0;
+    f[4..10].copy_from_slice(&LOCAL);
+    f[10..16].copy_from_slice(&AP);
+    e.page(&over_air(&f, 40)).unwrap(); // wrong BSSID
+    f[16..22].copy_from_slice(&AP);
+    assert_eq!(e.page(&over_air(&f, 40)), Err("AP disconnected station"));
 }

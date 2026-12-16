@@ -182,8 +182,13 @@ impl KuiOs {
             String::from("Pair an OpenUI Gateway key from your phone.")
         };
         let warning = match storage {
-            "persistent" => "Saved on the home disk. Keep the disk private.",
-            "RAM only" => "No home disk. The key will be lost on reboot.",
+            "persistent" if paired => "Key saved in /home. Keep the disk private.",
+            "persistent" => "Keys will be saved in /home across reboots.",
+            #[cfg(feature = "wifi-probe")]
+            "RAM only" if crate::wifi_lab() => "Lab mode keeps /home offline. Keys expire at reboot.",
+            #[cfg(feature = "lab-https")]
+            _ if crate::wifi_desktop() => "Intel 8260 requires a mounted tagged /home.",
+            "RAM only" => "No persistent /home. Keys expire at reboot.",
             _ => "Home disk unavailable.",
         };
         fb.draw_text_clipped(x, y, width, &hint, p.text, false);
@@ -195,7 +200,8 @@ impl KuiOs {
             fb.draw_text_clipped(x, retry_y, width, &retry, p.text, false);
         }
         fb.draw_text_clipped(x, y + 68, width, warning, p.muted, false);
-        fb.draw_text_clipped(x, y + 92, width, "Check the fingerprint after pairing. Never type a key into Run.", p.muted, false);
+        let route = format!("Network: {}. Never type a key into Run.", crate::net::gateway_interface());
+        fb.draw_text_clipped(x, y + 92, width, &route, p.muted, false);
         controls.button(fb, action, if paired {"Forget"} else {"Pair"}, "gateway",
             if paired {ButtonRole::Destructive} else {ButtonRole::Primary},
             (!crate::task::sched::gateway::busy()).then_some(HitKind::Gateway(paired)));

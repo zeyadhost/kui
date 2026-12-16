@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! One associated station, bounded protected frames, no persistent interface.
+//! One associated station, bounded protected frames and desktop Ethernet handoff.
 //! CCMP runs in the 8260. The host owns PN allocation and RX replay checks.
 use super::{
     association::{checked_frame, Beacon, Tx},
@@ -42,6 +42,21 @@ pub fn multicast(ap: &Beacon) -> [u8; 12] {
     cmd
 }
 
+const MAX_PN: u64 = (1 << 48) - 1;
+
+fn next_pn(previous: u64) -> Result<u64> {
+    if previous >= MAX_PN {
+        return Err("CCMP PN exhausted");
+    }
+    Ok(previous + 1)
+}
+
+#[test]
+fn reject_packet_number_wrap_before_encoding() {
+    assert_eq!(next_pn(MAX_PN - 1), Ok(MAX_PN));
+    assert_eq!(next_pn(MAX_PN), Err("CCMP PN exhausted"));
+}
+
 pub struct Probe {
     ap: [u8; 6],
     local: [u8; 6],
@@ -51,6 +66,8 @@ pub struct Probe {
     // Non-QoS and QoS priority zero share counter zero.
     pn: [[u64; 16]; 2],
     slot: u8,
+    tx_pn: u64,
+    tx_limit: u64,
     online: bool,
     pub incoming: VecDeque<Vec<u8>>,
     offer: Option<DhcpMessage>,
@@ -68,6 +85,8 @@ impl Probe {
             group_id: keys.id,
             pn: [[0; 16], [keys.rsc; 16]],
             slot: 3,
+            tx_pn: 0,
+            tx_limit: 251,
             online: false,
             incoming: VecDeque::new(),
             offer: None,
@@ -80,7 +99,11 @@ impl Probe {
     // (non-QoS) to the AP. Even broadcast IP uses the pairwise key to the AP.
     // Slots 4 and 5 start the fresh TK at PN 1 and 2. No slot wraps.
     pub fn transmit(&mut self, ap: &Beacon, keys: &DataKeys, slot: u8, addr: u32) -> Result<Tx> {
-        if !(4..=5).contains(&slot) || slot != self.slot + 1 || ap.bssid != self.ap {
+        if !(4..=5).contains(&slot)
+            || self.online
+            || Some(slot) != self.slot.checked_add(1)
+            || ap.bssid != self.ap
+        {
             return Err("invalid CCMP TX order");
         }
         let dhcp = match slot {
@@ -107,7 +130,7 @@ impl Probe {
         self.online
     }
 
-    pub fn start_link(&mut self) -> Result<DhcpMessage> {
+    pub fn start_link(&mut self, pairing: bool) -> Result<DhcpMessage> {
         let lease = self
             .reply
             .filter(|r| r.msg_type == DHCP_ACK)
@@ -115,15 +138,38 @@ impl Probe {
         if self.slot != 5 || !matches!(self.status, Some(1 | 2)) || self.online {
             return Err("invalid link transition");
         }
+        // Keep the one-shot HEAD and log modes on their original slot budget.
+        if pairing {
+            self.tx_limit = 4096;
+        }
         self.online = true;
         Ok(lease)
     }
 
+    pub fn start_desktop(&mut self) -> Result<DhcpMessage> {
+        let lease = self.reply.ok_or("missing DHCP ACK")?;
+        if !lease.subnet_supplied {
+            return Err("DHCP ACK missing explicit subnet mask (option 1)");
+        }
+        let mask = u32::from_be_bytes(lease.subnet_mask);
+        if mask == 0
+            || mask.leading_ones() != mask.count_ones()
+            || !unicast(lease.router)
+            || !unicast(lease.dns)
+            || lease.lease_seconds.unwrap_or(0) == 0
+        {
+            return Err("DHCP ACK missing lease duration, subnet, gateway or DNS");
+        }
+        self.start_link(false)?;
+        self.tx_limit = MAX_PN;
+        Ok(lease)
+    }
+
     pub fn next_slot(&self) -> Result<u8> {
-        if !self.online || !matches!(self.status, Some(1 | 2)) || self.slot >= 254 {
+        if !self.online || !matches!(self.status, Some(1 | 2)) || self.tx_pn >= self.tx_limit {
             return Err("CCMP packet budget or incomplete TX");
         }
-        Ok(self.slot + 1)
+        Ok(self.slot.wrapping_add(1))
     }
 
     pub fn ethernet(
@@ -168,7 +214,12 @@ impl Probe {
         frame.extend(self.local);
         frame.extend(dst);
         frame.extend([0, 0]);
-        frame.extend([slot - 3, 0, 0, 0x20, 0, 0, 0, 0]);
+        // A synchronous TX completion releases one ring slot. Its index
+        // wraps every 256 frames, but the CCMP PN must never repeat under
+        // this TK. Desktop mode uses all 48 bits and stops before wrap.
+        let pn = next_pn(self.tx_pn)?;
+        let [lo, hi, b2, b3, b4, b5, _, _] = pn.to_le_bytes();
+        frame.extend([lo, hi, 0, 0x20, b2, b3, b4, b5]);
         frame.extend(&LLC_IP[..6]);
         frame.extend(kind);
         frame.extend(ip);
@@ -177,6 +228,7 @@ impl Probe {
         tx.cmd[24..40].copy_from_slice(&*keys.pair);
         // SCD includes the eight-byte MIC supplied by the device.
         tx.count = (u16::from_le_bytes(tx.count) + 2).to_le_bytes();
+        self.tx_pn = pn;
         self.slot = slot;
         self.status = None;
         self.reply = None;
@@ -191,6 +243,22 @@ impl Probe {
             self.status = Some(data[36]);
         }
         Ok(())
+    }
+
+    // Management frames have no CCMP payload on this WPA2 path. Only a
+    // disassociation or deauthentication from this BSS ends the link.
+    pub fn disconnected(&self, data: &[u8], channel: u16) -> bool {
+        self.online
+            && self.channel == channel
+            && checked_frame(data).is_some_and(|f| {
+                f.len() >= 26
+                    && matches!(f[0], 0xa0 | 0xc0)
+                    && f[1] & 0xc7 == 0
+                    && f[22] & 15 == 0
+                    && (f[4..10] == self.local || f[4..10] == [255; 6])
+                    && f[10..16] == self.ap
+                    && f[16..22] == self.ap
+            })
     }
 
     pub fn receive(&mut self, data: &[u8], channel: u16) {
@@ -320,6 +388,20 @@ impl Probe {
     }
 }
 
+pub const LEASE_EXPIRED: &str = "DHCP lease expired";
+pub const NO_DURATION: &str = "DHCP ACK missing lease duration";
+
+pub fn lease_remaining_us(lease: &DhcpMessage, elapsed_us: u64) -> Result<u64> {
+    match lease.lease_seconds {
+        None | Some(0) => Err(NO_DURATION),
+        Some(u32::MAX) => Ok(u64::MAX),
+        Some(seconds) => (u64::from(seconds) * 1_000_000)
+            .checked_sub(elapsed_us)
+            .filter(|&left| left != 0)
+            .ok_or(LEASE_EXPIRED),
+    }
+}
+
 fn unicast(ip: [u8; 4]) -> bool {
     matches!(ip[0],1..=126|128..=223)
 }
@@ -329,6 +411,8 @@ fn unicast(ip: [u8; 4]) -> bool {
 fn valid_options(mut b: &[u8]) -> bool {
     let mut kind = false;
     let mut server = false;
+    let mut duration = false;
+    let mut subnet = false;
     while let Some((&code, rest)) = b.split_first() {
         b = rest;
         match code {
@@ -345,7 +429,9 @@ fn valid_options(mut b: &[u8]) -> bool {
         match code {
             53 if !kind && len == 1 => kind = true,
             54 if !server && len == 4 => server = true,
-            53 | 54 => return false,
+            51 if !duration && len == 4 => duration = true,
+            1 if !subnet && len == 4 => subnet = true,
+            1 | 51 | 53 | 54 => return false,
             _ => {}
         }
         b = tail;

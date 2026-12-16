@@ -57,8 +57,13 @@ impl Session {
             log("wifi: We recommend an isolated test AP and a disposable passphrase.");
             log("wifi: Check Caps Lock and US layout. Only Shift makes capitals here.");
             log("wifi: In plain kui, press F3 to test sample characters. Never type a secret there.");
-            if crate::boot_argument(b"wifi-monid=prompt") {
+            if !crate::wifi_lab() {
+                log("wifi: F2 keeps Intel 8260 DMA active with persistent /home mounted.");
+            } else if crate::boot_argument(b"wifi-monid=prompt") {
                 log("Monid: optional single paid GitHub releases lookup after DHCP.");
+            } else if crate::boot_argument(b"wifi-gateway=pair") {
+                log("gateway: pair on your phone, then send one fixed model prompt (may use credit).");
+                log("gateway: RAM only. No log upload. Do not photograph the pairing code.");
             } else if crate::boot_argument(b"wifi-log=online") {
                 log("wifi: After DHCP send a redacted boot log to kernelui.pages.dev, then stop.");
             } else if crate::boot_argument(b"wifi-https=check") {
@@ -66,9 +71,19 @@ impl Session {
             } else {
                 log("wifi: After M4 the radio will request a DHCP lease over CCMP, then stop.");
             }
-            log("wifi: F2 confirms the WPA2 lab test. Esc cancels.");
+            if crate::wifi_lab() {
+                log("wifi: F2 confirms the WPA2 lab test. Esc cancels.");
+            } else {
+                log("wifi: F2 connects for this desktop session. Esc cancels.");
+            }
         } else {
-            log("wifi: Handshake failed. F2 retries once with the same SSID. Esc cancels.");
+            if crate::boot_argument(b"wifi-gateway=pair") {
+                log("gateway: F2 retries once with the same SSID. Esc cancels.");
+            } else if crate::wifi_lab() {
+                log("wifi: Handshake failed. F2 retries once with the same SSID. Esc cancels.");
+            } else {
+                log("wifi: Connection failed. F2 retries once with the same SSID. Esc cancels.");
+            }
         }
         timer.poll(120_000_000, "lab confirmation timed out", || {
             ps2::poll();
@@ -79,7 +94,11 @@ impl Session {
             }
         })?;
         ps2::clear_boot_keys();
-        log("wifi: WPA2 lab, US keyboard, input hidden. Enter accepts, Esc cancels (120s).");
+        if crate::wifi_lab() {
+            log("wifi: WPA2 lab, US keyboard, input hidden. Enter accepts, Esc cancels (120s).");
+        } else {
+            log("wifi: WPA2 desktop, US keyboard, input hidden. Enter accepts, Esc cancels (120s).");
+        }
         if self.ssid.is_none() {
             log("wifi: type the SSID of your access point");
             let ssid = hidden(timer, 32, "SSID must be 1-32 printable US ASCII characters")?;
@@ -132,7 +151,7 @@ fn credentials(ssid: Zeroizing<Vec<u8>>, password: &mut [u8]) -> Result<Credenti
     Ok(keys)
 }
 
-fn random(bytes: &mut [u8]) -> Result<()> {
+pub(super) fn random(bytes: &mut [u8]) -> Result<()> {
     for chunk in bytes.chunks_exact_mut(8) {
         let mut word = Zeroizing::new(0u64);
         if !(0..10).any(|_| unsafe { _rdrand64_step(&mut word) == 1 }) {

@@ -188,6 +188,8 @@ pub struct Events {
     pub complete: bool,
     pub survey: Survey,
     pub exchange: Option<Exchange>,
+    pub exchange_frames: u32,
+    auth_retried: bool,
     pub keys: Option<KeyEvents>,
     pub data: Option<super::ccmp::Probe>,
     phy_gp2: u32,
@@ -292,14 +294,52 @@ impl Events {
 
     pub fn begin_exchange(&mut self, exchange: Exchange) {
         self.phy = None;
+        self.exchange_frames = 0;
         self.exchange = Some(exchange);
     }
 
+    // One completed auth TX may consume an extra Q5 descriptor. Keep
+    // protocol slots (including EAPOL and DHCP) independent of that extra
+    // descriptor. Only one TX is outstanding and its buffer is reused
+    // only after completion. Never rewind the hardware write pointer.
+    pub fn queue_slot(&self, logical: u8) -> u8 {
+        logical.wrapping_add(u8::from(self.auth_retried))
+    }
+
+    pub fn retry_auth(&mut self, step: association::Step, why: &str) -> bool {
+        if self.auth_retried
+            || step != association::Step::Auth
+            || why != "matching response timeout"
+            || !self
+                .exchange
+                .as_ref()
+                .is_some_and(|x| matches!(x.tx, Some(1 | 2)) && x.response.is_none())
+        {
+            return false;
+        }
+        self.auth_retried = true;
+        true
+    }
+
+    pub fn timeout_detail(&self) -> &'static str {
+        if self.exchange_frames == 0 {
+            "no frame arrived"
+        } else {
+            "frame arrived but did not match"
+        }
+    }
+
     fn mpdu(&mut self, data: &[u8]) -> Result<()> {
+        if self.exchange.is_some() {
+            self.exchange_frames = self.exchange_frames.saturating_add(1);
+        }
         let Some((channel, dbm)) = self.phy.take() else {
             return Ok(());
         };
         if let Some(probe) = &mut self.data {
+            if probe.disconnected(data, channel) {
+                return Err("AP disconnected station");
+            }
             probe.receive(data, channel);
             return Ok(());
         }
@@ -351,12 +391,13 @@ impl Events {
                 }
                 self.pending = None;
             } else if id == 0x1c && page[7] == association::QUEUE {
+                let logical = page[6].wrapping_sub(u8::from(self.auth_retried));
                 if let Some(probe) = &mut self.data {
-                    probe.completion(page[6], data)?;
+                    probe.completion(logical, data)?;
                 } else if let Some(exchange) = &mut self.exchange {
-                    exchange.completion(page[6], data)?;
+                    exchange.completion(logical, data)?;
                 } else if let Some(keys) = &mut self.keys {
-                    if keys.slot == Some(page[6]) && keys.status.is_none() {
+                    if keys.slot == Some(logical) && keys.status.is_none() {
                         if data.len() < 44 || data[0] != 1 {
                             return Err("invalid EAPOL TX status");
                         }

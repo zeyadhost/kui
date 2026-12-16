@@ -69,6 +69,8 @@ impl Action {
                         return Err("Firmware did not enter ACPI mode");
                     }
                 }
+                #[cfg(feature = "lab-https")]
+                crate::iwl8260::desktop::shutdown();
                 let saved = gdt_idt::without_interrupts(|| {
                     sleep.events.enter(&mut Ports, sleep.a, sleep.b, sleep.kind)
                 });
@@ -78,6 +80,8 @@ impl Action {
                 Err("Firmware did not power off")
             }
             Self::Restart => {
+                #[cfg(feature = "lab-https")]
+                crate::iwl8260::desktop::shutdown();
                 if let Some(&(port, value)) = RESET.get() {
                     unsafe { outb(port, value) };
                     wait(150, || false);

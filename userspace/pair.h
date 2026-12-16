@@ -3,7 +3,9 @@
 #include <bearssl.h>
 #include <stdint.h>
 #include <string.h>
+#ifndef KUI_LAB
 #include <sys/random.h>
+#endif
 enum { KEY_MAX = 4096, TAG = 16, NONCE = 12 };
 typedef unsigned char byte;
 static void wipe(void *ptr, size_t n) {
@@ -11,7 +13,9 @@ static void wipe(void *ptr, size_t n) {
     while (n--)
         *p++ = 0;
 }
+#ifndef KUI_LAB
 static int random_fill(byte *p, size_t n) { return getrandom(p, n, 0) == (ssize_t)n; }
+#endif
 static void hash(const void *p, size_t n, byte out[32]) {
     br_sha256_context h;
     br_sha256_init(&h);

@@ -56,23 +56,26 @@ impl Session {
 pub enum Outcome {
     Complete,
     HandshakeFailed(&'static str),
+    NetworkFailed(&'static str),
 }
 
-// Only a verified teardown can return an Outcome. Setup, cancellation and
-// containment errors propagate immediately, including on the second attempt.
+// A retry requires a verified teardown. A successful desktop handoff
+// returns Complete with the live device owned by the network layer.
 pub fn run(
     enabled: bool,
     mut attempt: impl FnMut(Option<&mut Session>) -> core::result::Result<Outcome, StopError>,
 ) -> core::result::Result<(), StopError> {
     let mut input = enabled.then(Session::default);
     let mut outcome = attempt(input.as_mut())?;
-    if let (Outcome::HandshakeFailed(_), Some(session)) = (&outcome, input.as_mut()) {
+    if let (Outcome::HandshakeFailed(_) | Outcome::NetworkFailed(_), Some(session)) =
+        (&outcome, input.as_mut())
+    {
         if session.attempts < ATTEMPTS {
             outcome = attempt(Some(session))?;
         }
     }
     match outcome {
         Outcome::Complete => Ok(()),
-        Outcome::HandshakeFailed(why) => Err(why.into()),
+        Outcome::HandshakeFailed(why) | Outcome::NetworkFailed(why) => Err(why.into()),
     }
 }

@@ -32,7 +32,7 @@ const STAGE: usize = CMD + PAGE;
 const CHUNK: usize = 128 * 1024;
 const CSS: usize = STAGE + CHUNK;
 // Q5 follows paging. One 2 KiB frame per TFD, enough for the 1500-byte MTU.
-// No command or payload slot is recycled during the bounded boot exchange.
+// Recycle a Q5 slot only after the corresponding TX completion.
 const MGMT: usize = CSS + (1 + 5 * 8) * PAGE;
 const FRAMES: usize = MGMT + 8 * PAGE;
 pub const PAGES: usize = (FRAMES + 256 * association::SLOT_BYTES) / PAGE;
@@ -48,8 +48,12 @@ const LOAD: u32 = 0x1af0;
 const RX_WRITE: u32 = 0x1bc8;
 const FH_TX: u32 = 1 << 27;
 
-pub struct Radio<'a> {
-    dev: &'a PciDevice,
+pub struct Radio {
+    dev: PciDevice,
+    #[cfg(feature = "lab-https")]
+    pub(super) handoff: Option<Handoff>,
+    #[cfg(feature = "lab-https")]
+    ack_at: Option<u64>,
     timer: Timer,
     base: u64,
     dma: u32,
@@ -61,10 +65,14 @@ pub struct Radio<'a> {
     dest: u32,
     size: usize,
 }
-impl<'a> Radio<'a> {
-    pub fn new(dev: &'a PciDevice, timer: Timer, base: u64, dma: u32) -> Self {
+impl Radio {
+    pub fn new(dev: &PciDevice, timer: Timer, base: u64, dma: u32) -> Self {
         Self {
-            dev,
+            dev: dev.clone(),
+            #[cfg(feature = "lab-https")]
+            handoff: None,
+            #[cfg(feature = "lab-https")]
+            ack_at: None,
             timer,
             base,
             dma,
@@ -385,6 +393,19 @@ impl<'a> Radio<'a> {
                 ptr::write_bytes(page, 0, PAGE);
             }
             self.events.page(&data[..])?;
+            // The ACK may precede the REQUEST's TX completion. Timestamp
+            // its first verified reception, before any logging or TLS work.
+            #[cfg(feature = "lab-https")]
+            if self.ack_at.is_none()
+                && self
+                    .events
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.reply)
+                    .is_some_and(|r| r.msg_type == super::ipv4::DHCP_ACK)
+            {
+                self.ack_at = Some(self.timer.now());
+            }
             self.rx = self.rx.wrapping_add(1);
             fence(Ordering::SeqCst);
             self.write(RX_WRITE, wire::replenish(self.rx));
@@ -548,7 +569,7 @@ impl<'a> Radio<'a> {
             "wifi: scan complete, strongest channel={} RSSI={} dBm",
             ap.channel, ap.dbm
         ));
-        self.associate(mac, &ap, log, keys, input)
+        self.associate(mac, &ap, output, keys, input)
     }
 
     fn setup(&mut self, id: u16, data: &[u8], log: &mut Log) -> Result<()> {
@@ -566,10 +587,11 @@ impl<'a> Radio<'a> {
         &mut self,
         mac: [u8; 6],
         ap: &Beacon,
-        log: &mut Log,
+        output: &mut Output,
         keys: Option<Credentials>,
         input: Option<&mut Session>,
     ) -> Result<Outcome> {
+        let log = &mut |s: &str| output(s, None);
         let q = u32::from(association::QUEUE);
         self.stage = "PHY context";
         log("wifi: adding PHY and MAC contexts, binding and station");
@@ -605,7 +627,25 @@ impl<'a> Radio<'a> {
                 Ok(keys) => keys,
                 Err(why) => return Ok(Outcome::HandshakeFailed(why)),
             };
-            self.dhcp(mac, ap, data_keys, log, input)?;
+            let result = self.dhcp(mac, ap, data_keys, output, input);
+            if let Err(why) = result {
+                // Expiry ends this probe. Never offer a replay of the exchange.
+                if matches!(why, super::ccmp::LEASE_EXPIRED | super::ccmp::NO_DURATION) {
+                    return Err(why);
+                }
+                if crate::boot_argument(b"wifi-gateway=pair")
+                    || crate::boot_argument(b"intel-wifi=desktop")
+                {
+                    if self.stage.starts_with("DHCP") {
+                        output(
+                            "wifi: no DHCP lease. Check the access point DHCP service.",
+                            None,
+                        );
+                    }
+                    return Ok(Outcome::NetworkFailed(why));
+                }
+                return Err(why);
+            }
         } else {
             log("wifi: observed matching association response with status 0, stopping");
         }
@@ -614,6 +654,38 @@ impl<'a> Radio<'a> {
 
     fn exchange(&mut self, mac: [u8; 6], ap: &Beacon, step: Step, log: &mut Log) -> Result<u16> {
         self.stage = step.label();
+        for attempt in 1..=2 {
+            if step == Step::Auth {
+                log(&format!("wifi: auth attempt {attempt}/2"));
+            }
+            match self.exchange_once(mac, ap, step, log) {
+                Err(why @ "matching response timeout") => {
+                    log(&format!(
+                        "wifi: {}: {why}, {} (RX MPDUs={})",
+                        step.label(),
+                        self.events.timeout_detail(),
+                        self.events.exchange_frames
+                    ));
+                    // Transaction 2 carries no per-request ID. A late reply
+                    // can complete this same Open System exchange. Require
+                    // the new TX completion and the same AP/channel checks.
+                    if !self.events.retry_auth(step, why) {
+                        return Err(why);
+                    }
+                }
+                result => return result,
+            }
+        }
+        Err("matching response timeout")
+    }
+
+    fn exchange_once(
+        &mut self,
+        mac: [u8; 6],
+        ap: &Beacon,
+        step: Step,
+        log: &mut Log,
+    ) -> Result<u16> {
         let slot = usize::from(step.slot());
         let offset = FRAMES + slot * association::SLOT_BYTES;
         let tx = ap.tx(mac, step, self.address(offset))?;
@@ -671,6 +743,9 @@ impl<'a> Radio<'a> {
     fn submit(&self, slot: usize, tx: &association::Tx) {
         let offset = FRAMES + slot * association::SLOT_BYTES;
         self.store(offset, &tx.cmd);
+        let slot = self.events.queue_slot(slot as u8);
+        self.store(offset + 2, &[slot]);
+        let slot = usize::from(slot);
         self.store(MGMT + slot * 128, &tx.tfd);
         // iwlagn_scd_bc_tbl: 256 LE16 entries plus the first 64 mirrored.
         let count = SCHED + 2 * (320 * usize::from(association::QUEUE) + slot);
@@ -681,7 +756,7 @@ impl<'a> Radio<'a> {
         fence(Ordering::SeqCst);
         self.write(
             0x460,
-            (u32::from(association::QUEUE) << 8) | (slot as u32 + 1),
+            (u32::from(association::QUEUE) << 8) | u32::from((slot as u8).wrapping_add(1)),
         );
     }
 
@@ -737,11 +812,12 @@ impl<'a> Radio<'a> {
         mac: [u8; 6],
         ap: &Beacon,
         keys: DataKeys,
-        log: &mut Log,
+        output: &mut Output,
         input: Option<&mut Session>,
     ) -> Result<()> {
         #[cfg(not(feature = "lab-https"))]
         let _ = input;
+        let log = &mut |s: &str| output(s, None);
         use super::ccmp;
         use core::arch::x86_64::_rdrand32_step;
         // The prompt already checked RDRAND support. Do not reuse any
@@ -812,17 +888,42 @@ impl<'a> Radio<'a> {
             }
         }
         #[cfg(feature = "lab-https")]
+        if crate::wifi_desktop() {
+            self.stage = "desktop handoff";
+            let data = self.events.data.as_mut().ok_or("missing CCMP state")?;
+            let lease = data.start_desktop()?;
+            self.handoff = Some(Handoff {
+                mac,
+                ap: ap.clone(),
+                keys,
+                lease,
+                start: self.ack_at.ok_or("missing DHCP ACK time")?,
+            });
+            return Ok(());
+        }
+        #[cfg(feature = "lab-https")]
         if crate::boot_argument(b"wifi-https=check")
             || crate::boot_argument(b"wifi-log=online")
             || crate::monid::enabled()
+            || crate::boot_argument(b"wifi-gateway=pair")
         {
             self.stage = "HTTPS";
-            let lease = self.events.data.as_mut().unwrap().start_link()?;
+            let lease = self
+                .events
+                .data
+                .as_mut()
+                .unwrap()
+                .start_link(crate::boot_argument(b"wifi-gateway=pair"))?;
+            let timer = self.timer;
+            let ack_at = self.ack_at.ok_or("missing DHCP ACK time")?;
             let mut link = Station {
                 radio: self,
                 ap,
                 keys: &keys,
             };
+            if crate::boot_argument(b"wifi-gateway=pair") {
+                return super::gateway::run(&mut link, mac, lease, timer, ack_at, output);
+            }
             if crate::monid::enabled() {
                 super::monid::run(
                     &mut link,
@@ -843,13 +944,13 @@ impl<'a> Radio<'a> {
 }
 
 #[cfg(feature = "lab-https")]
-struct Station<'a, 'b> {
-    radio: &'a mut Radio<'b>,
+struct Station<'a> {
+    radio: &'a mut Radio,
     ap: &'a Beacon,
     keys: &'a DataKeys,
 }
 #[cfg(feature = "lab-https")]
-impl super::https::Link for Station<'_, '_> {
+impl super::https::Link for Station<'_> {
     fn send(&mut self, frame: &[u8], deadline: super::timing::HttpsDeadline) -> Result<()> {
         let r = &mut self.radio;
         let slot = r.events.data.as_ref().unwrap().next_slot()? as usize;
@@ -885,7 +986,79 @@ impl super::https::Link for Station<'_, '_> {
         else {
             return Ok(0);
         };
-        buf[..f.len()].copy_from_slice(&f);
+        buf.get_mut(..f.len())
+            .ok_or("short Ethernet receive buffer")?
+            .copy_from_slice(&f);
         Ok(f.len())
+    }
+}
+
+#[cfg(feature = "lab-https")]
+pub(super) struct Handoff {
+    pub mac: [u8; 6],
+    pub lease: super::ipv4::DhcpMessage,
+    ap: Beacon,
+    keys: DataKeys,
+    start: u64,
+}
+
+#[cfg(feature = "lab-https")]
+pub(super) struct Connected {
+    pub radio: Radio,
+    pub link: Handoff,
+}
+
+#[cfg(feature = "lab-https")]
+impl Connected {
+    fn station(&mut self) -> Result<Station<'_>> {
+        let elapsed = self.radio.timer.now().wrapping_sub(self.link.start) / self.radio.timer.0;
+        super::ccmp::lease_remaining_us(&self.link.lease, elapsed)?;
+        Ok(Station {
+            radio: &mut self.radio,
+            ap: &self.link.ap,
+            keys: &self.link.keys,
+        })
+    }
+}
+
+#[cfg(feature = "lab-https")]
+impl super::desktop::Device for Connected {
+    fn send(&mut self, frame: &[u8]) -> Result<()> {
+        use super::https::Link;
+        let timer = self.radio.timer;
+        self.station()?
+            .send(
+                frame,
+                super::timing::HttpsDeadline {
+                    start: timer.now(),
+                    ticks_per_us: timer.0,
+                    limit_us: 400_000,
+                },
+            )
+            .map_err(|why| {
+                if why == "HTTPS boot deadline" {
+                    "CCMP TX timeout"
+                } else {
+                    why
+                }
+            })
+    }
+    fn recv(&mut self, frame: &mut [u8]) -> Result<usize> {
+        use super::https::Link;
+        let mut station = self.station()?;
+        // The first page often contains PHY metadata only. Drain through
+        // the matching MPDU without spinning indefinitely under load.
+        for _ in 0..16 {
+            let n = station.recv(frame)?;
+            if n != 0 || station.radio.closed() & 0xfff == u16::from(station.radio.rx) {
+                return Ok(n);
+            }
+        }
+        Ok(0)
+    }
+    fn stop(&mut self) -> core::result::Result<(), StopError> {
+        self.radio.stop()?;
+        crate::mm::pmm::free_contiguous(self.radio.dma as u64, PAGES);
+        Ok(())
     }
 }

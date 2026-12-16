@@ -1189,6 +1189,7 @@ fn https_wait_shares_the_session_deadline_even_across_tsc_wrap() {
     let deadline = timing::HttpsDeadline {
         start,
         ticks_per_us: 2400,
+        limit_us: 15_000_000,
     };
     let at = |us: u64| start.wrapping_add(us * 2400);
     assert_eq!(deadline.tx_wait(at(0)), Ok((400_000, "CCMP TX timeout")));
@@ -1323,4 +1324,108 @@ fn monid_and_pages_vaults_are_not_interchangeable() {
     assert!(vault.open(&data).unwrap().as_slice() == key);
     data[112] ^= 1;
     assert!(vault.open(&data).is_none());
+}
+
+#[test]
+fn one_network_retry_only_after_contained_teardown() {
+    use retry::Outcome::*;
+    for fail_twice in [false, true] {
+        let mut count = 0;
+        let result = retry::run(true, |session| {
+            assert!(session.is_some());
+            count += 1;
+            Ok(if count == 1 || fail_twice {
+                NetworkFailed("DHCP ACK timeout")
+            } else {
+                Complete
+            })
+        });
+        assert_eq!(count, 2);
+        assert_eq!(result.is_err(), fail_twice);
+    }
+}
+
+#[test]
+fn gateway_http_bounds_the_stream_and_requires_complete_relay_json_transport() {
+    #[derive(Default)]
+    struct Body(u16, Vec<u8>);
+    impl reply::Sink for Body {
+        fn status(&mut self, code: u16) {
+            self.0 = code;
+        }
+        fn byte(&mut self, b: u8) -> Option<bool> {
+            self.1.push(b);
+            Some(false)
+        }
+    }
+    fn read(raw: &str) -> Option<Body> {
+        let mut body = Body::default();
+        let mut it = raw.bytes();
+        reply::stream(|| it.next(), &mut body)?;
+        Some(body)
+    }
+    let ok=read("HTTP/1.1 103 Early\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n1\r\n}\r\n0\r\n\r\n").unwrap();
+    assert_eq!(ok.0, 200);
+    assert_eq!(ok.1, b"{}");
+    for code in [204, 401, 404, 409, 429, 503] {
+        let reply = read(&format!("HTTP/1.1 {code} Status\r\n\r\nignored")).unwrap();
+        assert_eq!(reply.0, code);
+        assert!(reply.1.is_empty());
+    }
+    for body in [
+        "Content-Length: 3\r\n\r\n{}",
+        "Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n",
+        "Transfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}",
+    ] {
+        assert!(read(&format!("HTTP/1.1 200 OK\r\n{body}")).is_none());
+    }
+    assert!(read(&format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n{}",
+        "x".repeat(65536)
+    ))
+    .is_none());
+}
+
+#[test]
+fn auth_timeout_retries_once_and_keeps_q5_in_order() {
+    let ap = beacon(&wrap(&advertisement(AP)), (6, -50)).unwrap();
+    let mut events = wire::Events::default();
+    let timeout = "matching response timeout";
+    let completion = |slot| {
+        let mut data = [0; 44];
+        data[0] = 1;
+        data[36] = 1;
+        let mut p = packet(0x1c, &data);
+        p[7] = 5;
+        p[6] = slot;
+        p
+    };
+    events.begin_exchange(Exchange::new(Step::Auth, LOCAL, &ap));
+    assert!(!events.retry_auth(Step::Auth, timeout));
+    events.page(&completion(0)).unwrap();
+    assert_eq!(events.timeout_detail(), "no frame arrived");
+    let wrong = response(0xb0, [0, 0, 1, 0, 0, 0]);
+    events.page(&over_air(&wrong, 50)).unwrap();
+    assert_eq!(events.timeout_detail(), "frame arrived but did not match");
+    assert!(!events.retry_auth(Step::Auth, "TX completion timeout"));
+    assert!(!events.retry_auth(Step::Assoc, timeout));
+    assert!(events.retry_auth(Step::Auth, timeout));
+    events.begin_exchange(Exchange::new(Step::Auth, LOCAL, &ap));
+    assert_eq!(events.exchange_frames, 0);
+    events.page(&completion(0)).unwrap();
+    assert_eq!(events.exchange.as_ref().unwrap().tx, None);
+    events.page(&completion(1)).unwrap();
+    assert_eq!(events.exchange.as_ref().unwrap().tx, Some(1));
+    assert!(!events.retry_auth(Step::Auth, timeout));
+    let auth = response(0xb0, [0, 0, 2, 0, 0, 0]);
+    events.page(&over_air(&auth, 50)).unwrap();
+    assert_eq!(
+        events.exchange.as_ref().unwrap().response.unwrap().status,
+        0
+    );
+    events.begin_exchange(Exchange::new(Step::Assoc, LOCAL, &ap));
+    events.page(&completion(2)).unwrap();
+    assert_eq!(events.exchange.as_ref().unwrap().tx, Some(1));
+    assert_eq!(events.queue_slot(5), 6);
+    assert_eq!(events.queue_slot(255), 0);
 }

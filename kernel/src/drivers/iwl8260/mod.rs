@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: MIT
-//! Disposable 8086:24f3 experiment. No driver registration or NIC handle.
+//! The probe is disposable. Desktop mode explicitly transfers the live
+//! radio, keys and DMA arena to one polled network device.
 mod association;
 mod ccmp;
+#[cfg(feature = "lab-https")]
+pub(crate) mod desktop;
+#[cfg(feature = "lab-https")]
+mod gateway;
 #[cfg(feature = "lab-https")]
 mod https;
 #[cfg(feature = "lab-https")]
@@ -189,8 +194,19 @@ fn attempt(
     let mut radio = transport::Radio::new(dev, t, mmio, dma as u32);
     let result = radio.run(&fw, rev, l1, input, output);
     let log = &mut |s: &str| output(s, None);
-    if let Err(why) | Ok(Outcome::HandshakeFailed(why)) = &result {
+    if let Err(why) | Ok(Outcome::HandshakeFailed(why) | Outcome::NetworkFailed(why)) = &result {
         radio.report(why, log);
+    }
+    #[cfg(feature = "lab-https")]
+    if matches!(result, Ok(Outcome::Complete)) && crate::wifi_desktop() {
+        if let Some(link) = radio.handoff.take() {
+            desktop::attach(
+                link.mac,
+                link.lease,
+                alloc::boxed::Box::new(transport::Connected { radio, link }),
+            );
+            return Ok(Outcome::Complete);
+        }
     }
     // Do not recycle any DMA memory unless the device confirmed stop.
     match radio.stop() {
@@ -204,11 +220,29 @@ fn attempt(
     if matches!(result, Ok(Outcome::HandshakeFailed(_))) {
         log("wifi: handshake stopped, DMA off");
     }
+    if let Ok(Outcome::NetworkFailed(why)) = &result {
+        log(&format!("gateway: stopped, DMA off. {why}"));
+    }
     result.map_err(StopError::from)
 }
 
 pub fn probe(devices: &[PciDevice], output: &mut Output) -> core::result::Result<(), DmaFault> {
     let online = crate::boot_argument(b"wifi-log=online");
+    #[cfg(feature = "lab-https")]
+    if crate::wifi_desktop()
+        && (!crate::boot_argument(b"wifi-wpa2=prompt")
+            || online
+            || crate::boot_argument(b"wifi-monid=prompt")
+            || crate::boot_argument(b"wifi-log=usb")
+            || crate::boot_argument(b"wifi-https=check")
+            || crate::boot_argument(b"wifi-gateway=pair"))
+    {
+        output(
+            "wifi: desktop requires wifi-wpa2=prompt without one-shot lab options",
+            None,
+        );
+        return Ok(());
+    }
     if crate::boot_argument(b"wifi-monid=prompt")
         && (online
             || !cfg!(feature = "lab-https")
@@ -217,6 +251,20 @@ pub fn probe(devices: &[PciDevice], output: &mut Output) -> core::result::Result
     {
         output(
             "Monid: use WPA2 and HTTPS support without HEAD or online upload",
+            None,
+        );
+        return Ok(());
+    }
+    if crate::boot_argument(b"wifi-gateway=pair")
+        && (!cfg!(feature = "lab-https")
+            || !crate::boot_argument(b"wifi-wpa2=prompt")
+            || online
+            || crate::boot_argument(b"wifi-monid=prompt")
+            || crate::boot_argument(b"wifi-log=usb")
+            || crate::boot_argument(b"wifi-https=check"))
+    {
+        output(
+            "gateway: requires WPA2 and HTTPS, without Monid, log export or HEAD mode",
             None,
         );
         return Ok(());
@@ -247,6 +295,14 @@ pub fn probe(devices: &[PciDevice], output: &mut Output) -> core::result::Result
         .map_err(StopError::from)
         .and_then(|t| run(dev, t, output))
     {
+        #[cfg(feature = "lab-https")]
+        Ok(()) if desktop::link_up() => {
+            output(
+                "wifi: Intel 8260 associated, DHCP lease handed to desktop. DMA active.",
+                None,
+            );
+            return Ok(());
+        }
         Ok(()) => output("wifi: probe stopped, DMA off", None),
         Err(StopError::Contained(why)) => {
             output(&format!("wifi: stopped: {why}"), None);

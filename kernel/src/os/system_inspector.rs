@@ -801,8 +801,11 @@ impl Inspector {
         let style = controls.style;
         let st = net::stats();
         let connected = st.present && st.link_up;
-        title(fb, style, r, r.y, "Ethernet connection");
-        let state = if !st.present {
+        let wireless = net::adapter_name() == "Intel 8260";
+        title(fb, style, r, r.y, if wireless { "Wi-Fi connection" } else { "Ethernet connection" });
+        let state = if wireless && !connected {
+            "Offline. Check F1 and reboot."
+        } else if !st.present {
             i219::probe_failure().unwrap_or("Adapter unavailable")
         } else if !st.link_up {
             "Disconnected"
@@ -847,17 +850,7 @@ impl Inspector {
             r.y + 22,
             &[
                 ("Link", state.into()),
-                (
-                    "Adapter",
-                    if st.present {
-                        net::adapter_name()
-                    } else if i219::probe_failure().is_some() {
-                        "Intel I219-LM"
-                    } else {
-                        "Unavailable"
-                    }
-                    .into(),
-                ),
+                ("Adapter", net::gateway_interface().into()),
                 ("MAC address", mac),
                 ("IPv4 address", address(st.ip)),
                 ("Gateway", address(st.gateway)),

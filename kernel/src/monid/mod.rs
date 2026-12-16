@@ -10,7 +10,10 @@ static RESULT: spin::Once<Receipt> = spin::Once::new();
 pub const PENDING: &str = "Monid: pending /github/releases, quoted $0.000150";
 
 pub fn enabled() -> bool {
-    crate::wifi_lab() && crate::boot_argument(b"wifi-monid=prompt")
+    crate::wifi_lab()
+        && crate::boot_argument(b"wifi-monid=prompt")
+        && !crate::boot_argument(b"wifi-gateway=pair")
+        && !crate::boot_argument(b"intel-wifi=desktop")
 }
 
 pub fn reserve() -> bool {

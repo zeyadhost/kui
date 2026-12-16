@@ -9,6 +9,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 
@@ -18,15 +19,19 @@ boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 fixture = """
 use crate::drivers::virtio_net as nic;
 use alloc::vec::Vec;
-struct TestLink(Vec<u8>);
+struct TestLink(Vec<u8>, bool);
 impl https::Link for TestLink {
     fn send(&mut self, f:&[u8], _: timing::HttpsDeadline)->Result<()> {
         assert!(!crate::boot_argument(b"fixture-spent"), "refusal sent a frame");
         if f.len()>54 && f[12..14]==[8,0] && f[23]==17 && f[36..38]==[0,53] {
             let mut ans=f[42..].to_vec();
             ans[2..4].copy_from_slice(&[0x81,0x80]);
-            ans[6..8].copy_from_slice(&[0,1]);
-            ans.extend([192,12,0,1,0,1,0,0,0,30,0,4,10,0,2,2]);
+            if self.1 {
+                ans[3]=0x83; // NXDOMAIN
+            } else {
+                ans[6..8].copy_from_slice(&[0,1]);
+                ans.extend([192,12,0,1,0,1,0,0,0,30,0,4,10,0,2,2]);
+            }
             let src=[10,0,2,2]; let dst=[10,0,2,15];
             let udp=ipv4::build_udp(src,dst,53,u16::from_be_bytes([f[34],f[35]]),&ans);
             self.0.extend(&f[6..12]);
@@ -43,9 +48,9 @@ impl https::Link for TestLink {
     }
 }
 let mac=nic::init(devices).unwrap();
-let lease=ipv4::DhcpMessage {xid:1,msg_type:5,yiaddr:[10,0,2,15],subnet_mask:[255,255,255,0],
+let lease=ipv4::DhcpMessage {xid:1,msg_type:5,lease_seconds:Some(3600),subnet_supplied:true,yiaddr:[10,0,2,15],subnet_mask:[255,255,255,0],
     server_id:[10,0,2,2],router:[10,0,2,2],dns:[10,0,2,2]};
-let mut link = TestLink(Vec::new());
+let mut link = TestLink(Vec::new(),false);
 if crate::monid::enabled() {
     if crate::boot_argument(b"fixture-nolease") {
         output("wifi: fixture no lease",None);
@@ -58,6 +63,24 @@ if crate::monid::enabled() {
     if crate::boot_argument(b"fixture-spent") { assert!(crate::monid::reserve()); }
     monid::run(&mut link,mac,lease,session.monid.take(),&mut log);
     crate::serial_println!("fixture-code {}",crate::monid::receipt().code());
+} else if crate::boot_argument(b"wifi-gateway=pair") {
+    if crate::boot_argument(b"fixture-failures") {
+        let mut missing=lease;
+        missing.yiaddr=[0;4];
+        let head=b"HEAD / HTTP/1.1\\r\\nHost: kernelui.pages.dev\\r\\n\\r\\n";
+        output(https::request(&mut link,mac,missing,head,None).unwrap_err(),None);
+        link.1=true;
+        output(https::request(&mut link,mac,lease,head,None).unwrap_err(),None);
+        link.1=false;
+        output(https::request(&mut link,mac,lease,head,None).unwrap_err(),None);
+    } else {
+        let timer=Timer::new().unwrap();
+        let mut lease=lease;
+        if crate::boot_argument(b"fixture-short-lease") { lease.lease_seconds=Some(5); }
+        if let Err(why)=gateway::run(&mut link,mac,lease,timer,timer.now(),output) {
+            output(why,None);
+        }
+    }
 } else if online {
     let mut log = |s:&str|output(s,None);
     let mut fail_first = crate::boot_argument(b"fixture-retry");
@@ -88,7 +111,7 @@ def certs(tmp):
     openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
             "-x509", "-nodes", "-days", "2", "-subj", "/CN=fixture CA",
             "-keyout", "ca.key", "-out", "ca.pem", "-addext", "basicConstraints=critical,CA:TRUE")
-    for host in ("kernelui.pages.dev", "wrong.test", "api.monid.ai"):
+    for host in ("kernelui.pages.dev", "api.thesys.dev", "wrong.test", "api.monid.ai"):
         openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
                 "-nodes", "-subj", f"/CN={host}", "-keyout", host+".key", "-out", "site.csr")
         (tmp/"ext").write_text(f"subjectAltName=DNS:{host}\nbasicConstraints=CA:FALSE\n")
@@ -151,6 +174,14 @@ def image(tmp, port, build, record, monid=False):
         return
     pack(tmp, "lab")
     cfg.write_text(cfg.read_text().replace("intel-wifi=probe", "intel-wifi=probe wifi-wpa2=prompt wifi-log=online"))
+    if "--gateway" in sys.argv:
+        cfg.write_text(cfg.read_text().replace("wifi-log=online", "wifi-gateway=pair"))
+        pack(tmp, "gateway")
+        gateway = cfg.read_text()
+        for name, flag in [("failures", "fixture-failures"), ("lease", "fixture-short-lease")]:
+            cfg.write_text(gateway.replace("wifi-gateway=pair", "wifi-gateway=pair " + flag))
+            pack(tmp, name)
+        return
     pack(tmp, "missing")
     (root/"kui-log.vault").write_bytes(record)
     cfg.write_text(cfg.read_text().rstrip()+"\n    module_path: boot():/kui-log.vault\n")
@@ -325,6 +356,10 @@ def pages(tmp, server):
     server.listen(1)
     server.settimeout(22)
     build = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    if "--gateway" in sys.argv:
+        image(tmp, server.getsockname()[1], build, b"")
+        runpy.run_path("scripts/wifi-gateway-fixture.py")["check"](tmp, server, boot)
+        sys.exit(0)
     provision = runpy.run_path("scripts/setup-lab-log.py")
     provision["build"]()
     token = secrets.token_hex(16)
