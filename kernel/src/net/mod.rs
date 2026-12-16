@@ -20,6 +20,15 @@ use crate::arch::gdt_idt::{interrupts_enabled, without_interrupts};
 use crate::arch::pic_pit::uptime_ms;
 mod nic;
 pub use nic::adapter_name;
+
+// An I219 that failed negotiation never becomes the primary NIC. Keep
+// that distinction visible to Gateway as well as the hardware inspector.
+pub fn gateway_interface() -> &'static str {
+    match adapter_name() {
+        "Unavailable" if crate::drivers::i219::probe_failure().is_some() => "Intel I219-LM",
+        name => name,
+    }
+}
 use crate::drivers::pci::PciDevice;
 
 use self::eth::{

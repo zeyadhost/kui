@@ -408,7 +408,7 @@ def pairing_errors():
         keys("f3")
         time.sleep(.5)
         rpc("set_link", name="nic", up=False)
-        expect_pair_error("No Ethernet link", "down")
+        expect_pair_error("virtio-net: No Ethernet link", "down")
         rpc("set_link", name="nic", up=True)
         expect_pair_error("DNS failed", "dns")
         expect_pair_error("TLS failed", "tls")
@@ -422,7 +422,7 @@ def pairing_errors():
     with boot(temp, "isolated", boot_iso=image, devices=isolated, delay=.085, captures=temp) as (keys, snap):
         keys("f3")
         time.sleep(.5)
-        expect_pair_error("No DHCP lease", "lease")
+        expect_pair_error("virtio-net: No DHCP lease", "lease")
 
 
 def offline_demo():

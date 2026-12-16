@@ -158,6 +158,14 @@ pub(super) fn io(pid: u32, img: &UserImage, f: &TrapFrame) -> Result<i64, i64> {
             result.map(|_| 0)
         }
         0x4b15 => Ok(i64::from(CHANNEL.lock().cancelled)),
+        // NET_INTERFACE returns only a fixed driver label, never MAC or SSID.
+        0x4b17 => {
+            let name = crate::net::gateway_interface().as_bytes();
+            if name.len() >= 32 || img.copy_to_user(f.rdx, name).is_none() {
+                return Err(-14);
+            }
+            Ok(name.len() as i64)
+        }
         // NET_STATE in userspace/gateway.c. Static SLIRP fallback can
         // still carry traffic. Report a missing lease only if it fails.
         0x4b16 => {
