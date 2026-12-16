@@ -41,6 +41,30 @@ Open **System → Clock** in Compact to compare the raw RTC, local desktop time 
 
 For a persistent setting, add `utc-offset=+2` to the Limine entry’s `cmdline:` for a UTC clock and a desktop two hours ahead. With local-time firmware use `rtc=local utc-offset=+2` instead. The default is `rtc=utc utc-offset=+00:00`. Signed offsets range from `-12:00` to `+14:00`, including `-03:30` and `+05:45`. Adjust manually for daylight saving. Invalid clock arguments reset both settings to UTC. Run `make check-clock` for the QEMU comparison.
 
+## OpenUI in Lua 5.4
+
+The [Lua host](openui-lua/run.lua) runs complete local OpenUI programs without Rust, FFI or C modules. Its [language modules](openui-lua/vendor/README.md) reuse Paul Hrimiuc's MIT-licensed openui-lua. A shared cell layout drives a 48×14 terminal and a 32×9 grid on the smaller kui surface.
+
+```sh
+lua5.4 openui-lua/run.lua openui-lua/samples/practice.oui
+lua5.4 openui-lua/run.lua openui-lua/samples/reading.oui --ascii
+lua5.4 openui-lua/run.lua openui-lua/samples/practice.oui --surface > /tmp/practice.xrgb
+lua5.4 openui-lua/test.lua
+```
+
+For keyboard input in a POSIX terminal at least 49 columns by 16 rows, use this subshell to restore the terminal on exit. **Tab / Shift+Tab** or **Down / Up** moves focus. Type into a field, use **Backspace** to erase, **Enter** to activate, **Page Up / Page Down** to scroll and **Ctrl-Q** to quit.
+
+```sh
+( saved=$(stty -g) || exit 1
+  trap 'stty "$saved"' EXIT
+  stty -icanon -echo -ixon min 1 time 0
+  lua5.4 openui-lua/run.lua openui-lua/samples/practice.oui --interactive )
+```
+
+The terminal emits 24-bit SGR and box drawing. `--ascii` emits plain text. Content and editing use printable ASCII, with unsupported glyphs shown as `?`. The raw surface matches [kui_frame](userspace/kui.h) at 256×144, little-endian XRGB8888, 1,024 bytes per row and 147,456 bytes total. A C host can copy the Lua byte string into a frame and call `kui_present`. There is no Lua interpreter in the guest image.
+
+This subset supports windows, cards, rows, columns, text, stats, progress, bound fields, toggles, buttons, scalar state, expressions and local `@Set` / `@Reset` actions. No streaming repair, tool calls or kernel effects. Limits are 32,768 source bytes, 256 statements, depth 24 and 2,048 nodes. Errors use zero-based byte offsets. The [broken sample](openui-lua/samples/broken.oui) reports `unexpected-token @byte 30`.
+
 ## OpenUI Gateway from source
 
 The AI layer is thin. The guest sends the prompt and kernel context to OpenUI Gateway over HTTPS. The desktop evaluates the streamed OpenUI Lang as the reply arrives. Guest pairing requires a build newer than v0.2.1.
