@@ -128,10 +128,22 @@ fn reset(dev: &PciDevice, t: Timer, log: &mut Log) -> Result<bool> {
 }
 
 fn run(dev: &PciDevice, t: Timer, output: &mut Output) -> core::result::Result<(), StopError> {
+    run_attempts(|input| attempt(dev, t, input, output))
+}
+
+fn run_attempts(
+    mut attempt: impl FnMut(Option<&mut retry::Session>) -> core::result::Result<Outcome, StopError>,
+) -> core::result::Result<(), StopError> {
     // A human retry outlasts the association time event. Start fresh with
     // a new radio, DMA arena, firmware session and nonce after teardown.
     retry::run(crate::boot_argument(b"wifi-wpa2=prompt"), |input| {
-        attempt(dev, t, input, output)
+        let mark = crate::drivers::lab_log::online_checkpoint();
+        let result = attempt(input);
+        // A later ACK must not publish this failed attempt or its teardown.
+        if matches!(result, Ok(Outcome::HandshakeFailed(_))) {
+            crate::drivers::lab_log::rewind_online(mark);
+        }
+        result
     })
 }
 

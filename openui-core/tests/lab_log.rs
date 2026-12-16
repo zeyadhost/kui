@@ -299,6 +299,26 @@ fn silent_corruption_does_not_report_success_or_publish_a_bad_chain() {
 }
 
 #[test]
+fn failed_attempt_does_not_consume_the_next_upload_budget() {
+    let mut log = Record::default();
+    log.line("wifi: lab boot");
+    let attempt = log.checkpoint();
+    log.line("wifi: M3 timeout");
+    log.line("wifi: handshake stopped, DMA off");
+    log.line(&"x".repeat(65536));
+    log.rewind(attempt);
+    log.line("wifi: radio ready");
+    let prompt = log.checkpoint();
+    log.line("wifi: retry confirmation");
+    log.rewind(prompt);
+    log.line("wifi: DHCP ACK");
+    assert_eq!(
+        log.online(),
+        b"wifi: lab boot\nwifi: radio ready\nwifi: DHCP ACK\n"
+    );
+}
+
+#[test]
 fn online_snapshot_redacts_before_capping_on_a_line_boundary() {
     let mut r = Record::default();
     for prefix in [

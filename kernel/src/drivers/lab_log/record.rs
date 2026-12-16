@@ -97,7 +97,24 @@ pub(super) fn sanitize(line: &str) -> &str {
     }
 }
 
+pub struct Checkpoint {
+    len: usize,
+    full: bool,
+}
+
 impl Record {
+    pub fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            len: self.lines.len(),
+            full: self.full,
+        }
+    }
+
+    pub fn rewind(&mut self, mark: Checkpoint) {
+        self.lines.truncate(mark.len);
+        self.full = mark.full;
+    }
+
     pub fn online(self) -> Vec<u8> {
         let mut bytes = self.lines.into_bytes();
         const LIMIT: usize = 60 * 1024;

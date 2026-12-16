@@ -7,6 +7,7 @@ use zeroize::Zeroizing;
 
 const MAGIC: &[u8; 8] = b"KUILOG01";
 pub const SIZE: usize = 8 + 16 + 80;
+pub const INVALID: &str = "invalid lab vault format, reprovision kui-log.vault";
 pub const MISSING: &str = "lab-log: ERROR no stored token, upload skipped";
 
 pub fn valid(token: &[u8]) -> bool {
@@ -50,7 +51,7 @@ pub fn present(data: &[u8]) -> Result<bool, &'static str> {
     } else if data.len() == SIZE && data.starts_with(MAGIC) {
         Ok(true)
     } else {
-        Err("invalid lab vault format, reprovision kui-log.vault")
+        Err(INVALID)
     }
 }
 

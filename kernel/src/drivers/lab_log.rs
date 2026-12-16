@@ -21,6 +21,28 @@ pub fn line(msg: &str) -> Option<&str> {
     None
 }
 
+// Only the online recorder is transactional. F1 history and USB retain
+// the whole boot. Never hold the recorder lock across input or radio I/O.
+pub fn online_checkpoint() -> Option<record::Checkpoint> {
+    if !cfg!(feature = "lab-https") || !crate::boot_argument(b"wifi-log=online") {
+        return None;
+    }
+    Some(
+        RECORD
+            .lock()
+            .get_or_insert_with(record::Record::default)
+            .checkpoint(),
+    )
+}
+
+pub fn rewind_online(mark: Option<record::Checkpoint>) {
+    if let Some(mark) = mark {
+        if let Some(record) = RECORD.lock().as_mut() {
+            record.rewind(mark);
+        }
+    }
+}
+
 struct Drive {
     usb: xhci::Volume,
     failed: core::cell::Cell<Option<(u64, usize)>>,

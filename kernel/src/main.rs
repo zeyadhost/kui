@@ -104,18 +104,26 @@ fn chrome_style() -> ChromeStyle {
 static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
 
 fn boot_asset(name: &[u8]) -> Option<&'static [u8]> {
-    let file = MODULE_REQUEST
-        .get_response()?
-        .modules()
-        .iter()
-        .find(|file| file.path().to_bytes().rsplit(|byte| *byte == b'/').next() == Some(name))?;
-    let len = usize::try_from(file.size()).ok()?;
+    checked_boot_asset(name).ok().flatten()
+}
+
+// An optional credential module may be absent, but must never be silently
+// ignored if the loader supplied a named module with unusable metadata.
+fn checked_boot_asset(name: &[u8]) -> Result<Option<&'static [u8]>, ()> {
+    let Some(file) = MODULE_REQUEST.get_response().and_then(|response| {
+        response.modules().iter().find(|file| {
+            file.path().to_bytes().rsplit(|byte| *byte == b'/').next() == Some(name)
+        })
+    }) else {
+        return Ok(None);
+    };
+    let len = usize::try_from(file.size()).map_err(|_| ())?;
     let max_mib = if name == b"sdk.bin" || name == b"bin.tar" { 8 } else { 2 };
     if !(1..=max_mib * 1024 * 1024).contains(&len) || file.addr().is_null() {
-        return None;
+        return Err(());
     }
     // The bootloader's module region is outside kui's frame pool.
-    Some(unsafe { core::slice::from_raw_parts(file.addr(), len) })
+    Ok(Some(unsafe { core::slice::from_raw_parts(file.addr(), len) }))
 }
 
 #[used]

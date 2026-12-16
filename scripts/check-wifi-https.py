@@ -46,16 +46,23 @@ let lease=ipv4::DhcpMessage {xid:1,msg_type:5,yiaddr:[10,0,2,15],subnet_mask:[25
     server_id:[10,0,2,2],router:[10,0,2,2],dns:[10,0,2,2]};
 let mut link = TestLink(Vec::new());
 if online {
-    let mut session = retry::Session::default();
     let mut log = |s:&str|output(s,None);
-    match session.read(Timer::new().unwrap(), &mut log) {
-        Ok(_) => {
-            crate::drivers::lab_log::line("wifi: SSID=private-canary");
-            log("wifi: CCMP RX DHCP ACK verified, address 10.0.2.15");
-            https::upload(&mut link,mac,lease,session.vault.take(),&mut log);
+    let mut fail_first = crate::boot_argument(b"fixture-retry");
+    let result = run_attempts(|input| {
+        let session = input.unwrap();
+        session.read(Timer::new()?, &mut log)?;
+        if fail_first {
+            fail_first = false;
+            log("wifi: simulated M3 timeout");
+            log("wifi: handshake stopped, DMA off");
+            return Ok(Outcome::HandshakeFailed("M3 timeout"));
         }
-        Err(e) => log(e),
-    }
+        crate::drivers::lab_log::line("wifi: SSID=private-canary");
+        log("wifi: CCMP RX DHCP ACK verified, address 10.0.2.15");
+        https::upload(&mut link,mac,lease,session.vault.take(),&mut log);
+        Ok(Outcome::Complete)
+    });
+    if let Err(StopError::Contained(e)) = result { log(e); }
 } else if let Err(e) = https::check(&mut link,mac,lease,&mut |s|output(s,None)) {
     output(e,None);
 }
@@ -111,6 +118,14 @@ def image(tmp, port, build, record):
     (root/"kui-log.vault").write_bytes(record)
     cfg.write_text(cfg.read_text().rstrip()+"\n    module_path: boot():/kui-log.vault\n")
     pack(tmp, "post")
+    normal = cfg.read_text()
+    cfg.write_text(normal.replace("wifi-log=online", "wifi-log=online fixture-retry"))
+    pack(tmp, "retry")
+    cfg.write_text(normal)
+    (root/"kui-log.vault").write_bytes(bytes(len(record)))
+    pack(tmp, "placeholder")
+    (root/"kui-log.vault").write_bytes(b"!" * (2 * 1024 * 1024 + 1))
+    pack(tmp, "oversized")
     (root/"kui-log.vault").write_bytes(b"!" + record[1:])
     pack(tmp, "damaged")
 
@@ -122,7 +137,7 @@ def pack(tmp, name):
                    check=True, stderr=subprocess.PIPE)
 
 
-def type_hidden(tmp, phrase):
+def type_hidden(tmp, phrase, retry=False):
     # Drive the real pre-DMA keyboard code. No input is embedded in the ISO,
     # passed on a process command line, or echoed to a test log.
     with socket.socket(socket.AF_UNIX) as monitor:
@@ -134,14 +149,18 @@ def type_hidden(tmp, phrase):
         ]
         if phrase:
             prompts.append((b"Unlock lab vault", list(phrase) + ["ret"]))
+        if retry:
+            prompts.extend([(b"F2 retries", ["f2"]), *prompts[2:4]])
+        seen = {}
         for prompt, keys in prompts:
+            seen[prompt] = seen.get(prompt, 0) + 1
             for _ in range(200):
-                if (tmp/"tls.log").is_file() and prompt in (tmp/"tls.log").read_bytes():
+                if (tmp/"tls.log").is_file() and (tmp/"tls.log").read_bytes().count(prompt) >= seen[prompt]:
                     break
                 time.sleep(.04)
             else:
                 raise RuntimeError("missing hidden input prompt")
-            if keys == ["f2"]:
+            if prompt == b"F2 confirms":
                 monitor.connect(str(tmp/"keys"))
             for key in keys:
                 monitor.sendall(f"sendkey {key} 30\n".encode())
@@ -179,15 +198,19 @@ def pages_status(directory, headers, body, secret):
                 cwd=directory, timeout=5))
 
 
+INVALID_VAULT = ("damaged", "oversized")
+NO_CONNECTION = ("missing", "placeholder", *INVALID_VAULT)
+
+
 def serve(server, tmp, host, received, status, credential, build, phrase):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(tmp/(host+".pem"), tmp/(host+".key"))
-    if status in ("missing", "damaged"):
+    if status in NO_CONNECTION:
         type_hidden(tmp, "")
         return
     if credential:
-        type_hidden(tmp, phrase)
+        type_hidden(tmp, phrase, retry=status == 201)
     response = ""
     conn, _ = server.accept()
     conn.settimeout(10)
@@ -213,7 +236,10 @@ def serve(server, tmp, host, received, status, credential, build, phrase):
                     assert chunk
                     body += chunk
                 assert len(body) == size and b"CCMP RX DHCP ACK verified" in body
+                assert b"wifi: lab boot uses RAM home only" in body
                 assert b"[redacted]" in body
+                assert all(x not in body for x in (b"simulated M3 timeout", b"handshake stopped",
+                                                   b"F2 confirms", b"F2 retries", b"input hidden"))
                 assert all(x not in body for x in [credential.encode(), b"testinput", b"private-canary"])
                 if status in ("short-headers", "short-body"):
                     received.append(status)
@@ -271,6 +297,8 @@ with tempfile.TemporaryDirectory() as folder, socket.socket() as server:
         ("kernelui.pages.dev", "short-headers", "lab-log: ERROR upload failed:"),
         ("kernelui.pages.dev", "short-body", "HTTP 401) [response unavailable or redacted]"),
         ("kernelui.pages.dev", "damaged", "invalid lab vault format"),
+        ("kernelui.pages.dev", "oversized", "invalid lab vault format"),
+        ("kernelui.pages.dev", "placeholder", "lab-log: ERROR no stored token, upload skipped"),
         ("kernelui.pages.dev", "missing", "lab-log: ERROR no stored token, upload skipped"),
     ]:
         received = []
@@ -279,7 +307,9 @@ with tempfile.TemporaryDirectory() as folder, socket.socket() as server:
         (tmp/"keys").unlink(missing_ok=True)
         thread = threading.Thread(target=serve, args=(server,tmp,host,received,status,credential,build,phrase),daemon=True)
         thread.start()
-        iso = "post.iso" if credential else (f"{status}.iso" if status in ("missing", "damaged") else "lab.iso")
+        iso = "retry.iso" if status == 201 else "post.iso" if credential else "lab.iso"
+        if status in NO_CONNECTION:
+            iso = f"{status}.iso"
         with boot(tmp, "tls", captures=tmp, boot_iso=tmp/iso,
                   devices=("-netdev","user,id=test","-device","virtio-net-pci,netdev=test,disable-legacy=on",
                            "-monitor",f"unix:{tmp/'keys'},server=on,wait=off")):
@@ -288,15 +318,17 @@ with tempfile.TemporaryDirectory() as folder, socket.socket() as server:
             assert token not in log and phrase not in log
             assert "testinput" not in log and "private-canary" not in log
             assert "[home] RAM only" in log and "lab-log: discovery" not in log
-            if status in ("missing", "damaged"):
+            if status in NO_CONNECTION:
                 import select
                 assert not select.select([server], [], [], 0)[0]
                 assert log.count(expected) == 1 and "Unlock lab vault" not in log
-                if status == "damaged":
+                if status in INVALID_VAULT:
                     assert "no stored token" not in log and "DHCP ACK" not in log
             else:
                 assert received == [status]
             if status == 201:
+                assert "simulated M3 timeout" in log and "handshake stopped, DMA off" in log
+                assert "F2 retries" in log and log.count("Unlock lab vault") == 1
                 assert "lab-log: ERROR" not in log
                 assert '(HTTP 201) {"timestamp":"' in log and '"build":"'+build+'"}' in log
             if status == "short-headers":

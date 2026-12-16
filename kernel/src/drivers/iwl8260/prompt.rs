@@ -44,7 +44,11 @@ impl Session {
         if __cpuid(1).ecx & (1 << 30) == 0 {
             return Err("no hardware random source");
         }
-        ps2::with_boot_keys(|| self.read_fields(timer, log))
+        // Keep prompt and retry diagnostics local even on a successful attempt.
+        let mark = crate::drivers::lab_log::online_checkpoint();
+        let result = ps2::with_boot_keys(|| self.read_fields(timer, log));
+        crate::drivers::lab_log::rewind_online(mark);
+        result
     }
 
     fn read_fields(&mut self, timer: Timer, log: &mut Log) -> Result<Credentials> {
@@ -87,7 +91,9 @@ impl Session {
         #[cfg(feature = "lab-https")]
         if crate::boot_argument(b"wifi-log=online") && self.vault.is_none() {
             use super::log_record;
-            let data = crate::boot_asset(b"kui-log.vault").unwrap_or_default();
+            let data = crate::checked_boot_asset(b"kui-log.vault")
+                .map_err(|_| log_record::INVALID)?
+                .unwrap_or_default();
             if log_record::present(data)? {
                 log("lab-log: Unlock lab vault (hidden). Esc cancels.");
                 let phrase = hidden(timer, 63, "invalid unlock phrase")?;
