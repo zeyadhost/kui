@@ -3,6 +3,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::ast::{ActionExpr, BinaryOp, Expr, Program, Statement, UnaryOp};
+use crate::diagnostic::*;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
@@ -41,12 +42,18 @@ enum Token {
     Eof,
 }
 
-fn tokenize(input: &str) -> Result<Vec<Token>, String> {
+fn tokenize(input: &str) -> Result<Vec<Token>, Diagnostic> {
     let bytes = input.as_bytes();
     let mut i = 0;
     let mut tokens = Vec::new();
 
+    if bytes.len() > MAX_SOURCE_BYTES {
+        return Err(Diagnostic::budget("source too large").at(MAX_SOURCE_BYTES));
+    }
     while i < bytes.len() {
+        if tokens.len() >= MAX_TOKENS_PER_STATEMENT {
+            return Err(Diagnostic::budget("too many tokens in one statement"));
+        }
         let b = bytes[i];
         if b.is_ascii_whitespace() {
             i += 1;
@@ -101,7 +108,10 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 }
             }
             if !closed {
-                return Err("unterminated string".to_string());
+                return Err(Diagnostic::new(
+                    ErrorCode::UnterminatedStatement,
+                    "unterminated string",
+                ));
             }
             tokens.push(Token::Str(s));
             continue;
@@ -118,7 +128,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 }
                 let hex_str = &input[hex_start..i];
                 let val = i64::from_str_radix(hex_str, 16)
-                    .map_err(|_| "invalid hex literal".to_string())?;
+                    .map_err(|_| Diagnostic::syntax("invalid hex literal"))?;
                 tokens.push(Token::Num(val as f64));
                 continue;
             }
@@ -134,7 +144,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
             let num_str = &input[start..i];
             let val = num_str
                 .parse::<f64>()
-                .map_err(|_| "invalid number".to_string())?;
+                .map_err(|_| Diagnostic::syntax("invalid number"))?;
             tokens.push(Token::Num(val));
             continue;
         }
@@ -147,7 +157,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 i += 1;
             }
             if i == start {
-                return Err("expected variable name after $".to_string());
+                return Err(Diagnostic::syntax("expected variable name after $"));
             }
             tokens.push(Token::Var(input[start..i].to_string()));
             continue;
@@ -161,7 +171,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 i += 1;
             }
             if i == start {
-                return Err("expected action name after @".to_string());
+                return Err(Diagnostic::syntax("expected action name after @"));
             }
             tokens.push(Token::AtIdent(input[start..i].to_string()));
             continue;
@@ -245,7 +255,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 i += 1;
                 continue;
             }
-            _ => return Err("unexpected character".to_string()),
+            _ => return Err(Diagnostic::syntax("unexpected character")),
         };
         tokens.push(tok);
         i += 1;
@@ -258,11 +268,16 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
 struct ExprParser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl ExprParser {
     fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            depth: 0,
+        }
     }
 
     fn peek(&self) -> &Token {
@@ -277,31 +292,55 @@ impl ExprParser {
         t
     }
 
-    fn expect(&mut self, expected: &Token) -> Result<(), String> {
+    fn expect(&mut self, expected: &Token) -> Result<(), Diagnostic> {
         if self.peek() == expected {
             self.advance();
             Ok(())
         } else {
-            Err("unexpected token".to_string())
+            Err(Diagnostic::syntax("unexpected token"))
         }
     }
 
-    fn parse_statement(&mut self) -> Result<Statement, String> {
+    fn parse_statement(&mut self, source_len: usize) -> Result<Statement, Diagnostic> {
         let (name, is_var) = match self.advance() {
             Token::Ident(s) => (s, false),
             Token::Var(s) => (s, true),
-            _ => return Err("expected identifier or $var at statement start".to_string()),
+            _ => {
+                return Err(Diagnostic::syntax(
+                    "expected identifier or $var at statement start",
+                ))
+            }
         };
         self.expect(&Token::Eq)?;
         let expr = self.parse_expr()?;
-        Ok(Statement { name, is_var, expr })
+        self.expect(&Token::Eof)?;
+        Ok(Statement {
+            name,
+            is_var,
+            expr,
+            offset: 0,
+            source_len,
+        })
     }
 
-    fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_ternary()
+    fn parse_expr(&mut self) -> Result<Expr, Diagnostic> {
+        self.nested(Self::parse_ternary)
     }
 
-    fn parse_ternary(&mut self) -> Result<Expr, String> {
+    fn nested(
+        &mut self,
+        parse: fn(&mut Self) -> Result<Expr, Diagnostic>,
+    ) -> Result<Expr, Diagnostic> {
+        if self.depth >= MAX_DEPTH {
+            return Err(Diagnostic::budget("expression too deep"));
+        }
+        self.depth += 1;
+        let result = parse(self);
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_ternary(&mut self) -> Result<Expr, Diagnostic> {
         let cond = self.parse_or()?;
         if matches!(self.peek(), Token::Question) {
             self.advance();
@@ -317,7 +356,7 @@ impl ExprParser {
         Ok(cond)
     }
 
-    fn parse_or(&mut self) -> Result<Expr, String> {
+    fn parse_or(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_and()?;
         while matches!(self.peek(), Token::OrOr) {
             self.advance();
@@ -331,7 +370,7 @@ impl ExprParser {
         Ok(left)
     }
 
-    fn parse_and(&mut self) -> Result<Expr, String> {
+    fn parse_and(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_equality()?;
         while matches!(self.peek(), Token::AndAnd) {
             self.advance();
@@ -345,7 +384,7 @@ impl ExprParser {
         Ok(left)
     }
 
-    fn parse_equality(&mut self) -> Result<Expr, String> {
+    fn parse_equality(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_comparison()?;
         loop {
             let op = match self.peek() {
@@ -364,7 +403,7 @@ impl ExprParser {
         Ok(left)
     }
 
-    fn parse_comparison(&mut self) -> Result<Expr, String> {
+    fn parse_comparison(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_term()?;
         loop {
             let op = match self.peek() {
@@ -385,7 +424,7 @@ impl ExprParser {
         Ok(left)
     }
 
-    fn parse_term(&mut self) -> Result<Expr, String> {
+    fn parse_term(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_factor()?;
         loop {
             let op = match self.peek() {
@@ -404,7 +443,7 @@ impl ExprParser {
         Ok(left)
     }
 
-    fn parse_factor(&mut self) -> Result<Expr, String> {
+    fn parse_factor(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_unary()?;
         loop {
             let op = match self.peek() {
@@ -424,11 +463,11 @@ impl ExprParser {
         Ok(left)
     }
 
-    fn parse_unary(&mut self) -> Result<Expr, String> {
+    fn parse_unary(&mut self) -> Result<Expr, Diagnostic> {
         match self.peek() {
             Token::Minus => {
                 self.advance();
-                let expr = self.parse_unary()?;
+                let expr = self.nested(Self::parse_unary)?;
                 Ok(Expr::Unary {
                     op: UnaryOp::Neg,
                     expr: Box::new(expr),
@@ -436,7 +475,7 @@ impl ExprParser {
             }
             Token::Bang => {
                 self.advance();
-                let expr = self.parse_unary()?;
+                let expr = self.nested(Self::parse_unary)?;
                 Ok(Expr::Unary {
                     op: UnaryOp::Not,
                     expr: Box::new(expr),
@@ -446,7 +485,7 @@ impl ExprParser {
         }
     }
 
-    fn parse_postfix(&mut self) -> Result<Expr, String> {
+    fn parse_postfix(&mut self) -> Result<Expr, Diagnostic> {
         let mut expr = self.parse_primary()?;
         loop {
             match self.peek() {
@@ -454,7 +493,7 @@ impl ExprParser {
                     self.advance();
                     let field = match self.advance() {
                         Token::Ident(s) => s,
-                        _ => return Err("expected field name after .".to_string()),
+                        _ => return Err(Diagnostic::syntax("expected field name after .")),
                     };
                     expr = Expr::Member {
                         object: Box::new(expr),
@@ -476,7 +515,7 @@ impl ExprParser {
         Ok(expr)
     }
 
-    fn parse_arg_list(&mut self) -> Result<Vec<Expr>, String> {
+    fn parse_arg_list(&mut self) -> Result<Vec<Expr>, Diagnostic> {
         self.expect(&Token::LParen)?;
         let mut args = Vec::new();
         while !matches!(self.peek(), Token::RParen | Token::Eof) {
@@ -491,7 +530,7 @@ impl ExprParser {
         Ok(args)
     }
 
-    fn parse_primary(&mut self) -> Result<Expr, String> {
+    fn parse_primary(&mut self) -> Result<Expr, Diagnostic> {
         match self.advance() {
             Token::Null => Ok(Expr::Null),
             Token::Bool(b) => Ok(Expr::Bool(b)),
@@ -537,7 +576,7 @@ impl ExprParser {
                 while !matches!(self.peek(), Token::RBrace | Token::Eof) {
                     let key = match self.advance() {
                         Token::Ident(s) | Token::Str(s) => s,
-                        _ => return Err("expected object key".to_string()),
+                        _ => return Err(Diagnostic::syntax("expected object key")),
                     };
                     self.expect(&Token::Colon)?;
                     let val = self.parse_expr()?;
@@ -551,15 +590,20 @@ impl ExprParser {
                 self.expect(&Token::RBrace)?;
                 Ok(Expr::Object(entries))
             }
-            _ => Err("unexpected token in expression".to_string()),
+            _ => Err(Diagnostic::syntax("unexpected token in expression")),
         }
     }
 }
 
-pub fn parse_statement_str(line: &str) -> Result<Statement, String> {
-    let tokens = tokenize(line)?;
-    let mut parser = ExprParser::new(tokens);
-    parser.parse_statement()
+pub fn parse_statement_str(line: &str) -> Result<Statement, Diagnostic> {
+    parse_with_budget(line, &mut Budget::default())
+}
+
+fn parse_with_budget(line: &str, budget: &mut Budget) -> Result<Statement, Diagnostic> {
+    let mut parser = ExprParser::new(tokenize(line)?);
+    let stmt = parser.parse_statement(line.len())?;
+    budget.visit(&stmt.expr, 1, None)?;
+    Ok(stmt)
 }
 
 pub(crate) fn starts_root_call(line: &str, names: &[&str]) -> bool {
@@ -574,14 +618,14 @@ pub(crate) fn starts_root_call(line: &str, names: &[&str]) -> bool {
 }
 
 pub(crate) fn parse_bounded_statement(line: &str) -> Result<Statement, String> {
-    let tokens = tokenize(line)?;
+    let tokens = tokenize(line).map_err(|e| e.to_string())?;
     if tokens.len() > 64 {
         return Err("OpenUI statement is too complex".into());
     }
     let mut parser = ExprParser::new(tokens);
-    let statement = parser.parse_statement()?;
-    parser.expect(&Token::Eof)?;
-    Ok(statement)
+    parser
+        .parse_statement(line.len())
+        .map_err(|e| e.to_string())
 }
 
 /// Incremental, line-oriented OpenUI Lang 1.0 streaming parser.
@@ -591,6 +635,12 @@ pub(crate) fn parse_bounded_statement(line: &str) -> Result<Statement, String> {
 pub struct StreamingParser {
     pub program: Program,
     pub raw_lines: Vec<String>,
+    bytes: usize,
+    line_start: usize,
+    statement_start: usize,
+    statements: usize,
+    budget: Budget,
+    failure: Option<Diagnostic>,
     pending: String,
     stmt_buf: String,
     paren_depth: i32,
@@ -609,60 +659,70 @@ impl StreamingParser {
         *self = Self::default();
     }
 
-    /// Feeds an incoming text chunk and returns the names of newly parsed statements.
-    pub fn push_chunk(&mut self, chunk: &str) -> Vec<String> {
+    /// A failure terminates this response. Reset before starting another.
+    pub fn push_chunk(&mut self, chunk: &str) -> Result<Vec<String>, Diagnostic> {
+        if let Some(e) = self.failure {
+            return Err(e);
+        }
+        let result = self.feed(chunk, false);
+        self.failure = result.as_ref().err().copied();
+        result
+    }
+
+    pub fn finish(&mut self) -> Result<Vec<String>, Diagnostic> {
+        if let Some(e) = self.failure {
+            return Err(e);
+        }
+        let result = self.feed("", true);
+        self.failure = result.as_ref().err().copied();
+        result
+    }
+
+    /// The built-in desktop library uses Window as its implicit entry.
+    /// Wait until finish before surfacing this, since root may arrive last.
+    pub fn entry_warning(&self) -> Option<Diagnostic> {
+        let name = self.program.root_name()?;
+        if name == "root" {
+            return None;
+        }
+        let offset = self.program.find(name)?.offset;
+        Some(Diagnostic::new(ErrorCode::NoRoot, "using first Window").at(offset))
+    }
+
+    fn feed(&mut self, chunk: &str, finish: bool) -> Result<Vec<String>, Diagnostic> {
         let mut added = Vec::new();
         for ch in chunk.chars() {
-            if ch == '\r' {
-                continue;
+            if ch.len_utf8() > MAX_SOURCE_BYTES - self.bytes {
+                return Err(Diagnostic::budget("source too large").at(MAX_SOURCE_BYTES));
             }
+            self.bytes += ch.len_utf8();
             if ch == '\n' {
-                let line = core::mem::take(&mut self.pending);
-                if let Some(name) = self.process_line(&line) {
-                    added.push(name);
-                }
+                self.line(&mut added)?;
+                self.line_start = self.bytes;
             } else {
                 self.pending.push(ch);
             }
         }
-        added
-    }
-
-    /// Flushes any trailing buffered statement at end-of-stream.
-    pub fn finish(&mut self) -> Vec<String> {
-        let mut added = Vec::new();
-        if !self.pending.is_empty() {
-            let line = core::mem::take(&mut self.pending);
-            if let Some(name) = self.process_line(&line) {
-                added.push(name);
+        if finish {
+            self.line(&mut added)?;
+            if !self.stmt_buf.is_empty() {
+                return Err(Diagnostic::new(
+                    ErrorCode::UnterminatedStatement,
+                    "incomplete expression",
+                )
+                .at(self.statement_start));
+            }
+            if self.program.root_name().is_none() {
+                return Err(
+                    Diagnostic::new(ErrorCode::NoRoot, "expected root or a Window").at(self.bytes),
+                );
             }
         }
-        if !self.stmt_buf.trim().is_empty() {
-            let buf = core::mem::take(&mut self.stmt_buf);
-            self.reset_nesting();
-            if let Ok(stmt) = parse_statement_str(&buf) {
-                let name = if stmt.is_var {
-                    alloc::format!("${}", stmt.name)
-                } else {
-                    stmt.name.clone()
-                };
-                self.program.upsert(stmt);
-                added.push(name);
-            }
-        }
-        added
-    }
-
-    fn reset_nesting(&mut self) {
-        self.paren_depth = 0;
-        self.bracket_depth = 0;
-        self.brace_depth = 0;
-        self.in_string = None;
-        self.escaped = false;
+        Ok(added)
     }
 
     fn scan_nesting(&mut self, line: &str) {
-        for b in line.bytes() {
+        for (i, b) in line.bytes().enumerate() {
             if let Some(q) = self.in_string {
                 if self.escaped {
                     self.escaped = false;
@@ -672,6 +732,9 @@ impl StreamingParser {
                     self.in_string = None;
                 }
                 continue;
+            }
+            if b == b'#' || (b == b'/' && line.as_bytes().get(i + 1) == Some(&b'/')) {
+                break;
             }
             match b {
                 b'"' | b'\'' => self.in_string = Some(b),
@@ -686,15 +749,22 @@ impl StreamingParser {
         }
     }
 
-    fn process_line(&mut self, raw: &str) -> Option<String> {
+    fn line(&mut self, added: &mut Vec<String>) -> Result<(), Diagnostic> {
+        let raw = core::mem::take(&mut self.pending);
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.starts_with("```") {
-            return None;
+            return Ok(());
         }
         if self.stmt_buf.is_empty() && (trimmed.starts_with("//") || trimmed.starts_with('#')) {
-            return None;
+            return Ok(());
         }
 
+        if self.stmt_buf.is_empty() {
+            self.statement_start = self.line_start + raw.len() - raw.trim_start().len();
+            if self.statements >= MAX_STATEMENTS {
+                return Err(Diagnostic::budget("too many statements").at(self.statement_start));
+            }
+        }
         if self.raw_lines.len() >= 120 {
             self.raw_lines.remove(0);
         }
@@ -705,24 +775,27 @@ impl StreamingParser {
         }
         self.stmt_buf.push_str(trimmed);
         self.scan_nesting(trimmed);
+        if (self.paren_depth + self.bracket_depth + self.brace_depth) as usize > MAX_DEPTH {
+            return Err(Diagnostic::budget("expression too deep").at(self.statement_start));
+        }
 
         if self.in_string.is_none()
             && self.paren_depth == 0
             && self.bracket_depth == 0
             && self.brace_depth == 0
         {
-            let full = core::mem::take(&mut self.stmt_buf);
-            self.reset_nesting();
-            if let Ok(stmt) = parse_statement_str(&full) {
-                let name = if stmt.is_var {
-                    alloc::format!("${}", stmt.name)
-                } else {
-                    stmt.name.clone()
-                };
-                self.program.upsert(stmt);
-                return Some(name);
-            }
+            let mut stmt = parse_with_budget(&self.stmt_buf, &mut self.budget)
+                .map_err(|e| e.at(self.statement_start))?;
+            stmt.offset = self.statement_start;
+            self.stmt_buf.clear();
+            self.statements += 1;
+            added.push(if stmt.is_var {
+                alloc::format!("${}", stmt.name)
+            } else {
+                stmt.name.clone()
+            });
+            self.program.upsert(stmt);
         }
-        None
+        Ok(())
     }
 }

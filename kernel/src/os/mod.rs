@@ -322,9 +322,13 @@ impl KuiOs {
         let mut win = self.create_window(WindowKind::OpenUi, title, rect);
         win.raw_source = source.into();
         win.pinned_name = app.map(String::from);
-        win.parser.push_chunk(source);
-        win.parser.finish();
-        let result = win.evaluate(&mut self.state);
+        let result = match win.parser.push_chunk(source)
+            .and_then(|_| win.parser.finish())
+            .and_then(|_| win.evaluate(&mut self.state))
+        {
+            Ok(result) => result,
+            Err(error) => return self.openui_error(error),
+        };
         win.read_window_spec(&result, self.area);
         win.rect = self.place_app(win.rect);
         win.fit_content = true;
@@ -1011,6 +1015,11 @@ impl KuiOs {
         }
     }
 
+    fn openui_error(&mut self, error: openui_core::Diagnostic) {
+        self.shell.hud_status = format!("Error: {} @byte {}", error.code.as_str(), error.offset);
+        self.shell.hud_lines.push(format!("{error}"));
+    }
+
     fn handle_ai_line(&mut self, line: &str) {
         match line {
             "KUI_PONG" => {}
@@ -1102,11 +1111,20 @@ impl KuiOs {
                             self.close(id);
                             return;
                         }
-                        win.parser.finish();
                         win.streaming = false;
-                        let result = win.evaluate(&mut self.state);
+                        let result = match win.parser.finish().and_then(|_| win.evaluate(&mut self.state)) {
+                            Ok(result) => result,
+                            Err(error) => {
+                                self.openui_error(error);
+                                self.close(id);
+                                return;
+                            }
+                        };
                         win.read_window_spec(&result, self.area);
                         win.fit_content = true;
+                        if let Some(warning) = win.parser.entry_warning() {
+                            self.shell.hud_lines.push(format!("Warning: {warning}"));
+                        }
                         if let Some(summary) = result.summary {
                             self.state.log(format!("[PATCH] {}", summary));
                         }
@@ -1194,6 +1212,10 @@ impl KuiOs {
                         self.shell.hud_status = "Error: Widget definition is too long".into();
                         return;
                     }
+                    let limit = openui_core::diagnostic::MAX_SOURCE_BYTES;
+                    if raw.len() >= limit.saturating_sub(start) {
+                        return self.openui_error(openui_core::Diagnostic::budget("source too large").at(limit));
+                    }
                     win.raw_source.push_str(raw);
                     win.raw_source.push('\n');
                     if win.widget_preview.is_some() {
@@ -1202,9 +1224,16 @@ impl KuiOs {
                         {
                             win.widget_preview = Some(preview);
                         }
-                    } else if !win.parser.push_chunk(&win.raw_source[start..]).is_empty() {
-                        let result = win.evaluate(&mut self.state);
-                        win.read_window_spec(&result, self.area);
+                    } else {
+                        match win.parser.push_chunk(&win.raw_source[start..]) {
+                            Ok(added) if added.is_empty() => return,
+                            Err(error) => return self.openui_error(error),
+                            Ok(_) => {}
+                        }
+                        match win.evaluate(&mut self.state) {
+                            Ok(result) => win.read_window_spec(&result, self.area),
+                            Err(error) => self.openui_error(error),
+                        }
                     }
                 }
             }
@@ -1537,10 +1566,11 @@ impl KuiOs {
                 let can_test_fault = stopwatch && win.kind == WindowKind::OpenUi;
                 let linux_tool = win.installed_id.as_deref() == Some(LINUX_TOOL_ID)
                     && win.kind == WindowKind::OpenUi;
-                for action in
-                    win.runtime
-                        .run_actions(&actions, &win.parser.program, &mut self.state)
-                {
+                let external = match win.runtime.run_actions(&actions, &win.parser.program, &mut self.state) {
+                    Ok(actions) => actions,
+                    Err(error) => return self.openui_error(error),
+                };
+                for action in external {
                     let arg = action.args.first().map(Value::to_display_string);
                     match action.name.as_str() {
                         "ToAssistant" => {

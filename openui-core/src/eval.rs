@@ -160,7 +160,8 @@ impl Runtime {
 
     /// Synchronizes `$var = default` statements and evaluates both newly-arrived
     /// KernelMutations and the live UI tree.
-    pub fn evaluate(&mut self, program: &Program, host: &mut dyn KernelHost) -> EvalResult {
+    pub fn evaluate(&mut self, program: &Program, host: &mut dyn KernelHost) -> Result<EvalResult, crate::Diagnostic> {
+        crate::diagnostic::preflight(program, self)?;
         // 1. Register any new $var defaults without overwriting live user state
         for stmt in &program.statements {
             if stmt.is_var && !self.defaults.contains_key(&stmt.name) {
@@ -198,11 +199,11 @@ impl Runtime {
             .root_name()
             .and_then(|rname| self.resolve_root_ui(rname, program, host));
 
-        EvalResult {
+        Ok(EvalResult {
             root,
             new_mutations,
             summary,
-        }
+        })
     }
 
     /// Executes an action sequence locally in Ring 0 (`@Set`, `@Reset`, `@Run`, `@Syscall`),
@@ -212,9 +213,11 @@ impl Runtime {
         steps: &[ResolvedAction],
         program: &Program,
         host: &mut dyn KernelHost,
-    ) -> Vec<ResolvedAction> {
+    ) -> Result<Vec<ResolvedAction>, crate::Diagnostic> {
         let mut external = Vec::new();
         for step in steps {
+            // A preceding @Set in this sequence may have expanded a binding.
+            crate::diagnostic::preflight(program, self)?;
             match step.name.as_str() {
                 "Set" => {
                     if let Some(Expr::Var(var_name)) = step.raw_expr.args.first() {
@@ -271,7 +274,7 @@ impl Runtime {
                 _ => external.push(step.clone()),
             }
         }
-        external
+        Ok(external)
     }
 
     fn try_extract_mutation(
@@ -402,6 +405,8 @@ impl Runtime {
         self.eval_ui_node(&stmt.expr, root_name, program, host, 0)
     }
 
+    // One expression level can visit both eval_prop and eval_ui_node.
+    // Preflight enforces the smaller language limit before entering either.
     fn eval_ui_node(
         &self,
         expr: &Expr,
@@ -410,7 +415,7 @@ impl Runtime {
         host: &mut dyn KernelHost,
         depth: usize,
     ) -> Option<UiNode> {
-        if depth > 24 {
+        if depth > crate::diagnostic::MAX_DEPTH * 2 {
             return None;
         }
         match expr {
@@ -454,7 +459,7 @@ impl Runtime {
         host: &mut dyn KernelHost,
         depth: usize,
     ) -> UiProp {
-        if depth > 24 {
+        if depth > crate::diagnostic::MAX_DEPTH * 2 {
             return UiProp::Val(Value::Null);
         }
         match expr {
@@ -573,7 +578,7 @@ impl Runtime {
         host: &mut dyn KernelHost,
         depth: usize,
     ) -> Value {
-        if depth > 24 {
+        if depth > crate::diagnostic::MAX_DEPTH * 2 {
             return Value::Null;
         }
         match expr {

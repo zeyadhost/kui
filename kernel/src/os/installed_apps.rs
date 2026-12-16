@@ -117,19 +117,23 @@ impl KuiOs {
             self.shell.windows.push(win);
             window
         };
-        self.load_app_window(window_id, id, &layout);
+        if let Err(e) = self.load_app_window(window_id, id, &layout) {
+            self.report_app(Err(e));
+            self.close(window_id);
+            return;
+        }
         self.focus(window_id);
     }
 
-    pub(super) fn load_app_window(&mut self, window_id: usize, app_id: &str, layout: &AppLayout) {
+    pub(super) fn load_app_window(&mut self, window_id: usize, app_id: &str, layout: &AppLayout) -> Result<(), String> {
         let Some(win) = self.shell.windows.iter_mut().find(|win| win.id == window_id) else {
-            return;
+            return Err("App window closed".into());
         };
         win.title = layout.title().into();
         win.raw_source = layout.window_source();
         win.parser = StreamingParser::new();
-        win.parser.push_chunk(&win.raw_source);
-        win.parser.finish();
+        win.parser.push_chunk(&win.raw_source).and_then(|_| win.parser.finish())
+            .map_err(|e| e.to_string())?;
         win.runtime = Runtime::new();
         if let Some(app) = self.state.installed_apps.get(app_id) {
             for fader in layout.faders() {
@@ -137,10 +141,11 @@ impl KuiOs {
                     .set_var(&fader.key, Value::Num(app.setting(fader)));
             }
         }
-        let result = win.evaluate(&mut self.state);
+        let result = win.evaluate(&mut self.state).map_err(|e| e.to_string())?;
         win.read_window_spec(&result, self.area);
         win.streaming = false;
         win.fit_content = true;
+        Ok(())
     }
 
     pub(super) fn preview_app(&mut self, window: usize, command: AppCommand) -> Result<(), String> {
@@ -148,7 +153,7 @@ impl KuiOs {
         if let Some(preview) = &self.shell.app_preview {
             self.close(preview.window);
         }
-        self.load_app_window(window, command.id(), command.layout());
+        self.load_app_window(window, command.id(), command.layout())?;
         self.report_app(Ok(format!("Previewing {}", command.layout().title())));
         self.shell.app_preview = Some(AppPreview { window, command });
         self.focus(window);

@@ -48,6 +48,20 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as u
 
         send("KUI_SYNCED:1")
         send("KUI_PONG")
+        # Compare Monitor output with the same text drawn as a comment.
+        # A malformed statement after one valid line must survive KUI_END.
+        send("KUI_BEGIN")
+        send("OUI:root = Divider()")
+        send("OUI://unknown-component @byte 46")
+        send("OUI:bad = Mystery()")
+        send("KUI_END")
+        diagnostic = capture("diagnostic")
+        # The two slashes occupy 16 px. The last row is two lines below.
+        expected = {(x, y) for x in range(26 * 8) for y in range(16)
+                    if diagnostic(895+x, 75+y) >> 16 > 120}
+        actual = {(x, y) for x in range(26 * 8) for y in range(16)
+                  if diagnostic(879+x, 107+y) >> 16 > 120}
+        assert expected and expected == actual, "Monitor must show unknown-component @byte 46"
         send("KUI_BEGIN")
         waiting = capture("loading")
         assert ink(waiting, 174, 93, 112) and ink(waiting, 168, 152, 80)

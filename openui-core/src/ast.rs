@@ -72,6 +72,8 @@ pub enum Expr {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Statement {
+    pub offset: usize,
+    pub source_len: usize,
     pub name: String,
     pub is_var: bool,
     pub expr: Expr,
@@ -89,7 +91,7 @@ impl Program {
             .iter_mut()
             .find(|s| s.name == stmt.name && s.is_var == stmt.is_var)
         {
-            existing.expr = stmt.expr;
+            *existing = stmt;
         } else {
             self.statements.push(stmt);
         }
@@ -105,7 +107,7 @@ impl Program {
         }
         self.statements
             .iter()
-            .find(|s| !s.is_var)
+            .find(|s| !s.is_var && matches!(&s.expr, Expr::Call { name, .. } if name == "Window"))
             .map(|s| s.name.as_str())
     }
 }

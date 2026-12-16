@@ -400,7 +400,7 @@ impl KuiOs {
                     None
                 };
                 let result = self.shell.windows[index].evaluate(&mut self.state);
-                if let Some(root) = &result.root {
+                if let Ok(Some(root)) = result.as_ref().map(|r| r.root.as_ref()) {
                     let win = &self.shell.windows[index];
                     if win.fit_content && !streaming && win.restore_rect.is_none() {
                         let height = estimate_height(root, body.w, fb.text_face()) + win.rect.h - body.h + 4;
@@ -428,6 +428,8 @@ impl KuiOs {
                             .map(|(_, name)| (name.as_str(), &self.shell.text_edit)),
                     };
                     render_node(&mut ctx, root, body);
+                } else if let Err(error) = result {
+                    fb.draw_text_clipped(body.x, body.y + 4, body.w, &format!("{error}"), p.text, false);
                 } else {
                     fb.draw_text_clipped(
                         body.x,

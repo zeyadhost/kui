@@ -183,12 +183,12 @@ btn = Button("Boost", Action([@Set($bpm, 180), @Syscall("pcspeaker.tone", {hz: 4
     // Feed character-by-character chunks to verify live streaming!
     for chunk in script.as_bytes().chunks(13) {
         let s = std::str::from_utf8(chunk).unwrap();
-        parser.push_chunk(s);
-        let res = rt.evaluate(&parser.program, &mut host);
+        parser.push_chunk(s).unwrap();
+        let res = rt.evaluate(&parser.program, &mut host).unwrap();
         mutations.extend(res.new_mutations);
     }
-    parser.finish();
-    let res = rt.evaluate(&parser.program, &mut host);
+    parser.finish().unwrap();
+    let res = rt.evaluate(&parser.program, &mut host).unwrap();
     mutations.extend(res.new_mutations);
 
     assert_eq!(res.summary.as_deref(), Some("Installed PC-Speaker Synth"));
@@ -208,12 +208,12 @@ btn = Button("Boost", Action([@Set($bpm, 180), @Syscall("pcspeaker.tone", {hz: 4
 
     // Click button -> runs @Set + @Syscall locally without LLM!
     let actions = children[2].action_arg(1).expect("button action");
-    rt.run_actions(actions, &parser.program, &mut host);
+    rt.run_actions(actions, &parser.program, &mut host).unwrap();
     assert_eq!(rt.get_var("bpm"), Value::Num(180.0));
     assert_eq!(host.syscalls.len(), 1);
     assert_eq!(host.syscalls[0].0, "pcspeaker.tone");
 
-    let res2 = rt.evaluate(&parser.program, &mut host);
+    let res2 = rt.evaluate(&parser.program, &mut host).unwrap();
     let win2 = res2.root.unwrap();
     assert_eq!(win2.children_arg(3)[0].display_arg(0), "Synth BPM: 180");
 }
@@ -394,4 +394,153 @@ fn saved_theme_history_survives_undo_and_reset() {
     assert!(reopened.active().is_none());
     reopened.undo().unwrap();
     assert_eq!(reopened.active(), Some(&pine));
+}
+
+#[test]
+fn broken_middle_statement_in_thirteen_byte_chunks_is_terminal() {
+    let first = "root = Text(\"kept\")\r\n";
+    let source = format!("{first}  broken = Text(,)\nlater = Divider()\n");
+    let mut stream = StreamingParser::new();
+    let error = source
+        .as_bytes()
+        .chunks(13)
+        .try_for_each(|chunk| {
+            stream
+                .push_chunk(core::str::from_utf8(chunk).unwrap())
+                .map(|_| ())
+        })
+        .unwrap_err();
+    assert_eq!(error.code, openui_core::ErrorCode::UnexpectedToken);
+    assert_eq!(error.offset, first.len() + 2);
+    assert!(error.to_string().starts_with("unexpected-token @byte 23"));
+    assert!(stream.program.find("root").is_some());
+    assert_eq!(stream.push_chunk("later = Divider()\n"), Err(error));
+    assert_eq!(stream.finish(), Err(error));
+    assert!(stream.program.find("later").is_none());
+    stream.reset();
+    stream.push_chunk("root = Text(\"new").unwrap();
+    assert_eq!(
+        stream.finish().unwrap_err().code,
+        openui_core::ErrorCode::UnterminatedStatement
+    );
+}
+
+#[test]
+fn diagnostics_distinguish_bad_calls_trailing_tokens_and_truncation() {
+    use openui_core::ErrorCode::*;
+    for (line, code) in [
+        ("root = Text(\"unfinished", UnterminatedStatement),
+        ("root = Text(1) garbage", UnexpectedToken),
+        ("root = Surprise()", UnknownComponent),
+        ("root = Button(\"click\", @Surprise())", UnknownAction),
+        ("root = Window(1)", WrongArity),
+        ("root = Button(\"click\", @Set($v))", WrongArity),
+        ("label = Text(\"only a helper\")", NoRoot),
+    ] {
+        let mut stream = StreamingParser::new();
+        let result = stream.push_chunk(line).and_then(|_| stream.finish());
+        assert_eq!(result.unwrap_err().code, code, "{line}");
+    }
+}
+
+#[test]
+fn only_library_entries_are_implicit_and_explicit_root_wins() {
+    let mut stream = StreamingParser::new();
+    stream
+        .push_chunk("$x = 1\na = Text($x)\nb = Query(\"sys.mem\")\n")
+        .unwrap();
+    assert_eq!(stream.program.root_name(), None);
+    stream
+        .push_chunk("w = Window(\"First\",400,240,[a])\nother = KernelPatch([w])\n")
+        .unwrap();
+    assert_eq!(stream.program.root_name(), Some("w"));
+    stream.clone().finish().unwrap();
+    let warning = stream.entry_warning().unwrap();
+    assert_eq!(warning.code, openui_core::ErrorCode::NoRoot);
+    assert_eq!(warning.offset, stream.program.find("w").unwrap().offset);
+    stream.push_chunk("root = a\n").unwrap();
+    assert_eq!(stream.program.root_name(), Some("root"));
+    assert!(stream.entry_warning().is_none());
+    let mut host = MockHost {
+        syscalls: vec![],
+        used_kb: 0.,
+    };
+    let result = Runtime::new().evaluate(&stream.program, &mut host).unwrap();
+    assert_eq!(result.root.unwrap().kind, "Text");
+}
+
+#[test]
+fn stream_budgets_apply_to_unfinished_and_replaced_input() {
+    use openui_core::diagnostic::*;
+    for source in [
+        "x".repeat(MAX_SOURCE_BYTES + 1),
+        "a = 1\n".repeat(MAX_STATEMENTS + 1),
+        format!("root = {}1\n", "!".repeat(MAX_DEPTH)),
+        format!("root = {}1\n", "[".repeat(MAX_DEPTH + 1)),
+        format!("root = [{}0]\n", "1,".repeat(MAX_TOKENS_PER_STATEMENT)),
+        format!("a = [{}0]\n", "1,".repeat(32)).repeat(MAX_NODES / 32),
+    ] {
+        let mut parser = StreamingParser::new();
+        assert_eq!(
+            parser.push_chunk(&source).unwrap_err().code,
+            ErrorCode::BudgetExceeded
+        );
+    }
+    let mut parser = StreamingParser::new();
+    parser.push_chunk(&"x".repeat(MAX_SOURCE_BYTES)).unwrap();
+    assert_eq!(parser.push_chunk("z").unwrap_err().offset, MAX_SOURCE_BYTES);
+}
+
+#[test]
+fn expanded_dags_and_cycles_fail_before_defaults_or_mutations() {
+    use openui_core::diagnostic::*;
+    let mut host = MockHost {
+        syscalls: vec![],
+        used_kb: 0.,
+    };
+    let mut dag = String::from("n0 = Text(0)\n");
+    for i in 0..11 {
+        dag.push_str(&format!("n{} = Stack([n{i}, n{i}])\n", i + 1));
+    }
+    dag.push_str("root = n11\n");
+    for source in [
+        dag,
+        "root = root\n".into(),
+        format!(
+            "a = \"{}\"\nroot = [{}a]\n",
+            "x".repeat(8192),
+            "a,".repeat(20)
+        ),
+    ] {
+        let mut parser = StreamingParser::new();
+        parser
+            .push_chunk("$v = 0\nchange = FsWrite(\"a\",\"b\")\n")
+            .unwrap();
+        parser.push_chunk(&source).unwrap();
+        let mut runtime = Runtime::new();
+        let err = runtime.evaluate(&parser.program, &mut host).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BudgetExceeded);
+        assert!(err.offset > 0);
+        assert!(runtime.vars.is_empty());
+    }
+}
+
+#[test]
+fn live_state_cannot_bypass_expansion_budget() {
+    use openui_core::diagnostic::*;
+    let mut parser = StreamingParser::new();
+    parser.push_chunk("root = Text($v + $v)\n").unwrap();
+    let mut runtime = Runtime::new();
+    runtime.set_var("v", Value::Str("a".repeat(MAX_EXPANDED_BYTES / 2 + 1)));
+    let mut host = MockHost {
+        syscalls: vec![],
+        used_kb: 0.,
+    };
+    assert_eq!(
+        runtime
+            .evaluate(&parser.program, &mut host)
+            .unwrap_err()
+            .code,
+        ErrorCode::BudgetExceeded
+    );
 }

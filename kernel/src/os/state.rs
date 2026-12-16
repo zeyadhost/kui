@@ -142,12 +142,12 @@ impl OsWindow {
         }
     }
 
-    pub fn evaluate(&mut self, state: &mut KernelState) -> EvalResult {
-        let mut result = self.runtime.evaluate(&self.parser.program, state);
+    pub fn evaluate(&mut self, state: &mut KernelState) -> Result<EvalResult, openui_core::Diagnostic> {
+        let mut result = self.runtime.evaluate(&self.parser.program, state)?;
         for change in result.new_mutations.drain(..) {
             state.apply_mutation(change);
         }
-        result
+        Ok(result)
     }
 
     pub fn read_window_spec(&mut self, result: &EvalResult, area: Rect) {
