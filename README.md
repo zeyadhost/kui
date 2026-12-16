@@ -86,6 +86,34 @@ Each guest invocation reserves **$0.002** before contacting Monid. The [catalog]
 
 The [client](userspace/monid.c) allows 45 seconds total and buffers up to 64 KiB per response. Its [JSON reader](userspace/gateway-json.h) accepts up to 4096 tokens and 20 levels below the root. It checks the status, provider HTTP errors, `output.success` and billing. It skips tool-specific interpretation and never retries or polls. Run `make check` for offline fixtures and `make check-monid` for a local QEMU test with real TLS and an emulated ESP-AT module. Both tests use synthetic credentials.
 
+## Print a session receipt
+
+The host-only Rust example evaluates a trusted local OpenUI file and writes one 600 dpi PWG Raster page. The [sample](openui-core/examples/openui-paper/receipt.oui) prints a practice summary, a note and a large eight-character session code. Supply an existing handle with `--code` (uppercase A–Z and 2–7), or omit it to generate one from the host's random source. This tool does not register a session.
+
+```sh
+cargo build --locked -p openui-core --example openui-paper
+paper=target/debug/examples/openui-paper
+sample=openui-core/examples/openui-paper/receipt.oui
+"$paper" "$sample" --media letter --code KUI7V2PM --file receipt.pwg
+cargo test --locked -p openui-core --example openui-paper
+```
+
+`--file` never contacts a printer. Match `--media` to the loaded paper (`letter` by default, `a4` or `a5`). The receipt is compact, but the raster always covers the entire selected sheet. The tool uses kui's 8×16 bitmap glyphs with integer scaling and only black and white samples in `sgray_8`. It prints ASCII text, headers, stats and dividers, stacking rows and containers vertically. It rejects unsupported components and page overflow.
+
+For the CachyOS queue, get the device URI and check the printer's advertised formats, media and resolution before printing. Use an `ipp://` or `ipps://` URI that accepts `image/pwg-raster`, `sgray_8` and 600 dpi.
+
+```sh
+uri=$(LC_ALL=C lpstat -v HP_LaserJet_M15w | awk '{print $NF}')
+ipptool -T 5 -tv "$uri" get-printer-attributes.test
+```
+
+Choose **one** command below per sheet. The first uses the tool's IPP Print-Job client with curl for HTTP transport. The second sends the saved bytes independently with CUPS. Use the same media and code for a comparison. An accepted job ID means the printer received a job. Check the queue before retrying a timeout.
+
+```sh
+"$paper" "$sample" --media letter --code KUI7V2PM --printer "$uri"
+ipptool -tv -d filetype=image/pwg-raster -f receipt.pwg "$uri" print-job.test
+```
+
 ## Use the shell
 
 Press **F3** or choose **Start → Terminal**. Try `ls /bin`, `echo "hello kui" | uppercase`, or `sleep 30 &` followed by `jobs` and `fg PID`. Type `help` to list commands.

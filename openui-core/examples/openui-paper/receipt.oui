@@ -1,0 +1,12 @@
+$sets = 5
+$reps = 8
+root = Card([
+  Header("Practice log", "Movement session"),
+  Divider(),
+  Stat("Drill", "Wall jumps"),
+  Stat("Sets", $sets),
+  Stat("Reps per set", $reps),
+  Stat("Total reps", $sets * $reps),
+  Divider(),
+  Text("Next time: hold each landing for two seconds.")
+])
