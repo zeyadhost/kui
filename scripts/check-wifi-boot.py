@@ -23,6 +23,9 @@ def image_for(temp, mode):
         if mode == "conflict":
             flags += " intel-wifi=probe"
         original = original.replace("cmdline: intel-wifi=probe", "cmdline: " + flags, 1)
+    if mode == "mixed-services":
+        flags = "intel-wifi=probe wifi-wpa2=prompt wifi-gateway=pair wifi-monid=prompt"
+        original = original.replace("cmdline: intel-wifi=probe", "cmdline: " + flags, 1)
     config.write_text(f"timeout: 0\ndefault_entry: {entry}\n" + original.split("\n", 1)[1])
     iso = temp / f"{mode}.iso"
     subprocess.run(["xorriso", "-as", "mkisofs", "-R", "-r", "-J",
@@ -65,6 +68,13 @@ with tempfile.TemporaryDirectory() as folder:
         assert "[block] home=" not in log and "8086:24f3" not in log, log
     assert disk.read_bytes() == before
     print("Mixed flags kept storage offline and skipped the radio.")
+    mixed = image_for(temp, "mixed-services")
+    with boot(temp, "mixed", devices=virtio, captures=temp, boot_iso=mixed):
+        log = (temp / "mixed.log").read_text()
+        assert "without Monid, log export or HEAD mode" in log, log
+        assert "8086:24f3" not in log and "Monid: pending" not in log, log
+        assert "[home] RAM only" in log and disk.read_bytes() == before
+    print("Gateway and Monid together were rejected before radio discovery.")
     lab = image_for(temp, "probe")
     with boot(temp, "lab", devices=virtio, captures=temp, boot_iso=lab):
         log = (temp / "lab.log").read_text()

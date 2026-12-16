@@ -627,13 +627,7 @@ impl Radio {
                 Ok(keys) => keys,
                 Err(why) => return Ok(Outcome::HandshakeFailed(why)),
             };
-            let result = self.dhcp(
-                mac,
-                ap,
-                data_keys,
-                output,
-                input,
-            );
+            let result = self.dhcp(mac, ap, data_keys, output, input);
             if let Err(why) = result {
                 // Expiry ends this probe. Never offer a replay of the exchange.
                 if matches!(why, super::ccmp::LEASE_EXPIRED | super::ccmp::NO_DURATION) {
