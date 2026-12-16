@@ -1,6 +1,6 @@
 .PHONY: check test build icons iso run demo clean
 
-check: test build
+check: test build check-libretro
 	mkdir -p build
 	cc -std=gnu11 -Wall -Wextra -Werror scripts/test-monid.c -o build/test-monid
 	./build/test-monid
@@ -9,6 +9,11 @@ check: test build
 	python3 scripts/test_release_assets.py
 	python3 scripts/check-repo.py --self-test
 	python3 scripts/check-repo.py
+
+.PHONY: check-libretro
+check-libretro:
+	cargo build --locked -p openui-libretro
+	python3 openui-libretro/host.py "$${CARGO_TARGET_DIR:-target}/debug" --check
 
 test:
 	cargo test --locked

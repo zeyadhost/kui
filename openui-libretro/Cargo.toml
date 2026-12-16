@@ -1,0 +1,12 @@
+[package]
+name = "openui-libretro"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+openui-core = { path = "../openui-core" }
+spin = "0.9"
