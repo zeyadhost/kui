@@ -186,6 +186,8 @@ impl KuiOs {
             "persistent" => "Keys will be saved in /home across reboots.",
             #[cfg(feature = "wifi-probe")]
             "RAM only" if crate::wifi_lab() => "Lab mode keeps /home offline. Keys expire at reboot.",
+            #[cfg(feature = "lab-https")]
+            _ if crate::wifi_desktop() => "Intel 8260 requires a mounted tagged /home.",
             "RAM only" => "No persistent /home. Keys expire at reboot.",
             _ => "Home disk unavailable.",
         };

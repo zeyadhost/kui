@@ -1,4 +1,4 @@
-"""Boot both entries from the lab build against a disposable tagged home."""
+"""Boot plain, probe and desktop Wi-Fi entries from the lab build against a disposable tagged home."""
 from pathlib import Path
 import runpy
 import shutil
@@ -11,15 +11,20 @@ rows = runpy.run_path("scripts/terminal-cells.py")["rows"]
 prepare = runpy.run_path("scripts/make-home.py")["prepare"]
 
 
-def image_for(temp, lab):
-    # Keep the actual Limine entries and kernel. Only automate menu selection.
+def image_for(temp, mode):
+    # Only the disposable test image receives alternate command lines.
     root = temp / "root"
     config = root / "boot/limine/limine.conf"
     original = Path("build/wifi-root/boot/limine/limine.conf").read_text()
     entries = [line for line in original.splitlines() if line.startswith("/")]
-    entry = entries.index("/kui (8260 probe)") + 1 if lab else 1
+    entry = 1 if mode == "plain" else entries.index("/kui (8260 probe)") + 1
+    if mode in ("desktop", "conflict"):
+        flags = "intel-wifi=desktop wifi-wpa2=prompt"
+        if mode == "conflict":
+            flags += " intel-wifi=probe"
+        original = original.replace("cmdline: intel-wifi=probe", "cmdline: " + flags, 1)
     config.write_text(f"timeout: 0\ndefault_entry: {entry}\n" + original.split("\n", 1)[1])
-    iso = temp / ("lab.iso" if lab else "plain.iso")
+    iso = temp / f"{mode}.iso"
     subprocess.run(["xorriso", "-as", "mkisofs", "-R", "-r", "-J",
                     "-b", "boot/limine/limine-bios-cd.bin", "-no-emul-boot",
                     "-boot-load-size", "4", "-boot-info-table", root, "-o", iso],
@@ -35,16 +40,35 @@ with tempfile.TemporaryDirectory() as folder:
     prepare(disk, 4 * 1024**2)
     drive = ["-drive", f"file={disk},format=raw,if=none,id=home"]
     virtio = drive + ["-device", "virtio-blk-pci,drive=home"]
-    plain_iso = image_for(temp, False)
+    plain_iso = image_for(temp, "plain")
     with boot(temp, "plain", devices=virtio, captures=temp, boot_iso=plain_iso):
         plain = (temp / "plain.log").read_text()
         assert "[home] persistent" in plain and "wifi:" not in plain, plain
 
+    desktop = image_for(temp, "desktop")
+    with boot(temp, "desktop", devices=virtio, captures=temp, boot_iso=desktop):
+        log = (temp / "desktop.log").read_text()
+        assert "wifi: desktop mode. Tagged /home mounted" in log, log
+        assert log.index("[home] persistent") < log.index("wifi: 8086:24f3 absent, skipped"), log
+        assert "[net] Intel 8260 offline" in log, log
+    print("Desktop mode found persistent home and reported the absent 8260.")
+    with boot(temp, "nohome", captures=temp, boot_iso=desktop):
+        log = (temp / "nohome.log").read_text()
+        assert "desktop mode requires a mounted tagged /home" in log, log
+        assert "[net] Intel 8260 offline" in log and "8086:24f3" not in log, log
+    print("Desktop mode refused the radio before probing without tagged home.")
     before = disk.read_bytes()
-    lab = image_for(temp, True)
+    conflict = image_for(temp, "conflict")
+    with boot(temp, "conflict", devices=virtio, captures=temp, boot_iso=conflict):
+        log = (temp / "conflict.log").read_text()
+        assert "conflicting modes" in log and "[home] RAM only" in log, log
+        assert "[block] home=" not in log and "8086:24f3" not in log, log
+    assert disk.read_bytes() == before
+    print("Mixed flags kept storage offline and skipped the radio.")
+    lab = image_for(temp, "probe")
     with boot(temp, "lab", devices=virtio, captures=temp, boot_iso=lab):
         log = (temp / "lab.log").read_text()
-        assert "[home] RAM only" in log, log
+        assert "wifi: probe mode" in log and "[home] RAM only" in log, log
         assert log.index("wifi: 8086:24f3 absent, skipped") < log.index("[home] RAM only"), log
         assert "[block] home=" not in log, log
         assert "lab-log:" not in log, log
@@ -67,4 +91,4 @@ with tempfile.TemporaryDirectory() as folder:
             else:
                 assert any("persistent" in line for line in lines), lines
     assert disk.read_bytes() == before
-    print("Virtio and USB home mounted only in plain kui. The lab kept home in RAM.")
+    print("The probe kept virtio and USB home offline and unchanged.")

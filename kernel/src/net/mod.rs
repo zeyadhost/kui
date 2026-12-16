@@ -339,6 +339,27 @@ fn run_dhcp_discovery(mac: [u8; 6], timeout_ms: u32) -> Option<DhcpMessage> {
 
 /// Initializes the primary NIC and runs DHCPv4 auto-configuration (with QEMU SLIRP fallback).
 pub fn init(pci_devices: &[PciDevice], report: &mut dyn FnMut(&str)) -> bool {
+    #[cfg(feature = "lab-https")]
+    if crate::wifi_desktop() {
+        // Never switch a requested radio session to a different device.
+        // Adopt the verified ACK instead of probing again with a new xid.
+        let Some((mac, lease)) = nic::init_wifi() else {
+            report("[net] Intel 8260 offline. See F1 for the last Wi-Fi stage.");
+            return false;
+        };
+        without_interrupts(|| {
+            let mut st = NET.lock();
+            st.present = true;
+            st.mac = mac;
+            st.ip = lease.yiaddr;
+            st.subnet_mask = lease.subnet_mask;
+            st.gateway = lease.router;
+            st.dns = lease.dns;
+            st.dhcp_bound = true;
+        });
+        report("[net] Intel 8260 online, DHCP bound. Open Start > Gateway setup.");
+        return true;
+    }
     let Some(mac) = nic::init(pci_devices, report) else {
         crate::serial_println!("[net] no supported network adapter detected");
         return false;

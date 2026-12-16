@@ -311,6 +311,26 @@ pub extern "C" fn _start() -> ! {
             "com1: unavailable"
         },
     );
+    // Bring the desktop adapter up last, just before net starts polling.
+    // The disposable lab stays before disk discovery and never mounts home.
+    #[cfg(feature = "lab-https")]
+    if wifi_desktop() {
+        // A tagged but unmountable volume is not a persistent vault.
+        // Leave the selected NIC offline instead of pairing into a RAM home.
+        if home::with(|fs| Ok(fs.status() == "persistent")) != Ok(true) {
+            boot_log(&mut fb, &mut console,
+                "wifi: desktop mode requires a mounted tagged /home. Intel 8260 disabled.");
+        } else {
+            boot_log(&mut fb, &mut console,
+                "wifi: desktop mode. Tagged /home mounted. Gateway keys persist across reboots.");
+            if let Err(fault) = iwl8260::probe(&pci_devs, &mut |s, _| {
+                if !s.is_empty() { boot_log(&mut fb, &mut console, s); }
+            }) {
+                fault.report(|s| boot_log(&mut fb, &mut console, s));
+                halt_forever();
+            }
+        }
+    }
     net::init(&pci_devs, &mut |msg| boot_log(&mut fb, &mut console, msg));
     home::set_resolver(net::stats().dns);
     boot_log(&mut fb, &mut console, "desktop: initializing");
@@ -483,11 +503,22 @@ fn wifi_lab() -> bool {
     *LAB.call_once(|| boot_argument(b"intel-wifi=probe"))
 }
 
+// Never upgrade an existing lab command line to a disk-enabled boot.
+#[cfg(feature = "lab-https")]
+pub(crate) fn wifi_desktop() -> bool {
+    !wifi_lab() && boot_argument(b"intel-wifi=desktop")
+}
+
 #[cfg(feature = "wifi-probe")]
 fn wifi_probe(devices: &[pci::PciDevice], fb: &mut Framebuffer, console: &mut BootConsole) -> Option<alloc::string::String> {
     let mut greeting = None;
     if wifi_lab() {
+        boot_log(fb, console, "wifi: probe mode. Radio stops before the desktop.");
         boot_log(fb, console, "wifi: lab boot uses RAM home only. Saved files and vault stay offline.");
+        if boot_argument(b"intel-wifi=desktop") {
+            boot_log(fb, console, "wifi: conflicting modes. Storage stays offline. Radio disabled.");
+            return None;
+        }
         let show_names = boot_argument(b"wifi-ssid=show");
         if show_names {
             boot_log(fb, console, "wifi: names and name hints on screen and F1 only. Serial and KUIBOOT.LOG omit them.");

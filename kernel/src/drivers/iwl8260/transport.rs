@@ -32,7 +32,7 @@ const STAGE: usize = CMD + PAGE;
 const CHUNK: usize = 128 * 1024;
 const CSS: usize = STAGE + CHUNK;
 // Q5 follows paging. One 2 KiB frame per TFD, enough for the 1500-byte MTU.
-// No command or payload slot is recycled during the bounded boot exchange.
+// Recycle a Q5 slot only after the corresponding TX completion.
 const MGMT: usize = CSS + (1 + 5 * 8) * PAGE;
 const FRAMES: usize = MGMT + 8 * PAGE;
 pub const PAGES: usize = (FRAMES + 256 * association::SLOT_BYTES) / PAGE;
@@ -48,8 +48,10 @@ const LOAD: u32 = 0x1af0;
 const RX_WRITE: u32 = 0x1bc8;
 const FH_TX: u32 = 1 << 27;
 
-pub struct Radio<'a> {
-    dev: &'a PciDevice,
+pub struct Radio {
+    dev: PciDevice,
+    #[cfg(feature = "lab-https")]
+    pub(super) handoff: Option<Handoff>,
     timer: Timer,
     base: u64,
     dma: u32,
@@ -61,10 +63,12 @@ pub struct Radio<'a> {
     dest: u32,
     size: usize,
 }
-impl<'a> Radio<'a> {
-    pub fn new(dev: &'a PciDevice, timer: Timer, base: u64, dma: u32) -> Self {
+impl Radio {
+    pub fn new(dev: &PciDevice, timer: Timer, base: u64, dma: u32) -> Self {
         Self {
-            dev,
+            dev: dev.clone(),
+            #[cfg(feature = "lab-https")]
+            handoff: None,
             timer,
             base,
             dma,
@@ -614,7 +618,9 @@ impl<'a> Radio<'a> {
                 input,
             );
             if let Err(why) = result {
-                if crate::boot_argument(b"wifi-gateway=pair") {
+                if crate::boot_argument(b"wifi-gateway=pair")
+                    || crate::boot_argument(b"intel-wifi=desktop")
+                {
                     if self.stage.starts_with("DHCP") {
                         output(
                             "wifi: no DHCP lease. Check the access point DHCP service.",
@@ -867,6 +873,20 @@ impl<'a> Radio<'a> {
             }
         }
         #[cfg(feature = "lab-https")]
+        if crate::wifi_desktop() {
+            self.stage = "desktop handoff";
+            let data = self.events.data.as_mut().ok_or("missing CCMP state")?;
+            let lease = data.start_desktop()?;
+            self.handoff = Some(Handoff {
+                mac,
+                ap: ap.clone(),
+                keys,
+                lease,
+                start: self.timer.now(),
+            });
+            return Ok(());
+        }
+        #[cfg(feature = "lab-https")]
         if crate::boot_argument(b"wifi-https=check")
             || crate::boot_argument(b"wifi-log=online")
             || crate::monid::enabled()
@@ -907,13 +927,13 @@ impl<'a> Radio<'a> {
 }
 
 #[cfg(feature = "lab-https")]
-struct Station<'a, 'b> {
-    radio: &'a mut Radio<'b>,
+struct Station<'a> {
+    radio: &'a mut Radio,
     ap: &'a Beacon,
     keys: &'a DataKeys,
 }
 #[cfg(feature = "lab-https")]
-impl super::https::Link for Station<'_, '_> {
+impl super::https::Link for Station<'_> {
     fn send(&mut self, frame: &[u8], deadline: super::timing::HttpsDeadline) -> Result<()> {
         let r = &mut self.radio;
         let slot = r.events.data.as_ref().unwrap().next_slot()? as usize;
@@ -949,7 +969,79 @@ impl super::https::Link for Station<'_, '_> {
         else {
             return Ok(0);
         };
-        buf[..f.len()].copy_from_slice(&f);
+        buf.get_mut(..f.len())
+            .ok_or("short Ethernet receive buffer")?
+            .copy_from_slice(&f);
         Ok(f.len())
+    }
+}
+
+#[cfg(feature = "lab-https")]
+pub(super) struct Handoff {
+    pub mac: [u8; 6],
+    pub lease: super::ipv4::DhcpMessage,
+    ap: Beacon,
+    keys: DataKeys,
+    start: u64,
+}
+
+#[cfg(feature = "lab-https")]
+pub(super) struct Connected {
+    pub radio: Radio,
+    pub link: Handoff,
+}
+
+#[cfg(feature = "lab-https")]
+impl Connected {
+    fn station(&mut self) -> Result<Station<'_>> {
+        let elapsed = self.radio.timer.now().wrapping_sub(self.link.start) / self.radio.timer.0;
+        super::ccmp::check_lease(&self.link.lease, elapsed)?;
+        Ok(Station {
+            radio: &mut self.radio,
+            ap: &self.link.ap,
+            keys: &self.link.keys,
+        })
+    }
+}
+
+#[cfg(feature = "lab-https")]
+impl super::desktop::Device for Connected {
+    fn send(&mut self, frame: &[u8]) -> Result<()> {
+        use super::https::Link;
+        let timer = self.radio.timer;
+        self.station()?
+            .send(
+                frame,
+                super::timing::HttpsDeadline {
+                    start: timer.now(),
+                    ticks_per_us: timer.0,
+                    limit_us: 400_000,
+                },
+            )
+            .map_err(|why| {
+                if why == "HTTPS boot deadline" {
+                    "CCMP TX timeout"
+                } else {
+                    why
+                }
+            })
+    }
+    fn recv(&mut self, frame: &mut [u8]) -> Result<usize> {
+        use super::https::Link;
+        let mut station = self.station()?;
+        // The first page often contains PHY metadata only. Drain through
+        // the matching MPDU without spinning indefinitely under load.
+        for _ in 0..16 {
+            let n = station.recv(frame)?;
+            if n != 0 || station.radio.closed() & 0xfff == u16::from(station.radio.rx) {
+                return Ok(n);
+            }
+        }
+        Ok(0)
+    }
+    fn stop(&mut self) -> core::result::Result<(), StopError> {
+        self.radio.stop()?;
+        crate::mm::pmm::free_contiguous(self.radio.dma as u64, PAGES);
+        Ok(())
     }
 }

@@ -257,6 +257,7 @@ pub struct DhcpMessage {
     pub msg_type: u8,
     pub yiaddr: [u8; 4],
     pub server_id: [u8; 4],
+    pub lease_seconds: Option<u32>,
     pub subnet_mask: [u8; 4],
     pub router: [u8; 4],
     pub dns: [u8; 4],
@@ -322,7 +323,7 @@ pub fn build_dhcp_request(
     pkt
 }
 
-/// Parses a DHCPv4 BOOTREPLY message and extracts options 53, 1, 3, 6, and 54.
+/// Parses a DHCPv4 BOOTREPLY message and extracts options 53, 1, 3, 6, 51 and 54.
 pub fn parse_dhcp(data: &[u8]) -> Option<DhcpMessage> {
     if data.len() < 240 || data[0] != 2 {
         return None;
@@ -333,6 +334,7 @@ pub fn parse_dhcp(data: &[u8]) -> Option<DhcpMessage> {
     let xid = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
     let yiaddr = [data[16], data[17], data[18], data[19]];
     let mut server_id = [data[20], data[21], data[22], data[23]];
+    let mut lease_seconds = None;
     let mut msg_type = 0u8;
     let mut subnet_mask = [255, 255, 255, 0];
     let mut router = [0, 0, 0, 0];
@@ -358,6 +360,7 @@ pub fn parse_dhcp(data: &[u8]) -> Option<DhcpMessage> {
         }
         let val = &data[pos..pos + len];
         match opt {
+            51 if len == 4 => lease_seconds = Some(u32::from_be_bytes(val.try_into().ok()?)),
             53 if len >= 1 => msg_type = val[0],
             1 if len >= 4 => subnet_mask.copy_from_slice(&val[0..4]),
             3 if len >= 4 => router.copy_from_slice(&val[0..4]),
@@ -377,6 +380,7 @@ pub fn parse_dhcp(data: &[u8]) -> Option<DhcpMessage> {
         msg_type,
         yiaddr,
         server_id,
+        lease_seconds,
         subnet_mask,
         router,
         dns,

@@ -48,7 +48,7 @@ impl https::Link for TestLink {
     }
 }
 let mac=nic::init(devices).unwrap();
-let lease=ipv4::DhcpMessage {xid:1,msg_type:5,yiaddr:[10,0,2,15],subnet_mask:[255,255,255,0],
+let lease=ipv4::DhcpMessage {xid:1,msg_type:5,lease_seconds:Some(3600),yiaddr:[10,0,2,15],subnet_mask:[255,255,255,0],
     server_id:[10,0,2,2],router:[10,0,2,2],dns:[10,0,2,2]};
 let mut link = TestLink(Vec::new(),false);
 if crate::monid::enabled() {

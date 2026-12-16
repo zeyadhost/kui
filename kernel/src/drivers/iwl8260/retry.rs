@@ -59,8 +59,8 @@ pub enum Outcome {
     NetworkFailed(&'static str),
 }
 
-// Only a verified teardown can return an Outcome. Setup, cancellation and
-// containment errors propagate immediately, including on the second attempt.
+// A retry requires a verified teardown. A successful desktop handoff
+// returns Complete with the live device owned by the network layer.
 pub fn run(
     enabled: bool,
     mut attempt: impl FnMut(Option<&mut Session>) -> core::result::Result<Outcome, StopError>,

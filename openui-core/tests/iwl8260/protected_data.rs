@@ -224,3 +224,57 @@ fn ethernet_starts_only_after_ack_and_keeps_pn_across_protocols() {
     }
     assert!(p.next_slot().is_err());
 }
+
+#[test]
+fn desktop_uses_verified_lease_and_retires_on_ap_disconnect() {
+    let (ap, k, mut e) = setup();
+    for (slot, kind) in [(4, 2), (5, 5)] {
+        e.data
+            .as_mut()
+            .unwrap()
+            .transmit(&ap, &k, slot, 0x1000)
+            .unwrap();
+        e.page(&done(slot)).unwrap();
+        e.page(&response(kind, slot == 4, 5, |b| {
+            b.pop();
+            b.extend([1, 4, 255, 255, 255, 0, 3, 4]);
+            b.extend(SERVER);
+            b.extend([6, 4]);
+            b.extend(SERVER);
+            b.extend([51, 4, 0, 0, 0, 60, 255]);
+        }))
+        .unwrap();
+    }
+    let p = e.data.as_mut().unwrap();
+    assert_eq!(p.reply.unwrap().lease_seconds, Some(60));
+    p.reply.as_mut().unwrap().lease_seconds = None;
+    assert!(p.start_desktop().is_err());
+    assert!(!p.online());
+    p.reply.as_mut().unwrap().lease_seconds = Some(60);
+    let lease = p.start_desktop().unwrap();
+    assert_eq!(ccmp::check_lease(&lease, 59_999_999), Ok(()));
+    assert_eq!(
+        ccmp::check_lease(&lease, 60_000_000),
+        Err("DHCP lease expired")
+    );
+    let mut arp = [255; 42];
+    arp[6..12].copy_from_slice(&LOCAL);
+    arp[12..14].copy_from_slice(&[8, 6]);
+    let mut ack = [0; 44];
+    ack[0] = 1;
+    ack[36] = 1;
+    for pn in 3u32..=65_536 {
+        let tx = p.ethernet(&ap, &k, 0x4000, &arp).unwrap();
+        if pn == 65_536 {
+            assert_eq!(&tx.cmd[84..92], &[0, 0, 0, 32, 1, 0, 0, 0]);
+        }
+        p.completion((pn + 3) as u8, &ack).unwrap();
+    }
+    let mut f = [0; 26];
+    f[0] = 0xc0;
+    f[4..10].copy_from_slice(&LOCAL);
+    f[10..16].copy_from_slice(&AP);
+    e.page(&over_air(&f, 40)).unwrap(); // wrong BSSID
+    f[16..22].copy_from_slice(&AP);
+    assert_eq!(e.page(&over_air(&f, 40)), Err("AP disconnected station"));
+}

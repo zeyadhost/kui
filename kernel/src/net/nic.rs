@@ -50,6 +50,19 @@ pub(super) fn init(devices: &[PciDevice], report: &mut dyn FnMut(&str)) -> Optio
     });
     Some(mac)
 }
+#[cfg(feature = "lab-https")]
+pub(super) fn init_wifi() -> Option<([u8; 6], super::DhcpMessage)> {
+    use crate::iwl8260::desktop;
+    NIC.call_once(|| Nic {
+        name: "Intel 8260",
+        slirp_fallback: false,
+        send: desktop::send,
+        recv: desktop::recv,
+        link: desktop::link_up,
+    });
+    desktop::configuration()
+}
+
 pub fn adapter_name() -> &'static str {
     NIC.get().map_or("Unavailable", |d| d.name)
 }

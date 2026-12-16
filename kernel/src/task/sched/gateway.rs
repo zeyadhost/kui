@@ -133,7 +133,13 @@ pub(super) fn io(pid: u32, img: &UserImage, f: &TrapFrame) -> Result<i64, i64> {
             if !img.copy_from_user(f.rdx, &mut bytes) {
                 return Err(-14);
             }
-            let r = home::with(|fs| fs.gateway_store(&bytes));
+            let r = home::with(|fs| {
+                #[cfg(feature = "lab-https")]
+                if crate::wifi_desktop() && fs.status() != "persistent" {
+                    return Err(-19);
+                }
+                fs.gateway_store(&bytes)
+            });
             bytes.fill(0);
             r.map(|_| 0)
         }
@@ -171,7 +177,9 @@ pub(super) fn io(pid: u32, img: &UserImage, f: &TrapFrame) -> Result<i64, i64> {
         0x4b16 => {
             use crate::drivers::i219;
             let net = crate::net::stats();
-            Ok(if !net.present {
+            Ok(if crate::net::adapter_name() == "Intel 8260" && !net.link_up {
+                2
+            } else if !net.present {
                 match i219::probe_failure() {
                     Some(i219::NO_LINK) => 2,
                     Some(_) => 4,

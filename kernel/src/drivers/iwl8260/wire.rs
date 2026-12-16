@@ -337,6 +337,9 @@ impl Events {
             return Ok(());
         };
         if let Some(probe) = &mut self.data {
+            if probe.disconnected(data, channel) {
+                return Err("AP disconnected station");
+            }
             probe.receive(data, channel);
             return Ok(());
         }

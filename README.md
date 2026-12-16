@@ -339,7 +339,7 @@ An optional ESP32 with [ESP-AT](https://docs.espressif.com/projects/esp-at/en/la
 
 `make check-dns` exercises musl getaddrinfo with DHCP and DNS on an isolated virtual link. `make check-https` runs a local DNS and TLS server with a temporary CA, checks name and trust rejection, then boots without a NIC to test the emulated serial adapter. The test requires OpenSSL and a guest CPU with RDRAND. Physical radio operation remains unverified.
 
-### Intel 8260 probe only
+### Intel 8260 probe and experimental desktop mode
 
 On a Dell Latitude 5450 (`8086:24f3`, build `1065dd0`), the Intel 8260 completed FLR, loaded INIT and REGULAR firmware, reported ALIVE twice and returned 15 PHY records. One passive scan received a channel 1 beacon at −79 dBm. The driver then verified DMA shutdown. See the [redacted photograph](assets/probe/latitude-5450-8260.png) and [boot excerpt](assets/probe/latitude-5450-8260.txt). The old `LOAD=ffffffff` line shows the final firmware section mask for both CPUs. ALIVE confirms startup.
 
@@ -348,6 +348,8 @@ On a Dell Latitude 5450 (`8086:24f3`, build `1065dd0`), the Intel 8260 completed
 The lab probe passively scans channels 1–11 on 2.4 GHz, then 36, 40, 44, 48, 149, 153, 157, 161 and 165 on 5 GHz. Each pass waits up to five seconds for completion. A missing name only rules out hearing it during these passes. The 5 GHz scan and association path still needs a physical test. Use only an access point and channels you are permitted to use.
 
 With only `intel-wifi=probe`, the probe selects the strongest eligible infrastructure beacon with a visible SSID and compatible basic rates. It uses the lowest basic rate for Open System authentication, then sends an association request only after a successful local TX completion and a matching transaction 2 response with status zero. It stops after the response or a bounded failure. There is no second AP attempt.
+
+An unanswered Open System authentication request gets one retry after a successful TX completion and a 500 ms matching-response timeout. Each attempt reports its number. A timeout distinguishes zero received frames from frames that failed the match. The firmware notification length alone cannot identify an auth reply. A delayed transaction 2 from the same AP can satisfy the second attempt because there is no request identifier. A failed TX or explicit rejection ends the attempt.
 
 Open System replies are unauthenticated. A matching response with status zero does not prove who sent it or whether it belongs to this exchange. Check the AP log independently before claiming that the AP accepted the station.
 
@@ -414,7 +416,17 @@ The [host tests](openui-core/tests/iwl8260.rs) use synthetic frames. On a [Latit
 
 **CCMP and DHCP lab.** With the same WPA2 flags, a successful message 4 transmit result now starts a [single DHCP transaction](kernel/src/drivers/iwl8260/ccmp.rs). The driver submits the pairwise temporal key and group key to the 8260. It asks the device to encrypt DISCOVER and REQUEST and requires CCMP decryption and MIC success on replies. It rejects replayed packet numbers. A matching OFFER triggers REQUEST. Only a matching ACK prints the assigned address. After any requested HTTPS exchange, the probe shuts down without configuring a desktop interface or renewing the lease.
 
-On the Latitude 5450, build `8da3ff7` [received a DHCP ACK](assets/probe/latitude-5450-8260-dhcp.txt) from a phone hotspot over CCMP and stopped with DMA off. This proves the lab exchange on that pairing. The desktop has no Wi-Fi interface.
+On the Latitude 5450, build `8da3ff7` [received a DHCP ACK](assets/probe/latitude-5450-8260-dhcp.txt) from a phone hotspot over CCMP and stopped with DMA off. This proves the lab exchange on that pairing. The probe releases the radio before desktop startup.
+
+**Keep the 8260 connected for the desktop (experimental).** With the kernel and modules from `make wifi-probe`, use exactly `intel-wifi=desktop wifi-wpa2=prompt` for this mode. It requires a mounted, tagged kui `/home` volume at boot. An ESP or a log stick alone cannot provide one. Missing or unreadable home disables the radio before firmware startup. Supplying both modes keeps persistent storage offline and skips the radio. The disposable `intel-wifi=probe` path still uses RAM home and verifies DMA shutdown before entering the desktop.
+
+1. Look for `desktop mode. Tagged /home mounted`. Press and release **F2**, then enter the exact SSID and the passphrase twice, pressing **Enter** after each hidden field. **Esc** cancels. This mode keeps radio DMA active alongside persistent storage. Use a disposable tagged home for the first test.
+2. After association, M1–M4 and a verified DHCP ACK, look for `Intel 8260 online, DHCP bound`. The existing IPv4 stack adopts the lease and sends Ethernet frames over CCMP. An offline radio stays selected, so Gateway reports the 8260 failure instead of falling back to Ethernet or COM2.
+3. Open **Start → Gateway setup**, check the interface and storage labels, and select **Pair**. Enter the displayed code privately at [the pairing page](https://kernelui.pages.dev/pair) within five minutes. Gateway saves the paired key in the existing home vault. Open **Run** and enter a prompt. A real request can incur charges. After reboot, reconnect and check the key fingerprint with `gateway status` in **F3** Terminal.
+
+This mode supports one association and one lease. Lease expiry, a detected disconnect or a radio error takes the interface offline. Reboot to reconnect. There is no DHCP renewal, group rekey or roaming. Shutdown checks PCI bus mastering before freeing DMA pages. Unconfirmed containment halts the machine with the pages reserved.
+
+Run `python3 scripts/check-wifi-boot.py` after `make wifi-probe` for storage isolation. After `make iso` and `make wifi-probe`, `python3 scripts/check-gateway.py --desktop-wifi` uses a temporary virtio stand-in, synthetic lease, phone and local TLS server. It tests the desktop handoff and vault across reboots. Physical association durability and a real Gateway reply on the Latitude remain unverified.
 
 **Pair and ask on an 8260 lab boot.** Use the kernel and modules from `make wifi-probe` in a separate **kui (8260 Gateway)** entry with `intel-wifi=probe wifi-wpa2=prompt wifi-gateway=pair`. Keep the other entries for regular use. This mode keeps home and the saved vault offline, rejects log export flags and uses a session key in RAM. It sends **one** fixed request for a six-word greeting to `google/gemini-4-neon-free` after phone approval. The Gateway account may be charged. Do not share or photograph the code.
 

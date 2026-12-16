@@ -14,7 +14,11 @@ static char adapter[32];
 static const char *route;
 static void select_route(void) {
     long n = syscall(SYS_ioctl, ai, NET_INTERFACE, adapter);
-    route = n > 0 && n < (long)sizeof adapter ? adapter : "Unavailable";
+    if (n > 0 && n < (long)sizeof adapter)
+        adapter[n] = 0;
+    else
+        adapter[0] = 0;
+    route = adapter[0] ? adapter : "Unavailable";
 }
 static int frame(const char *s) {
     char buf[4097];
@@ -58,7 +62,7 @@ static const char *network_error(const char *fallback, int explicit_dns) {
     switch (state) {
     case NO_DEVICE: return "No supported network device. Check the adapter.";
     case NO_LINK:
-        return !strcmp(adapter, "Intel 8260") ? "Wi-Fi link down. Check F1 and reconnect."
+        return !strcmp(adapter, "Intel 8260") ? "Wi-Fi link down. Check F1 and reboot."
                                                : "No Ethernet link. Check the cable.";
     case NO_LEASE: return "No DHCP lease. Check router DHCP and reboot.";
     case INIT_FAILED: return "I219 setup failed. Check the i219 boot message.";
@@ -113,11 +117,11 @@ static int post(const char *path, const char *json, const char *key) {
     char headers[KEY_MAX + 512];
     read_timeout = key ? 60000 : 12000;
     // With no LAN resolver, use the already associated ESP-AT station.
-    int radio = !server && access("/etc/resolv.conf", R_OK) != 0;
+    select_route();
+    int radio = strcmp(adapter, "Intel 8260") && !server && access("/etc/resolv.conf", R_OK) != 0;
     failure = NULL;
     // Try the selected transport first. Link state can change during DNS,
     // and an explicit resolver does not need the DHCP nameserver.
-    select_route();
     const char *err = connect_tls(host, port, server, root, radio);
     if (radio && err != no_radio)
         route = "ESP-AT COM2";
@@ -213,6 +217,10 @@ static int pair(void) {
     const int lifetime = 300;
     const long long deadline = millis() + lifetime * 1000LL;
     time_t exp = time(NULL) + lifetime;
+    if (!strcmp(adapter, "Intel 8260") && syscall(SYS_ioctl, ai, PERSISTENT, 0) != 1) {
+        problem = "Missing tagged /home. Attach it and reboot.";
+        goto end;
+    }
     if (syscall(SYS_ioctl, ai, KEYPAIR, secret) != 0)
         goto end;
     identity(secret + 32, pub, code);
@@ -294,7 +302,10 @@ end:
         notice("Pairing cancelled");
     else if (!ok) {
         char diagnostic[132];
-        snprintf(diagnostic, sizeof diagnostic, "%s: %s", route, problem);
+        if (!strcmp(route, "Unavailable"))
+            snprintf(diagnostic, sizeof diagnostic, "%s", problem);
+        else
+            snprintf(diagnostic, sizeof diagnostic, "%s: %s", route, problem);
         notice(diagnostic);
     }
     return ok;

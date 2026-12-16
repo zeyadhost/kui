@@ -46,6 +46,7 @@ fn put(b: &mut [u8], at: usize, value: u32) {
 }
 
 // Preserve exact SSID octets for association, independent of the local display.
+#[derive(Clone)]
 pub struct Beacon {
     pub bssid: [u8; 6],
     pub channel: u16,
