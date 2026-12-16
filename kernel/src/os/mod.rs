@@ -504,7 +504,7 @@ impl KuiOs {
         let Some(w) = self.shell.windows.iter_mut().find(|w| w.id == id) else {
             return;
         };
-        if w.streaming || w.stream_error.is_some() || w.review.is_some() || w.discarded || w.kind != WindowKind::OpenUi {
+        if w.streaming || w.stream_error.is_some() || w.review.is_some() || matches!(w.outcome, mutations::Outcome::Discarded) || w.kind != WindowKind::OpenUi {
             return;
         }
         let slug = name.unwrap_or_else(|| {
@@ -750,7 +750,7 @@ impl KuiOs {
             pending_label!(self.chrome_style == ChromeStyle::Compact, "Loading"),
             Rect::new(160, 56, 540, 124),
         );
-        win.streaming = true;
+        win.begin_stream();
         win.edit_app = edit_id.map(String::from);
         win.expect_control = prompt.starts_with("/timer ") || prompt.starts_with("/cable ");
         win.expect_setup = prompt.starts_with("/setup ");
@@ -1081,7 +1081,7 @@ impl KuiOs {
                         pending_label!(self.chrome_style == ChromeStyle::Compact, "Loading"),
                         Rect::new(160, 56, 540, 124),
                     );
-                    win.streaming = true;
+                    win.begin_stream();
                     self.shell.stream_target = Some(win.id);
                     self.shell.windows.push(win);
                 }
@@ -1189,6 +1189,8 @@ impl KuiOs {
                             self.shell.control_focus = None;
                             self.shell.text_focus = None;
                             self.shell.control_hits = None;
+                        } else if let mutations::Outcome::Replay(receipt) = &win.outcome {
+                            self.shell.hud_status = receipt.clone();
                         } else if let Some(summary) = result.summary {
                             self.state.log(format!("[PATCH] {}", summary));
                         }

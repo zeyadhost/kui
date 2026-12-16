@@ -12,7 +12,7 @@ use crate::gfx::{win95::Win95Palette, Rect};
 use crate::mm::allocator;
 use crate::net;
 use crate::task;
-use openui_core::approval::{Approvals, DriverEffect};
+use openui_core::approval::{Approvals, DriverEffect, Stage};
 use openui_core::apps::{AppRegistry, LinkEvent, LinkTracker, LinuxMode, MAX_LINK_EVENTS, MIXER_ID, STOPWATCH_ID, WATCH_ID};
 use openui_core::desktop_setup::DesktopSetup;
 use openui_core::eval::{EvalResult, KernelHost, KernelMutation, Runtime};
@@ -24,6 +24,7 @@ use openui_core::Value;
 
 use super::desktop_store::{DesktopSave, DesktopStore, DesktopView, SetupUndo};
 use super::events::{DesktopEvent, EventRecorder};
+use super::mutations::{self, Outcome, Review};
 
 const EVENT_VIEW: &str = r#"root = Window("Event Recorder", 520, 330, [filters, log])
 $filter = "all"
@@ -112,8 +113,8 @@ pub(super) struct OsWindow {
     pub stream_root: Option<openui_core::UiNode>,
     pub stream_error: Option<String>,
     pub stream_bytes: usize,
-    pub review: Option<super::mutations::Review>,
-    pub discarded: bool,
+    pub review: Option<Review>,
+    pub outcome: Outcome,
     pub widget_preview: Option<String>,
     pub pinned_name: Option<String>,
     pub installed_id: Option<String>,
@@ -142,7 +143,7 @@ impl OsWindow {
             stream_error: None,
             stream_bytes: 0,
             review: None,
-            discarded: false,
+            outcome: Outcome::None,
             widget_preview: None,
             pinned_name: None,
             installed_id: None,
@@ -154,6 +155,12 @@ impl OsWindow {
         }
     }
 
+    pub fn begin_stream(&mut self) {
+        self.streaming = true;
+        self.outcome = Outcome::None;
+        self.review = None;
+    }
+
     pub fn evaluate(&mut self, state: &mut KernelState) -> Result<EvalResult, openui_core::Diagnostic> {
         self.runtime.set_streaming(self.streaming);
         let mut result = self.runtime.evaluate(&self.parser.program, state)?;
@@ -162,8 +169,17 @@ impl OsWindow {
             for change in immediate {
                 state.apply_mutation(change);
             }
-            if let Some(batch) = held {
-                self.review = Some(super::mutations::Review::new(batch));
+            match held {
+                Stage::VisualOnly => {}
+                Stage::Pending(batch) => {
+                    self.outcome = Outcome::None;
+                    self.review = Some(Review::new(batch));
+                }
+                Stage::AlreadyApproved { count, reference } => {
+                    let receipt = mutations::replay_receipt(count, &reference);
+                    state.log(format!("[REVIEW] {receipt}"));
+                    self.outcome = Outcome::Replay(receipt);
+                }
             }
         }
         Ok(result)

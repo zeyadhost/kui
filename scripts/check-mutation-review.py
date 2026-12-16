@@ -1,5 +1,6 @@
 """Exercise native mutation review over the real serial stream and QMP input."""
 from pathlib import Path
+import re
 import runpy
 import shutil
 import socket
@@ -73,6 +74,14 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as u
         uart.connect(str(temp / "uart"))
         send("KUI_SYNCED:1", "KUI_PONG")
         view = 'root = Window("Notes", 480, 250, [Text("Document preview"), Text(Query("sys.files", {}))])'
+        # Rejected evaluation must never stage the preceding valid write.
+        reply('root = Window("Partial", 440, 260, [Text("Visible")])',
+              'save = FsWrite("/denied", "bad")', 'cycle = cycle')
+        failed = pixels("evaluation-error")
+        assert bytes.fromhex("a03535") in region(failed, 174, 267, 400, 16)
+        keys("ret")
+        snap("error-after-enter")
+        assert "[REVIEW]" not in receipt() and "[VFS] Wrote /denied" not in receipt()
         write = 'save = FsWrite("/note", "one")'
         send("KUI_BEGIN", "OUI:" + view, "OUI:" + write)
         snap("streaming")
@@ -90,7 +99,10 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as u
         # Query("sys.files") gains the /note suffix only after approval.
         assert region(held, 546, 115, 45, 16) != region(approved, 546, 115, 45, 16)
         assert receipt().count("[VFS] Wrote /note") == 1
+        reference = re.search(r"Approved 1 change, applied 1 \(([a-f0-9]{8})\)", receipt()).group(1)
+        replay = f"[REVIEW] Already approved 1 change, not re-applied ({reference})"
         reply(view, write)
+        wait_for(replay)
         duplicate = pixels("duplicate")
         assert region(approved, 174, 91, 440, 90) == region(duplicate, 174, 91, 440, 90)
         assert receipt().count("[VFS] Wrote /note") == 1
@@ -99,7 +111,12 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as u
         assert region(changed, 434, 241, 4, 4) == bytes.fromhex("006c65") * 16
         keys("esc")
         wait_for("[REVIEW] Discarded")
-        snap("discarded")
+        discarded = pixels("discarded")
+        # Discard replaces Ready and hides Save for this reply only.
+        ready = region(approved, 165, 180, 150, 18)
+        save = region(approved, 538, 143, 88, 28)
+        assert region(discarded, 165, 144, 150, 18) != ready
+        assert region(discarded, 538, 143, 88, 28) != save
         assert "[REVIEW] Discarded" in receipt() and receipt().count("[VFS] Wrote /note") == 1
         reply(view, 'a = FsWrite("/a", "a")', 'b = FsWrite("/b", "b")')
         snap("multiple")
@@ -109,7 +126,11 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as u
         snap("last")
         keys("ret")
         wait_for("[REVIEW] Approved 2 changes, applied 2")
-        snap("batch")
+        batch = pixels("batch")
+        # The directory listing wraps to a second line after these writes.
+        assert region(batch, 165, 196, 150, 18) == ready
+        assert region(batch, 538, 159, 88, 28) == save
+        assert receipt().count(replay) == 1
         assert "[VFS] Wrote /a" in receipt() and "[VFS] Wrote /b" in receipt()
         # A rejected write stays unapproved. Exercise both pointer actions.
         reply(view, write.replace("one", "two"))

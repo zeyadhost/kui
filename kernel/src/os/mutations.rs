@@ -23,6 +23,18 @@ pub struct ReviewHit {
     pub choice: Choice,
 }
 
+// Only the current reply can suppress Save or supply a replay receipt.
+pub(super) enum Outcome {
+    None,
+    Discarded,
+    Replay(String),
+}
+
+pub(super) fn replay_receipt(count: usize, reference: &str) -> String {
+    let noun = if count == 1 { "change" } else { "changes" };
+    format!("Already approved {count} {noun}, not re-applied ({reference})")
+}
+
 pub(super) struct Review {
     pub batch: Pending,
     pub pages: Vec<[String; 2]>,
@@ -66,6 +78,10 @@ impl Review {
             pages,
             page: 0,
         }
+    }
+
+    pub fn last_page(&self) -> bool {
+        self.pages.len().checked_sub(1) == Some(self.page)
     }
 
     pub fn hit(&self, choice: Choice) -> HitKind {
@@ -135,12 +151,12 @@ impl KuiOs {
                 return;
             }
             Choice::Next => {
-                if review.page + 1 < review.pages.len() {
+                if review.page.saturating_add(1) < review.pages.len() {
                     review.page += 1;
                 }
                 return;
             }
-            Choice::Approve if review.page + 1 != review.pages.len() => return,
+            Choice::Approve if !review.last_page() => return,
             _ => {}
         }
         let Some(review) = win.review.take() else {
@@ -161,11 +177,15 @@ impl KuiOs {
                     }
                     format!("Approved {count} {noun}, applied {applied}")
                 } else {
-                    "Already approved, skipped duplicate".into()
+                    // Another window approved this same batch while it was open.
+                    let receipt = replay_receipt(count, &reference);
+                    self.state.log(format!("[REVIEW] {receipt}"));
+                    self.shell.hud_status = receipt;
+                    return;
                 }
             }
             _ => {
-                win.discarded = true;
+                win.outcome = Outcome::Discarded;
                 format!("Discarded {count} {noun}")
             }
         };

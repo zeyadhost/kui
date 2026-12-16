@@ -15,11 +15,11 @@ pub enum DriverEffect {
 impl DriverEffect {
     pub fn resolve(device: &str, config: &Value) -> Self {
         let low = device.to_lowercase();
-        if low.contains("speaker") || low.contains("audio") || low.contains("synth") {
+        if matches!(low.as_str(), "pcspeaker" | "speaker" | "audio" | "synth") {
             let hz = config.get_field("baseHz").as_i64();
             return Self::Speaker((hz > 0).then_some(hz as u32));
         }
-        if low.contains("pit") || low.contains("timer") {
+        if matches!(low.as_str(), "pit" | "timer") {
             let hz = config.get_field("hz").as_i64();
             if hz >= 20 {
                 return Self::Timer(hz as u32);
@@ -167,6 +167,12 @@ fn fingerprint(changes: &[KernelMutation]) -> PayloadId {
 #[derive(Default)]
 pub struct Approvals(BTreeSet<PayloadId>);
 
+pub enum Stage {
+    VisualOnly,
+    Pending(Pending),
+    AlreadyApproved { count: usize, reference: String },
+}
+
 pub struct Pending {
     id: PayloadId,
     changes: Vec<KernelMutation>,
@@ -191,16 +197,24 @@ impl Pending {
 impl Approvals {
     /// Return the immediate effects and one frozen proposal. Replaying an
     /// approved batch must not repeat a write, re-register a device or run code.
-    pub fn stage(&self, changes: Vec<KernelMutation>) -> (Vec<KernelMutation>, Option<Pending>) {
+    pub fn stage(&self, changes: Vec<KernelMutation>) -> (Vec<KernelMutation>, Stage) {
         let (held, immediate): (Vec<_>, Vec<_>) = changes
             .into_iter()
             .partition(KernelMutation::needs_approval);
         if held.is_empty() {
-            return (immediate, None);
+            return (immediate, Stage::VisualOnly);
         }
         let id = fingerprint(&held);
-        let pending = (!self.0.contains(&id)).then_some(Pending { id, changes: held });
-        (immediate, pending)
+        let batch = Pending { id, changes: held };
+        let stage = if self.0.contains(&id) {
+            Stage::AlreadyApproved {
+                count: batch.changes.len(),
+                reference: batch.reference(),
+            }
+        } else {
+            Stage::Pending(batch)
+        };
+        (immediate, stage)
     }
 
     /// The caller supplies the identity painted on the control. The proposal

@@ -1,4 +1,4 @@
-use openui_core::approval::{Approvals, Pending};
+use openui_core::approval::{Approvals, Pending, Stage};
 use openui_core::KernelMutation::*;
 use openui_core::{KernelHost, KernelMutation, Runtime, StreamingParser, Value};
 use std::collections::BTreeMap;
@@ -23,7 +23,10 @@ fn write(body: &str) -> KernelMutation {
 fn proposal(history: &Approvals, edits: &[KernelMutation]) -> Pending {
     let (now, pending) = history.stage(edits.to_vec());
     assert!(now.is_empty());
-    pending.unwrap()
+    let Stage::Pending(batch) = pending else {
+        panic!("expected a proposal")
+    };
+    batch
 }
 
 #[test]
@@ -59,16 +62,21 @@ fn theme_is_immediate_and_every_other_resource_is_held() {
     let mut history = Approvals::default();
     let (now, pending) = history.stage(vec![theme.clone()]);
     assert_eq!(now, [theme.clone()]);
-    assert!(pending.is_none());
+    assert!(matches!(pending, Stage::VisualOnly));
     let mut mixed = edits.clone();
     mixed.insert(2, theme.clone());
     let (now, pending) = history.stage(mixed);
     assert_eq!(now, [theme]);
-    let pending = pending.unwrap();
+    let Stage::Pending(pending) = pending else {
+        panic!("expected mixed proposal")
+    };
+    let shown = pending.reference();
     assert_eq!(pending.changes(), edits);
     let id = pending.id();
     assert_eq!(history.approve(pending, id).unwrap(), edits);
-    assert!(history.stage(edits).1.is_none());
+    assert!(
+        matches!(history.stage(edits).1, Stage::AlreadyApproved { count: 5, reference } if reference == shown)
+    );
 }
 
 #[test]
@@ -89,11 +97,17 @@ fn only_an_approved_snapshot_writes_once_and_discard_never_grants_consent() {
     }
     assert_eq!(files["/note"], "new");
     assert!(history.approve(duplicate, shown).is_none());
-    assert!(history.stage(edits.to_vec()).1.is_none());
+    assert!(matches!(
+        history.stage(edits.to_vec()).1,
+        Stage::AlreadyApproved { count: 1, .. }
+    ));
     let changed = proposal(&history, &[write("NEW")]);
     assert_ne!(changed.id(), shown);
     assert!(history.approve(changed, shown).is_none());
-    assert!(history.stage(vec![write("NEW")]).1.is_some());
+    assert!(matches!(
+        history.stage(vec![write("NEW")]).1,
+        Stage::Pending(_)
+    ));
 }
 
 #[test]
@@ -141,17 +155,18 @@ fn streaming_waits_for_last_definition_and_resolves_forward_references() {
         "w = FsWrite(\"/note\", content)",
         "content = \"last\"",
     ] {
-        parser.push_chunk(&format!("{line}\n"));
-        let frame = runtime.evaluate(&parser.program, &mut Host);
+        parser.push_chunk(&format!("{line}\n")).unwrap();
+        let frame = runtime.evaluate(&parser.program, &mut Host).unwrap();
         assert!(frame.root.is_some());
         assert!(frame.new_mutations.is_empty());
     }
-    parser.finish();
+    parser.finish().unwrap();
     runtime.set_streaming(false);
-    let result = runtime.evaluate(&parser.program, &mut Host);
+    let result = runtime.evaluate(&parser.program, &mut Host).unwrap();
     assert_eq!(result.new_mutations, [write("last")]);
     assert!(runtime
         .evaluate(&parser.program, &mut Host)
+        .unwrap()
         .new_mutations
         .is_empty());
 }
@@ -166,6 +181,14 @@ fn driver_preview_names_the_hardware_and_effective_rate() {
     assert!(
         speaker.contains("PC speaker") && speaker.contains("synth") && speaker.contains("440 Hz")
     );
+    assert!(change("PCSpeaker", "baseHz", 440.0)
+        .effect()
+        .contains("PC speaker"));
+    for name in ["not-audio", "timers", "pitfall", "speaker-test"] {
+        assert!(change(name, "hz", 100.0)
+            .effect()
+            .contains("without changing hardware"));
+    }
     let timer = change("timer", "hz", 100.0).effect();
     assert!(timer.contains("PIT") && timer.contains("100 Hz"));
     assert!(change("timer", "hz", 1.0)

@@ -161,14 +161,19 @@ impl NativeControls<'_> {
         let w = panel.w - 2 * pad;
         dialog_icon(fb, x, panel.y + 8, IconKind::Computer, self.style);
         fb.draw_text_clipped(x + 42, panel.y + 15, w - 216, "Review kernel changes", p.text, true);
-        let count = format!("{}   {} / {}", review.batch.reference(), review.page + 1, review.pages.len());
-        fb.draw_mono_text_clipped(x + w - count.len() as i32 * CHAR_W, panel.y + 15, w, &count, p.muted, false);
-        for (i, line) in review.pages[review.page].iter().enumerate() {
-            fb.draw_mono_text_clipped(x, panel.y + 43 + i as i32 * CHAR_H, w, line, p.text, false);
-        }
         let row = Rect::new(x, panel.y + panel.h - compact::ACTION_HEIGHT - 8, w, compact::ACTION_HEIGHT);
         let [approve, discard] = dialog_actions(row);
-        let last = review.page + 1 == review.pages.len();
+        let count = format!("{}   {} / {}", review.batch.reference(), review.page.saturating_add(1), review.pages.len());
+        fb.draw_mono_text_clipped(x + w - count.len() as i32 * CHAR_W, panel.y + 15, w, &count, p.muted, false);
+        let Some(lines) = review.pages.get(review.page) else {
+            fb.draw_text_clipped(x, panel.y + 43, w, "Preview unavailable. Discard these changes.", p.text, false);
+            self.button(fb, discard, "Discard", "@discard", ButtonRole::Normal, Some(review.hit(Choice::Discard)));
+            return;
+        };
+        for (i, line) in lines.iter().enumerate() {
+            fb.draw_mono_text_clipped(x, panel.y + 43 + i as i32 * CHAR_H, w, line, p.text, false);
+        }
+        let last = review.last_page();
         if review.pages.len() > 1 {
             let back = Rect::new(x, row.y, 68, row.h);
             let next = Rect::new(back.x + back.w + compact::ACTION_GAP, row.y, back.w, row.h);
@@ -432,7 +437,7 @@ impl KuiOs {
                     fb.draw_text_clipped(body.x, body.y + body.h + 3, body.w, error, p.err, false);
                 }
                 let reviewing = win.review.is_some();
-                let discarded = win.discarded;
+                let discarded = matches!(win.outcome, super::mutations::Outcome::Discarded);
                 if reviewing {
                     body.h = (body.h - super::mutations::HEIGHT).max(0);
                     fb.set_clip(Some(body));
@@ -512,7 +517,7 @@ impl KuiOs {
                     fb.set_clip(Some(chrome.body));
                     let panel = Rect::new(body.x, body.y + body.h + 4, body.w, super::mutations::HEIGHT - 4);
                     native.review(fb, panel, review);
-                    review_hint = Some(if review.page + 1 == review.pages.len() {
+                    review_hint = Some(if review.last_page() {
                         "Enter to approve  |  Esc to discard"
                     } else {
                         "Left / Right to review  |  Esc to discard"
