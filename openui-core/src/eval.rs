@@ -10,14 +10,14 @@ use crate::value::Value;
 // Host values do not exist during AST preflight. Charge them against the
 // remaining allowance before returning them to any expression. Latch the
 // first error so even a Query fallback cannot turn it into a successful UI.
-struct CheckedHost<'a> {
-    inner: &'a mut dyn KernelHost,
-    budget: Budget,
-    error: Option<Diagnostic>,
+pub(crate) struct CheckedHost<'a> {
+    pub(crate) inner: &'a mut dyn KernelHost,
+    pub(crate) budget: Budget,
+    pub(crate) error: Option<Diagnostic>,
 }
 
 impl CheckedHost<'_> {
-    fn check(&self, offset: usize) -> Result<(), Diagnostic> {
+    pub(crate) fn check(&self, offset: usize) -> Result<(), Diagnostic> {
         self.error.map_or(Ok(()), |e| Err(e.at(offset)))
     }
 }
@@ -165,6 +165,15 @@ pub enum KernelMutation {
 pub trait KernelHost {
     fn query(&mut self, name: &str, args: &Value) -> Option<Value>;
     fn syscall(&mut self, name: &str, args: &Value) -> Value;
+    fn fetch(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+        self.query(name, args).ok_or_else(|| alloc::format!("tool-not-found: {name}"))
+    }
+    fn mutate(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+        match self.syscall(name, args) {
+            Value::Null => Err(alloc::format!("tool-not-found: {name}")),
+            value => Ok(value),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +186,8 @@ pub struct EvalResult {
 /// Reactive OpenUI Lang 1.0 Runtime living in Ring 0.
 #[derive(Debug, Clone, Default)]
 pub struct Runtime {
+    pub(crate) tools: crate::tools::Tools,
+    pub(crate) sampled: bool,
     pub vars: BTreeMap<String, Value>,
     pub defaults: BTreeMap<String, Value>,
     applied_mutations: BTreeSet<String>,
@@ -184,11 +195,25 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// The built-in system dashboards and taskbar widgets sample on paint.
+    pub fn sampled() -> Self {
+        Self { sampled: true, ..Self::default() }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// A transcript is display state, never permission to replay a declaration.
+    pub fn hydrate(&mut self, program: &Program, vars: BTreeMap<String, Value>) {
+        self.reset();
+        self.vars = vars;
+        self.applied_mutations
+            .extend(program.statements.iter().map(|s| s.name.clone()));
+    }
+
     pub fn reset(&mut self) {
+        self.tools = crate::tools::Tools::default();
         self.vars.clear();
         self.defaults.clear();
         self.applied_mutations.clear();
@@ -307,12 +332,14 @@ impl Runtime {
     ) -> Result<Vec<ResolvedAction>, ActionFailure> {
         let mut external = Vec::new();
         for (completed, step) in steps.iter().enumerate() {
-            if let Err(diagnostic) = self.run_step(step, program, host, &mut external) {
-                return Err(ActionFailure {
+            match self.run_step(step, program, host, &mut external, &steps[completed + 1..]) {
+                Ok(true) => break, // the pending mutation owns the continuation
+                Ok(false) => {}
+                Err(diagnostic) => return Err(ActionFailure {
                     diagnostic,
                     completed,
                     external,
-                });
+                }),
             }
         }
         Ok(external)
@@ -324,7 +351,8 @@ impl Runtime {
         program: &Program,
         inner: &mut dyn KernelHost,
         external: &mut Vec<ResolvedAction>,
-    ) -> Result<(), Diagnostic> {
+        rest: &[ResolvedAction],
+    ) -> Result<bool, Diagnostic> {
         let host = &mut CheckedHost {
             inner,
             budget: preflight(program, self)?,
@@ -378,6 +406,9 @@ impl Runtime {
                                     .map(|e| self.eval_value(e, program, host, 0))
                                     .unwrap_or(Value::Null);
                                 host.check(stmt.offset)?;
+                                if !self.sampled {
+                                    return Ok(self.schedule(ref_name, program, (qname, qargs), rest));
+                                }
                                 if name == "Mutation" {
                                     host.syscall(&qname, &qargs);
                                 } else {
@@ -397,10 +428,11 @@ impl Runtime {
                     .unwrap_or_default();
                 let sargs = step.args.get(1).cloned().unwrap_or(Value::Null);
                 host.syscall(&sname, &sargs);
+                self.tools.invalidate();
             }
             _ => external.push(step.clone()),
         }
-        Ok(())
+        Ok(false)
     }
 
     fn try_extract_mutation(
@@ -711,7 +743,8 @@ impl Runtime {
             Expr::Var(v) => self.get_var(v),
             Expr::Ident(name) => {
                 if let Some(stmt) = program.find(name) {
-                    self.eval_value(&stmt.expr, program, host, depth + 1)
+                    self.tool_reference(name, &stmt.expr, program, host, depth)
+                        .unwrap_or_else(|| self.eval_value(&stmt.expr, program, host, depth + 1))
                 } else {
                     Value::Null
                 }

@@ -10,6 +10,8 @@ pub mod apps;
 pub mod desktop_setup;
 pub mod system_change;
 pub mod eval;
+pub mod message;
+pub mod tools;
 pub mod parser;
 pub mod themes;
 pub mod value;

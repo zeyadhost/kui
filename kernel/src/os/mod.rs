@@ -15,6 +15,7 @@ mod events;
 pub(crate) mod files;
 mod installed_apps;
 mod launcher;
+mod messages;
 pub(crate) mod system_inspector;
 mod system_windows;
 mod setups;
@@ -151,6 +152,7 @@ pub struct KuiOs {
     pub(crate) data: Result<&'static crate::drivers::data::Volume, &'static str>,
     file_request: u64,
     state: KernelState,
+    transcript: messages::Transcript,
     shell: DesktopShell,
     chrome_style: ChromeStyle,
     generation: u64,
@@ -231,6 +233,7 @@ impl KuiOs {
             data: crate::drivers::data::mount(&pci_devices),
             file_request: 0,
             state: KernelState::new(pci_devices, linux, linux_text, ps2_ports, serial_present),
+            transcript: messages::Transcript::default(),
             shell: DesktopShell::new(ps2::mouse_state().left),
             chrome_style,
             generation: 1,
@@ -267,6 +270,8 @@ impl KuiOs {
     }
 
     fn restart_shell(&mut self) {
+        if let Some(id) = self.transcript.current { self.save_message(id, false); }
+        self.transcript = messages::Transcript::default();
         gateway::cancel_setup();
         self.shell = DesktopShell::new(ps2::mouse_state().left);
         self.generation += 1;
@@ -321,6 +326,9 @@ impl KuiOs {
 
     fn launch(&mut self, title: &str, source: &str, rect: Rect, app: Option<&str>) {
         let mut win = self.create_window(WindowKind::OpenUi, title, rect);
+        if app.is_some_and(is_system_app) {
+            win.runtime = openui_core::Runtime::sampled();
+        }
         win.raw_source = source.into();
         win.pinned_name = app.map(String::from);
         let result = match win.parser.push_chunk(source)
@@ -458,6 +466,8 @@ impl KuiOs {
         if self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Gateway) {
             gateway::cancel_setup();
         }
+        self.save_message(id, false);
+        if self.transcript.current == Some(id) { self.transcript.current = None; }
         if let Some(WindowKind::Surface(pid))=self.shell.windows.iter().find(|w|w.id==id).map(|w|w.kind){
             crate::task::sched::tty::surface::close(pid);
         }
@@ -584,6 +594,12 @@ impl KuiOs {
     // OpenUI ToAssistant actions enter send_prompt directly.
     fn submit_run(&mut self) {
         let prompt = self.shell.prompt_input.clone();
+        if prompt.trim() == "/resume" {
+            if let Err(error) = self.resume_message() {
+                self.shell.run_feedback = Some(RunFeedback::Error(error));
+            }
+            return;
+        }
         let Some(path) = prompt.trim().strip_prefix("/linux ").map(str::trim)
             .filter(|arg| arg.starts_with('/')) else {
             self.send_prompt(&prompt);
@@ -821,6 +837,7 @@ impl KuiOs {
         if now.saturating_sub(self.last_sample_tick) >= (hz / 4).max(1) {
             self.last_sample_tick = now;
             let (used, _) = allocator::heap_stats_kb();
+            self.poll_messages(pic_pit::uptime_ms());
             self.state.record_heap_sample(used);
             self.state.refresh_widgets();
             self.state.sample_link_event();
@@ -1196,6 +1213,8 @@ impl KuiOs {
                         }
                         if result.root.is_none() && win.review.is_none() {
                             self.close(id);
+                        } else {
+                            self.save_message(id, true);
                         }
                     }
                 }
@@ -1658,6 +1677,7 @@ impl KuiOs {
             HitKind::File(target) => self.file_action(id, target),
             HitKind::Inspector(target) => self.inspector_action(id, target),
             HitKind::Action(actions) => {
+                if win.streaming { return; }
                 let stopwatch = win.installed_id.as_deref() == Some(STOPWATCH_ID);
                 let can_test_fault = stopwatch && win.kind == WindowKind::OpenUi;
                 let linux_tool = win.installed_id.as_deref() == Some(LINUX_TOOL_ID)

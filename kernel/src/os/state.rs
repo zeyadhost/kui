@@ -1215,6 +1215,23 @@ impl KernelHost for KernelState {
         }
     }
 
+    fn fetch(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+        self.query(name, args).ok_or_else(|| match name {
+            "sys.widget" => "widget not found".into(),
+            _ => format!("tool-not-found: {name}"),
+        })
+    }
+
+    fn mutate(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+        match self.syscall(name, args) {
+            Value::Null if matches!(name, "proc.spawn" | "net.ping") || self.custom_syscalls.contains_key(name) =>
+                Err(format!("tool failed: {name}")),
+            Value::Null => Err(format!("tool-not-found: {name}")),
+            Value::Bool(false) if name == "proc.kill" => Err("process could not be stopped".into()),
+            value => Ok(value),
+        }
+    }
+
     fn syscall(&mut self, name: &str, args: &Value) -> Value {
         match name {
             "pcspeaker.tone" | "speaker.beep" | "sys.beep" | "audio.play" => {

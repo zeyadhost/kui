@@ -188,6 +188,8 @@ btn = Button("Boost", Action([@Set($bpm, 180), @Syscall("pcspeaker.tone", {hz: 4
         mutations.extend(res.new_mutations);
     }
     parser.finish().unwrap();
+    rt.poll_tools(&parser.program, &mut host, 0).unwrap();
+    rt.poll_tools(&parser.program, &mut host, 1).unwrap();
     let res = rt.evaluate(&parser.program, &mut host).unwrap();
     mutations.extend(res.new_mutations);
 

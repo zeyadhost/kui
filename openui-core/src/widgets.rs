@@ -31,7 +31,7 @@ struct Definition {
 
 impl Definition {
     fn validate_and_sample(&self, host: &mut dyn KernelHost) -> Result<String, String> {
-        let runtime = Runtime::new();
+        let runtime = Runtime::sampled();
         for (alias, field) in &self.fields {
             let binding = self.bindings.find(alias).expect("validated widget binding");
             let object = runtime.eval_value(&binding.expr, &self.bindings, host, 0);
@@ -43,7 +43,7 @@ impl Definition {
     }
 
     fn sample(&self, host: &mut dyn KernelHost) -> Result<String, String> {
-        let value = Runtime::new().eval_value(&self.value, &self.bindings, host, 0);
+        let value = Runtime::sampled().eval_value(&self.value, &self.bindings, host, 0);
         if !is_scalar(&value) {
             return Err("Widget value needs text, a number, or a boolean".into());
         }

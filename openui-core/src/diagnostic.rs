@@ -102,7 +102,8 @@ fn check_call(name: &str, argc: usize, action: bool) -> Result<(), Diagnostic> {
             "Canvas" => 3..=4,
             "Input" => 1..=5,
             "Theme" => 1..=4,
-            "LogView" | "Query" | "Mutation" | "KernelTask" | "Form" | "FormControl" => 1..=3,
+            "Query" => 1..=4,
+            "LogView" | "Mutation" | "KernelTask" | "Form" | "FormControl" => 1..=3,
             "KernelPatch" | "HardwareDriver" | "Header" | "CardHeader" | "Text" | "TextContent"
             | "Badge" | "Stack" | "Row" | "Column" | "Card" | "Buttons" | "Tabs" => 1..=2,
             _ => {
@@ -140,7 +141,7 @@ impl Budget {
         Ok(())
     }
 
-    fn text(&mut self, s: &str) -> Result<(), Diagnostic> {
+    pub(crate) fn text(&mut self, s: &str) -> Result<(), Diagnostic> {
         self.bytes = self.bytes.saturating_add(s.len());
         if self.bytes > MAX_EXPANDED_BYTES {
             return Err(Diagnostic::budget("expanded text too large"));
@@ -191,6 +192,17 @@ impl Budget {
             Expr::Ident(name) | Expr::Var(name) => {
                 if let Some((p, runtime)) = program {
                     let var = matches!(expr, Expr::Var(_));
+                    if !var {
+                        // A reference can expand a cached snapshot on each occurrence.
+                        if let Some(state) = runtime.tool_state(name) {
+                            if let Some(data) = &state.data {
+                                self.value(data, depth + 1)?;
+                            }
+                            if let Some(error) = &state.error {
+                                self.text(error)?;
+                            }
+                        }
+                    }
                     if var {
                         if let Some(value) = runtime.vars.get(name) {
                             return self.value(value, depth);
@@ -253,6 +265,14 @@ pub(crate) fn preflight(p: &Program, runtime: &Runtime) -> Result<Budget, Diagno
         bytes = bytes.saturating_add(stmt.source_len);
         if index >= MAX_STATEMENTS || bytes > MAX_SOURCE_BYTES {
             return Err(Diagnostic::budget("program too large").at(stmt.offset));
+        }
+        if let Some(state) = runtime.tool_state(&stmt.name).filter(|_| !stmt.is_var) {
+            if let Some(value) = &state.data {
+                retained.value(value, 1).map_err(|e| e.at(stmt.offset))?;
+            }
+            if let Some(error) = &state.error {
+                retained.text(error).map_err(|e| e.at(stmt.offset))?;
+            }
         }
         if stmt.is_var {
             if let Some(value) = runtime.defaults.get(&stmt.name) {
