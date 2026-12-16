@@ -1,0 +1,15 @@
+$title = "Orbit"
+$pages = 12
+entry = { chapters: [12, 16, 20] }
+total = @Sum(entry.chapters)
+root = Card([
+  Input("title", "Book", null, null, $title),
+  Row([Stat("Pages", $pages), Stat("Total", total)]),
+  Progress("Book", $pages, total),
+  Button("Next chapter", @Set($pages, @Min([$pages + 16, total]))),
+  Button("Start over", @Set($pages, 0)),
+  Text($pages >= total ? "Finished " + $title : "Reading " + $title),
+  Divider(),
+  Header("Notes", "Type to edit the book title."),
+  Text("Use Tab to move and Enter to choose a chapter.")
+], "Reading list")

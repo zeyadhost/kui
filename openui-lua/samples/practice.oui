@@ -1,0 +1,12 @@
+$drill = "Wall jumps"
+$reps = 4
+$warm = true
+root = Window("Practice log", 256, 144, [
+  TextField("Drill", $drill),
+  Toggle("Warmed up", $warm),
+  Divider(),
+  Text($drill + "  /  " + $reps + " reps", "accent"),
+  Progress("Set", $reps, 10),
+  Buttons([Button("Add rep", @Set($reps, @Min([$reps + 1, 10]))), Button("Reset", @Reset($drill, $reps, $warm))]),
+  Text($warm ? "Ready to train" : "Warm up first", "muted")
+])
