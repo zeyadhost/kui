@@ -8,6 +8,7 @@ macro_rules! pending_label {
 }
 
 mod control;
+pub(crate) mod mutations;
 mod desktop;
 mod desktop_store;
 mod events;
@@ -449,6 +450,11 @@ impl KuiOs {
     }
 
     fn close(&mut self, id: usize) {
+        if let Some(hit) = self.shell.windows.iter().find(|w| w.id == id)
+            .and_then(|w| w.review.as_ref()).map(|review| review.hit(mutations::Choice::Discard))
+        {
+            self.dispatch_widget(id, hit, 0);
+        }
         if self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Gateway) {
             gateway::cancel_setup();
         }
@@ -498,7 +504,7 @@ impl KuiOs {
         let Some(w) = self.shell.windows.iter_mut().find(|w| w.id == id) else {
             return;
         };
-        if w.streaming || w.stream_error.is_some() || w.kind != WindowKind::OpenUi {
+        if w.streaming || w.stream_error.is_some() || w.review.is_some() || w.discarded || w.kind != WindowKind::OpenUi {
             return;
         }
         let slug = name.unwrap_or_else(|| {
@@ -1176,10 +1182,17 @@ impl KuiOs {
                         if let Some(warning) = win.parser.entry_warning() {
                             self.shell.hud_lines.push(format!("Warning: {warning}"));
                         }
-                        if let Some(summary) = result.summary {
+                        if win.review.is_some() {
+                            self.shell.hud_status = "Review kernel changes".into();
+                            // A press on the streamed UI cannot release on Approve.
+                            self.shell.pressed = None;
+                            self.shell.control_focus = None;
+                            self.shell.text_focus = None;
+                            self.shell.control_hits = None;
+                        } else if let Some(summary) = result.summary {
                             self.state.log(format!("[PATCH] {}", summary));
                         }
-                        if result.root.is_none() {
+                        if result.root.is_none() && win.review.is_none() {
                             self.close(id);
                         }
                     }
@@ -1464,7 +1477,7 @@ impl KuiOs {
                 _ => {}
             }
         }
-        if self.handle_control_key(key) {
+        if self.handle_control_key(key) || self.review_key(key) {
             return;
         }
         if let Some((id, _)) = self.active_power_window() {
@@ -1599,11 +1612,13 @@ impl KuiOs {
                 let max_w = self.area.w - win.rect.x;
                 let max_h = self.area.h - win.rect.y;
                 let min_w = match win.kind {
+                    _ if win.review.is_some() => mutations::MIN_WIDTH,
                     WindowKind::Files => 536,
                     WindowKind::Viewer(_) => 480,
                     _ => 320,
                 };
                 let min_h = match win.kind {
+                    _ if win.review.is_some() => mutations::MIN_HEIGHT,
                     WindowKind::Run if self.chrome_style == ChromeStyle::Compact => compact::RUN_MIN_HEIGHT,
                     WindowKind::Power(_) | WindowKind::ThemePreview | WindowKind::ControlPreview
                         if self.chrome_style == ChromeStyle::Compact => 148,
@@ -1635,7 +1650,9 @@ impl KuiOs {
         if win.stream_error.is_some() {
             return;
         }
+        if win.review.is_some() && !matches!(hit, HitKind::Review(_)) { return; }
         match hit {
+            HitKind::Review(hit) => self.review_action(id, hit),
             HitKind::File(target) => self.file_action(id, target),
             HitKind::Inspector(target) => self.inspector_action(id, target),
             HitKind::Action(actions) => {
@@ -1813,7 +1830,7 @@ impl KuiOs {
                 }),
                 HitKind::Pin if self.chrome_style == ChromeStyle::Classic => down,
                 HitKind::Pin | HitKind::Action(_) | HitKind::RunSubmit | HitKind::RunExample(_) | HitKind::Close
-                | HitKind::ConfirmPower | HitKind::Gateway(_) | HitKind::PreviewChoice(_) => {
+                | HitKind::ConfirmPower | HitKind::Gateway(_) | HitKind::PreviewChoice(_) | HitKind::Review(_) => {
                     up && self.shell.pressed.is_some_and(|(window, x, y)| {
                         window == id && target.rect.contains(x, y)
                     })
@@ -1925,12 +1942,14 @@ impl KuiOs {
                     }
                 }
             }
+            let remember_hits = active == Some(id) && (self.chrome_style == ChromeStyle::Compact
+                || self.shell.windows[i].review.is_some());
             if (down || up) && desktop_input && target == Some(id) {
-                if self.chrome_style == ChromeStyle::Compact && active == Some(id) {
+                if remember_hits {
                     self.shell.control_hits = Some((id, view.hits.clone()));
                 }
                 input = Some(view);
-            } else if self.chrome_style == ChromeStyle::Compact && active == Some(id) {
+            } else if remember_hits {
                 self.shell.control_hits = Some((id, view.hits));
             }
         }

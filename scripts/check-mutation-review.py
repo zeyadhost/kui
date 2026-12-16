@@ -1,0 +1,136 @@
+"""Exercise native mutation review over the real serial stream and QMP input."""
+from pathlib import Path
+import runpy
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+
+boot = runpy.run_path("scripts/check-viewers.py")["boot"]
+out = Path("build/mutation-review").resolve()
+out.mkdir(exist_ok=True)
+devices = ("-device", "qemu-xhci,id=xhci", "-device", "usb-tablet,bus=xhci.0")
+log = out / "review.log"
+
+
+def send(*lines):
+    for line in lines:
+        uart.sendall((line + "\n").encode())
+        time.sleep(.09)
+
+
+def reply(*lines):
+    send("KUI_BEGIN", *("OUI:" + line for line in lines), "KUI_END")
+    time.sleep(.45)
+
+
+def receipt():
+    # QEMU sends a packet per serial byte. Drain the bridge socket so
+    # guest writes cannot stall mid-receipt when its queue fills.
+    try:
+        while uart.recv(4096, socket.MSG_DONTWAIT):
+            pass
+    except BlockingIOError:
+        pass
+    return log.read_text(errors="replace")
+
+
+def wait_for(line, count=1):
+    # Serial bytes and QMP use different sockets. Wait for the guest's
+    # receipt rather than assuming a screenshot implies the line is flushed.
+    for _ in range(100):
+        if receipt().count(line) >= count:
+            return
+        time.sleep(.1)
+    raise AssertionError(f"missing {line!r} x{count} in {log}")
+
+
+def pixels(name):
+    return subprocess.check_output([shutil.which("magick") or "convert",
+                                    str(snap(name)), "-depth", "8", "rgb:-"])
+
+
+def region(frame, x, y, w, h):
+    return b"".join(frame[(row*1280+x)*3:(row*1280+x+w)*3] for row in range(y, y+h))
+
+
+def click(x, y):
+    rpc("input-send-event", events=[
+        dict(type="abs", data=dict(axis="x", value=round(x * 32767 / 1279))),
+        dict(type="abs", data=dict(axis="y", value=round(y * 32767 / 719)))])
+    time.sleep(.25)
+    for down in (True, False):
+        rpc("input-send-event", events=[dict(type="btn", data=dict(button="left", down=down))])
+        time.sleep(.25)
+
+
+with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as uart:
+    temp = Path(folder)
+    (temp / "state").write_bytes(b"kui-widget-state-v1\n".ljust(262144, b"\0"))
+    with boot(temp, "review", captures=out, manual_bridge=True,
+              devices=devices, controls=True) as (keys, snap, rpc):
+        uart.connect(str(temp / "uart"))
+        send("KUI_SYNCED:1", "KUI_PONG")
+        view = 'root = Window("Notes", 480, 250, [Text("Document preview"), Text(Query("sys.files", {}))])'
+        write = 'save = FsWrite("/note", "one")'
+        send("KUI_BEGIN", "OUI:" + view, "OUI:" + write)
+        snap("streaming")
+        assert "[VFS] Wrote /note" not in receipt()
+        send("KUI_END")
+        held = pixels("held")
+        # The native Approve action and the document itself are visible.
+        assert region(held, 434, 241, 4, 4) == bytes.fromhex("006c65") * 16
+        assert len(set(region(held, 174, 91, 120, 16))) > 5
+        assert "[VFS] Wrote /note" not in receipt()
+        keys("ret")
+        wait_for("[REVIEW] Approved 1 change, applied 1")
+        approved = pixels("approved")
+        assert region(held, 174, 91, 120, 16) == region(approved, 174, 91, 120, 16)
+        # Query("sys.files") gains the /note suffix only after approval.
+        assert region(held, 546, 115, 45, 16) != region(approved, 546, 115, 45, 16)
+        assert receipt().count("[VFS] Wrote /note") == 1
+        reply(view, write)
+        duplicate = pixels("duplicate")
+        assert region(approved, 174, 91, 440, 90) == region(duplicate, 174, 91, 440, 90)
+        assert receipt().count("[VFS] Wrote /note") == 1
+        reply(view, write.replace("one", "two"))
+        changed = pixels("changed")
+        assert region(changed, 434, 241, 4, 4) == bytes.fromhex("006c65") * 16
+        keys("esc")
+        wait_for("[REVIEW] Discarded")
+        snap("discarded")
+        assert "[REVIEW] Discarded" in receipt() and receipt().count("[VFS] Wrote /note") == 1
+        reply(view, 'a = FsWrite("/a", "a")', 'b = FsWrite("/b", "b")')
+        snap("multiple")
+        keys("ret")
+        assert "[VFS] Wrote /a" not in receipt()
+        keys("right")
+        snap("last")
+        keys("ret")
+        wait_for("[REVIEW] Approved 2 changes, applied 2")
+        snap("batch")
+        assert "[VFS] Wrote /a" in receipt() and "[VFS] Wrote /b" in receipt()
+        # A rejected write stays unapproved. Exercise both pointer actions.
+        reply(view, write.replace("one", "two"))
+        click(560, 250)
+        wait_for("[REVIEW] Discarded", 2)
+        assert receipt().count("[VFS] Wrote /note") == 1
+        reply(view, write.replace("one", "two"))
+        click(470, 250)
+        wait_for("[VFS] Wrote /note", 2)
+
+        # The shipped PC-speaker example declares a real HardwareDriver.
+        demos = runpy.run_path("bridge/bridge.py")["DEMO_FALLBACKS"]
+        reply(*demos["synth"].splitlines())
+        snap("synth-preview")
+        driver = "[DRV] Registered hardware driver 'pcspeaker'"
+        assert driver not in receipt()
+        keys("ret")
+        wait_for(driver)
+        snap("synth-approved")
+
+        reply(view, 'palette = Theme("#126864", "#edf3f2", "#006c65", "#172f33")')
+        wait_for("[THEME] Mutated")
+        assert receipt().count("[REVIEW] Approved") == 4
+        print("Mutation preview, keyboard, pointer, replay, changed content, Synth and Theme passed")

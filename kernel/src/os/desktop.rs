@@ -152,6 +152,36 @@ impl NativeControls<'_> {
         }
     }
 
+    fn review(&mut self, fb: &mut Framebuffer, panel: Rect, review: &super::mutations::Review) {
+        use super::mutations::Choice;
+        let pad = compact::DIALOG_PAD;
+        let p = self.style.palette;
+        self.style.panel(fb, panel);
+        let x = panel.x + pad;
+        let w = panel.w - 2 * pad;
+        dialog_icon(fb, x, panel.y + 8, IconKind::Computer, self.style);
+        fb.draw_text_clipped(x + 42, panel.y + 15, w - 216, "Review kernel changes", p.text, true);
+        let count = format!("{}   {} / {}", review.batch.reference(), review.page + 1, review.pages.len());
+        fb.draw_mono_text_clipped(x + w - count.len() as i32 * CHAR_W, panel.y + 15, w, &count, p.muted, false);
+        for (i, line) in review.pages[review.page].iter().enumerate() {
+            fb.draw_mono_text_clipped(x, panel.y + 43 + i as i32 * CHAR_H, w, line, p.text, false);
+        }
+        let row = Rect::new(x, panel.y + panel.h - compact::ACTION_HEIGHT - 8, w, compact::ACTION_HEIGHT);
+        let [approve, discard] = dialog_actions(row);
+        let last = review.page + 1 == review.pages.len();
+        if review.pages.len() > 1 {
+            let back = Rect::new(x, row.y, 68, row.h);
+            let next = Rect::new(back.x + back.w + compact::ACTION_GAP, row.y, back.w, row.h);
+            self.button(fb, back, "Back", "@back", ButtonRole::Normal,
+                (review.page > 0).then(|| review.hit(Choice::Back)));
+            self.button(fb, next, "Next", "@next", ButtonRole::Normal,
+                (!last).then(|| review.hit(Choice::Next)));
+        }
+        self.button(fb, approve, "Approve", "@approve", ButtonRole::Primary,
+            last.then(|| review.hit(Choice::Approve)));
+        self.button(fb, discard, "Discard", "@discard", ButtonRole::Normal, Some(review.hit(Choice::Discard)));
+    }
+
     fn preview_dialog(&mut self, fb: &mut Framebuffer, body: Rect, legacy_offset: i32) {
         let [keep, revert] = if self.style.is_compact() {
             let pad = compact::DIALOG_PAD;
@@ -179,7 +209,12 @@ impl KuiOs {
         active: bool,
         pointed: bool,
     ) -> WindowView {
-        let base = self.palette();
+        // Do not let a palette supplied by the same reply hide native consent.
+        let base = if self.shell.windows[index].review.is_some() {
+            Win95Palette::default()
+        } else {
+            self.palette()
+        };
         let style = self.chrome_style;
         let controls = ControlStyle::new(style, base);
         let p = controls.palette;
@@ -396,7 +431,13 @@ impl KuiOs {
                     body.h = (body.h - 22).max(0);
                     fb.draw_text_clipped(body.x, body.y + body.h + 3, body.w, error, p.err, false);
                 }
-                let save = if !partial && controls.is_compact() && !preview && !installed && !is_system && !streaming {
+                let reviewing = win.review.is_some();
+                let discarded = win.discarded;
+                if reviewing {
+                    body.h = (body.h - super::mutations::HEIGHT).max(0);
+                    fb.set_clip(Some(body));
+                }
+                let save = if !partial && !reviewing && !discarded && controls.is_compact() && !preview && !installed && !is_system && !streaming {
                     let y = body.y + body.h - compact::ACTION_HEIGHT;
                     let row = Rect::new(body.x, y, body.w, compact::ACTION_HEIGHT);
                     body.h = (body.h - compact::ACTION_HEIGHT - compact::ACTION_GAP).max(0);
@@ -415,7 +456,8 @@ impl KuiOs {
                     let win = &self.shell.windows[index];
                     if win.fit_content && !streaming && win.restore_rect.is_none() {
                         let height = estimate_height(root, body.w, fb.text_face()) + win.rect.h - body.h + 4;
-                        let fitted = Rect::new(win.rect.x, win.rect.y, win.rect.w, height.max(96));
+                        let minimum = if reviewing { super::mutations::MIN_HEIGHT } else { 96 };
+                        let fitted = Rect::new(win.rect.x, win.rect.y, win.rect.w, height.max(minimum));
                         self.shell.windows[index].rect = if win.auto_place {
                             self.place_app(fitted)
                         } else {
@@ -455,7 +497,7 @@ impl KuiOs {
                         body.x,
                         body.y + 4,
                         body.w,
-                        pending_label!(controls.is_compact(), "Building window"),
+                        if reviewing { "Kernel changes only" } else { pending_label!(controls.is_compact(), "Building window") },
                         p.muted,
                         false,
                     );
@@ -463,12 +505,28 @@ impl KuiOs {
                 if partial {
                     native.hits.clear();
                 }
-                if let Some(button) = save {
+                let mut review_hint = None;
+                if let Some(review) = &self.shell.windows[index].review {
+                    // Only native review controls receive input while the tree is a preview.
+                    native.hits.clear();
+                    fb.set_clip(Some(chrome.body));
+                    let panel = Rect::new(body.x, body.y + body.h + 4, body.w, super::mutations::HEIGHT - 4);
+                    native.review(fb, panel, review);
+                    review_hint = Some(if review.page + 1 == review.pages.len() {
+                        "Enter to approve  |  Esc to discard"
+                    } else {
+                        "Left / Right to review  |  Esc to discard"
+                    });
+                } else if let Some(button) = save {
                     native.button(fb, button, if pinned { "Saved" } else { "Save" }, "@save",
                         ButtonRole::Normal, (!pinned).then_some(HitKind::Pin));
                 }
                 fb.set_clip(None);
-                if preview {
+                if let Some(hint) = review_hint {
+                    status_pane(fb, status, hint, style, &chrome_p);
+                } else if discarded {
+                    status_pane(fb, status, "Changes discarded", style, &chrome_p);
+                } else if preview {
                     let revert = Rect::new(status.x + status.w - 66 - grip_space, status.y + (status.h - status_button_h) / 2, 62, status_button_h);
                     let keep = Rect::new(revert.x - 66, revert.y, revert.w, revert.h);
                     let left = Rect::new(status.x, status.y, keep.x - status.x - 4, status.h);
