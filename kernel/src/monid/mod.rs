@@ -45,10 +45,21 @@ pub fn pending(fb: &mut crate::gfx::Framebuffer) {
         }
     }
     let mut parser = StreamingParser::new();
-    parser.push_chunk(r#"root = Card([Header("Monid / Pending", "litescrape /github/releases"),Row([Stat("Quoted USD", "$0.000150"),Stat("Actual USD","Pending")])])"#);
-    parser.finish();
-    let Some(root) = Runtime::new().evaluate(&parser.program, &mut Preview).root else {
-        return;
+    let result = parser.push_chunk(r#"root = Card([Header("Monid / Pending", "litescrape /github/releases"),Row([Stat("Quoted USD", "$0.000150"),Stat("Actual USD","Pending")])])"#)
+        .and_then(|_| parser.finish())
+        .and_then(|_| Runtime::new().evaluate(&parser.program, &mut Preview));
+    let root = match result {
+        Ok(view) => match view.root {
+            Some(root) => root,
+            None => {
+                crate::serial_println!("Monid: no-root in pending view");
+                return;
+            }
+        },
+        Err(error) => {
+            crate::serial_println!("Monid: pending view {error}");
+            return;
+        }
     };
     let rect = Rect::new((fb.width - 480) / 2, (fb.height - 160) / 2, 480, 160);
     let controls = ControlStyle::new(ChromeStyle::Classic, Default::default());
@@ -65,7 +76,7 @@ pub fn pending(fb: &mut crate::gfx::Framebuffer) {
         mouse_x: -1,
         mouse_y: -1,
         hits: &mut Default::default(),
-        modules: &mut Default::default(),
+        modules: None,
         active_tabs: &Default::default(),
         ticks: 0,
         window_id: 0,
