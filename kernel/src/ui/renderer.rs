@@ -381,10 +381,7 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                 ctx.fb.draw_text_clipped(bounds.x, bounds.y, bounds.w, &node.display_arg(0), p.text, false);
             }
             let value = node.display_arg(binding);
-            let variable = match node.args.get(binding) {
-                Some(UiProp::VarBinding(name, Value::Str(_))) => Some(name.as_str()),
-                _ => None,
-            };
+            let variable = node.var_name_arg(binding);
             let key = ctx.control_key(&node.id);
             let edit = ctx.focused_text
                 .filter(|(name, _)| variable == Some(*name) && ctx.input.focus == Some(&key))
