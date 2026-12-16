@@ -633,6 +633,38 @@ impl<'a> Radio<'a> {
 
     fn exchange(&mut self, mac: [u8; 6], ap: &Beacon, step: Step, log: &mut Log) -> Result<u16> {
         self.stage = step.label();
+        for attempt in 1..=2 {
+            if step == Step::Auth {
+                log(&format!("wifi: auth attempt {attempt}/2"));
+            }
+            match self.exchange_once(mac, ap, step, log) {
+                Err(why @ "matching response timeout") => {
+                    log(&format!(
+                        "wifi: {}: {why}, {} (RX MPDUs={})",
+                        step.label(),
+                        self.events.timeout_detail(),
+                        self.events.exchange_frames
+                    ));
+                    // Transaction 2 carries no per-request ID. A late reply
+                    // can complete this same Open System exchange. Require
+                    // the new TX completion and the same AP/channel checks.
+                    if !self.events.retry_auth(step, why) {
+                        return Err(why);
+                    }
+                }
+                result => return result,
+            }
+        }
+        Err("matching response timeout")
+    }
+
+    fn exchange_once(
+        &mut self,
+        mac: [u8; 6],
+        ap: &Beacon,
+        step: Step,
+        log: &mut Log,
+    ) -> Result<u16> {
         let slot = usize::from(step.slot());
         let offset = FRAMES + slot * association::SLOT_BYTES;
         let tx = ap.tx(mac, step, self.address(offset))?;
@@ -690,6 +722,9 @@ impl<'a> Radio<'a> {
     fn submit(&self, slot: usize, tx: &association::Tx) {
         let offset = FRAMES + slot * association::SLOT_BYTES;
         self.store(offset, &tx.cmd);
+        let slot = self.events.queue_slot(slot as u8);
+        self.store(offset + 2, &[slot]);
+        let slot = usize::from(slot);
         self.store(MGMT + slot * 128, &tx.tfd);
         // iwlagn_scd_bc_tbl: 256 LE16 entries plus the first 64 mirrored.
         let count = SCHED + 2 * (320 * usize::from(association::QUEUE) + slot);

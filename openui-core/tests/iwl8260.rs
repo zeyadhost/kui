@@ -1294,6 +1294,39 @@ fn lab_response_never_displays_arbitrary_headers_or_body() {
 }
 
 #[test]
+fn lab_json_requires_a_complete_bounded_body() {
+    for (wire, ok) in [
+        ("Content-Length: 2\r\n\r\n{}", true),
+        ("Transfer-Encoding: chunked\r\n\r\n1\r\n{\r\n1\r\n}\r\n0\r\n\r\n", true),
+        ("Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n", false),
+        ("Content-Length: 3\r\n\r\n{}", false),
+        ("Content-Length: 3\r\n\r\n{} ", false),
+        ("\r\n{}", false),
+    ] {
+        let mut buf = [0; 2];
+        let mut used = 42;
+        let input = format!("HTTP/1.1 200 OK\r\n{wire}");
+        let mut input = input.bytes();
+        let status = reply::json(|| input.next(), &mut buf, &mut used);
+        assert_eq!(status, ok.then_some(200));
+        assert_eq!(used, if ok { 2 } else { 0 });
+        if ok { assert_eq!(&buf, b"{}"); }
+    }
+}
+
+#[test]
+fn monid_and_pages_vaults_are_not_interchangeable() {
+    let key = [b'Z'; 512];
+    let phrase = b"test prompt only";
+    let mut data = log_record::provision_monid(&key, phrase, [7; 16]).unwrap();
+    assert!(log_record::present(&data).is_err());
+    let vault = log_record::MonidKey::derive(&data, phrase).unwrap();
+    assert!(vault.open(&data).unwrap().as_slice() == key);
+    data[112] ^= 1;
+    assert!(vault.open(&data).is_none());
+}
+
+#[test]
 fn one_network_retry_only_after_contained_teardown() {
     use retry::Outcome::*;
     for fail_twice in [false, true] {
@@ -1354,34 +1387,45 @@ fn gateway_http_bounds_the_stream_and_requires_complete_relay_json_transport() {
 }
 
 #[test]
-fn lab_json_requires_a_complete_bounded_body() {
-    for (wire, ok) in [
-        ("Content-Length: 2\r\n\r\n{}", true),
-        ("Transfer-Encoding: chunked\r\n\r\n1\r\n{\r\n1\r\n}\r\n0\r\n\r\n", true),
-        ("Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n", false),
-        ("Content-Length: 3\r\n\r\n{}", false),
-        ("Content-Length: 3\r\n\r\n{} ", false),
-        ("\r\n{}", false),
-    ] {
-        let mut buf = [0; 2];
-        let mut used = 42;
-        let input = format!("HTTP/1.1 200 OK\r\n{wire}");
-        let mut input = input.bytes();
-        let status = reply::json(|| input.next(), &mut buf, &mut used);
-        assert_eq!(status, ok.then_some(200));
-        assert_eq!(used, if ok { 2 } else { 0 });
-        if ok { assert_eq!(&buf, b"{}"); }
-    }
-}
-
-#[test]
-fn monid_and_pages_vaults_are_not_interchangeable() {
-    let key = [b'Z'; 512];
-    let phrase = b"test prompt only";
-    let mut data = log_record::provision_monid(&key, phrase, [7; 16]).unwrap();
-    assert!(log_record::present(&data).is_err());
-    let vault = log_record::MonidKey::derive(&data, phrase).unwrap();
-    assert!(vault.open(&data).unwrap().as_slice() == key);
-    data[112] ^= 1;
-    assert!(vault.open(&data).is_none());
+fn auth_timeout_retries_once_and_keeps_q5_in_order() {
+    let ap = beacon(&wrap(&advertisement(AP)), (6, -50)).unwrap();
+    let mut events = wire::Events::default();
+    let timeout = "matching response timeout";
+    let completion = |slot| {
+        let mut data = [0; 44];
+        data[0] = 1;
+        data[36] = 1;
+        let mut p = packet(0x1c, &data);
+        p[7] = 5;
+        p[6] = slot;
+        p
+    };
+    events.begin_exchange(Exchange::new(Step::Auth, LOCAL, &ap));
+    assert!(!events.retry_auth(Step::Auth, timeout));
+    events.page(&completion(0)).unwrap();
+    assert_eq!(events.timeout_detail(), "no frame arrived");
+    let wrong = response(0xb0, [0, 0, 1, 0, 0, 0]);
+    events.page(&over_air(&wrong, 50)).unwrap();
+    assert_eq!(events.timeout_detail(), "frame arrived but did not match");
+    assert!(!events.retry_auth(Step::Auth, "TX completion timeout"));
+    assert!(!events.retry_auth(Step::Assoc, timeout));
+    assert!(events.retry_auth(Step::Auth, timeout));
+    events.begin_exchange(Exchange::new(Step::Auth, LOCAL, &ap));
+    assert_eq!(events.exchange_frames, 0);
+    events.page(&completion(0)).unwrap();
+    assert_eq!(events.exchange.as_ref().unwrap().tx, None);
+    events.page(&completion(1)).unwrap();
+    assert_eq!(events.exchange.as_ref().unwrap().tx, Some(1));
+    assert!(!events.retry_auth(Step::Auth, timeout));
+    let auth = response(0xb0, [0, 0, 2, 0, 0, 0]);
+    events.page(&over_air(&auth, 50)).unwrap();
+    assert_eq!(
+        events.exchange.as_ref().unwrap().response.unwrap().status,
+        0
+    );
+    events.begin_exchange(Exchange::new(Step::Assoc, LOCAL, &ap));
+    events.page(&completion(2)).unwrap();
+    assert_eq!(events.exchange.as_ref().unwrap().tx, Some(1));
+    assert_eq!(events.queue_slot(5), 6);
+    assert_eq!(events.queue_slot(255), 0);
 }
