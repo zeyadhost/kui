@@ -36,6 +36,43 @@ def ink(pixel, x, y, width):
             if pixel(x+i, y+j) >> 16 < 160}
 
 
+# A cut-off tail and a recoverable bad statement must both keep the window.
+for case, bad in [("truncated", 'bad = Text("cut'), ("recovered", "bad = Mystery()")]:
+    with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as uart:
+        temp = Path(folder)
+        (temp / "state").write_bytes(b"kui-widget-state-v1\n".ljust(262144, b"\0"))
+        with boot(temp, case, captures=out, manual_bridge=True) as (keys, snap):
+            uart.connect(str(temp / "uart"))
+
+            def chunks(lines):
+                wire = ("\n".join(lines) + "\n").encode()
+                for i in range(0, len(wire), 13):
+                    uart.sendall(wire[i:i+13])
+                    time.sleep(.02)
+
+            chunks(["KUI_SYNCED:1", "KUI_PONG", "KUI_BEGIN",
+                    'OUI:root = Window("Partial", 440, 260, [first, later])',
+                    'OUI:first = Text("Already here")'])
+            before = capture(case + "-before")
+            lines = ["OUI:" + bad]
+            if case == "recovered":
+                lines.append('OUI:later = Text("Already here")')
+            chunks(lines + ["KUI_END"])
+            after = capture(case + "-after")
+            first = ink(before, 174, 91, 100)
+            assert first and ink(after, 174, 91, 100) == first
+            if case == "recovered":
+                assert not ink(before, 174, 115, 100)
+                assert ink(after, 174, 115, 100) == first
+            # Both status panes start with the same "Error:" glyphs. The
+            # window body also contains a red diagnostic above its status.
+            status = ink(after, 168, 295, 36)
+            assert status and status == ink(after, 872, 293, 36)
+            assert status != ink(before, 168, 295, 36)
+            assert any(after(x, y) == 0xA03535 for x in range(174, 574)
+                       for y in range(267, 283))
+
+
 with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as uart:
     temp = Path(folder)
     (temp / "state").write_bytes(b"kui-widget-state-v1\n".ljust(262144, b"\0"))
@@ -51,7 +88,7 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as u
         # Compare Monitor output with the same text drawn as a comment.
         # A malformed statement after one valid line must survive KUI_END.
         send("KUI_BEGIN")
-        send("OUI:root = Divider()")
+        send("OUI:item = Divider()")
         send("OUI://unknown-component @byte 46")
         send("OUI:bad = Mystery()")
         send("KUI_END")

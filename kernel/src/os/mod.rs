@@ -498,7 +498,7 @@ impl KuiOs {
         let Some(w) = self.shell.windows.iter_mut().find(|w| w.id == id) else {
             return;
         };
-        if w.streaming || w.kind != WindowKind::OpenUi {
+        if w.streaming || w.stream_error.is_some() || w.kind != WindowKind::OpenUi {
             return;
         }
         let slug = name.unwrap_or_else(|| {
@@ -1046,19 +1046,20 @@ impl KuiOs {
             "KUI_END" => {
                 self.shell.in_stream = false;
                 if let Some(id) = self.shell.stream_target.take() {
-                    if self.shell.hud_status.starts_with("Error") {
-                        if self
-                            .shell.windows
-                            .iter()
-                            .any(|w| w.id == id && w.widget_preview.is_some())
-                        {
-                            self.widget_error = Some(self.shell.hud_status.clone());
-                        }
-                        self.close(id);
-                        return;
-                    }
-                    self.shell.hud_status = "Done".into();
                     if let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == id) {
+                        if win.stream_error.is_some() || self.shell.hud_status.starts_with("Error") {
+                            if win.widget_preview.is_some() {
+                                self.widget_error = Some(self.shell.hud_status.clone());
+                            }
+                            if win.stream_root.is_none() {
+                                self.close(id);
+                            } else {
+                                win.streaming = false;
+                                win.stream_error.get_or_insert_with(|| self.shell.hud_status.clone());
+                            }
+                            return;
+                        }
+                        self.shell.hud_status = "Done".into();
                         if win.kind == WindowKind::SetupPreview || win.expect_setup {
                             let result = DesktopSetup::parse(&win.raw_source)
                                 .and_then(|setup| self.preview_setup(id, setup));
@@ -1115,11 +1116,20 @@ impl KuiOs {
                         let result = match win.parser.finish().and_then(|_| win.evaluate(&mut self.state)) {
                             Ok(result) => result,
                             Err(error) => {
+                                let empty = win.stream_root.is_none();
+                                win.stream_error = Some(format!("Error: {error}"));
                                 self.openui_error(error);
-                                self.close(id);
+                                if empty { self.close(id); }
                                 return;
                             }
                         };
+                        if result.root.is_none() && win.stream_root.is_some() {
+                            let error = openui_core::Diagnostic::new(openui_core::ErrorCode::NoRoot, "entry no longer renders")
+                                .at(win.raw_source.len());
+                            win.stream_error = Some(format!("Error: {error}"));
+                            return self.openui_error(error);
+                        }
+                        win.stream_root = None;
                         win.read_window_spec(&result, self.area);
                         win.fit_content = true;
                         if let Some(warning) = win.parser.entry_warning() {
@@ -1143,7 +1153,7 @@ impl KuiOs {
             _ => {
                 let Some(raw) = line
                     .strip_prefix("OUI:")
-                    .filter(|_| self.shell.in_stream && !self.shell.hud_status.starts_with("Error"))
+                    .filter(|_| self.shell.in_stream)
                 else {
                     return;
                 };
@@ -1151,15 +1161,20 @@ impl KuiOs {
                 if content.is_empty() || content.starts_with("```") {
                     return;
                 }
-                if self.shell.hud_lines.len() >= 18 {
-                    self.shell.hud_lines.remove(1);
-                }
-                self.shell.hud_lines.push(raw.to_string());
                 if let Some(win) = self
                     .shell.windows
                     .iter_mut()
                     .find(|w| Some(w.id) == self.shell.stream_target)
                 {
+                    // Only ordinary OpenUI statements can resume. A rejected
+                    // app, widget or system proposal must never be applied.
+                    if self.shell.hud_status.starts_with("Error") && win.stream_error.is_none() {
+                        return;
+                    }
+                    if self.shell.hud_lines.len() >= 18 {
+                        self.shell.hud_lines.remove(1);
+                    }
+                    self.shell.hud_lines.push(raw.to_string());
                     let first_statement = win.raw_source.is_empty();
                     if first_statement && (content.starts_with("//") || content.starts_with('#')) {
                         return;
@@ -1213,7 +1228,9 @@ impl KuiOs {
                         return;
                     }
                     let limit = openui_core::diagnostic::MAX_SOURCE_BYTES;
-                    if raw.len() >= limit.saturating_sub(start) {
+                    // The newline appended below counts toward the byte budget.
+                    if raw.len() + 1 > limit.saturating_sub(start) {
+                        self.shell.in_stream = false;
                         return self.openui_error(openui_core::Diagnostic::budget("source too large").at(limit));
                     }
                     win.raw_source.push_str(raw);
@@ -1225,14 +1242,25 @@ impl KuiOs {
                             win.widget_preview = Some(preview);
                         }
                     } else {
-                        match win.parser.push_chunk(&win.raw_source[start..]) {
-                            Ok(added) if added.is_empty() => return,
-                            Err(error) => return self.openui_error(error),
+                        let update = win.parser.push_chunk(&win.raw_source[start..])
+                            .and_then(|added| if added.is_empty() {
+                                Ok(None)
+                            } else {
+                                win.evaluate(&mut self.state).map(Some)
+                            });
+                        match update {
+                            Ok(Some(result)) if result.root.is_some() => {
+                                win.read_window_spec(&result, self.area);
+                                win.stream_root = result.root;
+                            }
                             Ok(_) => {}
-                        }
-                        match win.evaluate(&mut self.state) {
-                            Ok(result) => win.read_window_spec(&result, self.area),
-                            Err(error) => self.openui_error(error),
+                            Err(error) => {
+                                if error.code == openui_core::ErrorCode::BudgetExceeded {
+                                    self.shell.in_stream = false;
+                                }
+                                win.stream_error = Some(format!("Error: {error}"));
+                                self.openui_error(error);
+                            }
                         }
                     }
                 }

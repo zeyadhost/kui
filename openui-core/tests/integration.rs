@@ -397,26 +397,25 @@ fn saved_theme_history_survives_undo_and_reset() {
 }
 
 #[test]
-fn broken_middle_statement_in_thirteen_byte_chunks_is_terminal() {
+fn broken_middle_statement_in_thirteen_byte_chunks_reports_and_recovers() {
     let first = "root = Text(\"kept\")\r\n";
     let source = format!("{first}  broken = Text(,)\nlater = Divider()\n");
     let mut stream = StreamingParser::new();
-    let error = source
-        .as_bytes()
-        .chunks(13)
-        .try_for_each(|chunk| {
-            stream
-                .push_chunk(core::str::from_utf8(chunk).unwrap())
-                .map(|_| ())
-        })
-        .unwrap_err();
+    let mut errors = Vec::new();
+    for chunk in source.as_bytes().chunks(13) {
+        if let Err(error) = stream.push_chunk(core::str::from_utf8(chunk).unwrap()) {
+            errors.push(error);
+        }
+    }
+    assert_eq!(errors.len(), 1);
+    let error = errors[0];
     assert_eq!(error.code, openui_core::ErrorCode::UnexpectedToken);
     assert_eq!(error.offset, first.len() + 2);
     assert!(error.to_string().starts_with("unexpected-token @byte 23"));
     assert!(stream.program.find("root").is_some());
-    assert_eq!(stream.push_chunk("later = Divider()\n"), Err(error));
-    assert_eq!(stream.finish(), Err(error));
-    assert!(stream.program.find("later").is_none());
+    stream.finish().unwrap();
+    assert!(stream.program.find("broken").is_none());
+    assert!(stream.program.find("later").is_some());
     stream.reset();
     stream.push_chunk("root = Text(\"new").unwrap();
     assert_eq!(
@@ -543,4 +542,18 @@ fn live_state_cannot_bypass_expansion_budget() {
             .code,
         ErrorCode::BudgetExceeded
     );
+}
+
+#[test]
+fn exact_stream_limit_includes_the_wire_newline() {
+    use openui_core::diagnostic::*;
+    let source = "root = Divider()";
+    let mut stream = StreamingParser::new();
+    let padding = " ".repeat(MAX_SOURCE_BYTES - source.len() - 1);
+    stream.push_chunk(&format!("{source}{padding}\n")).unwrap();
+    stream.finish().unwrap();
+    let error = stream.push_chunk("x").unwrap_err();
+    assert_eq!(error.code, ErrorCode::BudgetExceeded);
+    assert_eq!(stream.push_chunk("root = Text(1)\n"), Err(error));
+    assert_eq!(stream.finish(), Err(error));
 }

@@ -659,13 +659,18 @@ impl StreamingParser {
         *self = Self::default();
     }
 
-    /// A failure terminates this response. Reset before starting another.
+    /// Report the first bad statement in a chunk, but commit later complete
+    /// statements at balanced boundaries. Only budget errors stop the stream.
     pub fn push_chunk(&mut self, chunk: &str) -> Result<Vec<String>, Diagnostic> {
         if let Some(e) = self.failure {
             return Err(e);
         }
         let result = self.feed(chunk, false);
-        self.failure = result.as_ref().err().copied();
+        self.failure = result
+            .as_ref()
+            .err()
+            .copied()
+            .filter(|e| e.code == ErrorCode::BudgetExceeded);
         result
     }
 
@@ -691,13 +696,19 @@ impl StreamingParser {
 
     fn feed(&mut self, chunk: &str, finish: bool) -> Result<Vec<String>, Diagnostic> {
         let mut added = Vec::new();
+        let mut first_error = None;
         for ch in chunk.chars() {
             if ch.len_utf8() > MAX_SOURCE_BYTES - self.bytes {
                 return Err(Diagnostic::budget("source too large").at(MAX_SOURCE_BYTES));
             }
             self.bytes += ch.len_utf8();
             if ch == '\n' {
-                self.line(&mut added)?;
+                if let Err(error) = self.line(&mut added) {
+                    if error.code == ErrorCode::BudgetExceeded {
+                        return Err(error);
+                    }
+                    first_error.get_or_insert(error);
+                }
                 self.line_start = self.bytes;
             } else {
                 self.pending.push(ch);
@@ -718,7 +729,7 @@ impl StreamingParser {
                 );
             }
         }
-        Ok(added)
+        first_error.map_or(Ok(added), Err)
     }
 
     fn scan_nesting(&mut self, line: &str) {
@@ -784,11 +795,11 @@ impl StreamingParser {
             && self.bracket_depth == 0
             && self.brace_depth == 0
         {
-            let mut stmt = parse_with_budget(&self.stmt_buf, &mut self.budget)
-                .map_err(|e| e.at(self.statement_start))?;
-            stmt.offset = self.statement_start;
-            self.stmt_buf.clear();
             self.statements += 1;
+            let parsed = parse_with_budget(&self.stmt_buf, &mut self.budget);
+            self.stmt_buf.clear();
+            let mut stmt = parsed.map_err(|e| e.at(self.statement_start))?;
+            stmt.offset = self.statement_start;
             added.push(if stmt.is_var {
                 alloc::format!("${}", stmt.name)
             } else {
