@@ -50,9 +50,13 @@ impl Sheet {
             return Err("expected eight uppercase base32 characters (A-Z, 2-7)".into());
         }
         let mut parser = StreamingParser::new();
-        parser.push_chunk(source);
-        parser.finish();
-        let result = Runtime::new().evaluate(&parser.program, &mut Paper);
+        parser
+            .push_chunk(source)
+            .and_then(|_| parser.finish())
+            .map_err(|e| e.to_string())?;
+        let result = Runtime::new()
+            .evaluate(&parser.program, &mut Paper)
+            .map_err(|e| e.to_string())?;
         let root = result.root.ok_or("no printable root")?;
         if !result.new_mutations.is_empty() {
             return Err("kernel declarations cannot be printed".into());

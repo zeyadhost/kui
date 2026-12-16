@@ -73,6 +73,27 @@ for case, bad in [("truncated", 'bad = Text("cut'), ("recovered", "bad = Mystery
                        for y in range(267, 283))
 
 
+# A retained preview cannot execute its Canvas or activate a previously
+# focused button. Drive a module whose only effect is a solid red block.
+with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as uart:
+    temp = Path(folder)
+    (temp / "state").write_bytes(b"kui-widget-state-v1\n".ljust(262144, b"\0"))
+    with boot(temp, "inert", captures=out, manual_bridge=True) as (keys, snap):
+        uart.connect(str(temp / "uart"))
+        uart.sendall(b'KUI_SYNCED:1\nKUI_PONG\nKUI_BEGIN\n'
+                     b'OUI:shader = KernelModule("test", "canvas", "clear(16711680);")\n'
+                     b'OUI:root = Window("Partial",440,260,[Canvas("test",160,64),Button("Close",@CloseWindow())])\n')
+        active = capture("canvas-active")
+        assert active(330, 105) == 0xff0000
+        keys("tab")
+        uart.sendall(b'KUI_ERR:Incomplete response\nKUI_END\n')
+        keys("ret")
+        inactive = capture("canvas-inactive")
+        assert inactive(330, 105) == 0x05070b
+        assert ink(inactive, 168, 295, 36) == ink(inactive, 872, 293, 36)
+        print("Failed preview retained, Canvas stopped, focused Close revoked")
+
+
 with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as uart:
     temp = Path(folder)
     (temp / "state").write_bytes(b"kui-widget-state-v1\n".ljust(262144, b"\0"))
@@ -86,11 +107,13 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as u
         send("KUI_SYNCED:1")
         send("KUI_PONG")
         # Compare Monitor output with the same text drawn as a comment.
-        # A malformed statement after one valid line must survive KUI_END.
+        # Leading comments affect byte offsets even before the first statement.
         send("KUI_BEGIN")
-        send("OUI:item = Divider()")
-        send("OUI://unknown-component @byte 46")
+        send("OUI:# leading comment")
+        send("OUI://unknown-component @byte 47")
         send("OUI:bad = Mystery()")
+        rejected = capture("before-incomplete")
+        send("KUI_ERR:Incomplete response")
         send("KUI_END")
         diagnostic = capture("diagnostic")
         # The two slashes occupy 16 px. The last row is two lines below.
@@ -98,7 +121,41 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as u
                     if diagnostic(895+x, 75+y) >> 16 > 120}
         actual = {(x, y) for x in range(26 * 8) for y in range(16)
                   if diagnostic(879+x, 107+y) >> 16 > 120}
-        assert expected and expected == actual, "Monitor must show unknown-component @byte 46"
+        assert expected and expected == actual, "Monitor must show unknown-component @byte 47"
+        assert ink(rejected, 872, 293, 218) == ink(diagnostic, 872, 293, 218)
+
+        # Render the exact expected status through the same Monitor, then
+        # compare it to the status of a reply that never produced a tree.
+        send("KUI_BEGIN")
+        send("KUI_ERR:no-root @byte 8: entry does not render")
+        send("KUI_END")
+        reference = capture("missing-reference")
+        send("KUI_BEGIN")
+        send("OUI:# note")
+        send("OUI: root = missing")
+        send("KUI_END")
+        missing = capture("missing-root")
+        assert ink(missing, 872, 293, 212) == ink(reference, 872, 293, 212)
+        # Leading comments must also count against the whole stream budget.
+        send("KUI_BEGIN")
+        send("KUI_ERR:budget-exceeded @byte 32768: source too large")
+        send("KUI_END")
+        budget = capture("budget-reference")
+        send("KUI_BEGIN")
+        for _ in range(16):
+            send("OUI:#" + "x" * 2046)  # 2,048 bytes including the newline
+        send('OUI:root = Window("Over limit",440,260,[])')
+        # A 32 KiB wire message takes many frames to drain on a slow UART.
+        # Wait for the guest to process the tail instead of racing a screenshot.
+        send("KUI_ERR:End of budget fixture")
+        send("KUI_END")
+        deadline = time.monotonic() + 40
+        while b"[AI ERR] End of budget fixture" not in (out / "generated.log").read_bytes():
+            if time.monotonic() >= deadline:
+                raise AssertionError("guest did not drain the budget fixture")
+            time.sleep(.1)
+        limited = capture("source-limit")
+        assert ink(limited, 872, 293, 240) == ink(budget, 872, 293, 240)
         send("KUI_BEGIN")
         waiting = capture("loading")
         assert ink(waiting, 174, 93, 112) and ink(waiting, 168, 152, 80)

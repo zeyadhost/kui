@@ -437,7 +437,9 @@ impl KuiOs {
                         mouse_x: mouse.x,
                         mouse_y: mouse.y,
                         hits: &mut native.hits,
-                        modules: &mut self.state.modules,
+                        // Never resolve a Canvas by name in a failed preview,
+                        // even if another program later replaces the module.
+                        modules: (!partial).then_some(&mut self.state.modules),
                         active_tabs: &self.shell.active_tabs,
                         ticks: pic_pit::ticks() as u32,
                         window_id: id,

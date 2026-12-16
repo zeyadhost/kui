@@ -51,9 +51,6 @@ fn tokenize(input: &str) -> Result<Vec<Token>, Diagnostic> {
         return Err(Diagnostic::budget("source too large").at(MAX_SOURCE_BYTES));
     }
     while i < bytes.len() {
-        if tokens.len() >= MAX_TOKENS_PER_STATEMENT {
-            return Err(Diagnostic::budget("too many tokens in one statement"));
-        }
         let b = bytes[i];
         if b.is_ascii_whitespace() {
             i += 1;
@@ -73,6 +70,9 @@ fn tokenize(input: &str) -> Result<Vec<Token>, Diagnostic> {
             continue;
         }
 
+        if tokens.len() >= MAX_TOKENS_PER_STATEMENT {
+            return Err(Diagnostic::budget("too many tokens in one statement"));
+        }
         // Strings
         if b == b'"' || b == b'\'' {
             let quote = b;

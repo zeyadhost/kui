@@ -557,3 +557,146 @@ fn exact_stream_limit_includes_the_wire_newline() {
     assert_eq!(stream.push_chunk("root = Text(1)\n"), Err(error));
     assert_eq!(stream.finish(), Err(error));
 }
+
+#[test]
+fn implicit_window_uses_the_latest_definition_offsets() {
+    let mut parser = StreamingParser::new();
+    parser
+        .push_chunk("a = Text(1)\nb = Window(\"B\",400,200,[])\na = Window(\"A\",400,200,[])\n")
+        .unwrap();
+    parser.finish().unwrap();
+    assert_eq!(parser.program.root_name(), Some("b"));
+    assert_eq!(
+        parser.entry_warning().unwrap().offset,
+        "a = Text(1)\n".len()
+    );
+}
+
+#[test]
+fn token_limit_counts_only_tokens() {
+    use openui_core::parser::parse_statement_str;
+    let exact = format!("a = [{}]", "0,".repeat(254));
+    for suffix in ["", "   ", " # note", " // note"] {
+        parse_statement_str(&format!("{exact}{suffix}")).unwrap();
+    }
+    assert_eq!(
+        parse_statement_str(&format!("{exact} 1")).unwrap_err().code,
+        openui_core::ErrorCode::BudgetExceeded
+    );
+}
+
+#[test]
+fn missing_entries_are_distinct_from_mutation_only_patches() {
+    for (root, valid) in [
+        ("missing", false),
+        ("KernelPatch([missing])", false),
+        ("KernelPatch([op])", true),
+    ] {
+        let mut p = StreamingParser::new();
+        p.push_chunk(&format!("op = FsWrite(\"file\",\"text\")\nroot = {root}\n"))
+            .unwrap();
+        p.finish().unwrap();
+        assert_eq!(p.program.is_mutation_only_patch(), valid);
+    }
+}
+
+#[test]
+fn query_values_are_bounded_before_default_or_tree_publication() {
+    use openui_core::diagnostic::*;
+    struct Large(usize);
+    impl KernelHost for Large {
+        fn query(&mut self, _: &str, _: &Value) -> Option<Value> {
+            Some(Value::Str("x".repeat(self.0)))
+        }
+        fn syscall(&mut self, _: &str, _: &Value) -> Value {
+            unreachable!()
+        }
+    }
+    for (body, size) in [
+        (
+            "$x = Query(\"large\")\nroot = Text($x)",
+            MAX_EXPANDED_BYTES + 1,
+        ),
+        ("root = Text(Query(\"large\"))", MAX_EXPANDED_BYTES + 1),
+        (
+            "root = Row([Text(Query(\"a\")), Text(Query(\"b\"))])",
+            MAX_EXPANDED_BYTES / 2,
+        ),
+        (
+            "$x = Query(\"large\")\nroot = Text($x + $x)",
+            MAX_EXPANDED_BYTES / 2 + 1,
+        ),
+        (
+            "$x = Query(\"a\")\n$y = Query(\"b\")\nroot = Text(0)",
+            MAX_EXPANDED_BYTES / 2 + 1,
+        ),
+        (
+            "$x = Query(\"a\")\nroot = Row([Text($x + $x),Text(Query(\"b\"))])",
+            MAX_EXPANDED_BYTES / 3 + 1,
+        ),
+    ] {
+        let mut p = StreamingParser::new();
+        p.push_chunk(&format!("op = FsWrite(\"a\",\"b\")\n{body}\n"))
+            .unwrap();
+        p.finish().unwrap();
+        let mut rt = Runtime::new();
+        let err = rt.evaluate(&p.program, &mut Large(size)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BudgetExceeded);
+        assert!(err.offset > 0);
+        assert!(rt.vars.is_empty() && rt.defaults.is_empty());
+        assert_eq!(
+            rt.evaluate(&p.program, &mut Large(1))
+                .unwrap()
+                .new_mutations
+                .len(),
+            1
+        );
+    }
+}
+
+#[test]
+fn rejected_growth_preserves_render_reset_and_completed_action_prefix() {
+    let mut p = StreamingParser::new();
+    p.push_chunk(&format!(r#"$s = "{}"
+root = Column([Text($s), Button("Grow", Action([@Syscall("before"), @CloseWindow(), @Set($s, $s + $s), @Syscall("after")])), Button("Reset", @Reset($s))])
+"#, "g".repeat(8192))).unwrap();
+    p.finish().unwrap();
+    let mut rt = Runtime::new();
+    let mut host = MockHost {
+        syscalls: vec![],
+        used_kb: 0.,
+    };
+    let row = rt.evaluate(&p.program, &mut host).unwrap().root.unwrap();
+    let grow = row.children_arg(0)[1].action_arg(1).unwrap();
+    rt.run_actions(grow, &p.program, &mut host).unwrap();
+    // Even a final Set with no following step must check its proposed binding.
+    let rejected = rt
+        .run_actions(&grow[2..3], &p.program, &mut host)
+        .unwrap_err();
+    assert_eq!(rejected.completed, 0);
+    assert_eq!(
+        rejected.diagnostic.code,
+        openui_core::ErrorCode::BudgetExceeded
+    );
+    let err = rt.run_actions(grow, &p.program, &mut host).unwrap_err();
+    assert_eq!(err.diagnostic.code, openui_core::ErrorCode::BudgetExceeded);
+    assert_eq!(err.completed, 2);
+    assert_eq!(err.external.len(), 1);
+    assert_eq!(err.external[0].name, "CloseWindow");
+    assert_eq!(
+        host.syscalls
+            .iter()
+            .map(|s| s.0.as_str())
+            .collect::<Vec<_>>(),
+        ["before", "after", "before"]
+    );
+    let row = rt.evaluate(&p.program, &mut host).unwrap().root.unwrap();
+    assert_eq!(row.children_arg(0)[0].display_arg(0).len(), 16384);
+    rt.run_actions(
+        row.children_arg(0)[2].action_arg(1).unwrap(),
+        &p.program,
+        &mut host,
+    )
+    .unwrap();
+    assert_eq!(rt.get_var("s").as_str().unwrap().len(), 8192);
+}

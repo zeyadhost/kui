@@ -149,7 +149,7 @@ impl Budget {
     }
 
     // Variables can grow through actions even when the source never changes.
-    fn value(&mut self, value: &Value, depth: usize) -> Result<(), Diagnostic> {
+    pub(crate) fn value(&mut self, value: &Value, depth: usize) -> Result<(), Diagnostic> {
         self.charge(depth)?;
         match value {
             Value::Str(s) => self.text(s)?,
@@ -243,17 +243,25 @@ impl Budget {
     }
 }
 
-pub(crate) fn preflight(p: &Program, runtime: &Runtime) -> Result<(), Diagnostic> {
+pub(crate) fn preflight(p: &Program, runtime: &Runtime) -> Result<Budget, Diagnostic> {
     let mut budget = Budget::default();
+    // A default with no references still occupies memory across frames.
+    // Bound retained values separately from per-expression expansion.
+    let mut retained = Budget::default();
     let mut bytes = 0usize;
     for (index, stmt) in p.statements.iter().enumerate() {
         bytes = bytes.saturating_add(stmt.source_len);
         if index >= MAX_STATEMENTS || bytes > MAX_SOURCE_BYTES {
             return Err(Diagnostic::budget("program too large").at(stmt.offset));
         }
+        if stmt.is_var {
+            if let Some(value) = runtime.defaults.get(&stmt.name) {
+                retained.value(value, 1).map_err(|e| e.at(stmt.offset))?;
+            }
+        }
         budget
             .visit(&stmt.expr, 1, Some((p, runtime)))
             .map_err(|e| e.at(stmt.offset))?;
     }
-    Ok(())
+    Ok(budget)
 }

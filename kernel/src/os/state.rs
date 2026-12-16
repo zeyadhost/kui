@@ -110,6 +110,7 @@ pub(super) struct OsWindow {
     // Keep the last usable frame even when a later definition fails preflight.
     pub stream_root: Option<openui_core::UiNode>,
     pub stream_error: Option<String>,
+    pub stream_bytes: usize,
     pub widget_preview: Option<String>,
     pub pinned_name: Option<String>,
     pub installed_id: Option<String>,
@@ -136,6 +137,7 @@ impl OsWindow {
             streaming: false,
             stream_root: None,
             stream_error: None,
+            stream_bytes: 0,
             widget_preview: None,
             pinned_name: None,
             installed_id: None,
