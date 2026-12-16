@@ -74,13 +74,13 @@ fn headers(next: &mut Read<'_>, buf: &mut [u8]) -> Option<Framing> {
 
 // A read error cannot certify EOF. Publish only after LF, an exact byte count,
 // or the final chunk and trailer terminator. Never expose a partial prefix.
-fn first_line(
+fn body(
     next: &mut Read<'_>,
     buf: &mut [u8],
     framing: Framing,
-    out: &mut [u8; 256],
-) -> Option<()> {
-    let mut pending = Zeroizing::new([0u8; 256]);
+    pending: &mut [u8],
+    first: bool,
+) -> Option<usize> {
     let mut used = 0;
     'body: loop {
         let len = if framing.chunked {
@@ -98,11 +98,15 @@ fn first_line(
             }
             n
         } else {
-            framing.length.unwrap_or(out.len() + 1)
+            if first {
+                framing.length.unwrap_or(pending.len() + 1)
+            } else {
+                framing.length?
+            }
         };
         for _ in 0..len {
             let b = next()?;
-            if b == b'\n' {
+            if first && b == b'\n' {
                 if used > 0 && pending[used - 1] == b'\r' {
                     used -= 1;
                 }
@@ -121,21 +125,30 @@ fn first_line(
             return None;
         }
     }
-    out[..used].copy_from_slice(&pending[..used]);
-    Some(())
+    Some(used)
 }
 
 // Share the byte budget across informational replies, final headers and body.
 // A final status is authoritative once its headers end, even if the optional
 // first line cannot be read. Never retry an ambiguous POST.
-pub fn response(
-    mut read: impl FnMut() -> Option<u8>,
-    mut out: Option<&mut [u8; 256]>,
-) -> Option<u16> {
+pub fn response(read: impl FnMut() -> Option<u8>, mut out: Option<&mut [u8; 256]>) -> Option<u16> {
     if let Some(bytes) = out.as_mut() {
         bytes.fill(0);
     }
-    let mut budget = 8192usize;
+    read_response(read, out, None)
+}
+
+pub fn json(read: impl FnMut() -> Option<u8>, bytes: &mut [u8], used: &mut usize) -> Option<u16> {
+    *used = 0;
+    read_response(read, None, Some((bytes, used)))
+}
+
+fn read_response(
+    mut read: impl FnMut() -> Option<u8>,
+    out: Option<&mut [u8; 256]>,
+    full: Option<(&mut [u8], &mut usize)>,
+) -> Option<u16> {
+    let mut budget = 8192usize + full.as_ref().map_or(0, |(b, _)| b.len());
     let mut next = || {
         budget = budget.checked_sub(1)?;
         read()
@@ -150,9 +163,14 @@ pub fn response(
             }
             continue;
         }
-        if let Some(bytes) = out {
+        if let Some((bytes, used)) = full {
+            *used = body(&mut next, &mut buf[..], framing, bytes, false)?;
+        } else if let Some(bytes) = out {
             if !matches!(code, 204 | 304) {
-                let _ = first_line(&mut next, &mut buf[..], framing, bytes);
+                let mut temp = Zeroizing::new([0u8; 256]);
+                if let Some(n) = body(&mut next, &mut buf[..], framing, &mut temp[..], true) {
+                    bytes[..n].copy_from_slice(&temp[..n]);
+                }
             }
         }
         return Some(code);

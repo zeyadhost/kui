@@ -21,6 +21,7 @@ use alloc::vec::Vec;
 struct TestLink(Vec<u8>);
 impl https::Link for TestLink {
     fn send(&mut self, f:&[u8], _: timing::HttpsDeadline)->Result<()> {
+        assert!(!crate::boot_argument(b"fixture-spent"), "refusal sent a frame");
         if f.len()>54 && f[12..14]==[8,0] && f[23]==17 && f[36..38]==[0,53] {
             let mut ans=f[42..].to_vec();
             ans[2..4].copy_from_slice(&[0x81,0x80]);
@@ -45,7 +46,19 @@ let mac=nic::init(devices).unwrap();
 let lease=ipv4::DhcpMessage {xid:1,msg_type:5,yiaddr:[10,0,2,15],subnet_mask:[255,255,255,0],
     server_id:[10,0,2,2],router:[10,0,2,2],dns:[10,0,2,2]};
 let mut link = TestLink(Vec::new());
-if online {
+if crate::monid::enabled() {
+    if crate::boot_argument(b"fixture-nolease") {
+        output("wifi: fixture no lease",None);
+        crate::serial_println!("fixture-code {}",crate::monid::receipt().code());
+        return Ok(());
+    }
+    let mut session = retry::Session::default();
+    let mut log = |s:&str|output(s,None);
+    session.read(Timer::new().unwrap(), &mut log).unwrap();
+    if crate::boot_argument(b"fixture-spent") { assert!(crate::monid::reserve()); }
+    monid::run(&mut link,mac,lease,session.monid.take(),&mut log);
+    crate::serial_println!("fixture-code {}",crate::monid::receipt().code());
+} else if online {
     let mut log = |s:&str|output(s,None);
     let mut fail_first = crate::boot_argument(b"fixture-retry");
     let result = run_attempts(|input| {
@@ -75,7 +88,7 @@ def certs(tmp):
     openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
             "-x509", "-nodes", "-days", "2", "-subj", "/CN=fixture CA",
             "-keyout", "ca.key", "-out", "ca.pem", "-addext", "basicConstraints=critical,CA:TRUE")
-    for host in ("kernelui.pages.dev", "wrong.test"):
+    for host in ("kernelui.pages.dev", "wrong.test", "api.monid.ai"):
         openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
                 "-nodes", "-subj", f"/CN={host}", "-keyout", host+".key", "-out", "site.csr")
         (tmp/"ext").write_text(f"subjectAltName=DNS:{host}\nbasicConstraints=CA:FALSE\n")
@@ -85,7 +98,7 @@ def certs(tmp):
     return len(ca).to_bytes(2, "little") + ca
 
 
-def image(tmp, port, build, record):
+def image(tmp, port, build, record, monid=False):
     kernel = tmp/"kernel"
     shutil.copytree("kernel", kernel, ignore=shutil.ignore_patterns("target"))
     for name in ("assets", "openui-core", "userspace"):
@@ -105,6 +118,9 @@ def image(tmp, port, build, record):
         s = p.read_text()
         assert s.count(marker) == 1
         p.write_text(s.replace(marker, new))
+    if monid:
+        surface = kernel/"src/drivers/iwl8260/monid.rs"
+        surface.write_text(surface.read_text().replace("fixture: false", "fixture: true"))
     subprocess.run(["cargo", "build", "--release", "--locked", "--features", "lab-https"],
                    cwd=kernel, check=True, env=dict(os.environ, KUI_BUILD_SHA=build))
     root = tmp/"root"
@@ -112,6 +128,18 @@ def image(tmp, port, build, record):
     shutil.copyfile(kernel/"target/x86_64-unknown-none/release/kui-kernel", root/"boot/kui-kernel")
     cfg = root/"boot/limine/limine.conf"
     cfg.write_text("timeout: 0\n\n/kui (8260 probe)" + cfg.read_text().split("/kui (8260 probe)")[1])
+    if monid:
+        base = cfg.read_text().replace("intel-wifi=probe", "intel-wifi=probe wifi-wpa2=prompt wifi-monid=prompt")
+        cfg.write_text(base)
+        pack(tmp, "nokey")
+        cfg.write_text(base.replace("wifi-monid=prompt","wifi-monid=prompt fixture-nolease"))
+        pack(tmp, "nolease")
+        (root/"kui-monid.vault").write_bytes(record)
+        cfg.write_text(base.rstrip()+"\n    module_path: boot():/kui-monid.vault\n")
+        pack(tmp, "meter")
+        cfg.write_text(cfg.read_text().replace("wifi-monid=prompt","wifi-monid=prompt fixture-spent"))
+        pack(tmp, "spent")
+        return
     pack(tmp, "lab")
     cfg.write_text(cfg.read_text().replace("intel-wifi=probe", "intel-wifi=probe wifi-wpa2=prompt wifi-log=online"))
     pack(tmp, "missing")
@@ -137,7 +165,7 @@ def pack(tmp, name):
                    check=True, stderr=subprocess.PIPE)
 
 
-def type_hidden(tmp, phrase, retry=False):
+def type_hidden(tmp, phrase, retry=False, monid=False):
     # Drive the real pre-DMA keyboard code. No input is embedded in the ISO,
     # passed on a process command line, or echoed to a test log.
     with socket.socket(socket.AF_UNIX) as monitor:
@@ -147,7 +175,10 @@ def type_hidden(tmp, phrase, retry=False):
             (b"type passphrase (", list("testinput") + ["ret"]),
             (b"retype passphrase", list("testinput") + ["ret"]),
         ]
-        if phrase:
+        if phrase and monid:
+            prompts.extend([(b"Type /monid", ["slash", *"monid", "ret"]),
+                            (b"unlock Monid vault", [*phrase, "ret"])])
+        elif phrase:
             prompts.append((b"Unlock lab vault", list(phrase) + ["ret"]))
         if retry:
             prompts.extend([(b"F2 retries", ["f2"]), *prompts[2:4]])
@@ -274,8 +305,12 @@ def serve(server, tmp, host, received, status, credential, build, phrase):
         received.append(None)
 
 
-with tempfile.TemporaryDirectory() as folder, socket.socket() as server:
-    tmp = Path(folder)
+def main():
+    with tempfile.TemporaryDirectory() as folder, socket.socket() as server:
+        pages(Path(folder), server)
+
+
+def pages(tmp, server):
     (tmp/"state").write_bytes(b"kui-widget-state-v1\n".ljust(262144,b"\0"))
     server.bind(("127.0.0.1", 0))
     server.listen(1)
@@ -338,3 +373,7 @@ with tempfile.TemporaryDirectory() as folder, socket.socket() as server:
             else:
                 assert "HTTP 204" not in log
             print(host, status, "passed", flush=True)
+
+
+if __name__ == "__main__":
+    main()

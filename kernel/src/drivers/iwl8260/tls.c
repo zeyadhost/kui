@@ -31,10 +31,10 @@ extern int lab_receive(void *, unsigned char *, size_t);
 extern int lab_send(void *, const unsigned char *, size_t);
 
 // Rust handles HTTP framing and filters the first response line before display.
-extern int lab_response(void *reader, unsigned char *out);
+extern int lab_response(void *reader, void *out);
 int lab_request(void *stream, const char *host, const unsigned char *roots, size_t len,
                 const unsigned char *seed, uint64_t now, const unsigned char *req, size_t size,
-                unsigned char *body) {
+                void *body) {
     size_t count = 0;
     while (len >= 2 && count < 256) {
         size_t n = roots[0] + 256u * roots[1];

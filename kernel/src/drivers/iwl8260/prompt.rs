@@ -57,7 +57,9 @@ impl Session {
             log("wifi: We recommend an isolated test AP and a disposable passphrase.");
             log("wifi: Check Caps Lock and US layout. Only Shift makes capitals here.");
             log("wifi: In plain kui, press F3 to test sample characters. Never type a secret there.");
-            if crate::boot_argument(b"wifi-log=online") {
+            if crate::boot_argument(b"wifi-monid=prompt") {
+                log("Monid: optional single paid GitHub releases lookup after DHCP.");
+            } else if crate::boot_argument(b"wifi-log=online") {
                 log("wifi: After DHCP send a redacted boot log to kernelui.pages.dev, then stop.");
             } else if crate::boot_argument(b"wifi-https=check") {
                 log("wifi: After DHCP test HTTPS to kernelui.pages.dev, then stop.");
@@ -101,6 +103,22 @@ impl Session {
                 let mut key = Zeroizing::new([0u8; 32]);
                 random(&mut key[..])?;
                 self.vault = Some(super::vault::Vault::seal(&token, key)?);
+            }
+        }
+        #[cfg(feature = "lab-https")]
+        if crate::boot_argument(b"wifi-monid=prompt") && self.monid.is_none() {
+            use super::log_record::{MonidKey, MONID_SIZE};
+            match crate::boot_asset(b"kui-monid.vault") {
+                Some(data) if data.len() == MONID_SIZE && data.starts_with(b"KUIMON01") => {
+                    log("Monid: litescrape /github/releases, quoted $0.000150 maximum.");
+                    log("Type /monid and Enter to authorize one run. Enter alone skips.");
+                    if hidden(timer, 6, "invalid lab command")?.as_slice() == b"/monid" {
+                        log("Monid: unlock Monid vault (hidden). Esc cancels.");
+                        let phrase = hidden(timer, 63, "invalid unlock phrase")?;
+                        self.monid = MonidKey::derive(data, &phrase);
+                    }
+                }
+                _ => log("Monid: no usable Monid vault, using saved capture."),
             }
         }
         let ssid = self.ssid.as_ref().ok_or("empty SSID")?;

@@ -22,6 +22,8 @@ mod home;
 mod bin_volume;
 mod mm;
 mod net;
+#[cfg(feature = "lab-https")]
+mod monid;
 mod os;
 mod task;
 #[cfg(feature = "selftest")]
@@ -492,6 +494,8 @@ fn wifi_probe(devices: &[pci::PciDevice], fb: &mut Framebuffer, console: &mut Bo
                 fb.present();
             } else if !line.is_empty() {
                 boot_log(fb, console, line);
+                #[cfg(feature = "lab-https")]
+                if line == monid::PENDING { monid::pending(fb); }
             }
         }) {
             fault.report(|line| boot_log(fb, console, line));

@@ -255,6 +255,8 @@ impl KuiOs {
             os.gateway_setup("status");
         }
         os.open_default_windows();
+        #[cfg(feature = "lab-https")]
+        if crate::monid::enabled() { os.monid_receipt(); }
         crate::serial_println!("KUI_HELLO");
         os
     }
@@ -638,6 +640,13 @@ impl KuiOs {
         };
     }
 
+    #[cfg(feature = "lab-https")]
+    fn monid_receipt(&mut self) {
+        let receipt = crate::monid::receipt();
+        let rect = self.center_window(504, 324);
+        self.launch("Monid", &receipt.surface(), rect, None);
+    }
+
     fn send_prompt(&mut self, prompt: &str) {
         let prompt = prompt.trim();
         let run = self.active_compact_run();
@@ -645,6 +654,11 @@ impl KuiOs {
             self.shell.run_feedback = None;
         }
         if prompt.strip_prefix("/linux ").is_some_and(|s| s.trim().starts_with('/')) {
+            return;
+        }
+        #[cfg(feature = "lab-https")]
+        if prompt == "/monid" {
+            self.monid_receipt();
             return;
         }
         if prompt == "/about" || prompt == "/gateway" {

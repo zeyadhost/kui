@@ -1291,3 +1291,36 @@ fn lab_response_never_displays_arbitrary_headers_or_body() {
         hidden
     );
 }
+
+#[test]
+fn lab_json_requires_a_complete_bounded_body() {
+    for (wire, ok) in [
+        ("Content-Length: 2\r\n\r\n{}", true),
+        ("Transfer-Encoding: chunked\r\n\r\n1\r\n{\r\n1\r\n}\r\n0\r\n\r\n", true),
+        ("Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n", false),
+        ("Content-Length: 3\r\n\r\n{}", false),
+        ("Content-Length: 3\r\n\r\n{} ", false),
+        ("\r\n{}", false),
+    ] {
+        let mut buf = [0; 2];
+        let mut used = 42;
+        let input = format!("HTTP/1.1 200 OK\r\n{wire}");
+        let mut input = input.bytes();
+        let status = reply::json(|| input.next(), &mut buf, &mut used);
+        assert_eq!(status, ok.then_some(200));
+        assert_eq!(used, if ok { 2 } else { 0 });
+        if ok { assert_eq!(&buf, b"{}"); }
+    }
+}
+
+#[test]
+fn monid_and_pages_vaults_are_not_interchangeable() {
+    let key = [b'Z'; 512];
+    let phrase = b"test prompt only";
+    let mut data = log_record::provision_monid(&key, phrase, [7; 16]).unwrap();
+    assert!(log_record::present(&data).is_err());
+    let vault = log_record::MonidKey::derive(&data, phrase).unwrap();
+    assert!(vault.open(&data).unwrap().as_slice() == key);
+    data[112] ^= 1;
+    assert!(vault.open(&data).is_none());
+}

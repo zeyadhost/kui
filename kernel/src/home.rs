@@ -746,6 +746,12 @@ pub fn init() {
             fs
         }),
     };
+    #[cfg(feature = "lab-https")]
+    if crate::monid::reserved() {
+        // The boot CPU already spent this slot before /tmp existed. A
+        // root-owned marker prevents an ordinary process from removing it.
+        tree.insert("/tmp/.monid-call-0", FILE | 0o600, 0);
+    }
     let imports = block::imports();
     if !imports.is_empty() {
         tree.insert("/media", DIR | 0o555, 0);

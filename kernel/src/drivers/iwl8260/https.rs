@@ -160,12 +160,20 @@ unsafe extern "C" fn lab_send(ctx: *mut c_void, p: *const u8, n: usize) -> i32 {
     s.finish_io(r)
 }
 // BearSSL calls back while the same single-CPU connection is alive.
-// HEAD passes a null output. Both methods must read the final header block.
+// The C transport returns this opaque borrow synchronously, without inspecting it.
+pub(super) enum Response<'a> {
+    Pages(Option<&'a mut [u8; 256]>),
+    Monid(&'a mut [u8], &'a mut usize),
+}
 #[no_mangle]
-unsafe extern "C" fn lab_response(reader: *mut c_void, out: *mut [u8; 256]) -> i32 {
+unsafe extern "C" fn lab_response(reader: *mut c_void, out: *mut c_void) -> i32 {
     let mut byte = Zeroizing::new(0u8);
     let read = || (br_sslio_read_all(reader, &mut *byte, 1) == 0).then_some(*byte);
-    super::reply::response(read, out.as_mut()).map_or(-3, i32::from)
+    match &mut *out.cast::<Response<'_>>() {
+        Response::Pages(first) => super::reply::response(read, first.as_deref_mut()),
+        Response::Monid(bytes, used) => super::reply::json(read, bytes, used),
+    }
+    .map_or(-3, i32::from)
 }
 
 extern "C" {
@@ -179,20 +187,24 @@ extern "C" {
         utc: u64,
         request: *const u8,
         size: usize,
-        body: *mut [u8; 256],
+        body: *mut c_void,
     ) -> i32;
 }
 
-pub fn request(
+pub(super) fn request(
     link: &mut dyn Link,
     mac: [u8; 6],
     lease: DhcpMessage,
     request: &[u8],
-    first: Option<&mut [u8; 256]>,
+    mut response: Response<'_>,
 ) -> Result<u16> {
     if request.is_empty() || request.len() > 65536 {
         return Err("HTTPS request size");
     }
+    let hostname = match response {
+        Response::Pages(_) => HOST,
+        Response::Monid(..) => "api.monid.ai",
+    };
     let mask = u32::from_be_bytes(lease.subnet_mask);
     let prefix = mask.leading_ones();
     if prefix == 0 || mask.count_ones() != prefix || lease.router == [0; 4] || lease.dns == [0; 4] {
@@ -235,7 +247,7 @@ pub fn request(
     ));
     let query = sockets
         .get_mut::<dns::Socket>(dns)
-        .start_query(iface.context(), HOST, DnsQueryType::A)
+        .start_query(iface.context(), hostname, DnsQueryType::A)
         .map_err(|_| "DNS request")?;
     let tcp = sockets.add(tcp::Socket::new(
         tcp::SocketBuffer::new(vec![0; 32768]),
@@ -283,7 +295,7 @@ pub fn request(
             return Err("TCP connection refused");
         }
     }
-    let host = alloc::ffi::CString::new(HOST).unwrap();
+    let host = alloc::ffi::CString::new(hostname).unwrap();
     let status = unsafe {
         lab_request(
             (&mut s as *mut Session<'_>).cast(),
@@ -294,7 +306,7 @@ pub fn request(
             utc,
             request.as_ptr(),
             request.len(),
-            first.map_or(core::ptr::null_mut(), |b| b),
+            core::ptr::addr_of_mut!(response).cast(),
         )
     };
     s.sockets.get_mut::<tcp::Socket>(tcp).close();
@@ -313,7 +325,7 @@ pub fn request(
 
 pub fn check(link: &mut dyn Link, mac: [u8; 6], lease: DhcpMessage, log: &mut Log) -> Result<()> {
     let req = alloc::format!("HEAD / HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n");
-    let status = request(link, mac, lease, req.as_bytes(), None)?;
+    let status = request(link, mac, lease, req.as_bytes(), Response::Pages(None))?;
     log(&alloc::format!("wifi: HTTPS HEAD {HOST} HTTP {status}"));
     Ok(())
 }
@@ -336,7 +348,7 @@ pub(super) fn upload(
     let send = || {
         let body = crate::drivers::lab_log::online_body().ok_or("empty boot log")?;
         let req = vault.post(sha, &body)?;
-        request(link, mac, lease, &req, Some(&mut first))
+        request(link, mac, lease, &req, Response::Pages(Some(&mut first)))
     };
     match send() {
         Ok(code) => {

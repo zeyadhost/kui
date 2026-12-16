@@ -110,6 +110,26 @@ Each guest invocation reserves **$0.002** before contacting Monid. The [catalog]
 
 The [client](userspace/monid.c) allows 45 seconds total and buffers up to 64 KiB per response. Its [JSON reader](userspace/gateway-json.h) accepts up to 4096 tokens and 20 levels below the root. It checks the status, provider HTTP errors, `output.success` and billing. It skips tool-specific interpretation and never retries or polls. Run `make check` for offline fixtures and `make check-monid` for a local QEMU test with real TLS and an emulated ESP-AT module. Both tests use synthetic credentials.
 
+### One metered receipt on the 8260 lab entry
+
+**This can spend credit.** The lab looks up the latest public release of `zeyadhost/kui` through [litescrape /github/releases](https://api.monid.ai/public/v1/providers/litescrape/endpoints/%2Fgithub%2Freleases). The radio shuts down before Run opens. Authorize the call at boot and use `/monid` in Run to reopen the receipt without another charge.
+
+1. Build with `make wifi-probe`. On CachyOS run `python3 scripts/setup-lab-log.py --monid` once. Enter the API key once, then enter a separate unlock phrase twice. The tool writes the encrypted key to `/boot/kui-monid.vault`. Keep credentials out of the command line, source tree, images and screenshots.
+2. On the installed lab entry add `module_path: boot():/kui-monid.vault` and use `cmdline: intel-wifi=probe wifi-wpa2=prompt wifi-monid=prompt`. Leave out the Pages upload and HEAD flags. Persistent home and the Gateway vault stay offline. The lab has no DMA isolation for secrets in RAM.
+3. Press F2. Enter the SSID, enter the Wi-Fi passphrase twice, then type `/monid` and press Enter at the quote. Enter the Monid vault phrase. All fields are hidden. Enter alone at the quote skips the call.
+4. After DHCP the lab reserves one of the five boot slots, uses the shared Monid decoder to check a free inspection and accepts only the fixed $0.000150 USD quote. The pending card appears before one `/v1/run` with `maxCost` set to that quote. Each HTTPS exchange has a 15-second I/O deadline and a 64 KiB body limit. No retry. Check Monid runs after an ambiguous failure.
+5. The desktop shows the quote beside the reported charge, or **Unreported** if billing is absent. Run time excludes inspection. The only provider text represented is a compact release tag (`v0.M.P`, M and P from 0 to 15, excluding 0.0.0). Other tags show as unavailable. Without a lease or key, or on failure, **Saved capture** shows the [saved public GitHub release](kernel/src/monid/capture.txt) and its UTC timestamp. This came directly from [GitHub](https://api.github.com/repos/zeyadhost/kui/releases/latest). It has no Monid charge record.
+
+On the print host use the same revision. Type the eight characters from the window in place of CODE. The code carries the summary with a transcription check. It can repeat and provides no proof of payment. Printing is a separate operator action and makes no Monid request.
+
+```sh
+cargo run --locked -p openui-core --example openui-paper -- --monid CODE --file receipt.pwg
+# To send one sheet instead, substitute your printer URI.
+cargo run --locked -p openui-core --example openui-paper -- --monid CODE --printer ipp://printer.local/ipp/print
+```
+
+After `make wifi-probe`, run `python3 scripts/check-monid-lab.py` for a local TLS fixture with a fake key and simulated lease. The test writes the fixture and saved-capture sheets under `build/`. It bypasses the radio and never contacts Monid or a printer.
+
 ## Print a session receipt
 
 The host-only Rust example evaluates a trusted local OpenUI file and writes one 600 dpi PWG Raster page. The [sample](openui-core/examples/openui-paper/receipt.oui) prints a practice summary, a note and a large eight-character session code. Supply an existing handle with `--code` (uppercase A–Z and 2–7), or omit it to generate one from the host's random source. This tool does not register a session.
