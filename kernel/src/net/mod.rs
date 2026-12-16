@@ -775,7 +775,8 @@ pub fn stats() -> NetStats {
             ip: st.ip,
             gateway: st.gateway,
             dns: st.dns,
-            dhcp_bound: st.dhcp_bound,
+            // This session cannot regain a lease after the radio retires.
+            dhcp_bound: st.dhcp_bound && (link || adapter_name() != "Intel 8260"),
             rx_packets: st.rx_packets,
             tx_packets: st.tx_packets,
             arp_entries: st.arp_table.len(),

@@ -224,10 +224,12 @@ def install_desktop_fixture(root):
         use crate::drivers::virtio_net as nic;
         if crate::wifi_desktop() {
             if let Some(mac) = nic::init(devices) {
-                struct TestRadio;
+                struct TestRadio(Timer);
                 impl desktop::Device for TestRadio {
                     fn send(&mut self, f: &[u8]) -> Result<()> {
-                        nic::send_frame(f).then_some(()).ok_or("fixture TX failed")
+                        // The physical radio waits for completion. The fixture's
+                        // virtio ring can temporarily run out of free descriptors.
+                        self.0.poll(100_000, "fixture TX timeout", || Ok(nic::send_frame(f)))
                     }
                     fn recv(&mut self, f: &mut [u8]) -> Result<usize> {
                         if !nic::link_up() { return Err("fixture disconnected"); }
@@ -240,7 +242,7 @@ def install_desktop_fixture(root):
                     subnet_mask: [255,255,255,0], server_id: [10,0,2,2],
                     router: [10,0,2,2], dns: [10,0,2,2],
                 };
-                desktop::attach(mac, lease, alloc::boxed::Box::new(TestRadio));
+                desktop::attach(mac, lease, alloc::boxed::Box::new(TestRadio(Timer::new().unwrap())));
             }
         }
     """))
@@ -416,11 +418,8 @@ def test_ask():
         if cmd == "terminal":
             type_line('gateway ask "test window"')
         else:
-            # The first callout can be painted before the Terminal stream
-            # closes. Let the desktop finish committing the first window.
-            time.sleep(.65)
             keys("meta_l","ret")
-            time.sleep(.65)
+            time.sleep(.5)
             type_line("test window")
         until = time.monotonic()+24
         while time.monotonic() < until:

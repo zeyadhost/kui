@@ -94,7 +94,11 @@ impl Session {
             }
         })?;
         ps2::clear_boot_keys();
-        log("wifi: WPA2 lab, US keyboard, input hidden. Enter accepts, Esc cancels (120s).");
+        if crate::wifi_lab() {
+            log("wifi: WPA2 lab, US keyboard, input hidden. Enter accepts, Esc cancels (120s).");
+        } else {
+            log("wifi: WPA2 desktop, US keyboard, input hidden. Enter accepts, Esc cancels (120s).");
+        }
         if self.ssid.is_none() {
             log("wifi: type the SSID of your access point");
             let ssid = hidden(timer, 32, "SSID must be 1-32 printable US ASCII characters")?;
