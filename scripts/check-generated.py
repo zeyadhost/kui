@@ -97,3 +97,29 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as u
             print(f"{name} {fg:06X} on {bg:06X} contrast {ratio:.2f}")
             assert ratio >= 4.5, (name, ratio)
 print("Generated loading, empty tables, continuation, ellipsis, error and Save passed")
+
+# Fresh desktop for deterministic placement. Compare the live echo to a
+# reference painted by the same guest, including after focus moves to Save.
+with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as uart:
+    temp = Path(folder)
+    (temp / "state").write_bytes(b"kui-widget-state-v1\n".ljust(262144, b"\0"))
+    with boot(temp, "input", captures=out, manual_bridge=True) as (keys, snap):
+        uart.connect(str(temp / "uart"))
+        for line in ("KUI_SYNCED:1", "KUI_PONG", "KUI_BEGIN",
+                     'OUI:root = Window("Typing", 440, 300, [field, echo, reference])',
+                     'OUI:$name = ""',
+                     'OUI:field = Input("name", "Type here", null, null, $name)',
+                     'OUI:echo = Text($name)', 'OUI:reference = Text("abc")', "KUI_END"):
+            uart.sendall((line + "\n").encode())
+            time.sleep(.06)
+        empty = capture("input-empty")
+        assert ink(empty, 178, 96, 80) and not ink(empty, 175, 129, 80)
+        keys("tab", "a", "c", "left", "b")
+        edited = capture("input-edited")
+        reference = ink(edited, 175, 153, 80)
+        assert reference and ink(edited, 175, 129, 80) == reference
+        keys("tab")
+        blurred = capture("input-blurred")
+        assert ink(blurred, 175, 129, 80) == reference
+        assert ink(blurred, 178, 96, 80) != ink(empty, 178, 96, 80)
+print("Generated Input placeholder, keyboard editing, live binding and blur passed")
