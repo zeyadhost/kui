@@ -91,6 +91,8 @@ impl App {
     fn start(program: Program) -> Option<Self> {
         let mut app = Self {
             program,
+            // This host draws synchronously and has no desktop tool poll.
+            runtime: Runtime::sampled(),
             ..Self::default()
         };
         app.draw()?;

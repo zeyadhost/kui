@@ -98,6 +98,16 @@ Run `make check-gateway` with Python’s `cryptography` package, OpenSSL, ImageM
 
 The desktop state disk defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/kui/widgets.img`. Set `KUI_WIDGET_DISK` to use another image. Run `./scripts/run.sh --no-bridge` to reopen installed viewers offline. Saving an ordinary generated window only pins it for the current session.
 
+### Resume a generated window
+
+Type `/resume` in Run to reopen the latest completed OpenUI window with its edited fields. No bridge or new model request is needed. A persistent home volume keeps the window across reboots. RAM-only home loses it on shutdown. **Save** still pins a shortcut for the current desktop session.
+
+kui stores one [framed message](https://github.com/thesysdev/openui/blob/59610d094a9075381c594b40d3d3753655df537e/spec/prompt.md#7-the-message-protocol) at `/home/.kui-openui/latest`. The program follows `]]>openui:content`. When there are variables, `]]>openui:context` carries their values as JSON under `formState`. The final line is `]]>openui:end`. The limits are 32 KiB of source, 16 KiB of JSON and 49 KiB for the whole message including framing. The file is root-only and unencrypted. Keep secrets out of generated fields. The next completed window replaces this one.
+
+Resuming skips the original kernel declarations and fetches named queries again. A query shows its default until data arrives, keeps its last value during refresh and reports failures in the status bar. Changed arguments, `@Run(queryName)` and an optional interval in seconds trigger refresh. Inline queries and built-in dashboards still sample the host directly.
+
+A named `Mutation` runs only through `@Run`. Its `status`, `data` and `error` are available to the window. Success refreshes the window’s named queries in dependency order. Failure stops the rest of that action list. The desktop polls local tools in Ring 0. A slow host call can still delay a frame.
+
 ## Call one Monid tool
 
 **This can spend credit.** On a Linux host, set `MONID_API_KEY` in the environment or put a single `MONID_API_KEY=…` line in `~/.config/kui/monid.env` outside the checkout. Use a regular file owned by your user with mode `0600`, without quotes or an `export` prefix. Keep the key out of command arguments, terminal history, screenshots and build images.

@@ -523,7 +523,10 @@ impl KuiOs {
                         (classic_button.x - status.x - 4).max(40)
                     };
                     let pane = Rect::new(status.x, status.y, text_width, status.h);
-                    let label = if streaming {
+                    let notice = self.shell.windows[index].runtime.tool_notice();
+                    let label = if let Some(notice) = notice.as_deref() {
+                        notice
+                    } else if streaming {
                         pending_label!(controls.is_compact(), "Streaming")
                     } else if pinned {
                         "Saved to desktop"

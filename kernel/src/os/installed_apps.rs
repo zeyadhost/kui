@@ -134,7 +134,7 @@ impl KuiOs {
         win.parser = StreamingParser::new();
         win.parser.push_chunk(&win.raw_source).and_then(|_| win.parser.finish())
             .map_err(|e| e.to_string())?;
-        win.runtime = Runtime::new();
+        win.runtime = Runtime::sampled();
         if let Some(app) = self.state.installed_apps.get(app_id) {
             for fader in layout.faders() {
                 win.runtime
