@@ -20,11 +20,15 @@ mod ui {
     pub(crate) use crate::text_edit;
 }
 // Mirror changes to these kernel symbols here. The shared renderer names
-// Files and System Inspector hit targets but cannot create them in this host.
+// Files, mutation review and System Inspector hit targets but cannot create them in this host.
 // KeyEvent is the editor-facing subset of drivers/ps2.rs, supplied by libretro.
 // Canvas tone requests replace drivers/pcspeaker.rs::play_tone with silence.
 // No stub computes a result. If one starts doing so, cite its kernel line here.
 mod os {
+    pub mod mutations {
+        #[derive(Clone, Debug)]
+        pub enum ReviewHit {}
+    }
     pub mod files {
         #[derive(Clone, Debug)]
         pub enum Target {}

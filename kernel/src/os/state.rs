@@ -12,6 +12,7 @@ use crate::gfx::{win95::Win95Palette, Rect};
 use crate::mm::allocator;
 use crate::net;
 use crate::task;
+use openui_core::approval::{Approvals, DriverEffect, Stage};
 use openui_core::apps::{AppRegistry, LinkEvent, LinkTracker, LinuxMode, MAX_LINK_EVENTS, MIXER_ID, STOPWATCH_ID, WATCH_ID};
 use openui_core::desktop_setup::DesktopSetup;
 use openui_core::eval::{EvalResult, KernelHost, KernelMutation, Runtime};
@@ -23,6 +24,7 @@ use openui_core::Value;
 
 use super::desktop_store::{DesktopSave, DesktopStore, DesktopView, SetupUndo};
 use super::events::{DesktopEvent, EventRecorder};
+use super::mutations::{self, Outcome, Review};
 
 const EVENT_VIEW: &str = r#"root = Window("Event Recorder", 520, 330, [filters, log])
 $filter = "all"
@@ -111,6 +113,8 @@ pub(super) struct OsWindow {
     pub stream_root: Option<openui_core::UiNode>,
     pub stream_error: Option<String>,
     pub stream_bytes: usize,
+    pub review: Option<Review>,
+    pub outcome: Outcome,
     pub widget_preview: Option<String>,
     pub pinned_name: Option<String>,
     pub installed_id: Option<String>,
@@ -138,6 +142,8 @@ impl OsWindow {
             stream_root: None,
             stream_error: None,
             stream_bytes: 0,
+            review: None,
+            outcome: Outcome::None,
             widget_preview: None,
             pinned_name: None,
             installed_id: None,
@@ -149,11 +155,31 @@ impl OsWindow {
         }
     }
 
+    pub fn begin_stream(&mut self) {
+        self.streaming = true;
+        self.outcome = Outcome::None;
+        self.review = None;
+    }
+
     pub fn evaluate(&mut self, state: &mut KernelState) -> Result<EvalResult, openui_core::Diagnostic> {
+        self.runtime.set_streaming(self.streaming);
         let mut result = self.runtime.evaluate(&self.parser.program, state)?;
-        if self.stream_error.is_none() {
-            for change in result.new_mutations.drain(..) {
+        if self.stream_error.is_none() && !result.new_mutations.is_empty() {
+            let (immediate, held) = state.approvals.stage(core::mem::take(&mut result.new_mutations));
+            for change in immediate {
                 state.apply_mutation(change);
+            }
+            match held {
+                Stage::VisualOnly => {}
+                Stage::Pending(batch) => {
+                    self.outcome = Outcome::None;
+                    self.review = Some(Review::new(batch));
+                }
+                Stage::AlreadyApproved { count, reference } => {
+                    let receipt = mutations::replay_receipt(count, &reference);
+                    state.log(format!("[REVIEW] {receipt}"));
+                    self.outcome = Outcome::Replay(receipt);
+                }
             }
         }
         Ok(result)
@@ -167,16 +193,22 @@ impl OsWindow {
                 }
             }
             // A late Window statement must preserve the geometry captured by Maximize.
-            if self.restore_rect.is_some() {
-                return;
+            if self.restore_rect.is_none() {
+                let rect = &mut self.rect;
+                if let Some(w) = root.num_arg(1) {
+                    rect.w = (w as i32).clamp(320, 900).min(area.w);
+                }
+                if let Some(h) = root.num_arg(2) {
+                    rect.h = (h as i32).clamp(96, area.h.max(96)).min(area.h);
+                }
             }
-            let rect = &mut self.rect;
-            if let Some(w) = root.num_arg(1) {
-                rect.w = (w as i32).clamp(320, 900).min(area.w);
-            }
-            if let Some(h) = root.num_arg(2) {
-                rect.h = (h as i32).clamp(96, area.h.max(96)).min(area.h);
-            }
+        }
+        if self.review.is_some() {
+            let rect = self.restore_rect.as_mut().unwrap_or(&mut self.rect);
+            rect.w = rect.w.max(super::mutations::MIN_WIDTH).min(area.w);
+            rect.h = (rect.h + super::mutations::HEIGHT).max(super::mutations::MIN_HEIGHT).min(area.h);
+            rect.x = rect.x.clamp(0, area.w - rect.w);
+            rect.y = rect.y.clamp(0, area.h - rect.h);
         }
     }
 }
@@ -198,6 +230,7 @@ impl HostCall for TaskVmHost {
 }
 
 pub(super) struct KernelState {
+    pub approvals: Approvals,
     pci_devices: Vec<PciDevice>,
     pub drivers: Vec<String>,
     pub modules: BTreeMap<String, KuiVm>,
@@ -278,6 +311,7 @@ impl KernelState {
             drivers.push("intel-ac97".to_string());
         }
         let mut state = Self {
+            approvals: Approvals::default(),
             pci_devices,
             drivers,
             modules: BTreeMap::new(),
@@ -789,21 +823,18 @@ impl KernelState {
         self.kernel_log.push(msg);
     }
 
-    fn apply_mutation(&mut self, m: KernelMutation) {
+    pub(super) fn apply_mutation(&mut self, m: KernelMutation) -> bool {
         match m {
             KernelMutation::HardwareDriver { device, config } => {
-                let low = device.to_lowercase();
-                if low.contains("speaker") || low.contains("audio") || low.contains("synth") {
-                    pcspeaker::set_enabled(true);
-                    let hz = config.get_field("baseHz").as_i64();
-                    if hz > 0 {
-                        pcspeaker::play_tone(hz as u32, 90);
+                match DriverEffect::resolve(&device, &config) {
+                    DriverEffect::Speaker(tone) => {
+                        pcspeaker::set_enabled(true);
+                        if let Some(hz) = tone {
+                            pcspeaker::play_tone(hz, 90);
+                        }
                     }
-                } else if low.contains("pit") || low.contains("timer") {
-                    let hz = config.get_field("hz").as_i64();
-                    if hz >= 20 {
-                        pic_pit::set_timer_rate(hz as u32);
-                    }
+                    DriverEffect::Timer(hz) => { pic_pit::set_timer_rate(hz); }
+                    DriverEffect::RegisterOnly => {}
                 }
                 if !self.drivers.iter().any(|d| d == &device) {
                     self.drivers.push(device.clone());
@@ -821,6 +852,7 @@ impl KernelState {
                 }
                 Err(_) => {
                     self.log(format!("[VM] Compile error in module '{}'", name));
+                    return false;
                 }
             },
             KernelMutation::SyscallDef {
@@ -838,6 +870,7 @@ impl KernelState {
                 }
                 Err(_) => {
                     self.log(format!("[SYS] Compile error in syscall '{}'", name));
+                    return false;
                 }
             },
             KernelMutation::KernelTask { name, hz, module } => {
@@ -862,7 +895,7 @@ impl KernelState {
                 if path.strip_prefix("/apps/").and_then(|name| name.strip_suffix(".oui"))
                     .is_some_and(super::is_system_app) {
                     self.log("[VFS] Built-in windows are read-only".into());
-                    return;
+                    return false;
                 }
                 self.vfs.insert(path.clone(), content);
                 self.log(format!("[VFS] Wrote {}", path));
@@ -883,6 +916,7 @@ impl KernelState {
                 self.log(format!("[PATCH] {}", s));
             }
         }
+        true
     }
 }
 

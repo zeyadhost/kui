@@ -39,6 +39,7 @@ pub enum HitKind {
     Close,
     Pin,
     PreviewChoice(bool),
+    Review(crate::os::mutations::ReviewHit),
     ConfirmPower,
     Gateway(bool),
     Action(Vec<ResolvedAction>),

@@ -81,7 +81,13 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as u
     with boot(temp, "inert", captures=out, manual_bridge=True) as (keys, snap):
         uart.connect(str(temp / "uart"))
         uart.sendall(b'KUI_SYNCED:1\nKUI_PONG\nKUI_BEGIN\n'
-                     b'OUI:shader = KernelModule("test", "canvas", "clear(16711680);")\n'
+                     b'OUI:root = KernelPatch([shader], "Install test canvas")\n'
+                     b'OUI:shader = KernelModule("test", "canvas", "clear(16711680);")\nKUI_END\n')
+        # Install the module through native approval before a second reply
+        # references it. Pending declarations cannot drive a live Canvas.
+        snap("canvas-review")
+        keys("ret")
+        uart.sendall(b'KUI_BEGIN\n'
                      b'OUI:root = Window("Partial",440,260,[Canvas("test",160,64),Button("Close",@CloseWindow())])\n')
         active = capture("canvas-active")
         assert active(330, 105) == 0xff0000

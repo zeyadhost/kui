@@ -154,5 +154,6 @@ check-power: iso
 check-desktop: iso check-clock
 	python3 scripts/check-start.py
 	python3 scripts/check-generated.py
+	python3 scripts/check-mutation-review.py
 	python3 scripts/check-files.py
 	python3 scripts/check-viewers.py

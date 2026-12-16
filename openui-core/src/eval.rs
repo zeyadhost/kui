@@ -180,6 +180,7 @@ pub struct Runtime {
     pub vars: BTreeMap<String, Value>,
     pub defaults: BTreeMap<String, Value>,
     applied_mutations: BTreeSet<String>,
+    streaming: bool,
 }
 
 impl Runtime {
@@ -191,6 +192,13 @@ impl Runtime {
         self.vars.clear();
         self.defaults.clear();
         self.applied_mutations.clear();
+        self.streaming = false;
+    }
+
+    /// A later statement can replace a definition or supply a forward
+    /// reference. Resolve privileged effects only from the completed program.
+    pub fn set_streaming(&mut self, streaming: bool) {
+        self.streaming = streaming;
     }
 
     pub fn set_var(&mut self, name: &str, val: Value) {
@@ -266,6 +274,9 @@ impl Runtime {
                 }
                 if !self.applied_mutations.contains(&stmt.name) {
                     if let Some(m) = self.try_extract_mutation(name, args, program, host) {
+                        if self.streaming && m.needs_approval() {
+                            continue;
+                        }
                         applied.push(stmt.name.clone());
                         new_mutations.push(m);
                     }
