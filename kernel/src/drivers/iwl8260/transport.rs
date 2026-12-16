@@ -548,7 +548,7 @@ impl<'a> Radio<'a> {
             "wifi: scan complete, strongest channel={} RSSI={} dBm",
             ap.channel, ap.dbm
         ));
-        self.associate(mac, &ap, log, keys, input)
+        self.associate(mac, &ap, output, keys, input)
     }
 
     fn setup(&mut self, id: u16, data: &[u8], log: &mut Log) -> Result<()> {
@@ -566,10 +566,11 @@ impl<'a> Radio<'a> {
         &mut self,
         mac: [u8; 6],
         ap: &Beacon,
-        log: &mut Log,
+        output: &mut Output,
         keys: Option<Credentials>,
         input: Option<&mut Session>,
     ) -> Result<Outcome> {
+        let log = &mut |s: &str| output(s, None);
         let q = u32::from(association::QUEUE);
         self.stage = "PHY context";
         log("wifi: adding PHY and MAC contexts, binding and station");
@@ -605,7 +606,25 @@ impl<'a> Radio<'a> {
                 Ok(keys) => keys,
                 Err(why) => return Ok(Outcome::HandshakeFailed(why)),
             };
-            self.dhcp(mac, ap, data_keys, log, input)?;
+            let result = self.dhcp(
+                mac,
+                ap,
+                data_keys,
+                output,
+                input,
+            );
+            if let Err(why) = result {
+                if crate::boot_argument(b"wifi-gateway=pair") {
+                    if self.stage.starts_with("DHCP") {
+                        output(
+                            "wifi: no DHCP lease. Check the access point DHCP service.",
+                            None,
+                        );
+                    }
+                    return Ok(Outcome::NetworkFailed(why));
+                }
+                return Err(why);
+            }
         } else {
             log("wifi: observed matching association response with status 0, stopping");
         }
@@ -681,7 +700,7 @@ impl<'a> Radio<'a> {
         fence(Ordering::SeqCst);
         self.write(
             0x460,
-            (u32::from(association::QUEUE) << 8) | (slot as u32 + 1),
+            (u32::from(association::QUEUE) << 8) | u32::from((slot as u8).wrapping_add(1)),
         );
     }
 
@@ -737,11 +756,12 @@ impl<'a> Radio<'a> {
         mac: [u8; 6],
         ap: &Beacon,
         keys: DataKeys,
-        log: &mut Log,
+        output: &mut Output,
         input: Option<&mut Session>,
     ) -> Result<()> {
         #[cfg(not(feature = "lab-https"))]
         let _ = input;
+        let log = &mut |s: &str| output(s, None);
         use super::ccmp;
         use core::arch::x86_64::_rdrand32_step;
         // The prompt already checked RDRAND support. Do not reuse any
@@ -815,14 +835,23 @@ impl<'a> Radio<'a> {
         if crate::boot_argument(b"wifi-https=check")
             || crate::boot_argument(b"wifi-log=online")
             || crate::monid::enabled()
+            || crate::boot_argument(b"wifi-gateway=pair")
         {
             self.stage = "HTTPS";
-            let lease = self.events.data.as_mut().unwrap().start_link()?;
+            let lease = self
+                .events
+                .data
+                .as_mut()
+                .unwrap()
+                .start_link(crate::boot_argument(b"wifi-gateway=pair"))?;
             let mut link = Station {
                 radio: self,
                 ap,
                 keys: &keys,
             };
+            if crate::boot_argument(b"wifi-gateway=pair") {
+                return super::gateway::run(&mut link, mac, lease, output);
+            }
             if crate::monid::enabled() {
                 super::monid::run(
                     &mut link,

@@ -56,6 +56,7 @@ impl Session {
 pub enum Outcome {
     Complete,
     HandshakeFailed(&'static str),
+    NetworkFailed(&'static str),
 }
 
 // Only a verified teardown can return an Outcome. Setup, cancellation and
@@ -66,13 +67,15 @@ pub fn run(
 ) -> core::result::Result<(), StopError> {
     let mut input = enabled.then(Session::default);
     let mut outcome = attempt(input.as_mut())?;
-    if let (Outcome::HandshakeFailed(_), Some(session)) = (&outcome, input.as_mut()) {
+    if let (Outcome::HandshakeFailed(_) | Outcome::NetworkFailed(_), Some(session)) =
+        (&outcome, input.as_mut())
+    {
         if session.attempts < ATTEMPTS {
             outcome = attempt(Some(session))?;
         }
     }
     match outcome {
         Outcome::Complete => Ok(()),
-        Outcome::HandshakeFailed(why) => Err(why.into()),
+        Outcome::HandshakeFailed(why) | Outcome::NetworkFailed(why) => Err(why.into()),
     }
 }

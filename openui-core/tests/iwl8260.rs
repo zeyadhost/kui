@@ -1189,6 +1189,7 @@ fn https_wait_shares_the_session_deadline_even_across_tsc_wrap() {
     let deadline = timing::HttpsDeadline {
         start,
         ticks_per_us: 2400,
+        limit_us: 15_000_000,
     };
     let at = |us: u64| start.wrapping_add(us * 2400);
     assert_eq!(deadline.tx_wait(at(0)), Ok((400_000, "CCMP TX timeout")));
@@ -1290,6 +1291,66 @@ fn lab_response_never_displays_arbitrary_headers_or_body() {
         ),
         hidden
     );
+}
+
+#[test]
+fn one_network_retry_only_after_contained_teardown() {
+    use retry::Outcome::*;
+    for fail_twice in [false, true] {
+        let mut count = 0;
+        let result = retry::run(true, |session| {
+            assert!(session.is_some());
+            count += 1;
+            Ok(if count == 1 || fail_twice {
+                NetworkFailed("DHCP ACK timeout")
+            } else {
+                Complete
+            })
+        });
+        assert_eq!(count, 2);
+        assert_eq!(result.is_err(), fail_twice);
+    }
+}
+
+#[test]
+fn gateway_http_bounds_the_stream_and_requires_complete_relay_json_transport() {
+    #[derive(Default)]
+    struct Body(u16, Vec<u8>);
+    impl reply::Sink for Body {
+        fn status(&mut self, code: u16) {
+            self.0 = code;
+        }
+        fn byte(&mut self, b: u8) -> Option<bool> {
+            self.1.push(b);
+            Some(false)
+        }
+    }
+    fn read(raw: &str) -> Option<Body> {
+        let mut body = Body::default();
+        let mut it = raw.bytes();
+        reply::stream(|| it.next(), &mut body)?;
+        Some(body)
+    }
+    let ok=read("HTTP/1.1 103 Early\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n1\r\n}\r\n0\r\n\r\n").unwrap();
+    assert_eq!(ok.0, 200);
+    assert_eq!(ok.1, b"{}");
+    for code in [204, 401, 404, 409, 429, 503] {
+        let reply = read(&format!("HTTP/1.1 {code} Status\r\n\r\nignored")).unwrap();
+        assert_eq!(reply.0, code);
+        assert!(reply.1.is_empty());
+    }
+    for body in [
+        "Content-Length: 3\r\n\r\n{}",
+        "Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n",
+        "Transfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}",
+    ] {
+        assert!(read(&format!("HTTP/1.1 200 OK\r\n{body}")).is_none());
+    }
+    assert!(read(&format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n{}",
+        "x".repeat(65536)
+    ))
+    .is_none());
 }
 
 #[test]

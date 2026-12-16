@@ -178,7 +178,7 @@ fn reject_unverified_mpdu_and_wrong_transaction() {
 #[test]
 fn ethernet_starts_only_after_ack_and_keeps_pn_across_protocols() {
     let (ap, k, mut e) = setup();
-    assert!(e.data.as_mut().unwrap().start_link().is_err());
+    assert!(e.data.as_mut().unwrap().start_link(true).is_err());
     for (slot, kind) in [(4, 2), (5, 5)] {
         e.data
             .as_mut()
@@ -189,8 +189,8 @@ fn ethernet_starts_only_after_ack_and_keeps_pn_across_protocols() {
         e.page(&response(kind, slot == 4, 5, |_| {})).unwrap();
     }
     let p = e.data.as_mut().unwrap();
-    assert_eq!(p.start_link().unwrap().yiaddr, IP);
-    assert!(p.start_link().is_err());
+    assert_eq!(p.start_link(true).unwrap().yiaddr, IP);
+    assert!(p.start_link(true).is_err());
     let mut bytes = vec![255; 42];
     bytes[6..12].copy_from_slice(&LOCAL);
     bytes[12..14].copy_from_slice(&[8, 6]);
@@ -210,10 +210,13 @@ fn ethernet_starts_only_after_ack_and_keeps_pn_across_protocols() {
     bytes.resize(1514, 0);
     bytes[0..6].copy_from_slice(&AP);
     bytes[13] = 0;
-    for slot in 7..=254 {
+    for pn in 4u16..=4096 {
+        let slot = (pn + 3) as u8;
+        assert_eq!(p.next_slot(), Ok(slot));
         let tx = p.ethernet(&ap, &k, 0x4000, &bytes).unwrap();
         assert_eq!(&tx.cmd[76..82], &AP);
-        assert_eq!(tx.cmd[84], slot - 3);
+        assert_eq!(tx.cmd[84..86], pn.to_le_bytes());
+        assert!(p.next_slot().is_err());
         let mut ack = [0; 44];
         ack[0] = 1;
         ack[36] = 1;

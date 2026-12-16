@@ -51,6 +51,8 @@ pub struct Probe {
     // Non-QoS and QoS priority zero share counter zero.
     pn: [[u64; 16]; 2],
     slot: u8,
+    tx_pn: u16,
+    tx_limit: u16,
     online: bool,
     pub incoming: VecDeque<Vec<u8>>,
     offer: Option<DhcpMessage>,
@@ -68,6 +70,8 @@ impl Probe {
             group_id: keys.id,
             pn: [[0; 16], [keys.rsc; 16]],
             slot: 3,
+            tx_pn: 0,
+            tx_limit: 251,
             online: false,
             incoming: VecDeque::new(),
             offer: None,
@@ -107,7 +111,7 @@ impl Probe {
         self.online
     }
 
-    pub fn start_link(&mut self) -> Result<DhcpMessage> {
+    pub fn start_link(&mut self, pairing: bool) -> Result<DhcpMessage> {
         let lease = self
             .reply
             .filter(|r| r.msg_type == DHCP_ACK)
@@ -115,15 +119,19 @@ impl Probe {
         if self.slot != 5 || !matches!(self.status, Some(1 | 2)) || self.online {
             return Err("invalid link transition");
         }
+        // Keep the one-shot HEAD and log modes on their original slot budget.
+        if pairing {
+            self.tx_limit = 4096;
+        }
         self.online = true;
         Ok(lease)
     }
 
     pub fn next_slot(&self) -> Result<u8> {
-        if !self.online || !matches!(self.status, Some(1 | 2)) || self.slot >= 254 {
+        if !self.online || !matches!(self.status, Some(1 | 2)) || self.tx_pn >= self.tx_limit {
             return Err("CCMP packet budget or incomplete TX");
         }
-        Ok(self.slot + 1)
+        Ok(self.slot.wrapping_add(1))
     }
 
     pub fn ethernet(
@@ -168,7 +176,12 @@ impl Probe {
         frame.extend(self.local);
         frame.extend(dst);
         frame.extend([0, 0]);
-        frame.extend([slot - 3, 0, 0, 0x20, 0, 0, 0, 0]);
+        // A synchronous TX completion releases one ring slot. Its index
+        // wraps every 256 frames, but the CCMP PN must never repeat under
+        // this TK. The session budget fits in the low two bytes of PN.
+        let pn = self.tx_pn.checked_add(1).ok_or("CCMP PN exhausted")?;
+        let [lo, hi] = pn.to_le_bytes();
+        frame.extend([lo, hi, 0, 0x20, 0, 0, 0, 0]);
         frame.extend(&LLC_IP[..6]);
         frame.extend(kind);
         frame.extend(ip);
@@ -177,6 +190,7 @@ impl Probe {
         tx.cmd[24..40].copy_from_slice(&*keys.pair);
         // SCD includes the eight-byte MIC supplied by the device.
         tx.count = (u16::from_le_bytes(tx.count) + 2).to_le_bytes();
+        self.tx_pn = pn;
         self.slot = slot;
         self.status = None;
         self.reply = None;

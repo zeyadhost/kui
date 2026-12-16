@@ -70,15 +70,19 @@ impl BootConsole {
                     fb.fill_rect(0, y, fb.width, CHAR_H, 0);
                 }
                 Self::paint(fb, y, &part);
-                if self.history.len() == LIMIT {
-                    self.history.pop_front();
-                }
-                self.history.push_back(redaction.map_or(part, String::from));
+                self.record(redaction.map_or(part, String::from));
                 if chars.peek().is_none() {
                     break;
                 }
             }
         }
+    }
+
+    pub(crate) fn record(&mut self, line: String) {
+        if self.history.len() == LIMIT {
+            self.history.pop_front();
+        }
+        self.history.push_back(line);
     }
 
     // Private suffixes belong to the local framebuffer and F1 only. The

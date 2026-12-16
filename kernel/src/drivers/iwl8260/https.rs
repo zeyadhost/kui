@@ -160,18 +160,28 @@ unsafe extern "C" fn lab_send(ctx: *mut c_void, p: *const u8, n: usize) -> i32 {
     s.finish_io(r)
 }
 // BearSSL calls back while the same single-CPU connection is alive.
-// The C transport returns this opaque borrow synchronously, without inspecting it.
-pub(super) enum Response<'a> {
-    Pages(Option<&'a mut [u8; 256]>),
+pub(super) enum Target<'a> {
+    Diagnostic(Option<&'a mut [u8; 256]>),
     Monid(&'a mut [u8], &'a mut usize),
+    Body(&'a mut dyn super::reply::Sink),
+}
+struct Response<'a> {
+    target: Target<'a>,
+    sent: bool,
 }
 #[no_mangle]
 unsafe extern "C" fn lab_response(reader: *mut c_void, out: *mut c_void) -> i32 {
     let mut byte = Zeroizing::new(0u8);
     let read = || (br_sslio_read_all(reader, &mut *byte, 1) == 0).then_some(*byte);
-    match &mut *out.cast::<Response<'_>>() {
-        Response::Pages(first) => super::reply::response(read, first.as_deref_mut()),
-        Response::Monid(bytes, used) => super::reply::json(read, bytes, used),
+    let response = &mut *out.cast::<Response<'_>>();
+    response.sent = true;
+    match &mut response.target {
+        Target::Diagnostic(first) => super::reply::response(read, first.as_deref_mut()),
+        Target::Monid(bytes, used) => super::reply::json(read, bytes, used),
+        Target::Body(sink) => {
+            sink.sent();
+            super::reply::stream(read, *sink)
+        }
     }
     .map_or(-3, i32::from)
 }
@@ -191,24 +201,46 @@ extern "C" {
     ) -> i32;
 }
 
-pub(super) fn request(
+pub fn request(
     link: &mut dyn Link,
     mac: [u8; 6],
     lease: DhcpMessage,
     request: &[u8],
-    mut response: Response<'_>,
+    first: Option<&mut [u8; 256]>,
+) -> Result<u16> {
+    exchange(
+        link,
+        mac,
+        lease,
+        HOST,
+        request,
+        Target::Diagnostic(first),
+        15_000_000,
+    )
+}
+
+pub(super) fn exchange(
+    link: &mut dyn Link,
+    mac: [u8; 6],
+    lease: DhcpMessage,
+    name: &str,
+    request: &[u8],
+    target: Target<'_>,
+    limit_us: u64,
 ) -> Result<u16> {
     if request.is_empty() || request.len() > 65536 {
         return Err("HTTPS request size");
     }
-    let hostname = match response {
-        Response::Pages(_) => HOST,
-        Response::Monid(..) => "api.monid.ai",
-    };
+    if lease.msg_type != super::ipv4::DHCP_ACK || lease.yiaddr == [0; 4] {
+        return Err("no DHCP lease");
+    }
+    if lease.dns == [0; 4] {
+        return Err("DNS unavailable: no server in lease");
+    }
     let mask = u32::from_be_bytes(lease.subnet_mask);
     let prefix = mask.leading_ones();
-    if prefix == 0 || mask.count_ones() != prefix || lease.router == [0; 4] || lease.dns == [0; 4] {
-        return Err("DHCP missing route, netmask or DNS");
+    if prefix == 0 || mask.count_ones() != prefix || lease.router == [0; 4] {
+        return Err("DHCP missing route or netmask");
     }
     let utc = crate::drivers::rtc::unix_seconds().ok_or("HTTPS requires valid UTC")?;
     let mut entropy = Zeroizing::new([0u8; 42]);
@@ -247,7 +279,7 @@ pub(super) fn request(
     ));
     let query = sockets
         .get_mut::<dns::Socket>(dns)
-        .start_query(iface.context(), hostname, DnsQueryType::A)
+        .start_query(iface.context(), name, DnsQueryType::A)
         .map_err(|_| "DNS request")?;
     let tcp = sockets.add(tcp::Socket::new(
         tcp::SocketBuffer::new(vec![0; 32768]),
@@ -264,12 +296,17 @@ pub(super) fn request(
         deadline: HttpsDeadline {
             start: timer.now(),
             ticks_per_us: timer.0,
+            limit_us,
         },
-        left: 20_000_000,
+        left: if limit_us > 15_000_000 {
+            80_000_000
+        } else {
+            20_000_000
+        },
         error: None,
     };
     let addr = loop {
-        s.pump()?;
+        s.pump().map_err(|e| stage_error(e, "DNS timeout"))?;
         match s
             .sockets
             .get_mut::<dns::Socket>(dns)
@@ -286,7 +323,8 @@ pub(super) fn request(
         .connect(s.iface.context(), (addr, 443), local)
         .map_err(|_| "TCP connect")?;
     loop {
-        s.pump()?;
+        s.pump()
+            .map_err(|e| stage_error(e, "TCP connect timeout"))?;
         let sock = s.sockets.get::<tcp::Socket>(tcp);
         if sock.may_send() {
             break;
@@ -295,7 +333,11 @@ pub(super) fn request(
             return Err("TCP connection refused");
         }
     }
-    let host = alloc::ffi::CString::new(hostname).unwrap();
+    let host = alloc::ffi::CString::new(name).map_err(|_| "invalid TLS host")?;
+    let mut response = Response {
+        target,
+        sent: false,
+    };
     let status = unsafe {
         lab_request(
             (&mut s as *mut Session<'_>).cast(),
@@ -306,14 +348,21 @@ pub(super) fn request(
             utc,
             request.as_ptr(),
             request.len(),
-            core::ptr::addr_of_mut!(response).cast(),
+            (&mut response as *mut Response<'_>).cast(),
         )
     };
     s.sockets.get_mut::<tcp::Socket>(tcp).close();
     let _ = s.pump();
     if status < 0 {
         if let Some(e) = s.error {
-            return Err(e);
+            return Err(stage_error(
+                e,
+                if response.sent {
+                    "HTTP response timeout"
+                } else {
+                    "TLS handshake timeout"
+                },
+            ));
         }
     }
     match status {
@@ -323,9 +372,17 @@ pub(super) fn request(
     }
 }
 
+fn stage_error(error: &'static str, timeout: &'static str) -> &'static str {
+    if error == "HTTPS boot deadline" {
+        timeout
+    } else {
+        error
+    }
+}
+
 pub fn check(link: &mut dyn Link, mac: [u8; 6], lease: DhcpMessage, log: &mut Log) -> Result<()> {
     let req = alloc::format!("HEAD / HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n");
-    let status = request(link, mac, lease, req.as_bytes(), Response::Pages(None))?;
+    let status = request(link, mac, lease, req.as_bytes(), None)?;
     log(&alloc::format!("wifi: HTTPS HEAD {HOST} HTTP {status}"));
     Ok(())
 }
@@ -348,7 +405,7 @@ pub(super) fn upload(
     let send = || {
         let body = crate::drivers::lab_log::online_body().ok_or("empty boot log")?;
         let req = vault.post(sha, &body)?;
-        request(link, mac, lease, &req, Response::Pages(Some(&mut first)))
+        request(link, mac, lease, &req, Some(&mut first))
     };
     match send() {
         Ok(code) => {

@@ -59,6 +59,9 @@ impl Session {
             log("wifi: In plain kui, press F3 to test sample characters. Never type a secret there.");
             if crate::boot_argument(b"wifi-monid=prompt") {
                 log("Monid: optional single paid GitHub releases lookup after DHCP.");
+            } else if crate::boot_argument(b"wifi-gateway=pair") {
+                log("gateway: pair on your phone, then send one fixed model prompt (may use credit).");
+                log("gateway: RAM only. No log upload. Do not photograph the pairing code.");
             } else if crate::boot_argument(b"wifi-log=online") {
                 log("wifi: After DHCP send a redacted boot log to kernelui.pages.dev, then stop.");
             } else if crate::boot_argument(b"wifi-https=check") {
@@ -68,7 +71,11 @@ impl Session {
             }
             log("wifi: F2 confirms the WPA2 lab test. Esc cancels.");
         } else {
-            log("wifi: Handshake failed. F2 retries once with the same SSID. Esc cancels.");
+            if crate::boot_argument(b"wifi-gateway=pair") {
+                log("gateway: F2 retries once with the same SSID. Esc cancels.");
+            } else {
+                log("wifi: Handshake failed. F2 retries once with the same SSID. Esc cancels.");
+            }
         }
         timer.poll(120_000_000, "lab confirmation timed out", || {
             ps2::poll();
@@ -132,7 +139,7 @@ fn credentials(ssid: Zeroizing<Vec<u8>>, password: &mut [u8]) -> Result<Credenti
     Ok(keys)
 }
 
-fn random(bytes: &mut [u8]) -> Result<()> {
+pub(super) fn random(bytes: &mut [u8]) -> Result<()> {
     for chunk in bytes.chunks_exact_mut(8) {
         let mut word = Zeroizing::new(0u64);
         if !(0..10).any(|_| unsafe { _rdrand64_step(&mut word) == 1 }) {

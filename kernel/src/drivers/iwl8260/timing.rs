@@ -29,21 +29,20 @@ pub fn tsc_hz(
 pub struct HttpsDeadline {
     pub start: u64,
     pub ticks_per_us: u64,
+    pub limit_us: u64,
 }
 
 impl HttpsDeadline {
-    const LIMIT_US: u64 = 15_000_000;
-
     pub fn elapsed_us(self, now: u64) -> Result<u64> {
         let elapsed = now.wrapping_sub(self.start) / self.ticks_per_us;
-        if elapsed >= Self::LIMIT_US {
+        if elapsed >= self.limit_us {
             return Err("HTTPS boot deadline");
         }
         Ok(elapsed)
     }
 
     pub fn tx_wait(self, now: u64) -> Result<(u64, &'static str)> {
-        let remaining = Self::LIMIT_US - self.elapsed_us(now)?;
+        let remaining = self.limit_us - self.elapsed_us(now)?;
         Ok(if remaining <= 400_000 {
             (remaining, "HTTPS boot deadline")
         } else {

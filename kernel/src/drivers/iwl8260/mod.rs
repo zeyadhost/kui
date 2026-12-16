@@ -3,6 +3,8 @@
 mod association;
 mod ccmp;
 #[cfg(feature = "lab-https")]
+mod gateway;
+#[cfg(feature = "lab-https")]
 mod https;
 #[cfg(feature = "lab-https")]
 mod monid;
@@ -189,7 +191,7 @@ fn attempt(
     let mut radio = transport::Radio::new(dev, t, mmio, dma as u32);
     let result = radio.run(&fw, rev, l1, input, output);
     let log = &mut |s: &str| output(s, None);
-    if let Err(why) | Ok(Outcome::HandshakeFailed(why)) = &result {
+    if let Err(why) | Ok(Outcome::HandshakeFailed(why) | Outcome::NetworkFailed(why)) = &result {
         radio.report(why, log);
     }
     // Do not recycle any DMA memory unless the device confirmed stop.
@@ -204,6 +206,9 @@ fn attempt(
     if matches!(result, Ok(Outcome::HandshakeFailed(_))) {
         log("wifi: handshake stopped, DMA off");
     }
+    if let Ok(Outcome::NetworkFailed(why)) = &result {
+        log(&format!("gateway: stopped, DMA off. {why}"));
+    }
     result.map_err(StopError::from)
 }
 
@@ -217,6 +222,20 @@ pub fn probe(devices: &[PciDevice], output: &mut Output) -> core::result::Result
     {
         output(
             "Monid: use WPA2 and HTTPS support without HEAD or online upload",
+            None,
+        );
+        return Ok(());
+    }
+    if crate::boot_argument(b"wifi-gateway=pair")
+        && (!cfg!(feature = "lab-https")
+            || !crate::boot_argument(b"wifi-wpa2=prompt")
+            || online
+            || crate::boot_argument(b"wifi-monid=prompt")
+            || crate::boot_argument(b"wifi-log=usb")
+            || crate::boot_argument(b"wifi-https=check"))
+    {
+        output(
+            "gateway: requires WPA2 and HTTPS, without Monid, log export or HEAD mode",
             None,
         );
         return Ok(());

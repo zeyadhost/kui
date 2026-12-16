@@ -3,7 +3,7 @@
 //! one paid request while this station still owns its lease and DMA rings.
 use super::{
     firmware::Result,
-    https::{self, Response},
+    https::{self, Target},
     ipv4::DhcpMessage,
     log_record::MonidKey,
     Log, Timer,
@@ -49,7 +49,15 @@ fn post(
     req.extend_from_slice(body.as_bytes());
     let mut buf = Zeroizing::new(vec![0u8; 65536]);
     let mut used = 0;
-    let status = https::request(link, mac, lease, &req, Response::Monid(&mut buf, &mut used))?;
+    let status = https::exchange(
+        link,
+        mac,
+        lease,
+        "api.monid.ai",
+        &req,
+        Target::Monid(&mut buf, &mut used),
+        15_000_000,
+    )?;
     let mut fields = [0; 3];
     // Single boot CPU. The shared decoder copies and wipes the bounded
     // response and returns only micro-USD, billing presence and version bits.

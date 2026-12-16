@@ -216,3 +216,63 @@ pub fn diagnostic<'a>(code: u16, sha: &str, bytes: &'a [u8; 256]) -> &'a str {
         HIDDEN
     }
 }
+
+// The relay and model need complete JSON or complete SSE events. A TLS
+// read error is never an end marker. A consumer can stop at SSE [DONE].
+pub trait Sink {
+    fn sent(&mut self) {}
+    fn status(&mut self, code: u16);
+    fn byte(&mut self, b: u8) -> Option<bool>;
+}
+
+pub fn stream(mut read: impl FnMut() -> Option<u8>, sink: &mut dyn Sink) -> Option<u16> {
+    let mut remaining = 65536usize;
+    let mut next = || {
+        remaining = remaining.checked_sub(1)?;
+        read()
+    };
+    let mut buf = Zeroizing::new([0u8; 1024]);
+    let framing = loop {
+        let code = status(line(&mut next, &mut buf[..256])?)?;
+        let f = headers(&mut next, &mut buf[..])?;
+        if code >= 200 {
+            sink.status(code);
+            if code != 200 {
+                return Some(code);
+            }
+            break f;
+        }
+        if code == 101 || f.chunked || f.length.is_some() {
+            return None;
+        }
+    };
+    loop {
+        let n = if framing.chunked {
+            let size = line(&mut next, &mut buf[..])?
+                .split(|b| *b == b';')
+                .next()?;
+            if !size.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            let n = usize::from_str_radix(core::str::from_utf8(size).ok()?, 16).ok()?;
+            if n == 0 {
+                let trailers = headers(&mut next, &mut buf[..])?;
+                return (!trailers.chunked && trailers.length.is_none()).then_some(200);
+            }
+            n
+        } else {
+            framing.length.unwrap_or(usize::MAX)
+        };
+        for _ in 0..n {
+            if sink.byte(next()?)? {
+                return Some(200);
+            }
+        }
+        if !framing.chunked {
+            return Some(200);
+        }
+        if next()? != b'\r' || next()? != b'\n' {
+            return None;
+        }
+    }
+}

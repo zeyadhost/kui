@@ -262,7 +262,7 @@ pub extern "C" fn _start() -> ! {
         }
     }
     #[cfg(feature = "wifi-probe")]
-    wifi_probe(&pci_devs, &mut fb, &mut console);
+    let greeting = wifi_probe(&pci_devs, &mut fb, &mut console);
     let usb = xhci::init(&pci_devs);
     crate::drivers::block::init();
     crate::home::init();
@@ -335,8 +335,16 @@ pub extern "C" fn _start() -> ! {
             serial_println!("[data] cannot publish the entire directory tree");
         }
     }
+    #[cfg(feature = "wifi-probe")]
+    if let Some(text) = greeting.as_deref() {
+        desktop.gateway_greeting(text);
+    }
     desktop.render_and_interact(&mut fb);
     fb.present();
+    #[cfg(feature = "wifi-probe")]
+    if greeting.is_some() {
+        desktop.gateway_rendered();
+    }
     #[cfg(feature = "gpu-profile")]
     gpu_profile::init();
     task::init();
@@ -476,7 +484,8 @@ fn wifi_lab() -> bool {
 }
 
 #[cfg(feature = "wifi-probe")]
-fn wifi_probe(devices: &[pci::PciDevice], fb: &mut Framebuffer, console: &mut BootConsole) {
+fn wifi_probe(devices: &[pci::PciDevice], fb: &mut Framebuffer, console: &mut BootConsole) -> Option<alloc::string::String> {
+    let mut greeting = None;
     if wifi_lab() {
         boot_log(fb, console, "wifi: lab boot uses RAM home only. Saved files and vault stay offline.");
         let show_names = boot_argument(b"wifi-ssid=show");
@@ -484,7 +493,16 @@ fn wifi_probe(devices: &[pci::PciDevice], fb: &mut Framebuffer, console: &mut Bo
             boot_log(fb, console, "wifi: names and name hints on screen and F1 only. Serial and KUIBOOT.LOG omit them.");
         }
         if let Err(fault) = iwl8260::probe(devices, &mut |line, local_name| {
-            if let Some(name) = local_name.filter(|_| show_names) {
+            // Transient local overlay only. Never enter serial, history or export.
+            if line == "gateway-code" {
+                fb.fill_rect(0, 0, fb.width, 96, 0);
+                if let Some(code) = local_name.filter(|s| s.len() == 8 && s.is_ascii()) {
+                    fb.draw_text_scaled(12, 8, &format!("{}-{}", &code[..4], &code[4..]), 0xffffff, 4);
+                }
+                fb.present();
+            } else if line == "gateway-text" {
+                greeting = local_name.map(alloc::string::String::from);
+            } else if let Some(name) = local_name.filter(|_| show_names) {
                 // Only the public prefix can reach the two external sinks.
                 if !line.is_empty() {
                     let _ = drivers::lab_log::line(line);
@@ -502,4 +520,5 @@ fn wifi_probe(devices: &[pci::PciDevice], fb: &mut Framebuffer, console: &mut Bo
             halt_forever();
         }
     }
+    greeting
 }

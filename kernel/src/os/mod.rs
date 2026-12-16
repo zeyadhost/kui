@@ -347,6 +347,19 @@ impl KuiOs {
         self.shell.prompt_focused = false;
     }
 
+    #[cfg(feature = "wifi-probe")]
+    pub(crate) fn gateway_greeting(&mut self, text: &str) {
+        let source = format!(r#"root = Text("{text}")"#);
+        self.launch("Gateway reply", &source, self.center_window(540, 180), None);
+    }
+
+    #[cfg(feature = "wifi-probe")]
+    pub(crate) fn gateway_rendered(&mut self) {
+        let line = "gateway: first statement rendered, done";
+        crate::serial_println!("{}", line);
+        self.boot_console.record(line.into());
+    }
+
     fn gateway_setup(&mut self, command: &str) {
         if gateway::busy() { return; }
         self.gateway_retry.clear();
