@@ -35,7 +35,11 @@ def install(data):
     if subprocess.run(["sudo", "test", "-e", DEST]).returncode == 0:
         old = subprocess.check_output(["sudo", "head", "-c", "105", DEST])
         if len(old) != 104 or not (old.startswith(b"KUILOG01") or not any(old)):
-            raise SystemExit("Unrecognized vault file. Nothing replaced.")
+            raise SystemExit(
+                f"Unrecognized file at {DEST}. Nothing replaced. "
+                "If you can confirm it is your damaged lab vault, move it to an "
+                "unused backup name before rerunning setup. Otherwise leave it in place."
+            )
     tmp = subprocess.check_output(["sudo", "mktemp", "/boot/.kui-log.XXXXXXXX"], text=True).strip()
     try:
         subprocess.run(["sudo", "dd", "of="+tmp, "conv=fsync", "status=none"], input=data, check=True)
