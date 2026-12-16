@@ -125,7 +125,9 @@ fn dependencies<'a>(p: &'a Program, args: &'a [Expr]) -> BTreeSet<String> {
                 todo.push(then_expr);
                 todo.push(else_expr);
             }
-            Expr::Array(xs) | Expr::Call { args: xs, .. } => todo.extend(xs),
+            Expr::Array(xs) | Expr::Call { args: xs, .. } | Expr::Function { args: xs, .. } => {
+                todo.extend(xs)
+            }
             Expr::Object(kvs) => todo.extend(kvs.iter().map(|(_, v)| v)),
             _ => {}
         }
@@ -233,7 +235,7 @@ impl Runtime {
         id: &str,
         expr: &Expr,
         p: &Program,
-        host: &mut dyn KernelHost,
+        host: &mut CheckedHost<'_>,
         depth: usize,
     ) -> Option<Value> {
         if self.sampled {
@@ -265,15 +267,6 @@ impl Runtime {
             ),
             _ => None,
         }
-    }
-
-    fn request(&self, args: &[Expr], p: &Program, host: &mut dyn KernelHost) -> (String, Value) {
-        let eval = |i: usize, host: &mut dyn KernelHost| {
-            args.get(i)
-                .map(|e| self.eval_value(e, p, host, 0))
-                .unwrap_or(Value::Null)
-        };
-        (eval(0, host).to_display_string(), eval(1, host))
     }
 
     // True suspends the rest of this action list. A failed mutation drops it.
@@ -325,11 +318,7 @@ impl Runtime {
         if self.sampled || (t.initialized && t.job.is_none() && t.order.is_empty()) {
             return Ok(Vec::new());
         }
-        let mut host = CheckedHost {
-            budget: preflight(p, self)?,
-            inner: host,
-            error: None,
-        };
+        let mut host = CheckedHost::new(host, preflight(p, self)?);
         let tools = &mut self.tools;
         if !tools.initialized {
             tools.initialize(p);
@@ -365,13 +354,27 @@ impl Runtime {
             }) {
                 continue;
             }
-            let request = self.request(args, p, &mut host);
-            let interval = args
-                .get(3)
-                .map(|e| self.eval_value(e, p, &mut host, 0).as_f64())
-                .filter(|s| *s > 0.0);
             let offset = p.find(&id).map_or(0, |s| s.offset);
+            let mut eval = |i: usize| {
+                args.get(i)
+                    .map(|e| self.eval_value(e, p, &mut host, 0))
+                    .unwrap_or(Value::Null)
+            };
+            let name = eval(0);
+            let params = eval(1);
+            let interval = eval(3);
             host.check(offset)?;
+            let Value::Str(name) = name else {
+                return Err(Diagnostic::syntax("expected query name").at(offset));
+            };
+            let request = (name, params);
+            let interval = match interval {
+                Value::Null => None,
+                Value::Num(n) if n.is_finite() => (n > 0.0).then_some(n),
+                _ => {
+                    return Err(Diagnostic::syntax("expected a finite refresh interval").at(offset))
+                }
+            };
             let tools = &mut self.tools;
             let Some(q) = tools.queries.get_mut(&id) else {
                 continue;

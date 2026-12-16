@@ -56,7 +56,9 @@ for case, bad in [("truncated", 'bad = Text("cut'), ("recovered", "bad = Mystery
             before = capture(case + "-before")
             lines = ["OUI:" + bad]
             if case == "recovered":
-                lines.append('OUI:later = Text("Already here")')
+                # A value call inside a Query fallback must render exactly
+                # like the first, literal row even after a rejected statement.
+                lines.append('OUI:later = Text(Query("missing", {}, @Join(["Already", @Lower("HERE")], " ")))')
             chunks(lines + ["KUI_END"])
             after = capture(case + "-after")
             first = ink(before, 174, 91, 100)

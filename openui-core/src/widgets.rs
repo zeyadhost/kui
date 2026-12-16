@@ -34,7 +34,7 @@ impl Definition {
         let runtime = Runtime::sampled();
         for (alias, field) in &self.fields {
             let binding = self.bindings.find(alias).expect("validated widget binding");
-            let object = runtime.eval_value(&binding.expr, &self.bindings, host, 0);
+            let object = runtime.evaluate_value(&binding.expr, &self.bindings, host).map_err(|e| format!("{e}"))?;
             if !is_scalar(&object.get_field(field)) {
                 return Err(format!("No scalar field {}.{}", alias, field));
             }
@@ -43,7 +43,7 @@ impl Definition {
     }
 
     fn sample(&self, host: &mut dyn KernelHost) -> Result<String, String> {
-        let value = Runtime::sampled().eval_value(&self.value, &self.bindings, host, 0);
+        let value = Runtime::sampled().evaluate_value(&self.value, &self.bindings, host).map_err(|e| format!("{e}"))?;
         if !is_scalar(&value) {
             return Err("Widget value needs text, a number, or a boolean".into());
         }

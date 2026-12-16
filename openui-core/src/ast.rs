@@ -45,6 +45,10 @@ pub enum Expr {
         name: String,
         args: Vec<Expr>,
     },
+    Function {
+        function: crate::functions::Function,
+        args: Vec<Expr>,
+    },
     Action(ActionExpr),
     Member {
         object: Box<Expr>,
@@ -82,6 +86,8 @@ pub struct Statement {
 #[derive(Debug, Clone, Default)]
 pub struct Program {
     pub statements: Vec<Statement>,
+    // A forward reference can still arrive before StreamingParser::finish.
+    pub(crate) streaming: bool,
 }
 
 impl Program {

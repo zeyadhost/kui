@@ -4,6 +4,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::ast::{ActionExpr, BinaryOp, Expr, Program, UnaryOp};
+use crate::contracts::{component, Slot};
 use crate::diagnostic::{preflight, Budget, Diagnostic};
 use crate::value::Value;
 
@@ -13,12 +14,41 @@ use crate::value::Value;
 pub(crate) struct CheckedHost<'a> {
     pub(crate) inner: &'a mut dyn KernelHost,
     pub(crate) budget: Budget,
-    pub(crate) error: Option<Diagnostic>,
+    error: Option<Diagnostic>,
+    // Preserve the innermost referenced statement's location, including byte 0.
+    origin: Option<usize>,
+    // Counter so a pending sibling cannot hide a real error in another prop.
+    pending: usize,
 }
 
-impl CheckedHost<'_> {
+impl<'a> CheckedHost<'a> {
+    pub(crate) fn new(inner: &'a mut dyn KernelHost, budget: Budget) -> Self {
+        Self {
+            inner,
+            budget,
+            error: None,
+            origin: None,
+            pending: 0,
+        }
+    }
+
     pub(crate) fn check(&self, offset: usize) -> Result<(), Diagnostic> {
-        self.error.map_or(Ok(()), |e| Err(e.at(offset)))
+        self.error
+            .map_or(Ok(()), |e| Err(e.at(self.origin.unwrap_or(offset))))
+    }
+
+    fn reference<T>(&mut self, offset: usize, evaluate: impl FnOnce(&mut Self) -> T) -> T {
+        let clean = self.error.is_none();
+        let result = evaluate(self);
+        if clean && self.error.is_some() {
+            self.origin.get_or_insert(offset);
+        }
+        result
+    }
+
+    fn fail(&mut self, error: Diagnostic) -> Value {
+        self.error.get_or_insert(error);
+        Value::Null
     }
 }
 
@@ -166,7 +196,8 @@ pub trait KernelHost {
     fn query(&mut self, name: &str, args: &Value) -> Option<Value>;
     fn syscall(&mut self, name: &str, args: &Value) -> Value;
     fn fetch(&mut self, name: &str, args: &Value) -> Result<Value, String> {
-        self.query(name, args).ok_or_else(|| alloc::format!("tool-not-found: {name}"))
+        self.query(name, args)
+            .ok_or_else(|| alloc::format!("tool-not-found: {name}"))
     }
     fn mutate(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         match self.syscall(name, args) {
@@ -197,7 +228,10 @@ pub struct Runtime {
 impl Runtime {
     /// The built-in system dashboards and taskbar widgets sample on paint.
     pub fn sampled() -> Self {
-        Self { sampled: true, ..Self::default() }
+        Self {
+            sampled: true,
+            ..Self::default()
+        }
     }
 
     pub fn new() -> Self {
@@ -242,11 +276,7 @@ impl Runtime {
         host: &mut dyn KernelHost,
     ) -> Result<EvalResult, crate::Diagnostic> {
         let budget = preflight(program, self)?;
-        let host = &mut CheckedHost {
-            inner: host,
-            budget,
-            error: None,
-        };
+        let host = &mut CheckedHost::new(host, budget);
         // Only copy the runtime on frames that introduce defaults. A failed
         // host value must not leave defaults or applied mutation markers behind.
         if program
@@ -271,8 +301,12 @@ impl Runtime {
         // 1. Register any new $var defaults without overwriting live user state
         for stmt in &program.statements {
             if stmt.is_var && !self.defaults.contains_key(&stmt.name) {
+                let pending = host.pending;
                 let val = self.eval_value(&stmt.expr, program, host, 0);
                 host.check(stmt.offset)?;
+                if pending != host.pending {
+                    continue;
+                }
                 self.defaults.insert(stmt.name.clone(), val.clone());
                 self.vars.entry(stmt.name.clone()).or_insert(val);
                 // A new value may be referenced many times by the next default.
@@ -289,21 +323,47 @@ impl Runtime {
                 continue;
             }
             if let Expr::Call { name, args } = &stmt.expr {
-                if name == "KernelPatch" && args.len() >= 2 {
-                    let s = self
-                        .eval_value(&args[1], program, host, 0)
-                        .to_display_string();
-                    if !s.is_empty() {
-                        summary = Some(s);
+                if name == "KernelPatch" {
+                    if let Some(arg) = args.get(1) {
+                        let value = self.eval_value(arg, program, host, 0);
+                        host.check(stmt.offset)?;
+                        match value {
+                            Value::Str(text) if !text.is_empty() => summary = Some(text),
+                            Value::Str(_) | Value::Null => {}
+                            _ => {
+                                return Err(Diagnostic::syntax("expected patch summary text")
+                                    .at(stmt.offset))
+                            }
+                        }
                     }
                 }
-                if !self.applied_mutations.contains(&stmt.name) {
-                    if let Some(m) = self.try_extract_mutation(name, args, program, host) {
-                        if self.streaming && m.needs_approval() {
-                            continue;
+                if is_kernel_meta(name) && !self.applied_mutations.contains(&stmt.name) {
+                    // Validate exactly the values used for the effect. Never
+                    // re-read a Query just to check a positional contract.
+                    let pending = host.pending;
+                    let contract = component(name).map_err(|e| e.at(stmt.offset))?;
+                    let mut values = Vec::with_capacity(args.len());
+                    for (index, arg) in args.iter().enumerate() {
+                        let prop = UiProp::Val(self.eval_value(arg, program, host, 0));
+                        host.check(stmt.offset)?;
+                        if host.pending != pending {
+                            break;
                         }
-                        applied.push(stmt.name.clone());
-                        new_mutations.push(m);
+                        contract
+                            .check_prop(index, &prop)
+                            .map_err(|e| e.at(stmt.offset))?;
+                        if let UiProp::Val(value) = prop {
+                            values.push(value);
+                        }
+                    }
+                    if pending == host.pending {
+                        if let Some(mutation) = Self::try_extract_mutation(name, &values) {
+                            if self.streaming && mutation.needs_approval() {
+                                continue;
+                            }
+                            applied.push(stmt.name.clone());
+                            new_mutations.push(mutation);
+                        }
                     }
                 }
             }
@@ -335,11 +395,13 @@ impl Runtime {
             match self.run_step(step, program, host, &mut external, &steps[completed + 1..]) {
                 Ok(true) => break, // the pending mutation owns the continuation
                 Ok(false) => {}
-                Err(diagnostic) => return Err(ActionFailure {
-                    diagnostic,
-                    completed,
-                    external,
-                }),
+                Err(diagnostic) => {
+                    return Err(ActionFailure {
+                        diagnostic,
+                        completed,
+                        external,
+                    })
+                }
             }
         }
         Ok(external)
@@ -353,11 +415,7 @@ impl Runtime {
         external: &mut Vec<ResolvedAction>,
         rest: &[ResolvedAction],
     ) -> Result<bool, Diagnostic> {
-        let host = &mut CheckedHost {
-            inner,
-            budget: preflight(program, self)?,
-            error: None,
-        };
+        let host = &mut CheckedHost::new(inner, preflight(program, self)?);
         let offset = program
             .root_name()
             .and_then(|n| program.find(n))
@@ -395,19 +453,27 @@ impl Runtime {
                     if let Some(stmt) = program.find(ref_name) {
                         if let Expr::Call { name, args } = &stmt.expr {
                             if name == "Mutation" || name == "Query" {
-                                let qname = args
-                                    .first()
-                                    .map(|e| {
-                                        self.eval_value(e, program, host, 0).to_display_string()
-                                    })
-                                    .unwrap_or_default();
+                                let qname =
+                                    args.first().map(|e| self.eval_value(e, program, host, 0));
+                                host.check(stmt.offset)?;
+                                let Some(Value::Str(qname)) = qname else {
+                                    return Err(Diagnostic::syntax(
+                                        "expected query or mutation name",
+                                    )
+                                    .at(stmt.offset));
+                                };
                                 let qargs = args
                                     .get(1)
                                     .map(|e| self.eval_value(e, program, host, 0))
                                     .unwrap_or(Value::Null);
                                 host.check(stmt.offset)?;
                                 if !self.sampled {
-                                    return Ok(self.schedule(ref_name, program, (qname, qargs), rest));
+                                    return Ok(self.schedule(
+                                        ref_name,
+                                        program,
+                                        (qname, qargs),
+                                        rest,
+                                    ));
                                 }
                                 if name == "Mutation" {
                                     host.syscall(&qname, &qargs);
@@ -435,87 +501,42 @@ impl Runtime {
         Ok(false)
     }
 
-    fn try_extract_mutation(
-        &self,
-        name: &str,
-        args: &[Expr],
-        program: &Program,
-        host: &mut dyn KernelHost,
-    ) -> Option<KernelMutation> {
+    fn try_extract_mutation(name: &str, args: &[Value]) -> Option<KernelMutation> {
+        let text = |i| args.get(i).and_then(Value::as_str);
+        let first = text(0)?;
         match name {
-            "HardwareDriver" => {
-                let device = args.first().map(|e| self.eval_value(e, program, host, 0).to_display_string())?;
-                let config = args
-                    .get(1)
-                    .map(|e| self.eval_value(e, program, host, 0))
-                    .unwrap_or(Value::Null);
-                Some(KernelMutation::HardwareDriver { device, config })
-            }
-            "KernelModule" => {
-                let mname = args.first().map(|e| self.eval_value(e, program, host, 0).to_display_string())?;
-                let kind = args
-                    .get(1)
-                    .map(|e| self.eval_value(e, program, host, 0).to_display_string())
-                    .unwrap_or_else(|| "canvas".to_string());
-                let code = args
-                    .get(2)
-                    .map(|e| self.eval_value(e, program, host, 0).to_display_string())?;
-                Some(KernelMutation::KernelModule {
-                    name: mname,
-                    kind,
-                    code,
-                })
-            }
-            "SyscallDef" => {
-                let sname = args.first().map(|e| self.eval_value(e, program, host, 0).to_display_string())?;
-                let code = args
-                    .get(1)
-                    .map(|e| self.eval_value(e, program, host, 0).to_display_string())?;
-                let description = args
-                    .get(2)
-                    .map(|e| self.eval_value(e, program, host, 0).to_display_string())
-                    .unwrap_or_default();
-                Some(KernelMutation::SyscallDef {
-                    name: sname,
-                    code,
-                    description,
-                })
-            }
-            "KernelTask" => {
-                let tname = args.first().map(|e| self.eval_value(e, program, host, 0).to_display_string())?;
-                let hz = args
-                    .get(1)
-                    .map(|e| self.eval_value(e, program, host, 0).as_i64().clamp(1, 100) as u32)
-                    .unwrap_or(10);
-                let module = args
-                    .get(2)
-                    .map(|e| self.eval_value(e, program, host, 0).to_display_string())
-                    .unwrap_or_else(|| tname.clone());
-                Some(KernelMutation::KernelTask {
-                    name: tname,
-                    hz,
-                    module,
-                })
-            }
-            "FsWrite" => {
-                let path = args.first().map(|e| self.eval_value(e, program, host, 0).to_display_string())?;
-                let content = args
-                    .get(1)
-                    .map(|e| self.eval_value(e, program, host, 0).to_display_string())?;
-                Some(KernelMutation::FsWrite { path, content })
-            }
-            "Theme" => {
-                let bg = parse_hex_color(&args.first().map(|e| self.eval_value(e, program, host, 0).to_display_string()).unwrap_or_default()).unwrap_or(0x0D0F14);
-                let surface = parse_hex_color(&args.get(1).map(|e| self.eval_value(e, program, host, 0).to_display_string()).unwrap_or_default()).unwrap_or(0x161B26);
-                let accent = parse_hex_color(&args.get(2).map(|e| self.eval_value(e, program, host, 0).to_display_string()).unwrap_or_default()).unwrap_or(0xFF5A1F);
-                let text = parse_hex_color(&args.get(3).map(|e| self.eval_value(e, program, host, 0).to_display_string()).unwrap_or_default()).unwrap_or(0xF1F5F9);
-                Some(KernelMutation::Theme {
-                    bg,
-                    surface,
-                    accent,
-                    text,
-                })
-            }
+            "HardwareDriver" => Some(KernelMutation::HardwareDriver {
+                device: first.into(),
+                config: args.get(1).cloned().unwrap_or(Value::Null),
+            }),
+            "KernelModule" => Some(KernelMutation::KernelModule {
+                name: first.into(),
+                kind: text(1)?.into(),
+                code: text(2)?.into(),
+            }),
+            "SyscallDef" => Some(KernelMutation::SyscallDef {
+                name: first.into(),
+                code: text(1)?.into(),
+                description: text(2).unwrap_or_default().into(),
+            }),
+            "KernelTask" => Some(KernelMutation::KernelTask {
+                name: first.into(),
+                hz: match args.get(1) {
+                    Some(Value::Num(hz)) => (*hz as u32).clamp(1, 100),
+                    _ => 10,
+                },
+                module: text(2).unwrap_or(first).into(),
+            }),
+            "FsWrite" => Some(KernelMutation::FsWrite {
+                path: first.into(),
+                content: text(1)?.into(),
+            }),
+            "Theme" => Some(KernelMutation::Theme {
+                bg: parse_hex_color(first).unwrap_or(0x0D0F14),
+                surface: text(1).and_then(parse_hex_color).unwrap_or(0x161B26),
+                accent: text(2).and_then(parse_hex_color).unwrap_or(0xFF5A1F),
+                text: text(3).and_then(parse_hex_color).unwrap_or(0xF1F5F9),
+            }),
             _ => None,
         }
     }
@@ -524,7 +545,7 @@ impl Runtime {
         &self,
         root_name: &str,
         program: &Program,
-        host: &mut dyn KernelHost,
+        host: &mut CheckedHost<'_>,
     ) -> Option<UiNode> {
         let stmt = program.find(root_name)?;
         if let Expr::Call { name, args } = &stmt.expr {
@@ -534,9 +555,7 @@ impl Runtime {
                     let mut ui_children = Vec::new();
                     for item in items {
                         if let Some(node) = self.eval_ui_node(item, root_name, program, host, 0) {
-                            if !is_kernel_meta(&node.kind) {
-                                ui_children.push(node);
-                            }
+                            ui_children.push(node);
                         }
                     }
                     if ui_children.len() == 1 {
@@ -551,7 +570,9 @@ impl Runtime {
                 }
                 // Fallback: look for a Window statement if KernelPatch referenced items still streaming
                 if let Some(s) = program.first_window() {
-                    return self.eval_ui_node(&s.expr, &s.name, program, host, 0);
+                    return host.reference(s.offset, |host| {
+                        self.eval_ui_node(&s.expr, &s.name, program, host, 0)
+                    });
                 }
                 return None;
             }
@@ -566,7 +587,7 @@ impl Runtime {
         expr: &Expr,
         hint_id: &str,
         program: &Program,
-        host: &mut dyn KernelHost,
+        host: &mut CheckedHost<'_>,
         depth: usize,
     ) -> Option<UiNode> {
         if depth > crate::diagnostic::MAX_DEPTH * 2 {
@@ -574,8 +595,13 @@ impl Runtime {
         }
         match expr {
             Expr::Ident(name) => {
-                let stmt = program.find(name)?;
-                self.eval_ui_node(&stmt.expr, name, program, host, depth + 1)
+                let Some(stmt) = program.find(name) else {
+                    host.pending += usize::from(program.streaming);
+                    return None;
+                };
+                host.reference(stmt.offset, |host| {
+                    self.eval_ui_node(&stmt.expr, name, program, host, depth + 1)
+                })
             }
             Expr::Ternary {
                 cond,
@@ -587,12 +613,28 @@ impl Runtime {
                 self.eval_ui_node(branch, hint_id, program, host, depth + 1)
             }
             Expr::Call { name, args } => {
-                if name == "Query" || name == "Mutation" || name == "Action" {
+                if name == "Query" || name == "Mutation" || name == "Action" || is_kernel_meta(name)
+                {
                     return None;
                 }
+                let contract = match component(name) {
+                    Ok(contract) => contract,
+                    Err(error) => {
+                        host.fail(error);
+                        return None;
+                    }
+                };
                 let mut resolved_args = Vec::with_capacity(args.len());
-                for (i, arg) in args.iter().enumerate() {
-                    resolved_args.push(self.eval_prop(arg, hint_id, i, program, host, depth + 1));
+                for (i, (arg, slot)) in args.iter().zip(contract.slots).enumerate() {
+                    let pending = host.pending;
+                    let prop = self.eval_prop(arg, *slot, (hint_id, i), program, host, depth + 1);
+                    if pending == host.pending {
+                        if let Err(error) = contract.check_prop(i, &prop) {
+                            host.fail(error);
+                            return None;
+                        }
+                    }
+                    resolved_args.push(prop);
                 }
                 Some(UiNode {
                     kind: name.clone(),
@@ -607,110 +649,94 @@ impl Runtime {
     fn eval_prop(
         &self,
         expr: &Expr,
-        parent_id: &str,
-        arg_idx: usize,
+        slot: Slot,
+        (parent_id, index): (&str, usize),
         program: &Program,
-        host: &mut dyn KernelHost,
+        host: &mut CheckedHost<'_>,
         depth: usize,
     ) -> UiProp {
-        if depth > crate::diagnostic::MAX_DEPTH * 2 {
+        if depth > crate::diagnostic::MAX_DEPTH * 2 || host.error.is_some() {
             return UiProp::Val(Value::Null);
         }
-        match expr {
-            Expr::Var(vname) => UiProp::VarBinding(vname.clone(), self.get_var(vname)),
-            Expr::Action(act) => {
-                let ra = self.resolve_action(act, program, host, depth + 1);
-                UiProp::Action(alloc::vec![ra])
-            }
-            Expr::Call { name, args } if name == "Action" => {
-                let mut steps = Vec::new();
-                if let Some(Expr::Array(items)) = args.first() {
-                    for it in items {
-                        if let Expr::Action(a) = it {
-                            steps.push(self.resolve_action(a, program, host, depth + 1));
-                        }
-                    }
-                }
-                UiProp::Action(steps)
-            }
-            Expr::Ident(ref_name) => {
-                if let Some(stmt) = program.find(ref_name) {
-                    if let Expr::Action(a) = &stmt.expr {
-                        return UiProp::Action(alloc::vec![self.resolve_action(
-                            a,
-                            program,
-                            host,
-                            depth + 1
-                        )]);
-                    }
-                    if let Expr::Call { name, args } = &stmt.expr {
-                        if name == "Action" {
-                            let mut steps = Vec::new();
-                            if let Some(Expr::Array(items)) = args.first() {
-                                for it in items {
-                                    if let Expr::Action(a) = it {
-                                        steps.push(self.resolve_action(a, program, host, depth + 1));
-                                    }
-                                }
-                            }
-                            return UiProp::Action(steps);
-                        }
-                        if name != "Query" && name != "Mutation" {
-                            if let Some(node) =
-                                self.eval_ui_node(&stmt.expr, ref_name, program, host, depth + 1)
-                            {
-                                return UiProp::Node(node);
-                            }
-                        }
-                    }
-                    if let Expr::Ternary { .. } = &stmt.expr {
-                        if let Some(node) =
-                            self.eval_ui_node(&stmt.expr, ref_name, program, host, depth + 1)
-                        {
-                            return UiProp::Node(node);
-                        }
-                    }
-                }
-                UiProp::Val(self.eval_value(expr, program, host, depth + 1))
-            }
-            Expr::Call { name, .. } if name != "Query" && name != "Mutation" => {
-                let child_id = alloc::format!("{}_{}", parent_id, arg_idx);
-                if let Some(node) = self.eval_ui_node(expr, &child_id, program, host, depth + 1) {
-                    UiProp::Node(node)
-                } else {
-                    UiProp::Val(Value::Null)
-                }
-            }
-            Expr::Array(items) => {
-                // Detect if array holds UI nodes vs plain values
+        // The contract disambiguates data arrays from children. Never probe
+        // a value as a UI tree first: a ternary could run its Query twice.
+        if matches!(slot, Slot::Children | Slot::Child) {
+            if let Expr::Array(items) = expr {
                 let mut nodes = Vec::new();
-                let mut has_ui = false;
-                for (j, it) in items.iter().enumerate() {
-                    let cid = alloc::format!("{}_{}_{}", parent_id, arg_idx, j);
-                    if let Some(n) = self.eval_ui_node(it, &cid, program, host, depth + 1) {
-                        has_ui = true;
-                        nodes.push(n);
+                for (j, item) in items.iter().enumerate() {
+                    let id = alloc::format!("{parent_id}_{index}_{j}");
+                    let pending = host.pending;
+                    if let Some(node) = self.eval_ui_node(item, &id, program, host, depth + 1) {
+                        nodes.push(node);
+                    } else if pending == host.pending {
+                        host.fail(Diagnostic::syntax("expected child components"));
+                        break;
                     }
                 }
-                if has_ui {
-                    UiProp::Nodes(nodes)
-                } else {
-                    let vals = items
-                        .iter()
-                        .map(|it| self.eval_value(it, program, host, depth + 1))
-                        .collect();
-                    UiProp::Val(Value::Array(vals))
-                }
+                return UiProp::Nodes(nodes);
             }
-            _ => UiProp::Val(self.eval_value(expr, program, host, depth + 1)),
+            let id = alloc::format!("{parent_id}_{index}");
+            return self
+                .eval_ui_node(expr, &id, program, host, depth + 1)
+                .map(UiProp::Node)
+                .unwrap_or(UiProp::Val(Value::Null));
         }
+        if matches!(slot, Slot::Action) {
+            match expr {
+                Expr::Ident(name) => {
+                    if let Some(stmt) = program.find(name) {
+                        return host.reference(stmt.offset, |host| {
+                            self.eval_prop(
+                                &stmt.expr,
+                                slot,
+                                (parent_id, index),
+                                program,
+                                host,
+                                depth + 1,
+                            )
+                        });
+                    }
+                    host.pending += usize::from(program.streaming);
+                }
+                Expr::Action(a) => {
+                    return UiProp::Action(alloc::vec![self.resolve_action(
+                        a,
+                        program,
+                        host,
+                        depth + 1
+                    )]);
+                }
+                Expr::Call { name, args } if name == "Action" => {
+                    let mut steps = Vec::new();
+                    if let Some(Expr::Array(items)) = args.first() {
+                        for item in items {
+                            if let Expr::Action(a) = item {
+                                steps.push(self.resolve_action(a, program, host, depth + 1));
+                            }
+                        }
+                    }
+                    return UiProp::Action(steps);
+                }
+                _ => {}
+            }
+            return UiProp::Val(Value::Null);
+        }
+        let value = self.eval_value(expr, program, host, depth + 1);
+        // Preserve live bindings for editable controls. The renderer consumes
+        // concrete text and lists via str_arg and its typed array helpers.
+        if let Expr::Var(name) = expr {
+            if matches!(slot, Slot::Display | Slot::Boolean | Slot::Number) {
+                return UiProp::VarBinding(name.clone(), value);
+            }
+        }
+        UiProp::Val(value)
     }
 
     fn resolve_action(
         &self,
         act: &ActionExpr,
         program: &Program,
-        host: &mut dyn KernelHost,
+        host: &mut CheckedHost<'_>,
         depth: usize,
     ) -> ResolvedAction {
         let args = act
@@ -725,14 +751,29 @@ impl Runtime {
         }
     }
 
-    pub fn eval_value(
+    /// Evaluate a value outside a window, including the restricted widget host.
+    pub fn evaluate_value(
         &self,
         expr: &Expr,
         program: &Program,
-        host: &mut dyn KernelHost,
+        inner: &mut dyn KernelHost,
+    ) -> Result<Value, Diagnostic> {
+        let mut budget = Budget::default();
+        budget.visit(expr, 1, Some((program, self)))?;
+        let mut host = CheckedHost::new(inner, budget);
+        let value = self.eval_value(expr, program, &mut host, 0);
+        host.check(0)?;
+        Ok(value)
+    }
+
+    pub(crate) fn eval_value(
+        &self,
+        expr: &Expr,
+        program: &Program,
+        host: &mut CheckedHost<'_>,
         depth: usize,
     ) -> Value {
-        if depth > crate::diagnostic::MAX_DEPTH * 2 {
+        if host.error.is_some() || depth > crate::diagnostic::MAX_DEPTH * 2 {
             return Value::Null;
         }
         match expr {
@@ -740,12 +781,22 @@ impl Runtime {
             Expr::Bool(b) => Value::Bool(*b),
             Expr::Num(n) => Value::Num(*n),
             Expr::Str(s) => Value::Str(s.clone()),
-            Expr::Var(v) => self.get_var(v),
+            Expr::Var(v) => {
+                if program.streaming && !self.vars.contains_key(v) {
+                    host.pending += 1;
+                }
+                self.get_var(v)
+            }
             Expr::Ident(name) => {
                 if let Some(stmt) = program.find(name) {
-                    self.tool_reference(name, &stmt.expr, program, host, depth)
-                        .unwrap_or_else(|| self.eval_value(&stmt.expr, program, host, depth + 1))
+                    host.reference(stmt.offset, |host| {
+                        self.tool_reference(name, &stmt.expr, program, host, depth)
+                            .unwrap_or_else(|| {
+                                self.eval_value(&stmt.expr, program, host, depth + 1)
+                            })
+                    })
                 } else {
+                    host.pending += usize::from(program.streaming);
                     Value::Null
                 }
             }
@@ -763,14 +814,23 @@ impl Runtime {
             ),
             Expr::Call { name, args } => {
                 if name == "Query" {
-                    let qname = args
+                    let pending = host.pending;
+                    let Some(Value::Str(qname)) = args
                         .first()
-                        .map(|e| self.eval_value(e, program, host, depth + 1).to_display_string())
-                        .unwrap_or_default();
+                        .map(|e| self.eval_value(e, program, host, depth + 1))
+                    else {
+                        if host.pending != pending {
+                            return Value::Null;
+                        }
+                        return host.fail(Diagnostic::syntax("expected query name"));
+                    };
                     let qargs = args
                         .get(1)
                         .map(|e| self.eval_value(e, program, host, depth + 1))
                         .unwrap_or(Value::Null);
+                    if host.pending != pending {
+                        return Value::Null;
+                    }
                     if let Some(res) = host.query(&qname, &qargs) {
                         return res;
                     }
@@ -781,7 +841,20 @@ impl Runtime {
                 }
                 Value::Null
             }
-            Expr::Action(_) => Value::Null,
+            Expr::Function { function, args } => {
+                let pending = host.pending;
+                let values = args
+                    .iter()
+                    .map(|arg| self.eval_value(arg, program, host, depth + 1))
+                    .collect();
+                if host.error.is_some() || pending != host.pending {
+                    return Value::Null;
+                }
+                function
+                    .apply(values, &mut host.budget)
+                    .unwrap_or_else(|error| host.fail(error))
+            }
+            Expr::Action(_) => host.fail(Diagnostic::syntax("action used as a value")),
             Expr::Member { object, field } => {
                 let obj = self.eval_value(object, program, host, depth + 1);
                 obj.get_field(field)

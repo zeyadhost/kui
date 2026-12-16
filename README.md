@@ -41,6 +41,22 @@ Open **System → Clock** in Compact to compare the raw RTC, local desktop time 
 
 For a persistent setting, add `utc-offset=+2` to the Limine entry’s `cmdline:` for a UTC clock and a desktop two hours ahead. With local-time firmware use `rtc=local utc-offset=+2` instead. The default is `rtc=utc utc-offset=+00:00`. Signed offsets range from `-12:00` to `+14:00`, including `-03:30` and `+05:45`. Adjust manually for daylight saving. Invalid clock arguments reset both settings to UTC. Run `make check-clock` for the QEMU comparison.
 
+## OpenUI values and component checks
+
+The Rust evaluator supports six pure calls in props, variables, action arguments and lazy query fallbacks. For example, `Text(Query("label", {}, @Upper("offline")))` displays **OFFLINE** when the host has no result.
+
+| Call | Result |
+|---|---|
+| `@Upper(text)`, `@Lower(text)` | Unicode case conversion per character |
+| `@Len(value)` | Unicode scalar count for text or item count for an array |
+| `@Round(value, decimals?)` | Round a number or numeric list, ties away from zero. Decimal places default to zero and range from 0 to 15. |
+| `@Join(strings, separator)` | Join an array of strings with a text separator |
+| `@Contains(value, item)` | Case-sensitive substring test for text or exact membership for an array |
+
+The [component table](openui-core/src/contracts.rs) defines required positions and maximum counts. Optional arguments can be skipped with `null`. Widths, heights, slider and progress values require finite numbers. Text styles and window titles require strings. Display fields such as `Text` and `Stat` accept text, numbers and booleans. The evaluator also checks switches, chart series, scalar lists, children and button actions. Reserved slots and host-specific payload objects remain opaque.
+
+Monitor reports `unknown-component`, `wrong-arity` or `unexpected-token` with the zero-based byte offset of the statement. Expanded text, including generated separators and case conversions, shares the 128 KiB evaluation limit. Exceeding it reports `budget-exceeded`. These calls run in the evaluator without registering custom functions or invoking the integer VM.
+
 ## Run a window in a libretro frontend
 
 The `openui-libretro` workspace member renders trusted local `.oui` programs with kui's Compact controls. It sends a 640×480 software framebuffer at 60 Hz. On Linux, build it and run the Python standard-library host from the repository root.

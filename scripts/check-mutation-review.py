@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as u
               devices=devices, controls=True) as (keys, snap, rpc):
         uart.connect(str(temp / "uart"))
         send("KUI_SYNCED:1", "KUI_PONG")
-        view = 'root = Window("Notes", 480, 250, [Text("Document preview"), Text(Query("sys.files", {}))])'
+        view = 'root = Window("Notes", 480, 250, [Text("Document preview"), Text("[" + @Join(Query("sys.files", {}), ", ") + "]")])'
         # Rejected evaluation must never stage the preceding valid write.
         reply('root = Window("Partial", 440, 260, [Text("Visible")])',
               'save = FsWrite("/denied", "bad")', 'cycle = cycle')
