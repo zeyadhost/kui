@@ -14,7 +14,7 @@ use crate::gfx::font::CHAR_H;
 use crate::gfx::typography::TextFace;
 use crate::ui::text_edit::{paint_field, FieldView, TextEdit};
 use crate::gfx::icons::{draw_icon_16, symbol_16, IconKind};
-use crate::gfx::controls::{compact, compact_tab_rects, ButtonRole, ControlInput, ControlState, ControlStyle};
+use crate::gfx::controls::{compact, compact_tab_rects, ButtonRole, ControlInput, ControlStyle};
 
 const WINDOW_GAP: i32 = 8;
 
@@ -372,12 +372,16 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
             style.progress(ctx.fb, trough, pct);
             32
         }
-        "TextField" => {
-            let rect = Rect::new(bounds.x, bounds.y + 20, bounds.w, 26);
-            let label = node.display_arg(0);
-            ctx.fb.draw_text_clipped(bounds.x, bounds.y, bounds.w, &label, p.text, false);
-            let value = node.display_arg(1);
-            let variable = node.var_name_arg(1);
+        "TextField" | "Input" => {
+            // TextField(label, $value) and Input(name, placeholder, ..., ..., $value).
+            let labeled = node.kind == "TextField";
+            let binding = if labeled { 1 } else { 4 };
+            let rect = Rect::new(bounds.x, bounds.y + if labeled { 20 } else { 0 }, bounds.w, 26);
+            if labeled {
+                ctx.fb.draw_text_clipped(bounds.x, bounds.y, bounds.w, &node.display_arg(0), p.text, false);
+            }
+            let value = node.display_arg(binding);
+            let variable = node.var_name_arg(binding);
             let key = ctx.control_key(&node.id);
             let edit = ctx.focused_text
                 .filter(|(name, _)| variable == Some(*name) && ctx.input.focus == Some(&key))
@@ -385,13 +389,15 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
             let mut state = ctx.input.state(ctx.fb, rect, &key, variable.is_none());
             state.focused |= edit.is_some();
             style.field(ctx.fb, rect, state);
+            let placeholder = !labeled && value.is_empty() && edit.is_none();
+            let shown = if placeholder { node.display_arg(1) } else { value };
             let view = paint_field(
-                ctx.fb, rect, &value, style.ink(state.disabled), (p.accent, p.field_bg), edit, true,
+                ctx.fb, rect, &shown, style.ink(state.disabled || placeholder), (p.accent, p.field_bg), edit, true,
             );
             if let Some(name) = variable {
                 ctx.hits.push(HitTarget { key, rect, kind: HitKind::TextVar(name.into(), view) });
             }
-            48
+            if labeled { 48 } else { 30 }
         }
         "Button" => {
             let label = node.display_arg(0);
@@ -838,22 +844,6 @@ fn render_contents(ctx: &mut RenderCtx<'_>, node: &UiNode, bounds: Rect) -> i32 
                 );
             }
             used
-        }
-        "Input" => {
-            let placeholder = node.display_arg(1);
-            let val = node.display_arg(4);
-            let shown = if val.is_empty() { placeholder } else { val };
-            let h = 26;
-            style.field(ctx.fb, r(h), ControlState { disabled: true, ..ControlState::default() });
-            ctx.fb.draw_text_clipped(
-                bounds.x + 8,
-                bounds.y + (h - CHAR_H) / 2,
-                bounds.w - 16,
-                &shown,
-                style.ink(true),
-                false,
-            );
-            h + 4
         }
         _ => {
             // Generic fallback: render any child nodes cleanly
