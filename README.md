@@ -41,6 +41,22 @@ Open **System → Clock** in Compact to compare the raw RTC, local desktop time 
 
 For a persistent setting, add `utc-offset=+2` to the Limine entry’s `cmdline:` for a UTC clock and a desktop two hours ahead. With local-time firmware use `rtc=local utc-offset=+2` instead. The default is `rtc=utc utc-offset=+00:00`. Signed offsets range from `-12:00` to `+14:00`, including `-03:30` and `+05:45`. Adjust manually for daylight saving. Invalid clock arguments reset both settings to UTC. Run `make check-clock` for the QEMU comparison.
 
+## Run a window in a libretro frontend
+
+The `openui-libretro` workspace member renders trusted local `.oui` programs with kui's Compact controls. It sends a 640×480 software framebuffer at 60 Hz. On Linux, build it and run the Python standard-library host from the repository root.
+
+```sh
+cargo build --locked --release -p openui-libretro
+python3 openui-libretro/host.py target/release/libopenui_libretro.so --check
+python3 openui-libretro/host.py target/release/libopenui_libretro.so openui-libretro/practice.oui --frames 60 --out build/practice
+```
+
+`--check` drives the [practice log](openui-libretro/practice.oui) for 14 frames, writes a PNG per frame under `build/libretro/` and compares rendered pixels with known frames. The second invocation captures 60 idle frames. For RetroArch (tested headlessly with 1.22.2 and SDL2), run `retroarch -L target/release/libopenui_libretro.so openui-libretro/practice.oui`.
+
+**Up / Down** or **Tab / Shift+Tab** moves focus and scrolls it into view. **A / Enter** activates a button, toggle or tab. **Left / Right** adjusts a slider or moves the caret. Type directly into a focused bound `TextField` or `Input`. **L / R** or **Page Up / Page Down** scrolls by a viewport with 32 pixels of overlap and clears focus.
+
+`@Set` and `@Reset` edit local variables. `@Run` can call a named `Mutation("retro.increment", {})` to increment the session counter, read by `Query("retro.count", {}, 0)`. Resetting or unloading the core clears the session. Unknown queries use their defaults. Other mutations, kernel declarations, direct `@Syscall` and desktop or assistant actions have no effect. There is no network or saved state.
+
 ## OpenUI in Lua 5.4
 
 The [Lua host](openui-lua/run.lua) runs complete local OpenUI programs without Rust, FFI or C modules. Its [language modules](openui-lua/vendor/README.md) reuse Paul Hrimiuc's MIT-licensed openui-lua. A shared cell layout drives a 48×14 terminal and a 32×9 grid on the smaller kui surface.
