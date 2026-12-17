@@ -48,6 +48,10 @@ verify-published-release:
 wifi-probe:
 	KUI_WIFI_PROBE=1 ./scripts/build-iso.sh
 
+.PHONY: desktop-usb
+desktop-usb: wifi-probe
+	python3 scripts/make-lab-usb.py --desktop build/kui-8260-desktop.img
+
 lab-usb: wifi-probe
 	python3 scripts/make-lab-usb.py build/kui-lab.img
 

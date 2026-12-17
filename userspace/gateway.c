@@ -237,7 +237,12 @@ static int pair(void) {
         goto end;
     wipe(check, sizeof check);
     snprintf(json, sizeof json, "{\"code\":\"%s\",\"token\":\"%s\"}", code, token);
+#ifdef GATEWAY_FIXTURE
+    // The offline relay already has the code. Keep it out of test captures.
+    snprintf(msg, sizeof msg, "kernelui.pages.dev/pair  ****-****");
+#else
     snprintf(msg, sizeof msg, "kernelui.pages.dev/pair  %.4s-%s", code, code + 4);
+#endif
     notice(msg);
     problem = "Code expired. Request a new code.";
     waiting = 1;
