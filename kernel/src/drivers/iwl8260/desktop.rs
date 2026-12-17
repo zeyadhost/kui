@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MIT
-//! Boot hands one associated station to the existing Ethernet stack. The
+//! Boot or the native panel hands one associated station to the IPv4 stack. The
 //! holder owns the DMA arena until stop verifies PCI bus mastering is off.
+pub(crate) use super::survey::{Row, Security};
 use super::{firmware::Result, ipv4::DhcpMessage, shutdown::StopError};
+use super::{Operation, Outcome};
 use crate::arch::gdt_idt::without_interrupts;
-use alloc::{boxed::Box, string::String};
+use crate::drivers::pci::PciDevice;
+use alloc::{boxed::Box, string::String, vec::Vec};
 use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
 pub(super) trait Device: Send {
@@ -21,7 +25,7 @@ struct Active {
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
 
 pub(super) fn attach(mac: [u8; 6], lease: DhcpMessage, device: Box<dyn Device>) {
-    // Only the single boot CPU may bind the device, before tasks start.
+    // Only the boot CPU binds a device, during startup or a panel join.
     let mut slot = ACTIVE.lock();
     if slot.is_some() {
         crate::fatal(format_args!("wifi: duplicate DMA owner"));
@@ -38,18 +42,13 @@ pub(crate) fn link_up() -> bool {
 }
 
 fn retire(mut active: Active) {
+    retire_session();
     match active.device.stop() {
         Ok(()) => crate::serial_println!("wifi: desktop disconnected, DMA off"),
         Err(StopError::Contained(why)) => {
             crate::serial_println!("wifi: {why}, PCI master off, DMA arena retained")
         }
-        Err(StopError::Unconfirmed(fault)) => {
-            let mut report = String::new();
-            fault.report(|line| {
-                let _ = writeln!(report, "{line}");
-            });
-            crate::fatal(format_args!("{report}"))
-        }
+        Err(StopError::Unconfirmed(fault)) => halt(fault),
     }
 }
 
@@ -84,4 +83,98 @@ pub(crate) fn send(frame: &[u8]) -> bool {
 }
 pub(crate) fn recv(frame: &mut [u8]) -> Option<usize> {
     with_device(|d| d.recv(frame)).filter(|n| *n != 0)
+}
+
+static ENDED: AtomicBool = AtomicBool::new(false);
+static SCAN: Mutex<Vec<Row>> = Mutex::new(Vec::new());
+static ASSOCIATED: Mutex<Option<Row>> = Mutex::new(None);
+
+pub(super) fn retire_session() {
+    ENDED.store(true, Ordering::Release);
+}
+
+pub(crate) fn ended() -> bool {
+    ENDED.load(Ordering::Acquire)
+}
+
+pub(super) fn scanned(rows: Vec<Row>) {
+    *SCAN.lock() = rows;
+}
+
+pub(super) fn connected(row: Row) {
+    *ASSOCIATED.lock() = Some(row);
+}
+
+pub(crate) fn take_scan() -> (Vec<Row>, Option<Row>) {
+    (core::mem::take(&mut *SCAN.lock()), ASSOCIATED.lock().take())
+}
+
+pub(crate) fn panel_boot() -> bool {
+    crate::wifi_desktop()
+        && crate::boot_argument(b"wifi-wpa2=panel")
+        && !crate::boot_argument(b"wifi-wpa2=prompt")
+}
+
+pub(crate) fn available() -> bool {
+    crate::wifi_desktop()
+        && (panel_boot() || crate::boot_argument(b"wifi-wpa2=prompt"))
+        && ![
+            b"wifi-log=online".as_slice(),
+            b"wifi-log=usb",
+            b"wifi-monid=prompt",
+            b"wifi-gateway=pair",
+            b"wifi-https=check",
+        ]
+        .iter()
+        .any(|flag| crate::boot_argument(flag))
+}
+
+// A scan is a complete disposable firmware session. Start fresh for a join:
+// the device's timing data and the scan GP2 are stale after human input.
+pub(crate) fn request(devices: &[PciDevice], join: Option<(&Row, &mut [u8])>) -> Result<()> {
+    if !available() || ended() || link_up() {
+        return Err("Restart to begin a new Wi-Fi session");
+    }
+    if crate::home::with(|fs| Ok(fs.status() == "persistent")) != Ok(true) {
+        return Err("A mounted tagged /home is required");
+    }
+    let operation = match join {
+        None => Operation::Scan,
+        Some((row, password)) => {
+            if row.security != Security::Wpa2 {
+                return Err("Only WPA2-PSK with CCMP is supported");
+            }
+            Operation::Join(
+                super::prompt::credentials(row.name.clone(), password)?,
+                row.channel,
+            )
+        }
+    };
+    execute(devices, operation)
+}
+
+fn execute(devices: &[PciDevice], operation: Operation) -> Result<()> {
+    let dev = devices
+        .iter()
+        .find(|p| (p.vendor_id, p.device_id, p.class_code, p.subclass) == (0x8086, 0x24f3, 2, 0x80))
+        .ok_or("Intel 8260 not detected")?;
+    // Never forward the display-only network name or user input to serial.
+    match super::attempt(dev, super::Timer::new()?, operation, &mut |line, _| {
+        if !line.is_empty() {
+            crate::serial_println!("{line}");
+        }
+    }) {
+        Ok(Outcome::Complete) => Ok(()),
+        Ok(Outcome::HandshakeFailed(why) | Outcome::NetworkFailed(why))
+        | Err(StopError::Contained(why)) => Err(why),
+        Err(StopError::Unconfirmed(fault)) => halt(fault),
+    }
+}
+
+fn halt(fault: super::shutdown::DmaFault) -> ! {
+    let mut report = String::new();
+    fault.report(|line| {
+        let _ = writeln!(report, "{line}");
+    });
+    crate::fatal(format_args!("{report}"))
 }

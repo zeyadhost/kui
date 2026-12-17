@@ -458,6 +458,17 @@ python3 scripts/check-gateway.py --desktop-usb
 
 The USB test boots a copy of the production image without an 8260 and checks storage selection and offline behavior. A separate fixture exercises the keyboard, pairing, reboot and rendered replies with a virtio stand-in, synthetic lease, simulated phone and local TLS server.
 
+**Connect from the desktop (experimental).** For an internal Limine entry, use the kernel and modules from `make wifi-probe` and set `intel-wifi=desktop wifi-wpa2=panel`. Plug in the separate, already tagged kui home disk before boot and leave it attached until shutdown. Boot from Limine. The desktop checks for a mounted, persistent home before starting the radio. Leave `home=desktop-usb` off this entry. That option selects the two-partition boot image above.
+
+The Wi-Fi window opens and scans automatically. With the existing `wifi-wpa2=prompt` entry you can still use **F2** at boot, or cancel the early prompt with **Esc** and open **Start → Wi-Fi**. The disposable probe has no desktop connector.
+
+- Click a network or use **Up / Down** and **Enter** to see its band, channel, signal and security. **R** scans again while disconnected. The list shows up to eight names by signal, one row per name and band. Open and incompatible locked networks are view-only.
+- For WPA2-PSK with CCMP, type the passphrase once (8–63 printable US ASCII characters). **Show** or **F2** reveals it locally. **Enter** connects. **Esc** goes back and clears the field. Keep the window private.
+- The driver scans again for the selected name and channel before authentication. The desktop pauses during each bounded radio operation. A timeout waiting for M3 can mean a mistyped passphrase or a weak signal. A DHCP timeout means the station joined but got no lease. You can retry a failed join from the panel.
+- The connected row stays at the top. Select it for IPv4 and DNS. Signal and nearby networks reflect the scan at connection time. Open **Start → Gateway setup** to pair, then **Run** to ask. **Disconnect** stops the radio. Restart before joining again.
+
+After `make iso`, run `python3 scripts/check-gateway.py --desktop-panel` with the Gateway test dependencies. QEMU uses a separate tagged USB home, synthetic beacons and a simulated radio with a local Gateway. It saves redacted window captures in `build/wifi-panel/`. A real scan, join and Gateway reply from this panel still need a Latitude run.
+
 **Pair and ask on an 8260 lab boot.** Use the kernel and modules from `make wifi-probe` in a separate **kui (8260 Gateway)** entry with `intel-wifi=probe wifi-wpa2=prompt wifi-gateway=pair`. Keep the other entries for regular use. This mode keeps home and the saved vault offline, rejects log export flags and uses a session key in RAM. It sends **one** fixed request for a six-word greeting to `google/gemini-4-neon-free` after phone approval. The Gateway account may be charged. Do not share or photograph the code.
 
 1. Press and release **F2**. Enter the exact SSID, passphrase and passphrase again. Press **Enter** after each hidden field. Each prompt waits 120 seconds. A passphrase typo can be corrected within three pairs of entries.

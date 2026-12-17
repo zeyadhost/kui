@@ -130,6 +130,7 @@ fn ack_mask(basic: u8, mandatory: u8) -> u8 {
 
 // A visible name can be heard even when its basic rates, mode or security
 // exclude association. Validate frame and channel before reporting reception.
+#[derive(Clone, Copy)]
 pub struct Advertisement<'a> {
     frame: &'a [u8],
     bssid: [u8; 6],
@@ -184,6 +185,10 @@ pub fn beacon(data: &[u8], (channel, dbm): (u16, i16)) -> Option<Beacon> {
 }
 
 impl Advertisement<'_> {
+    pub fn private(&self) -> bool {
+        self.frame[34] & 16 != 0
+    }
+
     pub fn eligible(self, dbm: i16) -> Option<Beacon> {
         let Self {
             frame: f,
@@ -290,6 +295,10 @@ impl Beacon {
         }
         b
     }
+    pub fn name(&self) -> &[u8] {
+        &self.ssid
+    }
+
     pub fn enable_wpa(&mut self, ssid: &[u8]) -> Result<()> {
         if self.ssid != ssid {
             return Err("access point name mismatch");

@@ -726,6 +726,16 @@ pub(crate) fn crc(h: &[u8], payload: &[u8]) -> u32 {
     !c
 }
 #[cfg(not(test))]
+#[cfg(feature = "lab-https")]
+pub fn clear_resolver() {
+    let _ = with(|fs| {
+        let i = fs.lookup("/etc/resolv.conf")?;
+        fs.nodes[i].data.clear();
+        Ok(())
+    });
+}
+
+#[cfg(not(test))]
 pub fn set_resolver(ip: [u8; 4]) {
     if ip == [0; 4] {
         return;

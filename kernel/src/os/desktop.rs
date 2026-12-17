@@ -77,6 +77,8 @@ fn window_icon(style: ChromeStyle, kind: WindowKind, title: &str, name: Option<&
         WindowKind::About => IconKind::KuiLogo,
         WindowKind::Power(crate::drivers::power::Action::Restart) if style == ChromeStyle::Compact => IconKind::Restart,
         WindowKind::Power(_) => IconKind::Power,
+        #[cfg(feature = "lab-https")]
+        WindowKind::Wifi => IconKind::Watch,
         WindowKind::Gateway => IconKind::Gateway,
         WindowKind::ControlPreview => IconKind::Computer,
         WindowKind::OpenUi | WindowKind::AppPreview => match app_icon(title) {
@@ -215,7 +217,10 @@ impl KuiOs {
         pointed: bool,
     ) -> WindowView {
         // Do not let a palette supplied by the same reply hide native consent.
-        let base = if self.shell.windows[index].review.is_some() {
+        let trusted = self.shell.windows[index].review.is_some();
+        #[cfg(feature = "lab-https")]
+        let trusted = trusted || self.shell.windows[index].kind == WindowKind::Wifi;
+        let base = if trusted {
             Win95Palette::default()
         } else {
             self.palette()
@@ -239,6 +244,8 @@ impl KuiOs {
             win.streaming,
             match win.kind {
                 WindowKind::Surface(_) | WindowKind::Terminal | WindowKind::Files | WindowKind::Viewer(_) => WindowFooter::ResizeOnly,
+                #[cfg(feature = "lab-https")]
+                WindowKind::Wifi => WindowFooter::None,
                 WindowKind::About => WindowFooter::None,
                 WindowKind::Run | WindowKind::Power(_) | WindowKind::Gateway
                     if controls.is_compact() => WindowFooter::ResizeOnly,
@@ -276,6 +283,8 @@ impl KuiOs {
                     self.state.modules.len()), style, &chrome_p);
             }
             WindowKind::About => self.draw_about(fb, chrome.body, controls),
+            #[cfg(feature = "lab-https")]
+            WindowKind::Wifi => self.wifi.draw(fb, chrome.body, &mut native, active),
             WindowKind::Gateway => self.draw_gateway_setup(fb, chrome.body, &mut native),
             WindowKind::Power(action) => {
                 self.draw_power_dialog(fb, chrome.body, action, &mut native);

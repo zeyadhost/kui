@@ -28,7 +28,10 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 live = "--live" in sys.argv
 desktop_usb = "--desktop-usb" in sys.argv
-desktop_wifi = "--desktop-wifi" in sys.argv or desktop_usb
+panel = "--desktop-panel" in sys.argv
+desktop_wifi = "--desktop-wifi" in sys.argv or desktop_usb or panel
+if panel and desktop_usb:
+    raise SystemExit("Choose one desktop fixture at a time")
 if desktop_usb:
     builder = runpy.run_path("scripts/make-lab-usb.py")
     offset = builder["HOME_START"] * 512
@@ -241,6 +244,149 @@ def desktop_input(keys, log):
     print("Desktop F2 and hidden confirmation passed")
 
 
+def install_panel_fixture(kernel, radio):
+    # Replace only the temporary kernel's radio boundary. Feed synthetic MPDUs
+    # to the real survey. Mask even the synthetic names before any screen dump.
+    path = kernel/"src/os/wifi.rs"
+    source = path.read_text()
+    start = source.index("fn label(")
+    end = source.index("fn security(", start)
+    path.write_text(source[:start] + """
+fn label(_: &Row) -> Zeroizing<String> { Zeroizing::new("[name hidden]".into()) }
+""" + source[end:])
+    path = kernel/"src/drivers/iwl8260/desktop.rs"
+    source = path.read_text().replace("fn execute(", "fn physical_execute(")
+    path.write_text(source + """
+fn execute(devices: &[PciDevice], operation: Operation) -> Result<()> {
+    use super::{desktop, ipv4, Timer, survey::Survey};
+    use crate::drivers::virtio_net as nic;
+    use core::sync::atomic::AtomicUsize;
+    static JOINS: AtomicUsize = AtomicUsize::new(0);
+    if !devices.iter().any(|p| p.vendor_id == 0x1af4 && matches!(p.device_id, 0x1000 | 0x1041)) {
+        return Err("Intel 8260 not detected");
+    }
+    let mut survey = Survey::default();
+    for (i, ch) in [6u8, 1, 11].into_iter().enumerate() {
+        let mut f = alloc::vec![0u8; 36];
+        f[0] = 0x80;
+        f[4..10].fill(255);
+        f[10] = 2;
+        f[16] = 2;
+        f[32] = 100;
+        f[34] = if i == 1 { 1 } else { 17 };
+        f.extend([0, 1, 65 + ch, 1, 4, 0x82, 0x84, 11, 22, 3, 1, ch, 5, 4, 1, 2, 0, 0]);
+        if i == 0 { f.extend(super::wpa::RSNE); }
+        let mut data = (f.len() as u32).to_le_bytes().to_vec();
+        data.extend(f);
+        data.extend(3u32.to_le_bytes());
+        survey.observe(&data, ch.into(), -42 - 17 * i as i16, 1);
+    }
+    let rows = survey.snapshot();
+    assert!(rows.len() == 3 && rows[0].security == Security::Wpa2);
+    scanned(rows.clone());
+    if let Operation::Join(keys, channel) = operation {
+        assert!(keys.ssid == rows[0].name && channel == rows[0].channel);
+        match JOINS.fetch_add(1, Ordering::Relaxed) {
+            0 => { crate::serial_println!("fixture: M3 timeout"); return Err("M3 timeout") }
+            1 => { crate::serial_println!("fixture: DHCP timeout"); return Err("DHCP OFFER timeout") }
+            _ => {}
+        }
+        let mac = nic::init(devices).ok_or("missing fixture NIC")?;
+        connected(rows[0].clone());
+""" + radio + """
+    }
+    Ok(())
+}
+""")
+
+
+def join_panel(label):
+    log = temp/(label+".log")
+    def wait(marker):
+        for _ in range(125):
+            if marker in log.read_bytes():
+                return
+            time.sleep(.08)
+        raise AssertionError("Missing Wi-Fi panel stage: " + marker.decode())
+
+    def capture(name):
+        path = snap(name)
+        out = Path("build/wifi-panel")
+        out.mkdir(exist_ok=True)
+        shutil.copyfile(path, out/path.name)
+
+    if label == "first":
+        capture("available")
+        keys("down", "ret", "esc", "up")
+    keys("ret")
+    if label == "first":
+        capture("passphrase")
+        # Exercise Show and Hide on an empty field only.
+        keys("f2", "f2")
+        keys(*secrets.token_hex(2), "ret")
+        time.sleep(.3)
+        assert b"fixture: M3 timeout" not in log.read_bytes()
+        keys("esc", "ret")
+    for marker, name in [(b"fixture: M3 timeout", "handshake-error"),
+                         (b"fixture: DHCP timeout", "dhcp-error"),
+                         (b"[net] Intel 8260 online, DHCP bound", "connected")]:
+        phrase = secrets.token_hex(5)
+        keys(*phrase, "ret")
+        wait(marker)
+        if phrase.encode() in log.read_bytes() or phrase.encode() in disk.read_bytes():
+            raise AssertionError("Unexpected credential persisted")
+        if label == "first":
+            capture(name)
+            if name == "handshake-error":
+                keys("ret")
+                time.sleep(.3)
+                assert b"fixture: DHCP timeout" not in log.read_bytes(), "credential reused"
+    if label == "first":
+        keys("ret")
+        capture("details")
+        keys("esc")
+        def pixels(name, crop):
+            return subprocess.check_output([shutil.which("magick") or "convert",
+                temp/(name + ".png"), "-crop", crop, "-depth", "8", "gray:-"])
+        # Verify both error messages and the IPv4/DNS rows appear at 1280x720.
+        status = "480x18+379+528"
+        errors = [pixels(name, status) for name in ("handshake-error", "dhcp-error")]
+        assert errors[0] != errors[1] and all(min(row) < 100 for row in errors)
+        for y in (302, 331):
+            assert min(pixels("details", f"160x20+529+{y}")) < 100
+    print("Wi-Fi panel handled M3 and DHCP failures, then adopted the lease")
+
+
+def panel_input():
+    # Exercise the pointer separately from keyboard-only pairing. At 1280x720
+    # select the first row and submit with the native Connect button.
+    tablet = ("-device", "usb-tablet,bus=xhci.0")
+    def click(x, y):
+        rpc("input-send-event", events=[
+            dict(type="abs", data=dict(axis="x", value=round(x * 32767 / 1279))),
+            dict(type="abs", data=dict(axis="y", value=round(y * 32767 / 719)))])
+        time.sleep(.25)
+        for down in (True, False):
+            rpc("input-send-event", events=[dict(type="btn", data=dict(button="left", down=down))])
+            time.sleep(.25)
+
+    with boot(temp, "pointer", boot_iso=image, devices=devices+tablet, delay=.085,
+              captures=temp, controls=True) as (keys, _, rpc):
+        log = temp/"pointer.log"
+        click(500, 216)
+        phrase = secrets.token_hex(32)
+        keys(*phrase)
+        click(848, 422)
+        assert b"fixture: M3 timeout" not in log.read_bytes(), "overlong input truncated"
+        keys("backspace")
+        click(848, 422)
+        time.sleep(.5)
+        assert b"fixture: M3 timeout" in log.read_bytes(), "pointer join failed"
+        if phrase[:-1].encode() in log.read_bytes() or phrase[:-1].encode() in disk.read_bytes():
+            raise AssertionError("Unexpected credential persisted")
+    print("Pointer selection, overlength refusal and Backspace correction passed")
+
+
 def install_desktop_fixture(root):
     # Stand in only for the physical device and its already verified ACK.
     # Use the production handoff, NIC registration, guest stack and vault.
@@ -254,17 +400,7 @@ def install_desktop_fixture(root):
     marker = 'output("wifi: 8086:24f3 absent, skipped", None);'
     source = path.read_text()
     assert source.count(marker) == 1
-    path.write_text(source.replace(marker, """
-        use crate::drivers::virtio_net as nic;
-        if crate::wifi_desktop() {
-            if let Some(mac) = nic::init(devices) {
-                if crate::boot_argument(b"home=desktop-usb") {
-                    let mut session = retry::Session::default();
-                    if session.read(Timer::new().unwrap(), &mut |msg| output(msg, None)).is_err() {
-                        output("fixture: desktop input failed", None);
-                        return Ok(());
-                    }
-                }
+    radio = """
                 struct TestRadio(Timer);
                 impl desktop::Device for TestRadio {
                     fn send(&mut self, f: &[u8]) -> Result<()> {
@@ -284,17 +420,34 @@ def install_desktop_fixture(root):
                     router: [10,0,2,2], dns: [10,0,2,2],
                 };
                 desktop::attach(mac, lease, alloc::boxed::Box::new(TestRadio(Timer::new().unwrap())));
+    """
+    if panel:
+        install_panel_fixture(kernel, radio)
+    else:
+        path.write_text(source.replace(marker, """
+        use crate::drivers::virtio_net as nic;
+        if crate::wifi_desktop() {
+            if let Some(mac) = nic::init(devices) {
+                if crate::boot_argument(b"home=desktop-usb") {
+                    let mut session = retry::Session::default();
+                    if session.read(Timer::new().unwrap(), &mut |msg| output(msg, None)).is_err() {
+                        output("fixture: desktop input failed", None);
+                        return Ok(());
+                    }
+                }
+    """ + radio + """
             }
         }
-    """))
+        """))
     subprocess.run(["cargo", "build", "--release", "--locked", "--features", "lab-https"],
                    cwd=kernel, check=True, env=dict(os.environ, KUI_BUILD_SHA="0"*40))
     shutil.copyfile(kernel/"target/x86_64-unknown-none/release/kui-kernel", root/"boot/kui-kernel")
     if desktop_usb:
         return  # Exercise the image builder's actual Limine entry.
     cfg = root/"boot/limine/limine.conf"
+    mode = "panel" if panel else "prompt"
     cfg.write_text(cfg.read_text().replace("    protocol: limine",
-        "    protocol: limine\n    cmdline: intel-wifi=desktop wifi-wpa2=prompt", 1))
+        f"    protocol: limine\n    cmdline: intel-wifi=desktop wifi-wpa2={mode}", 1))
 
 
 def provision_tls():
@@ -565,6 +718,12 @@ if __name__ == "__main__":
         provision()
         devices = ("-drive", f"file={disk},if=none,id=home,format=raw", "-device", "virtio-blk-pci,drive=home",
                    "-netdev", "user,id=nic", "-device", "virtio-net-pci,netdev=nic,disable-legacy=on")
+        if panel:
+            # Boot independently of an already tagged, whole-disk USB home.
+            devices = ("-device", "qemu-xhci,id=xhci",
+                       "-drive", f"file={disk},format=raw,if=none,id=home",
+                       "-device", "usb-storage,bus=xhci.0,drive=home,removable=on",
+                       *devices[4:])
         if live:
             shutil.copyfile("build/kui.iso", image)
             live_vector()
@@ -576,8 +735,11 @@ if __name__ == "__main__":
             devices = devices[4:]
             before = image.read_bytes()
         for label, test in [("first", guest_pair), ("again", guest_check)]:
-            with boot(temp, label, **medium, devices=devices, delay=.13 if desktop_usb else .085,
+            with boot(temp, label, **medium, devices=devices, delay=.13 if desktop_usb or panel else .085,
                       captures=temp) as (keys, snap):
+                if panel:
+                    assert b"[block] home=usb sectors=" in (temp/(label+".log")).read_bytes()
+                    join_panel(label)
                 test()
             if desktop_wifi:
                 assert b"[net] Intel 8260 online, DHCP bound" in (temp/(label+".log")).read_bytes()
@@ -591,14 +753,21 @@ if __name__ == "__main__":
         if desktop_wifi:
             with boot(temp, "disconnect", **medium, devices=devices, delay=.085,
                       captures=temp, controls=True) as (keys, snap, rpc):
-                rpc("set_link", name="nic", up=False)
+                if panel:
+                    join_panel("disconnect")
+                    keys("d")
+                else:
+                    rpc("set_link", name="nic", up=False)
                 keys("f3")
                 time.sleep(.5)
                 expect_pair_error("Intel 8260: Wi-Fi link down", "lost")
                 history = (temp/"disconnect.log").read_text()
-                assert "Intel 8260 offline: fixture disconnected" in history
+                if not panel:
+                    assert "Intel 8260 offline: fixture disconnected" in history
                 assert history.count("desktop disconnected, DMA off") == 1
                 print("Simulated disconnect retired the interface once.")
+        if panel:
+            panel_input()
         if desktop_usb:
             # Fresh production image, no simulated 8260. The available
             # Ethernet NIC and separate tagged disk must both be ignored.
@@ -633,6 +802,6 @@ if __name__ == "__main__":
             print("Production UEFI USB selected only its tagged home and refused Ethernet fallback")
         else:
             with boot(temp, "offline", boot_iso=image if desktop_wifi else None,
-                      devices=devices[:4], delay=.085, captures=temp) as (keys, snap):
+                      devices=devices[:-4], delay=.085, captures=temp) as (keys, snap):
                 offline_demo()
         print("Guest forget, demo fallback and plaintext checks passed")
