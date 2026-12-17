@@ -46,6 +46,11 @@ impl<'a> CheckedHost<'a> {
         result
     }
 
+    pub(crate) fn pending_value(&mut self) -> Value {
+        self.pending += 1;
+        Value::Null
+    }
+
     fn fail(&mut self, error: Diagnostic) -> Value {
         self.error.get_or_insert(error);
         Value::Null
@@ -214,6 +219,13 @@ pub struct EvalResult {
     pub summary: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum NodeSite {
+    Root,
+    PatchItem,
+    Child,
+}
+
 /// Reactive OpenUI Lang 1.0 Runtime living in Ring 0.
 #[derive(Debug, Clone, Default)]
 pub struct Runtime {
@@ -298,19 +310,29 @@ impl Runtime {
         program: &Program,
         host: &mut CheckedHost<'_>,
     ) -> Result<EvalResult, Diagnostic> {
-        // 1. Register any new $var defaults without overwriting live user state
-        for stmt in &program.statements {
-            if stmt.is_var && !self.defaults.contains_key(&stmt.name) {
+        // Forward defaults must settle even if the first frame is after finish().
+        // Preflight rejects cycles. Retry only while a new default was installed.
+        loop {
+            let before = self.defaults.len();
+            let mut deferred = false;
+            for stmt in &program.statements {
+                if !stmt.is_var || self.defaults.contains_key(&stmt.name) {
+                    continue;
+                }
                 let pending = host.pending;
                 let val = self.eval_value(&stmt.expr, program, host, 0);
                 host.check(stmt.offset)?;
                 if pending != host.pending {
+                    deferred = true;
                     continue;
                 }
                 self.defaults.insert(stmt.name.clone(), val.clone());
                 self.vars.entry(stmt.name.clone()).or_insert(val);
                 // A new value may be referenced many times by the next default.
                 host.budget = preflight(program, self)?;
+            }
+            if !deferred || self.defaults.len() == before {
+                break;
             }
         }
 
@@ -554,7 +576,14 @@ impl Runtime {
                 if let Some(Expr::Array(items)) = args.first() {
                     let mut ui_children = Vec::new();
                     for item in items {
-                        if let Some(node) = self.eval_ui_node(item, root_name, program, host, 0) {
+                        if let Some(node) = self.eval_ui_node(
+                            item,
+                            root_name,
+                            program,
+                            host,
+                            0,
+                            NodeSite::PatchItem,
+                        ) {
                             ui_children.push(node);
                         }
                     }
@@ -571,13 +600,13 @@ impl Runtime {
                 // Fallback: look for a Window statement if KernelPatch referenced items still streaming
                 if let Some(s) = program.first_window() {
                     return host.reference(s.offset, |host| {
-                        self.eval_ui_node(&s.expr, &s.name, program, host, 0)
+                        self.eval_ui_node(&s.expr, &s.name, program, host, 0, NodeSite::Root)
                     });
                 }
                 return None;
             }
         }
-        self.eval_ui_node(&stmt.expr, root_name, program, host, 0)
+        self.eval_ui_node(&stmt.expr, root_name, program, host, 0, NodeSite::Root)
     }
 
     // One expression level can visit both eval_prop and eval_ui_node.
@@ -589,18 +618,23 @@ impl Runtime {
         program: &Program,
         host: &mut CheckedHost<'_>,
         depth: usize,
+        site: NodeSite,
     ) -> Option<UiNode> {
-        if depth > crate::diagnostic::MAX_DEPTH * 2 {
+        if depth > crate::diagnostic::MAX_DEPTH * 2 || host.error.is_some() {
             return None;
         }
         match expr {
             Expr::Ident(name) => {
                 let Some(stmt) = program.find(name) else {
-                    host.pending += usize::from(program.streaming);
+                    if program.streaming {
+                        host.pending_value();
+                    } else if site != NodeSite::Root {
+                        host.fail(Diagnostic::syntax("expected child components"));
+                    }
                     return None;
                 };
                 host.reference(stmt.offset, |host| {
-                    self.eval_ui_node(&stmt.expr, name, program, host, depth + 1)
+                    self.eval_ui_node(&stmt.expr, name, program, host, depth + 1, site)
                 })
             }
             Expr::Ternary {
@@ -608,13 +642,22 @@ impl Runtime {
                 then_expr,
                 else_expr,
             } => {
+                let pending = host.pending;
                 let c = self.eval_value(cond, program, host, depth + 1).is_truthy();
+                if host.pending != pending {
+                    return None;
+                }
                 let branch = if c { then_expr } else { else_expr };
-                self.eval_ui_node(branch, hint_id, program, host, depth + 1)
+                self.eval_ui_node(branch, hint_id, program, host, depth + 1, site)
             }
             Expr::Call { name, args } => {
                 if name == "Query" || name == "Mutation" || name == "Action" || is_kernel_meta(name)
                 {
+                    if site == NodeSite::Child
+                        || (site == NodeSite::PatchItem && !is_kernel_meta(name))
+                    {
+                        host.fail(Diagnostic::syntax("expected child components"));
+                    }
                     return None;
                 }
                 let contract = match component(name) {
@@ -642,7 +685,13 @@ impl Runtime {
                     args: resolved_args,
                 })
             }
-            _ => None,
+            Expr::Null => None,
+            _ => {
+                if site != NodeSite::Root {
+                    host.fail(Diagnostic::syntax("expected child components"));
+                }
+                None
+            }
         }
     }
 
@@ -665,11 +714,11 @@ impl Runtime {
                 let mut nodes = Vec::new();
                 for (j, item) in items.iter().enumerate() {
                     let id = alloc::format!("{parent_id}_{index}_{j}");
-                    let pending = host.pending;
-                    if let Some(node) = self.eval_ui_node(item, &id, program, host, depth + 1) {
+                    if let Some(node) =
+                        self.eval_ui_node(item, &id, program, host, depth + 1, NodeSite::Child)
+                    {
                         nodes.push(node);
-                    } else if pending == host.pending {
-                        host.fail(Diagnostic::syntax("expected child components"));
+                    } else if host.error.is_some() {
                         break;
                     }
                 }
@@ -677,7 +726,7 @@ impl Runtime {
             }
             let id = alloc::format!("{parent_id}_{index}");
             return self
-                .eval_ui_node(expr, &id, program, host, depth + 1)
+                .eval_ui_node(expr, &id, program, host, depth + 1, NodeSite::Child)
                 .map(UiProp::Node)
                 .unwrap_or(UiProp::Val(Value::Null));
         }
@@ -782,10 +831,14 @@ impl Runtime {
             Expr::Num(n) => Value::Num(*n),
             Expr::Str(s) => Value::Str(s.clone()),
             Expr::Var(v) => {
-                if program.streaming && !self.vars.contains_key(v) {
-                    host.pending += 1;
+                if let Some(value) = self.vars.get(v) {
+                    return value.clone();
                 }
-                self.get_var(v)
+                if program.streaming || program.statements.iter().any(|s| s.is_var && s.name == *v)
+                {
+                    return host.pending_value();
+                }
+                Value::Null
             }
             Expr::Ident(name) => {
                 if let Some(stmt) = program.find(name) {
@@ -912,11 +965,13 @@ impl Runtime {
                 then_expr,
                 else_expr,
             } => {
-                if self.eval_value(cond, program, host, depth + 1).is_truthy() {
-                    self.eval_value(then_expr, program, host, depth + 1)
-                } else {
-                    self.eval_value(else_expr, program, host, depth + 1)
+                let pending = host.pending;
+                let c = self.eval_value(cond, program, host, depth + 1).is_truthy();
+                if host.pending != pending {
+                    return Value::Null;
                 }
+                let branch = if c { then_expr } else { else_expr };
+                self.eval_value(branch, program, host, depth + 1)
             }
         }
     }

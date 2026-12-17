@@ -93,7 +93,9 @@ pub(crate) struct Tools {
 // Follow aliases as well as direct members. Visit each named expression
 // once per dependency walk, including cycles in non-tool declarations.
 fn dependencies<'a>(p: &'a Program, args: &'a [Expr]) -> BTreeSet<String> {
-    let mut todo: Vec<_> = args.iter().take(2).collect();
+    // The request and refresh interval are evaluated at dispatch. The
+    // fallback (index 2) is lazy and must never block the request.
+    let mut todo: Vec<_> = args.iter().take(2).chain(args.get(3)).collect();
     let mut seen = BTreeSet::new();
     let mut deps = BTreeSet::new();
     while let Some(e) = todo.pop() {
@@ -252,9 +254,12 @@ impl Runtime {
                     .get(id)
                     .and_then(|q| q.state.data.clone())
                     .unwrap_or_else(|| {
-                        args.get(2)
-                            .map(|e| self.eval_value(e, p, host, depth + 1))
-                            .unwrap_or(Value::Null)
+                        // A missing snapshot is distinct from a loaded Null.
+                        // Keep the window pollable while its props are pending.
+                        match args.get(2) {
+                            Some(e) => self.eval_value(e, p, host, depth + 1),
+                            None => host.pending_value(),
+                        }
                     }),
             ),
             "Mutation" => Some(

@@ -71,8 +71,8 @@ impl Function {
                     if !n.is_finite() {
                         return Err(Diagnostic::syntax("expected a finite number"));
                     }
-                    // At this magnitude there are no fractional digits left.
-                    if n.abs() < (1u64 << 52) as f64 {
+                    // Scaling an exact integer can lose low bits before division.
+                    if libm::trunc(*n) != *n {
                         *n = libm::round(*n * factor) / factor;
                     }
                 }

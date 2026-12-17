@@ -9,7 +9,12 @@ struct Host(usize);
 impl KernelHost for Host {
     fn query(&mut self, name: &str, _: &Value) -> Option<Value> {
         self.0 += 1;
-        (name == "live").then(|| Value::Str("server".into()))
+        match name {
+            "live" => Some(Value::Str("server".into())),
+            "sys.mem" => Some(Value::object_from(vec![("used_kb", Value::Num(42.))])),
+            "null" => Some(Value::Null),
+            _ => None,
+        }
     }
 
     fn syscall(&mut self, _: &str, _: &Value) -> Value {
@@ -232,4 +237,161 @@ fn validated_write_waits_for_successful_completed_evaluation() {
     assert!(rt.evaluate(p, &mut host).unwrap().new_mutations.is_empty());
     rt.set_streaming(false);
     assert_eq!(rt.evaluate(p, &mut host).unwrap().new_mutations.len(), 1);
+}
+
+#[test]
+fn forward_defaults_are_independent_of_interim_evaluation() {
+    let source = "$label = @Upper($name)\n$name = \"ok\"\nroot = Text($label)\n";
+    for interim in [true, false] {
+        let mut parser = StreamingParser::new();
+        let mut rt = Runtime::new();
+        let mut host = Host::default();
+        parser.push_chunk(source).unwrap();
+        if interim {
+            rt.evaluate(&parser.program, &mut host).unwrap();
+        }
+        parser.finish().unwrap();
+        let view = rt
+            .evaluate(&parser.program, &mut host)
+            .unwrap()
+            .root
+            .unwrap();
+        assert_eq!(view.display_arg(0), "OK");
+    }
+    let mut parser = StreamingParser::new();
+    parser.push_chunk(source).unwrap();
+    parser.finish().unwrap();
+    let mut rt = Runtime::new();
+    rt.set_var("name", Value::Str("edited".into()));
+    rt.evaluate(&parser.program, &mut Host::default()).unwrap();
+    assert_eq!(rt.get_var("label"), Value::Str("EDITED".into()));
+    assert_eq!(rt.get_var("name"), Value::Str("edited".into()));
+
+    let cycle = render("$a = $b\n$b = $a\nroot = Text($a)").unwrap_err();
+    assert_eq!(cycle.code, ErrorCode::BudgetExceeded);
+}
+
+#[test]
+fn named_query_defers_required_prop_until_loaded() {
+    for name in ["sys.mem", "live", "null"] {
+        let mut parser = StreamingParser::new();
+        let mut rt = Runtime::new();
+        let mut host = Host::default();
+        parser
+            .push_chunk(&format!(
+                "q = Query(\"{name}\")\nroot = Progress(\"Memory\", q.used_kb, 100)\n"
+            ))
+            .unwrap();
+        assert!(rt
+            .evaluate(&parser.program, &mut host)
+            .unwrap()
+            .root
+            .is_some());
+        parser.finish().unwrap();
+        let p = &parser.program;
+        for tick in 0..2 {
+            assert!(rt.evaluate(p, &mut host).unwrap().root.is_some());
+            rt.poll_tools(p, &mut host, tick).unwrap();
+        }
+        let loaded = rt.evaluate(p, &mut host);
+        if name == "sys.mem" {
+            assert_eq!(loaded.unwrap().root.unwrap().num_arg(1), Some(42.));
+        } else {
+            assert_eq!(loaded.unwrap_err().code, ErrorCode::UnexpectedToken);
+        }
+        assert_eq!(host.0, 1);
+    }
+}
+
+#[test]
+fn computed_interval_waits_for_its_query_without_evaluating_fallback() {
+    let mut parser = StreamingParser::new();
+    parser.push_chunk(
+        "a = Query(\"live\", {}, @Upper(42), @Round(z.used_kb))\nz = Query(\"sys.mem\")\nroot = Text(1)"
+    ).unwrap();
+    parser.finish().unwrap();
+    let mut rt = Runtime::new();
+    let mut host = Host::default();
+    use openui_core::tools::Status;
+    rt.poll_tools(&parser.program, &mut host, 0).unwrap();
+    assert_eq!(rt.tool_state("a").unwrap().status, Status::Idle);
+    assert_eq!(rt.tool_state("z").unwrap().status, Status::Loading);
+    rt.poll_tools(&parser.program, &mut host, 1).unwrap();
+    assert_eq!(rt.tool_state("a").unwrap().status, Status::Loading);
+    rt.poll_tools(&parser.program, &mut host, 2).unwrap();
+    assert_eq!(
+        rt.tool_state("a").unwrap().data,
+        Some(Value::Str("server".into()))
+    );
+    assert_eq!(host.0, 2);
+}
+
+#[test]
+fn pending_ternaries_wait_in_both_value_and_child_positions() {
+    for expr in [
+        "Text(flag ? \"ready\" : @Upper(42))",
+        "flag ? Text(\"ready\") : Text(@Upper(42))",
+    ] {
+        let mut parser = StreamingParser::new();
+        let mut rt = Runtime::new();
+        let mut host = Host::default();
+        parser
+            .push_chunk(&format!("root = Row([{expr}])\n"))
+            .unwrap();
+        rt.evaluate(&parser.program, &mut host).unwrap();
+        parser.push_chunk("flag = true\n").unwrap();
+        parser.finish().unwrap();
+        let view = rt
+            .evaluate(&parser.program, &mut host)
+            .unwrap()
+            .root
+            .unwrap();
+        assert_eq!(view.children_arg(0)[0].display_arg(0), "ready");
+        assert_eq!(
+            render(&format!("flag = false\nroot = Row([{expr}])"))
+                .unwrap_err()
+                .code,
+            ErrorCode::UnexpectedToken
+        );
+    }
+}
+
+#[test]
+fn conditional_null_children_leave_their_siblings_visible() {
+    let root = render(
+        r#"root = Window("Conditional", 400, 200, [false ? Text("hidden") : null, Text("kept")])"#,
+    )
+    .unwrap();
+    assert_eq!(root.children_arg(3).len(), 1);
+    assert_eq!(root.children_arg(3)[0].display_arg(0), "kept");
+}
+
+#[test]
+fn patch_accepts_effects_but_rejects_scalar_children() {
+    let view =
+        render("op = FsWrite(\"file\", \"text\")\nroot = KernelPatch([op, Text(\"ok\")])").unwrap();
+    assert_eq!(view.display_arg(0), "ok");
+    assert_eq!(
+        render("root = KernelPatch([Text(\"ok\"), 42])")
+            .unwrap_err()
+            .code,
+        ErrorCode::UnexpectedToken
+    );
+}
+
+#[test]
+fn optional_child_distinguishes_null_from_a_scalar() {
+    render(r#"root = Form("id", Input("text"), null)"#).unwrap();
+    assert_eq!(
+        render(r#"root = Form("id", Input("text"), 42)"#)
+            .unwrap_err()
+            .code,
+        ErrorCode::UnexpectedToken
+    );
+}
+
+#[test]
+fn round_preserves_exact_integers() {
+    let view = render("root = Text(@Round(2251799813685199, 1) == 2251799813685199)").unwrap();
+    assert_eq!(view.bool_arg(0), Some(true));
 }
