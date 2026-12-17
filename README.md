@@ -8,11 +8,11 @@
 
 kui is an experimental x86-64 Rust kernel with a framebuffer desktop. It reads OpenUI Lang, draws the controls and connects them to kernel data.
 
-**[Release v0.2.1](https://github.com/zeyadhost/kui/releases/tag/v0.2.1)** · [Download the 28.3 MB BIOS and UEFI ISO](https://github.com/zeyadhost/kui/releases/download/v0.2.1/kui-v0.2.1-x86_64.iso) · [SHA256SUMS](https://github.com/zeyadhost/kui/releases/download/v0.2.1/SHA256SUMS)
+[Release v0.3.0](https://github.com/zeyadhost/kui/releases/tag/v0.3.0) · [Download the x86-64 ISO for BIOS and UEFI](https://github.com/zeyadhost/kui/releases/download/v0.3.0/kui-v0.3.0-x86_64.iso) · [SHA256SUMS](https://github.com/zeyadhost/kui/releases/download/v0.3.0/SHA256SUMS)
 
-Save both files in the same directory and run `sha256sum -c --ignore-missing SHA256SUMS` there. Check for `kui-v0.2.1-x86_64.iso: OK` before booting. Limine starts Compact by default and also offers Classic.
+Save the ISO and `SHA256SUMS` in the same directory. Run `sha256sum -c --ignore-missing SHA256SUMS` there and look for `kui-v0.3.0-x86_64.iso: OK` before booting. Limine starts Compact by default. You can also choose Classic.
 
-The rest of this guide covers `main`. Build from source for guest Gateway pairing, the Monid client or the Intel 8260 lab probe.
+The ISO includes Gateway pairing and the `monid` Terminal command. For the [Intel 8260 lab](#intel-8260-probe-and-experimental-desktop-mode), build a separate image with `make wifi-probe`.
 
 In v0.2.0, the ISO grew from 5.35 MB to 28.30 MB. Of the 14.75 MB in `/userspace-source`, 9.37 MB is the glmark2 archive with the models. The SDK adds 3.92 MB, the program archive 1.45 MB and Intel firmware 0.32 MB.
 
@@ -97,11 +97,11 @@ The terminal emits 24-bit SGR and box drawing. `--ascii` emits plain text. Conte
 
 This subset supports windows, cards, rows, columns, text, stats, progress, bound fields, toggles, buttons, scalar state, expressions and local `@Set` / `@Reset` actions. No streaming repair, tool calls or kernel effects. Limits are 32,768 source bytes, 256 statements, depth 24 and 2,048 nodes. Errors use zero-based byte offsets. The [broken sample](openui-lua/samples/broken.oui) reports `unexpected-token @byte 30`.
 
-## OpenUI Gateway from source
+## OpenUI Gateway
 
-The AI layer is thin. The guest sends the prompt and kernel context to OpenUI Gateway over HTTPS. The desktop evaluates the streamed OpenUI Lang as the reply arrives. Guest pairing requires a build newer than v0.2.1.
+The guest sends your prompt and kernel context to OpenUI Gateway over HTTPS. The desktop draws the window as the reply arrives.
 
-1. Run `make iso` and `./scripts/run.sh --no-bridge`. The guest needs working IPv4, DNS, a correct UTC clock and RDRAND.
+1. Boot the release ISO, or run `make iso` and `./scripts/run.sh --no-bridge` from a checkout. The guest needs working IPv4, DNS, a correct UTC clock and RDRAND.
 2. Choose **Start → Gateway setup** or run `gateway pair` in Terminal. On your phone, visit [kernelui.pages.dev/pair](https://kernelui.pages.dev/pair) and enter the eight characters shown on kui. The code expires after five minutes.
 3. Check the code on both screens. Enter the Gateway key on the phone only. Compare the eight hexadecimal digits shown by kui with the first eight digits of the key’s SHA-256 digest. Anyone with the code can send the first encrypted message. If the fingerprint differs, choose **Forget** and start again.
 4. Type a request in Run or try `gateway ask "make a network meter"`. Use `gateway status` to check storage, `gateway key` for the fingerprint alone and `gateway forget` to remove the local records. Forgetting a key does not revoke it at the provider.
@@ -361,7 +361,7 @@ On a Dell Latitude 5450 (`8086:24f3`, build `1065dd0`), the Intel 8260 completed
 
 **The lab entry now transmits.** Use a controlled radio environment where you have permission to test the strongest AP. `make wifi-probe` builds `build/kui-wifi.iso`. Select **kui (8260 probe)** to pass `intel-wifi=probe`. Only the opt-in kernel includes the [experiment](kernel/src/drivers/iwl8260/mod.rs).
 
-The lab probe passively scans channels 1–11 on 2.4 GHz, then 36, 40, 44, 48, 149, 153, 157, 161 and 165 on 5 GHz. Each pass waits up to five seconds for completion. A missing name only rules out hearing it during these passes. The 5 GHz scan and association path still needs a physical test. Use only an access point and channels you are permitted to use.
+The lab probe passively scans channels 1–11 on 2.4 GHz, then 36, 40, 44, 48, 149, 153, 157, 161 and 165 on 5 GHz. Each pass waits up to five seconds for completion. A missing name only rules out hearing it during these passes. On 16 December, the [Latitude 5450](docs/evidence/2026-12-16-wifi-online-latitude.md) found the requested network on channel 40 and associated with it. Use only an access point and channels you are permitted to use.
 
 With only `intel-wifi=probe`, the probe selects the strongest eligible infrastructure beacon with a visible SSID and compatible basic rates. It uses the lowest basic rate for Open System authentication, then sends an association request only after a successful local TX completion and a matching transaction 2 response with status zero. It stops after the response or a bounded failure. There is no second AP attempt.
 
@@ -458,7 +458,7 @@ After `make wifi-probe`, run `python3 scripts/check-wifi-https.py --gateway` wit
 
 **Optional HTTPS test.** Add `wifi-https=check` to the WPA2 lab entry to send one `HEAD /` to `kernelui.pages.dev` after the ACK and before radio shutdown. The [lab client](kernel/src/drivers/iwl8260/https.rs) uses the DHCP subnet, router and DNS server. It gives DNS, TCP and TLS a shared 15-second deadline and limits the exchange to 249 additional TX slots. It requires valid UTC. The kernel builds the same pinned BearSSL sources as Gateway with freestanding flags. Only the lab image links [smoltcp 0.14.0](assets/smoltcp-LICENSE) with IPv4, Ethernet, TCP and DNS. Keeping the boot connection local to the probe lets the normal NIC and userspace sockets start independently after shutdown.
 
-Run `python3 scripts/check-wifi-https.py` after `make wifi-probe` with QEMU and OpenSSL. The disposable guest uses virtio, a synthetic DNS answer and a local TLS 1.2 server. It checks a successful HEAD, rejects a wrong hostname and unlocks a synthetic vault, checks 103 followed by 201 and a chunked 401, suppresses a reflected credential on 502, rejects cut-off headers, and hides truncated diagnostics. A simulated first handshake failure exercises the retry prompt and verifies that only the successful attempt reaches the server. Missing, placeholder, damaged and oversized vaults open no connection. Set `KUI_PAGES_DIR` to a checkout of kui-website with Node 22 installed to pass the 201 and 401 cases through the Pages handler and read back the accepted log from in-memory KV. The [frame tests](openui-core/tests/iwl8260/protected_data.rs) cover CCMP framing, replay and queue limits separately. HTTPS over a physical 8260 still needs a laptop run.
+Run `python3 scripts/check-wifi-https.py` after `make wifi-probe` with QEMU and OpenSSL. The disposable guest uses virtio, a synthetic DNS answer and a local TLS 1.2 server. It checks a successful HEAD, rejects a wrong hostname and unlocks a synthetic vault, checks 103 followed by 201 and a chunked 401, suppresses a reflected credential on 502, rejects cut-off headers, and hides truncated diagnostics. A simulated first handshake failure exercises the retry prompt and verifies that only the successful attempt reaches the server. Missing, placeholder, damaged and oversized vaults open no connection. Set `KUI_PAGES_DIR` to a checkout of kui-website with Node 22 installed to pass the 201 and 401 cases through the Pages handler and read back the accepted log from in-memory KV. The [frame tests](openui-core/tests/iwl8260/protected_data.rs) cover CCMP framing, replay and queue limits separately. On the Latitude 5450, the [online lab boot](docs/evidence/2026-12-16-wifi-online-latitude.md) uploaded its log over HTTPS and displayed HTTP 201.
 
 ## Processes and memory
 

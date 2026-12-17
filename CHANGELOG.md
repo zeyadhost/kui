@@ -4,28 +4,52 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-17
+
+On 16 December, a Dell Latitude 5450 running `63b2a5c` sent its own boot log over Wi-Fi. Its Intel 8260 found the requested network on 5 GHz channel 40. Both firmware images reported ALIVE, the time event reached START and the access point replied with `assoc RX status=0 AID=1`. kui verified the M3 MIC during the WPA2 four-way handshake, sent M4 and installed the pairwise and group CCMP keys. DHCP assigned `10.28.182.96`.
+
+The [archived record](docs/evidence/2026-12-16-wifi-online-latitude.md) contains 59 lines (2,941 bytes) stamped `2026-12-16T17:48:57.023Z`. It ends at the DHCP ACK. After the HTTPS upload, the laptop displayed `lab-log: online upload accepted (HTTP 201)`. The live feed keeps each record for 24 hours. (`73895e6`, [#56](https://github.com/zeyadhost/kui/pull/56))
+
 ### Added
 
-- Page through F1 boot history with Up and Down. Page Up and Page Down still work.
+- Open **Start → Gateway setup** and enter the eight-character code on your phone to pair the guest. Run and `gateway ask` stream replies directly over HTTPS. A writable persistent home keeps the sealed key across reboots. Unpaired guests can still use local examples or the QEMU serial bridge. (`fc32daf`, [#18](https://github.com/zeyadhost/kui/pull/18))
+- Edit a bound `Input` with the desktop keyboard. Like `TextField`, it keeps the user's edits when the window redraws. (`e13c288`, [#47](https://github.com/zeyadhost/kui/pull/47))
+- Use `@Upper`, `@Lower`, `@Len`, `@Round`, `@Join` and `@Contains` in value expressions. The Rust evaluator checks component names, required arguments, argument counts and supported prop types before drawing. (`144c049`, [#54](https://github.com/zeyadhost/kui/pull/54))
+- Review proposed file writes, modules, syscall definitions, tasks and drivers in the window that requested them. **Enter** approves the exact batch on the last page. **Esc** discards it. kui logs the decision and skips batches you already approved. Theme changes apply immediately. (`7721158`, [#48](https://github.com/zeyadhost/kui/pull/48))
+- Type `/resume` in Run to reopen the last completed window with its edited fields. kui saves a `]]>openui:` message at `/home/.kui-openui/latest`. A persistent home keeps it across reboots. Resuming fetches named queries again and skips the original kernel declarations. (`afcb60c`, [#49](https://github.com/zeyadhost/kui/pull/49))
+- The desktop polls queued tools and exposes `status`, `data` and `error` to the window. Named queries keep their last value during refresh. When `@Run` finishes a mutation, success refreshes queries in dependency order and failure stops the remaining actions. ([#49](https://github.com/zeyadhost/kui/pull/49))
+- Run `monid` in Terminal for one fixed-price tool call. The client reserves $0.002 per attempt against a shared $0.01 boot budget. The separate host check, `make monid-smoke`, can spend credit. (`29481f4`, [#30](https://github.com/zeyadhost/kui/pull/30))
+- The 8260 lab checks the $0.000150 quote for `litescrape /github/releases` before reserving a slot for one call. A price change leaves the slot free. The receipt shows the quote beside the reported charge or **Unreported**. Offline results say **Saved capture**. Reopen the receipt with `/monid` and pass its eight-character code to `openui-paper --monid` on the host to print the same summary without another call. (`3bcdba0`, [#53](https://github.com/zeyadhost/kui/pull/53))
+- Render a local `.oui` file in `openui-libretro` with kui's Compact controls, a 640×480 software framebuffer at 60 Hz, RetroPad navigation and keyboard editing. (`adee8e7`, [#50](https://github.com/zeyadhost/kui/pull/50))
+- Run a subset of OpenUI in pure Lua 5.4 on an ANSI or ASCII terminal, or write a 256×144 XRGB8888 buffer for a kui surface. (`63b2a5c`, [#51](https://github.com/zeyadhost/kui/pull/51))
+- Use the host tool `openui-paper` to rasterize a one-page receipt at 600 dpi with an eight-character base32 code. Save a PWG Raster file or send one IPP Print-Job. (`cf69110`, [#52](https://github.com/zeyadhost/kui/pull/52))
+- **System → Clock** shows the raw RTC, desktop time and UTC. Set a session offset there or use Limine's `utc-offset=` and `rtc=` arguments. ([#19](https://github.com/zeyadhost/kui/pull/19))
 
-- Add `wifi-log=online` for one authenticated, redacted HTTPS upload after a WPA2 lab lease. Provision a separate encrypted lab vault once with `python3 scripts/setup-lab-log.py`. The guest asks only for its unlock phrase and displays the HTTP status and recognized Pages JSON. The default is local history.
-- With `wifi-log=usb`, both 8260 lab entries append redacted records to `KUIBOOT.LOG` on a removable FAT32 volume labelled `KUI-LOG`, even when booting from NVMe. The optional `make lab-usb` image still works. The internal ESP stays untouched. An unconfirmed DMA stop still halts before USB starts.
+### Intel 8260 lab
 
-- Call one fixed-price Monid tool from Terminal with `monid`. The guest caps requests at $0.002 and reserves up to $0.01 per boot. The separate `make monid-smoke` host check can spend credit.
-- Pair an OpenUI Gateway key from a phone in **Start → Gateway setup**. Run and `gateway ask` can stream OpenUI directly over guest HTTPS. The sealed vault persists with a writable home disk. Unpaired guests can use local examples or the QEMU serial bridge.
-- Record the [Latitude 5450 probe](assets/probe/latitude-5450-8260.png) on `1065dd0`. The Intel 8260 (`8086:24f3`) loaded both firmware images, reported ALIVE twice, saw one beacon and stopped with DMA off. Label the firmware section mask explicitly.
-- Extend the opt-in `make wifi-probe` image. With `intel-wifi=probe`, the lab now attempts Open System authentication and association with the strongest eligible AP after one passive scan.
-- **System → Clock** shows the raw RTC, desktop time and UTC. Set a session offset there or use Limine’s `utc-offset=` and `rtc=` arguments.
+- Build the separate radio image with `make wifi-probe` and boot with `intel-wifi=probe`. On the [first Latitude run](assets/probe/latitude-5450-8260.png), `1065dd0` loaded both firmware images on `8086:24f3`, reported ALIVE twice, saw one beacon and stopped with DMA off. The probe now labels the firmware section mask explicitly. If it cannot confirm DMA shutdown, it holds the pages and halts. ([#21](https://github.com/zeyadhost/kui/pull/21), [#22](https://github.com/zeyadhost/kui/pull/22), [#24](https://github.com/zeyadhost/kui/pull/24))
+- The plain probe tries Open System authentication and association with the strongest eligible AP. With `wifi-wpa2=prompt`, kui first matches the requested SSID across channels 1–11 and nine 5 GHz channels. A missing or incompatible network stops the attempt. The list shows up to eight rows. Only `wifi-ssid=show` reveals names and typo hints on the local screen and in F1 history. ([#31](https://github.com/zeyadhost/kui/pull/31), [#38](https://github.com/zeyadhost/kui/pull/38), [#39](https://github.com/zeyadhost/kui/pull/39))
+- Enter the passphrase twice in hidden fields. Use 8–63 printable ASCII characters. Spaces count. You have three attempts in all, including one optional retry if the handshake fails. kui checks message 3 before sending message 4. The [Latitude transcript](assets/probe/latitude-5450-8260-wpa2.txt) on `05d857e` records M3 MIC verification and successful M4 transmission. That build stopped before key installation. ([#27](https://github.com/zeyadhost/kui/pull/27), [#28](https://github.com/zeyadhost/kui/pull/28), [#31](https://github.com/zeyadhost/kui/pull/31), [#40](https://github.com/zeyadhost/kui/pull/40))
+- The driver now installs CCMP keys and verifies the encrypted DHCP OFFER and ACK. Build `8da3ff7` recorded a [matching ACK on the Latitude](assets/probe/latitude-5450-8260-dhcp.txt). Use `wifi-https=check` for one HTTPS HEAD request after DHCP. ([#41](https://github.com/zeyadhost/kui/pull/41), [#43](https://github.com/zeyadhost/kui/pull/43))
+- Logs stay local by default. With `wifi-log=online`, kui sends one redacted HTTPS POST after DHCP and shows the HTTP status and recognized Pages reply. Run `python3 scripts/setup-lab-log.py` once to provision the encrypted lab vault. The guest asks for its unlock phrase. ([#44](https://github.com/zeyadhost/kui/pull/44))
+- With `wifi-log=usb`, either probe entry can append to `KUIBOOT.LOG` on removable FAT32 media labelled `KUI-LOG`, even when booting from NVMe. The writer handles MBR and GPT and leaves the internal ESP alone. `make lab-usb` still builds a bootable stick. ([#29](https://github.com/zeyadhost/kui/pull/29), [#33](https://github.com/zeyadhost/kui/pull/33), [#37](https://github.com/zeyadhost/kui/pull/37))
+- Probe mode keeps home in RAM and the saved Gateway vault offline. `wifi-gateway=pair` can use a session key for one fixed prompt. Experimental `intel-wifi=desktop` requires a tagged home volume and keeps the radio connected for one lease. A real Gateway reply on the Latitude remains unverified. (`bbff941`, [#55](https://github.com/zeyadhost/kui/pull/55))
+
+### Changed
+
+- OpenUI uses `root` when present, then falls back to the first `Window` in source order. Monitor shows a diagnostic code and byte offset. A broken stream can leave the last rendered view on screen as a read-only preview. (`b07ccae`, [#46](https://github.com/zeyadhost/kui/pull/46))
+- The Rust parser accepts up to 32 KiB of source, 256 statements and 512 tokens per statement. Nesting is limited to 24 levels and the syntax tree to 2,048 nodes. Expansion beyond 128 KiB reports `budget-exceeded`. ([#46](https://github.com/zeyadhost/kui/pull/46), [#54](https://github.com/zeyadhost/kui/pull/54))
+- The boot console follows new output. **F1** opens the last 512 display rows. **Up** and **Down** page through them, as do **Page Up** and **Page Down**. ([#36](https://github.com/zeyadhost/kui/pull/36), [#40](https://github.com/zeyadhost/kui/pull/40))
+- Release checks compare the tagged build with the ISO, screenshots and checksums on GitHub before and after publication. The download guide links the ISO and verification instructions. ([#26](https://github.com/zeyadhost/kui/pull/26), [#35](https://github.com/zeyadhost/kui/pull/35))
 
 ### Fixed
 
-- Lab boots with `wifi-log=usb` show a red warning and serial diagnostics when no removable FAT32 volume matches `KUI-LOG`. The desktop still starts.
-- The opt-in Intel 8260 probe now waits for the matching START notification after a zero-status time-event reply. It logs the request fields and both firmware responses separately. The Latitude on `ae6e3f7` reported successful management TX, Open System status zero, association status zero with AID 1 and DMA off.
-- Add `wifi-wpa2=prompt` to the 8260 lab entry for an optional WPA2-PSK/CCMP four-way exchange. The hidden keyboard prompt asks for the passphrase twice (8–63 printable ASCII characters, including spaces). Three entry attempts cover local corrections and one optional retry after a failed handshake. The probe checks message 3 before sending message 4. The [Latitude 5450 transcript](assets/probe/latitude-5450-8260-wpa2.txt) records a verified message 3 MIC and successful message 4 transmission on `05d857e`. That build stopped before installing keys.
-- Extend the WPA2 lab with 8260 hardware CCMP commands and one DHCP DISCOVER, OFFER, REQUEST and ACK exchange. Only a matching ACK reports an address. The lab leaves desktop networking unchanged. Build `8da3ff7` received a [verified DHCP ACK](assets/probe/latitude-5450-8260-dhcp.txt) over CCMP on the Latitude 5450.
-- Add `wifi-https=check` to the WPA2 lab for one bounded HTTPS request after DHCP. Physical HTTPS verification remains open.
-- Match the requested SSID before ranking eligible 8260 access points in the WPA2 lab. Show up to eight names locally and log channel, signal and match status without network identifiers. A missing or incompatible network stops the probe before authentication.
-- Gateway pairing reports adapter, link, DHCP, DNS, TLS and date errors separately. A desktop offset leaves HTTPS time unchanged on UTC firmware.
+- The 8260 waits for a matching START notification after a zero-status time-event reply. It logs the request and both firmware responses separately. On `ae6e3f7` the Latitude reported successful management TX, authentication and association with AID 1, then stopped with DMA off. ([#25](https://github.com/zeyadhost/kui/pull/25))
+- If the radio transmits an authentication request but gets no matching reply within 500 ms, kui retries once. The console says whether any frames arrived during the wait. ([#55](https://github.com/zeyadhost/kui/pull/55))
+- If no removable FAT32 volume matches `KUI-LOG`, the lab shows a red warning and serial diagnostics, then continues to the desktop. ([#34](https://github.com/zeyadhost/kui/pull/34))
+- Gateway setup distinguishes adapter, link, DHCP, DNS, TLS and clock errors. Changing the desktop offset leaves HTTPS time alone on UTC firmware. (`1065dd0`, [#19](https://github.com/zeyadhost/kui/pull/19))
+- Direct SDK calls to `wifi_open` initialize COM2 again. ([#23](https://github.com/zeyadhost/kui/pull/23))
+- The QEMU viewer tests park the pointer outside both offline screenshot comparisons. ([#20](https://github.com/zeyadhost/kui/pull/20))
 
 ## [0.2.1] - 2026-12-13
 
@@ -124,7 +148,8 @@ The boot ISO grew from 5.35 MB to 28.30 MB. The sources, licenses and build inpu
 - Compact tables keep descenders visible. Text fields align the caret, selection, and horizontal scrolling with the displayed glyphs.
 - In Compact Run, Enter submits and Esc cancels. Keyboard focus is distinct from the default action, and the resize grip and separate action targets remain usable in narrow windows.
 
-[Unreleased]: https://github.com/zeyadhost/kui/compare/v0.2.1...main
+[Unreleased]: https://github.com/zeyadhost/kui/compare/v0.3.0...main
+[0.3.0]: https://github.com/zeyadhost/kui/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/zeyadhost/kui/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/zeyadhost/kui/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/zeyadhost/kui/releases/tag/v0.1.0
