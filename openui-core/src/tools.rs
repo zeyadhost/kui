@@ -267,9 +267,13 @@ impl Runtime {
                     .unwrap_or_else(|| {
                         // A missing snapshot is distinct from a loaded Null.
                         // Keep the window pollable while its props are pending.
-                        match args.get(2) {
-                            None | Some(Expr::Null) => host.pending_value(),
-                            Some(e) => self.eval_value(e, p, host, depth + 1),
+                        let fallback = args
+                            .get(2)
+                            .map(|e| self.eval_value(e, p, host, depth + 1))
+                            .unwrap_or(Value::Null);
+                        match fallback {
+                            Value::Null => host.pending_value(),
+                            value => value,
                         }
                     }),
             ),

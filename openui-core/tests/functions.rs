@@ -544,3 +544,106 @@ fn poll_waits_for_pending_inputs_but_accepts_null_parameters() {
         assert_eq!(h.0, 2);
     }
 }
+
+#[test]
+fn action_readiness_stages_local_writes_in_order() {
+    let p = completed(
+        r#"$useRemote = true
+q = Query("missing")
+m = Mutation("store", $useRemote ? q : {})
+root = Row([Button("Save local", Action([@Set($useRemote, false), @Run(m)])),
+            Button("Remote", @Run(m)),
+            Button("Reset", Action([@Set($useRemote, false), @Reset($useRemote), @Run(m)]))])"#,
+    );
+    let mut rt = Runtime::new();
+    let mut h = Host::default();
+    let view = rt.evaluate(&p, &mut h).unwrap().root.unwrap();
+    let buttons = view.children_arg(0);
+    let steps = buttons[0].action_arg(1).expect("local branch is ready");
+    assert!(buttons[1].action_arg(1).is_none());
+    assert!(buttons[2].action_arg(1).is_none());
+    assert_eq!(rt.get_var("useRemote"), Value::Bool(true));
+    assert_eq!(h.0, 0);
+    assert!(rt.tool_state("m").is_none());
+    rt.run_actions(steps, &p, &mut h).unwrap();
+    assert_eq!(rt.get_var("useRemote"), Value::Bool(false));
+    assert_eq!(
+        rt.tool_state("m").unwrap().status,
+        openui_core::tools::Status::Loading
+    );
+}
+
+#[test]
+fn set_needs_only_the_rhs_when_the_default_is_pending() {
+    let p = completed(
+        r#"$x = @Upper(q)
+q = Query("missing")
+root = Row([Button("Use local", @Set($x, "manual")), Button("Wait", @Set($x, @Upper(q)))])"#,
+    );
+    let mut rt = Runtime::new();
+    let mut h = Host::default();
+    let view = rt.evaluate(&p, &mut h).unwrap().root.unwrap();
+    let buttons = view.children_arg(0);
+    assert!(buttons[1].action_arg(1).is_none());
+    rt.run_actions(buttons[0].action_arg(1).unwrap(), &p, &mut h)
+        .unwrap();
+    rt.evaluate(&p, &mut h).unwrap();
+    assert_eq!(rt.get_var("x"), Value::Str("manual".into()));
+}
+
+#[test]
+fn round_preserves_fractional_inputs_beyond_binary_precision() {
+    let view =
+        render("root = Sparkline(@Round([259480.578, -259480.578, 0.0000000000000016], 15))")
+            .unwrap();
+    assert_eq!(
+        view.args[0],
+        openui_core::eval::UiProp::Val(Value::Array(
+            [259480.578, -259480.578, 0.000000000000002]
+                .into_iter()
+                .map(Value::Num)
+                .collect()
+        ))
+    );
+}
+
+#[test]
+fn evaluated_null_fallback_waits_for_a_snapshot() {
+    for name in ["sys.mem", "null"] {
+        let p = completed(&format!(
+            r#"fallback = null
+q = Query("{name}", {{}}, fallback, 1)
+root = Progress("Memory", q.used_kb, 100)"#
+        ));
+        let mut rt = Runtime::new();
+        let mut h = Host::default();
+        for tick in 0..2 {
+            assert!(rt.evaluate(&p, &mut h).unwrap().root.is_some());
+            rt.poll_tools(&p, &mut h, tick).unwrap();
+        }
+        let view = rt.evaluate(&p, &mut h);
+        if name == "null" {
+            assert_eq!(view.unwrap_err().code, ErrorCode::UnexpectedToken);
+        } else {
+            assert_eq!(view.unwrap().root.unwrap().num_arg(1), Some(42.));
+        }
+    }
+    let mut h = Host::default();
+    let p = completed(
+        r#"q = Query("missing", {}, Query("live"))
+root = Text(q)"#,
+    );
+    let view = Runtime::new().evaluate(&p, &mut h).unwrap().root.unwrap();
+    assert_eq!(view.display_arg(0), "server");
+    assert_eq!(h.0, 1);
+}
+
+#[test]
+fn staged_action_reads_cannot_bypass_the_expansion_budget() {
+    let steps = ["@Set($x, $x + $x)"; 18].join(", ");
+    let err = render(&format!(
+        "$x = \"A\"\nroot = Button(\"Grow\", Action([{steps}]))"
+    ))
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::BudgetExceeded);
+}

@@ -74,6 +74,11 @@ impl Function {
                     // Scaling an exact integer can lose low bits before division.
                     if libm::trunc(*n) != *n {
                         let scaled = n.abs() * factor;
+                        // Beyond the mantissa's precision, a decimal step is
+                        // smaller than the spacing of adjacent input values.
+                        if scaled >= (1u64 << f64::MANTISSA_DIGITS) as f64 {
+                            continue;
+                        }
                         let mut rounded = libm::round(scaled);
                         // Multiplication can round up to a false midpoint.
                         // FMA recovers the signed residual in one rounding.

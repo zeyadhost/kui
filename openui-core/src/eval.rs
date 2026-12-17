@@ -20,6 +20,8 @@ pub(crate) struct CheckedHost<'a> {
     // Counter so a pending sibling cannot hide a real error in another prop.
     pub(crate) pending: usize,
     pub(crate) polling_request: bool,
+    // Local writes visible only to subsequent steps in the same Action list.
+    action_vars: BTreeMap<String, Value>,
 }
 
 impl<'a> CheckedHost<'a> {
@@ -31,6 +33,7 @@ impl<'a> CheckedHost<'a> {
             origin: None,
             pending: 0,
             polling_request: false,
+            action_vars: BTreeMap::new(),
         }
     }
 
@@ -780,11 +783,35 @@ impl Runtime {
                 Expr::Call { name, args } if name == "Action" => {
                     let mut steps = Vec::new();
                     if let Some(Expr::Array(items)) = args.first() {
+                        let pending = host.pending;
                         for item in items {
-                            if let Expr::Action(a) = item {
-                                steps.push(self.resolve_action(a, program, host, depth + 1));
+                            let Expr::Action(a) = item else { continue };
+                            let step = self.resolve_action(a, program, host, depth + 1);
+                            if host.pending != pending || host.error.is_some() {
+                                break;
                             }
+                            // Preview only local writes. Actual dispatch still rechecks
+                            // the RHS and tool inputs against the live bindings.
+                            match (a.name.as_str(), a.args.as_slice()) {
+                                ("Set", [Expr::Var(key), _]) => {
+                                    if let Some(value) = step.args.first() {
+                                        host.action_vars.insert(key.clone(), value.clone());
+                                    }
+                                }
+                                ("Reset", targets) => {
+                                    for target in targets {
+                                        if let Expr::Var(key) = target {
+                                            if let Some(value) = self.defaults.get(key) {
+                                                host.action_vars.insert(key.clone(), value.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            steps.push(step);
                         }
+                        host.action_vars.clear();
                     }
                     return UiProp::Action(steps);
                 }
@@ -812,8 +839,9 @@ impl Runtime {
     ) -> ResolvedAction {
         // @Run needs the target's request inputs, not the result of the
         // operation the button is supposed to start.
-        let inputs = match (act.name.as_str(), act.args.first()) {
-            ("Run", Some(Expr::Ident(id))) => match program.find(id).map(|s| &s.expr) {
+        let inputs = match (act.name.as_str(), act.args.as_slice()) {
+            ("Set", [Expr::Var(_), rhs]) => core::slice::from_ref(rhs),
+            ("Run", [Expr::Ident(id)]) => match program.find(id).map(|s| &s.expr) {
                 Some(Expr::Call { name, args }) if name == "Query" || name == "Mutation" => {
                     &args[..args.len().min(2)]
                 }
@@ -863,6 +891,13 @@ impl Runtime {
             Expr::Num(n) => Value::Num(*n),
             Expr::Str(s) => Value::Str(s.clone()),
             Expr::Var(v) => {
+                if let Some(value) = host.action_vars.get(v) {
+                    // Preflight saw the original binding, not this staged value.
+                    if let Err(error) = host.budget.value(value, 1) {
+                        return host.fail(error);
+                    }
+                    return value.clone();
+                }
                 if let Some(value) = self.vars.get(v) {
                     return value.clone();
                 }
