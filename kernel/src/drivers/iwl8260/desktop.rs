@@ -25,7 +25,7 @@ struct Active {
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
 
 pub(super) fn attach(mac: [u8; 6], lease: DhcpMessage, device: Box<dyn Device>) {
-    // Only the single boot CPU may bind the device, before tasks start.
+    // Only the boot CPU binds a device, during startup or a panel join.
     let mut slot = ACTIVE.lock();
     if slot.is_some() {
         crate::fatal(format_args!("wifi: duplicate DMA owner"));

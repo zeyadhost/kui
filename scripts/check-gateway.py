@@ -337,6 +337,10 @@ def join_panel(label):
             raise AssertionError("Unexpected credential persisted")
         if label == "first":
             capture(name)
+            if name == "handshake-error":
+                keys("ret")
+                time.sleep(.3)
+                assert b"fixture: DHCP timeout" not in log.read_bytes(), "credential reused"
     if label == "first":
         keys("ret")
         capture("details")
@@ -351,6 +355,36 @@ def join_panel(label):
         for y in (302, 331):
             assert min(pixels("details", f"160x20+529+{y}")) < 100
     print("Wi-Fi panel handled M3 and DHCP failures, then adopted the lease")
+
+
+def panel_input():
+    # Exercise the pointer separately from keyboard-only pairing. At 1280x720
+    # select the first row and submit with the native Connect button.
+    tablet = ("-device", "usb-tablet,bus=xhci.0")
+    def click(x, y):
+        rpc("input-send-event", events=[
+            dict(type="abs", data=dict(axis="x", value=round(x * 32767 / 1279))),
+            dict(type="abs", data=dict(axis="y", value=round(y * 32767 / 719)))])
+        time.sleep(.25)
+        for down in (True, False):
+            rpc("input-send-event", events=[dict(type="btn", data=dict(button="left", down=down))])
+            time.sleep(.25)
+
+    with boot(temp, "pointer", boot_iso=image, devices=devices+tablet, delay=.085,
+              captures=temp, controls=True) as (keys, _, rpc):
+        log = temp/"pointer.log"
+        click(500, 216)
+        phrase = secrets.token_hex(32)
+        keys(*phrase)
+        click(848, 422)
+        assert b"fixture: M3 timeout" not in log.read_bytes(), "overlong input truncated"
+        keys("backspace")
+        click(848, 422)
+        time.sleep(.5)
+        assert b"fixture: M3 timeout" in log.read_bytes(), "pointer join failed"
+        if phrase[:-1].encode() in log.read_bytes() or phrase[:-1].encode() in disk.read_bytes():
+            raise AssertionError("Unexpected credential persisted")
+    print("Pointer selection, overlength refusal and Backspace correction passed")
 
 
 def install_desktop_fixture(root):
@@ -684,6 +718,12 @@ if __name__ == "__main__":
         provision()
         devices = ("-drive", f"file={disk},if=none,id=home,format=raw", "-device", "virtio-blk-pci,drive=home",
                    "-netdev", "user,id=nic", "-device", "virtio-net-pci,netdev=nic,disable-legacy=on")
+        if panel:
+            # Boot independently of an already tagged, whole-disk USB home.
+            devices = ("-device", "qemu-xhci,id=xhci",
+                       "-drive", f"file={disk},format=raw,if=none,id=home",
+                       "-device", "usb-storage,bus=xhci.0,drive=home,removable=on",
+                       *devices[4:])
         if live:
             shutil.copyfile("build/kui.iso", image)
             live_vector()
@@ -695,9 +735,10 @@ if __name__ == "__main__":
             devices = devices[4:]
             before = image.read_bytes()
         for label, test in [("first", guest_pair), ("again", guest_check)]:
-            with boot(temp, label, **medium, devices=devices, delay=.13 if desktop_usb else .085,
+            with boot(temp, label, **medium, devices=devices, delay=.13 if desktop_usb or panel else .085,
                       captures=temp) as (keys, snap):
                 if panel:
+                    assert b"[block] home=usb sectors=" in (temp/(label+".log")).read_bytes()
                     join_panel(label)
                 test()
             if desktop_wifi:
@@ -725,6 +766,8 @@ if __name__ == "__main__":
                     assert "Intel 8260 offline: fixture disconnected" in history
                 assert history.count("desktop disconnected, DMA off") == 1
                 print("Simulated disconnect retired the interface once.")
+        if panel:
+            panel_input()
         if desktop_usb:
             # Fresh production image, no simulated 8260. The available
             # Ethernet NIC and separate tagged disk must both be ignored.
@@ -759,6 +802,6 @@ if __name__ == "__main__":
             print("Production UEFI USB selected only its tagged home and refused Ethernet fallback")
         else:
             with boot(temp, "offline", boot_iso=image if desktop_wifi else None,
-                      devices=devices[:4], delay=.085, captures=temp) as (keys, snap):
+                      devices=devices[:-4], delay=.085, captures=temp) as (keys, snap):
                 offline_demo()
         print("Guest forget, demo fallback and plaintext checks passed")

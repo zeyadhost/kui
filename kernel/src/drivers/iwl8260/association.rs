@@ -295,7 +295,6 @@ impl Beacon {
         }
         b
     }
-    #[cfg(feature = "lab-https")]
     pub fn name(&self) -> &[u8] {
         &self.ssid
     }

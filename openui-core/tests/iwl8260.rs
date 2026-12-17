@@ -1464,5 +1464,7 @@ fn desktop_join_requires_a_fresh_match_on_the_selected_channel() {
     assert!(scan.result.is_none());
     scan.observe(&wrap(&frame), 6, -65, 3);
     let ap = scan.result.unwrap();
-    assert_eq!((ap.channel, ap.dbm, ap.gp2), (6,-65,3));
+    let joined = survey::Row::associated(ap.name(), ap.channel, ap.dbm);
+    assert_eq!(joined.name.as_slice(), &[1, 2, 3]);
+    assert_eq!((joined.channel, joined.dbm, ap.gp2), (6, -65, 3));
 }

@@ -26,7 +26,6 @@ pub struct Row {
     requested: bool,
 }
 
-#[cfg(feature = "lab-https")]
 impl Row {
     pub fn associated(ssid: &[u8], channel: u16, dbm: i16) -> Self {
         Self {

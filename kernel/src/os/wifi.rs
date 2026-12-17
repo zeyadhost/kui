@@ -73,7 +73,9 @@ impl Panel {
     fn update_scan(&mut self) {
         let (mut rows, current) = desktop::take_scan();
         if let Some(active) = &current {
-            rows.retain(|row| row.name != active.name || row.channel != active.channel);
+            rows.retain(|row| {
+                row.name != active.name || (row.channel <= 11) != (active.channel <= 11)
+            });
             self.status = "Connected. Open Start > Gateway setup to pair.";
         } else {
             self.status = if rows.is_empty() {
@@ -256,12 +258,18 @@ impl Panel {
                 };
                 let result = desktop::request(devices, Some((row, &mut self.password)));
                 self.password.zeroize();
+                crate::drivers::ps2::clear_boot_keys();
                 result
             }
             _ => return,
         };
         if let Err(reason) = result {
+            if matches!(job, Action::Scan) {
+                self.rows.clear();
+                self.selected = 0;
+            }
             self.status = match reason {
+                "M3 MIC failed" => "WPA2 key check failed. Check the passphrase and retry.",
                 "M3 timeout" => "M3 timeout. Check the passphrase and signal, then retry.",
                 "DHCP OFFER timeout" | "DHCP ACK timeout" | "DHCP NAK" => {
                     "No DHCP lease. Check the access point and try again."
