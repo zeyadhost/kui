@@ -134,6 +134,7 @@ check-install: iso
 .PHONY: check-home
 check-home: iso
 	python3 scripts/check-home.py
+	python3 scripts/check-nvme-home.py
 
 .PHONY: check-fat
 check-fat: iso

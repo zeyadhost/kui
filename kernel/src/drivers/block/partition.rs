@@ -5,10 +5,10 @@ use alloc::{vec, vec::Vec};
 
 pub(super) type Span = (u64, u64); // starting sector, sector count
 
-fn u32le(b: &[u8], i: usize) -> u32 {
+pub(super) fn u32le(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
 }
-fn u64le(b: &[u8], i: usize) -> u64 {
+pub(super) fn u64le(b: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(b[i..i + 8].try_into().unwrap())
 }
 
@@ -132,7 +132,7 @@ fn parse(
     Some(spans)
 }
 
-fn disjoint(spans: &mut [Span]) -> Option<()> {
+pub(super) fn disjoint(spans: &mut [Span]) -> Option<()> {
     spans.sort_unstable();
     spans
         .windows(2)
