@@ -218,6 +218,8 @@ Back up older home images before upgrading. The kernel reads v1 and v2 images. O
 
 `make run` and `make demo` create a separate 4 MiB volume at `${XDG_DATA_HOME:-$HOME/.local/share}/kui/home.img`. Set `KUI_HOME_DISK` to another path or `off`. Only a drive marked by [make-home.py](scripts/make-home.py) can back `/home`. Without a marked drive, home lives in RAM. `mount` shows the active mode. `/tmp` lasts until reboot.
 
+On a 512-byte-sector NVMe drive, kui also recognizes a dedicated GPT partition with the same marker at its first sector. A blank 4 MiB image from `scripts/make-home.py` at the start of an otherwise zeroed 16 MiB partition gives kui the full 16 MiB. Keep the image off the whole system disk. Both GPT copies must agree and exactly one NVMe home may be tagged. Before each write batch kui checks the namespace size, partition tables and marker again. A mismatch stops I/O until reboot.
+
 Unmount and remount with `umount /home` and `mount /home`. Close open files first.
 
 Open `files` in the terminal or `files -g` in its own desktop window. Both accept an optional directory. In the window, click an entry to select it and click the selected entry to open it. Use Up to go to the parent and the toolbar for file operations.
@@ -458,7 +460,7 @@ python3 scripts/check-gateway.py --desktop-usb
 
 The USB test boots a copy of the production image without an 8260 and checks storage selection and offline behavior. A separate fixture exercises the keyboard, pairing, reboot and rendered replies with a virtio stand-in, synthetic lease, simulated phone and local TLS server.
 
-**Connect from the desktop (experimental).** For an internal Limine entry, use the kernel and modules from `make wifi-probe` and set `intel-wifi=desktop wifi-wpa2=panel`. Plug in the separate, already tagged kui home disk before boot and leave it attached until shutdown. Boot from Limine. The desktop checks for a mounted, persistent home before starting the radio. Leave `home=desktop-usb` off this entry. That option selects the two-partition boot image above.
+**Connect from the desktop (experimental).** For an internal Limine entry, use the kernel and modules from `make wifi-probe` and set `intel-wifi=desktop wifi-wpa2=panel`. Use a tagged NVMe home partition or attach a separate tagged home disk before boot and leave it connected until shutdown. Boot from Limine. The desktop checks for a mounted, persistent home before starting the radio. Leave `home=desktop-usb` off this entry. That option selects the two-partition boot image above.
 
 The Wi-Fi window opens and scans automatically. With the existing `wifi-wpa2=prompt` entry you can still use **F2** at boot, or cancel the early prompt with **Esc** and open **Start → Wi-Fi**. The disposable probe has no desktop connector.
 
@@ -524,7 +526,7 @@ Run `make check-power` to open the Power menu in disposable QEMU guests and veri
 
 ### Device checks
 
-`make check-install` uses an isolated local HTTP endpoint to test the interactive ash shell, compilation, a checksum-verified download, package installation and offline execution after reboot. `make check-home` tests permissions, links, file browsing, compiling, reboot persistence and offline recovery.
+`make check-install` uses an isolated local HTTP endpoint to test the interactive ash shell, compilation, a checksum-verified download, package installation and offline execution after reboot. `make check-home` tests permissions, links, file browsing, compiling, reboot persistence and offline recovery. Its NVMe test uses `sfdisk` on temporary GPT images and checks partition boundaries and refusal after a layout change.
 
 `make check-fat` uses dosfstools, mtools and sfdisk to test whole volumes, partitioned images and malformed partition tables. `make check-paint` sends pointer and keyboard events and checks the saved image.
 

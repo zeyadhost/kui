@@ -18,8 +18,10 @@ def image_for(temp, mode):
     original = Path("build/wifi-root/boot/limine/limine.conf").read_text()
     entries = [line for line in original.splitlines() if line.startswith("/")]
     entry = 1 if mode == "plain" else entries.index("/kui (8260 probe)") + 1
-    if mode in ("desktop", "conflict"):
+    if mode in ("desktop", "conflict", "panel"):
         flags = "intel-wifi=desktop wifi-wpa2=prompt"
+        if mode == "panel":
+            flags = "intel-wifi=desktop wifi-wpa2=panel"
         if mode == "conflict":
             flags += " intel-wifi=probe"
         original = original.replace("cmdline: intel-wifi=probe", "cmdline: " + flags, 1)
@@ -60,6 +62,15 @@ with tempfile.TemporaryDirectory() as folder:
         assert "desktop mode requires a mounted tagged /home" in log, log
         assert "[net] Intel 8260 offline" in log and "8086:24f3" not in log, log
     print("Desktop mode refused the radio before probing without tagged home.")
+    gpt = runpy.run_path("scripts/check-nvme-home.py")
+    nvme = gpt["fixture"](temp)
+    panel = image_for(temp, "panel")
+    with boot(temp, "panel", devices=gpt["nvme"](nvme), captures=temp, boot_iso=panel):
+        log = (temp / "panel.log").read_text()
+        assert "[block] home=nvme-partition sectors=32768" in log
+        assert "[home] persistent" in log and "Tagged /home mounted. Choose Wi-Fi in Start." in log
+        assert "[net] Intel 8260 offline. Connect from the Wi-Fi window." in log
+    print("Desktop panel boot mounted the tagged NVMe partition without a USB device.")
     before = disk.read_bytes()
     conflict = image_for(temp, "conflict")
     with boot(temp, "conflict", devices=virtio, captures=temp, boot_iso=conflict):
@@ -82,6 +93,13 @@ with tempfile.TemporaryDirectory() as folder:
         assert log.index("wifi: 8086:24f3 absent, skipped") < log.index("[home] RAM only"), log
         assert "[block] home=" not in log, log
         assert "lab-log:" not in log, log
+
+    before_nvme = nvme.read_bytes()
+    with boot(temp, "nvme-lab", devices=gpt["nvme"](nvme), captures=temp, boot_iso=lab):
+        log = (temp / "nvme-lab.log").read_text()
+        assert "[home] RAM only" in log and "[block] home=" not in log
+    assert nvme.read_bytes() == before_nvme
+    print("The probe left the partitioned NVMe home offline and unchanged.")
 
     # A later explicit mount can also bind a tagged USB disk.
     for label, image in [("usb-plain", plain_iso), ("usb-lab", lab)]:

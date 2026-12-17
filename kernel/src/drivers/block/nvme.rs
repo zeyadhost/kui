@@ -1,6 +1,7 @@
 //! NVMe queue pair 0 for administration and pair 1 for synchronous I/O.
 //! Requests never cross the aligned 4 KiB PRP1 frame.
 use super::*;
+mod home;
 
 const CC: u64 = 0x14;
 const CSTS: u64 = 0x1c;
@@ -57,7 +58,8 @@ impl Queue {
     }
 }
 
-pub(super) struct Controller {
+struct Controller {
+    base: u64,
     admin: Queue,
     io: Queue,
     data: Dma,
@@ -69,10 +71,7 @@ fn disable(base: u64) -> bool {
     poll(|| read32(base + CSTS) & 1 == 0)
 }
 
-pub(super) fn probe(dev: &PciDevice) -> Option<Disk> {
-    if (dev.class_code, dev.subclass, dev.prog_if) != (1, 8, 2) {
-        return None;
-    }
+fn open(dev: &PciDevice) -> Option<Controller> {
     dev.enable_bus_master_mmio();
     let regs = mmio(dev, 0, PAGE)?;
     let cap = read32(regs);
@@ -89,6 +88,7 @@ pub(super) fn probe(dev: &PciDevice) -> Option<Disk> {
     }
     let dma = Dma::allocate(PAGES)?;
     let mut c = Controller {
+        base,
         admin: Queue::new(dma, base + 4096, stride, depth),
         io: Queue::new(
             dma.offset(PAGE * 2),
@@ -111,53 +111,127 @@ pub(super) fn probe(dev: &PciDevice) -> Option<Disk> {
         && c.admin
             .submit(1, 0, c.io.sq.0, [1 | (size << 16), 1 | (1 << 16), 0])
     {
-        // Active namespace IDs need not be contiguous. The first page of
-        // IDs contains up to 1024 entries, probe at most 32 per controller.
+        return Some(c);
+    }
+    None
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        // Also retire a provisional controller on ambiguity. A timeout
+        // leaves its queue frames reserved, as in the original probe.
+        if disable(self.base) {
+            unsafe { self.admin.sq.release(PAGES) }
+        }
+    }
+}
+
+pub(super) struct Volume {
+    controller: Controller,
+    namespace_size: u64,
+    binding: home::Binding,
+}
+
+impl Volume {
+    pub(super) fn partitioned(&self) -> bool {
+        self.binding.start != 0
+    }
+
+    pub(super) fn valid(&mut self) -> bool {
+        // Re-read via the pinned namespace. Never replace the original
+        // binding, even if a new table has exactly one tagged partition.
+        let c = &mut self.controller;
+        c.capacity() == Ok(Some(self.namespace_size)) && self.binding.valid(c, self.namespace_size)
+    }
+
+    pub(super) fn io(&mut self, lba: u64, req: Request<'_>) -> bool {
+        if matches!(req, Request::Flush) {
+            return self.controller.submit(0, req);
+        }
+        let count = (req.len() / SECTOR) as u64;
+        if count == 0
+            || req.len() % SECTOR != 0
+            || req.len() > PAGE
+            || lba >= self.binding.sectors
+            || count > self.binding.sectors - lba
+            || (lba == 0 && matches!(req, Request::Write(_)))
+        {
+            return false;
+        }
+        // Discovery proved start + sectors <= namespace_size.
+        self.controller.submit(self.binding.start + lba, req)
+    }
+}
+
+// Scan this transport only after the higher-priority choices have missed.
+// An error or a second candidate must never select a different home.
+pub(super) fn probe(devices: &[PciDevice]) -> Result<Option<Disk>, &'static str> {
+    let mut found = None;
+    for dev in devices
+        .iter()
+        .filter(|d| (d.class_code, d.subclass, d.prog_if) == (1, 8, 2))
+    {
+        let mut c = open(dev).ok_or("NVMe controller unavailable")?;
         let mut ids = [0u32; 32];
-        if read32(base + 8) < 0x0001_0100 {
-            // The active namespace list was added in NVMe 1.1. For a
-            // legacy controller probe namespace one directly. Never reuse
-            // the data page after a timed-out Identify.
+        if read32(c.base + 8) < 0x0001_0100 {
             ids[0] = 1;
-        } else if c.admin.submit(6, 0, c.data.0, [2, 0, 0]) {
+        } else {
+            if !c.admin.submit(6, 0, c.data.0, [2, 0, 0]) {
+                return Err("NVMe namespace list failed");
+            }
+            // Don't claim uniqueness if the list exceeds our scan budget.
+            if read32(c.data.addr() + 4 * ids.len() as u64) != 0 {
+                return Err("too many NVMe namespaces");
+            }
             for (n, id) in ids.iter_mut().enumerate() {
                 *id = read32(c.data.addr() + 4 * n as u64);
             }
         }
+        let mut selected = None;
         for nsid in ids.into_iter().take_while(|id| *id != 0) {
-            if !c.admin.submit(6, nsid, c.data.0, [0; 3]) {
-                break;
-            }
-            let data = c.data.addr();
-            let flbas = read32(data + 24) >> 16;
-            let fmt = (flbas & 0x0f) | ((flbas & 0x60) >> 1);
-            let lbaf = read32(data + 128 + 4 * u64::from(fmt));
-            // Metadata-free 512 byte logical blocks only.
-            if lbaf & 0x00ff_ffff != 9 << 16 {
-                continue;
-            }
-            let sectors = u64::from(read32(data)) | (u64::from(read32(data + 4)) << 32);
             c.nsid = nsid;
-            let mut disk = Disk::new(sectors, Transport::Nvme(c));
-            if disk.accepts() {
-                return Some(disk);
+            let Some(size) = c.capacity()? else { continue };
+            if let Some(binding) = home::discover(&mut c, size)? {
+                if selected.is_some() || found.is_some() {
+                    return Err(home::MULTIPLE);
+                }
+                selected = Some((nsid, size, binding));
             }
-            if disk.failed {
-                break;
-            }
-            let Transport::Nvme(controller) = disk.transport else {
-                unreachable!()
-            };
-            c = controller;
+        }
+        if let Some((nsid, namespace_size, binding)) = selected {
+            c.nsid = nsid;
+            found = Some(Disk::new(
+                binding.sectors,
+                Transport::Nvme(Volume {
+                    controller: c,
+                    namespace_size,
+                    binding,
+                }),
+            ));
         }
     }
-    if disable(base) {
-        unsafe { dma.release(PAGES) }
-    }
-    None
+    Ok(found)
 }
+
 impl Controller {
-    pub(super) fn io(&mut self, lba: u64, req: Request<'_>) -> bool {
+    fn capacity(&mut self) -> Result<Option<u64>, &'static str> {
+        if !self.admin.submit(6, self.nsid, self.data.0, [0; 3]) {
+            return Err("NVMe identify failed");
+        }
+        let data = self.data.addr();
+        let flbas = read32(data + 24) >> 16;
+        let fmt = (flbas & 0x0f) | ((flbas & 0x60) >> 1);
+        let lbaf = read32(data + 128 + 4 * u64::from(fmt));
+        // Metadata-free 512 byte logical blocks only.
+        if lbaf & 0x00ff_ffff != 9 << 16 {
+            return Ok(None);
+        }
+        Ok(Some(
+            u64::from(read32(data)) | (u64::from(read32(data + 4)) << 32),
+        ))
+    }
+
+    fn submit(&mut self, lba: u64, req: Request<'_>) -> bool {
         let op = match req {
             Request::Read(_) => 2,
             Request::Write(_) => 1,

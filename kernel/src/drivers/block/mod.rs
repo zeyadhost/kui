@@ -32,7 +32,7 @@ static HOME: Mutex<Option<Disk>> = Mutex::new(None);
 enum Transport {
     Virtio(virtio::Controller),
     Ahci(ahci::Port),
-    Nvme(nvme::Controller),
+    Nvme(nvme::Volume),
     Ata(ata::Ide),
     Usb(super::xhci::Volume),
     #[cfg(feature = "lab-https")]
@@ -84,6 +84,7 @@ impl Disk {
         match &self.transport {
             Transport::Virtio(c) => c.name(),
             Transport::Ahci(_) => "ahci",
+            Transport::Nvme(n) if n.partitioned() => "nvme-partition",
             Transport::Nvme(_) => "nvme",
             Transport::Ata(_) => "ata",
             Transport::Usb(_) => "usb",
@@ -92,6 +93,9 @@ impl Disk {
         }
     }
     fn accepts(&mut self) -> bool {
+        if let Transport::Nvme(n) = &mut self.transport {
+            return n.valid();
+        }
         #[cfg(feature = "lab-https")]
         if let Transport::DesktopUsb(volume) = &self.transport {
             if !desktop_usb::layout(volume) {
@@ -231,9 +235,15 @@ pub fn init() {
                 disk.accepts().then_some(disk)
             })
         })
-        .or_else(|| devices.iter().find_map(nvme::probe))
-        .or_else(|| devices.iter().find_map(ahci::probe))
-        .or_else(|| ata::probe(&devices));
+        .or_else(|| match nvme::probe(&devices) {
+            Ok(disk) => disk
+                .or_else(|| devices.iter().find_map(ahci::probe))
+                .or_else(|| ata::probe(&devices)),
+            Err(why) => {
+                crate::serial_println!("[block] {why}, refusing persistent home");
+                None
+            }
+        });
     if let Some(disk) = disk {
         crate::serial_println!("[block] home={} sectors={}", disk.name(), disk.sectors);
         *HOME.lock() = Some(disk);
