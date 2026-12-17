@@ -256,6 +256,10 @@ impl KuiOs {
                     Entry::new("Gateway setup", Gateway, Window(WindowKind::Gateway)),
                     Entry::new("About kui", KuiLogo, Window(WindowKind::About)),
                 ];
+                #[cfg(feature = "lab-https")]
+                if crate::iwl8260::desktop::available() {
+                    entries.insert(8, Entry::new("Wi-Fi", IconKind::Watch, Window(WindowKind::Wifi)));
+                }
                 if self.state.has_setup_undo() {
                     entries.push(Entry::new(
                         "Undo Desktop Setup",

@@ -1429,3 +1429,40 @@ fn auth_timeout_retries_once_and_keeps_q5_in_order() {
     assert_eq!(events.queue_slot(5), 6);
     assert_eq!(events.queue_slot(255), 0);
 }
+
+#[test]
+fn desktop_survey_distinguishes_open_locked_and_compatible_beacons() {
+    use survey::Security;
+    let mut scan = survey::Survey::default();
+    let mut open = advertisement(AP);
+    let mut locked = open.clone();
+    locked[34] |= 16;
+    locked[39] = 1;
+    scan.observe(&wrap(&open), 6, -71, 1);
+    scan.observe(&wrap(&locked), 6, -57, 1);
+    scan.observe(&wrap(&lab_beacon(AP, &[4, 5])), 6, -41, 1);
+    // An invalid FCS must not replace the real reading.
+    open[38] = 9;
+    let mut bad = wrap(&open);
+    bad.truncate(bad.len() - 4);
+    scan.observe(&bad, 6, -20, 1);
+    let rows = scan.snapshot();
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].security == Security::Wpa2 && rows[0].dbm == -41);
+    assert!(rows[1].security == Security::Locked);
+    assert!(rows[2].security == Security::Open);
+}
+
+#[test]
+fn desktop_join_requires_a_fresh_match_on_the_selected_channel() {
+    let frame = lab_beacon(AP, &[1, 2, 3]);
+    let mut other = frame.clone();
+    let ds = other.windows(3).position(|ie| ie == [3, 1, 6]).unwrap();
+    other[ds + 2] = 11;
+    let mut scan = survey::Survey::for_network(&[1, 2, 3]).on_channel(Some(6));
+    scan.observe(&wrap(&other), 11, -20, 2);
+    assert!(scan.result.is_none());
+    scan.observe(&wrap(&frame), 6, -65, 3);
+    let ap = scan.result.unwrap();
+    assert_eq!((ap.channel, ap.dbm, ap.gp2), (6,-65,3));
+}

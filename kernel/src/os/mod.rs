@@ -20,6 +20,8 @@ pub(crate) mod system_inspector;
 mod system_windows;
 mod setups;
 mod state;
+#[cfg(feature = "lab-https")]
+pub(crate) mod wifi;
 mod terminal;
 mod surface;
 
@@ -161,6 +163,8 @@ pub struct KuiOs {
     host_request: Option<(u64, bool, u64)>,
     area: Rect,
     pinned_icons: BTreeMap<String, IconKind>,
+    #[cfg(feature = "lab-https")]
+    wifi: wifi::Panel,
     gateway_key: Option<String>,
     gateway_status: String,
     gateway_retry: String,
@@ -242,6 +246,8 @@ impl KuiOs {
             host_request: None,
             area: Rect::new(0, 0, width, (height - chrome_style.taskbar_height()).max(1)),
             pinned_icons: BTreeMap::new(),
+            #[cfg(feature = "lab-https")]
+            wifi: wifi::Panel::new(),
             gateway_key: None,
             gateway_status: String::new(),
             gateway_retry: String::new(),
@@ -260,6 +266,10 @@ impl KuiOs {
         }
         os.open_default_windows();
         #[cfg(feature = "lab-https")]
+        if crate::iwl8260::desktop::panel_boot() && crate::iwl8260::desktop::available() {
+            os.open_shell(WindowKind::Wifi);
+        }
+        #[cfg(feature = "lab-https")]
         if crate::monid::enabled() { os.monid_receipt(); }
         crate::serial_println!("KUI_HELLO");
         os
@@ -275,6 +285,8 @@ impl KuiOs {
         if let Some(id) = self.transcript.current { self.save_message(id, false); }
         self.transcript = messages::Transcript::default();
         gateway::cancel_setup();
+        #[cfg(feature = "lab-https")]
+        self.wifi.dismiss();
         self.shell = DesktopShell::new(ps2::mouse_state().left);
         self.generation += 1;
         self.bridge_sync_pending = true;
@@ -406,6 +418,11 @@ impl KuiOs {
                 Rect::new(self.area.w - 416, 24, 400, 290),
             ),
             WindowKind::About => ("About kui", self.center_window(512, 324)),
+            #[cfg(feature = "lab-https")]
+            WindowKind::Wifi => {
+                self.wifi.open();
+                ("Wi-Fi", self.center_window(wifi::WIDTH, wifi::HEIGHT))
+            }
             WindowKind::Gateway => ("Gateway setup", self.center_window(544, 245)),
             WindowKind::Power(action) => (action.label(), self.center_window(416, 151)),
             _ => return,
@@ -473,6 +490,10 @@ impl KuiOs {
     }
 
     fn close(&mut self, id: usize) {
+        #[cfg(feature = "lab-https")]
+        if self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Wifi) {
+            self.wifi.dismiss();
+        }
         if let Some(hit) = self.shell.windows.iter().find(|w| w.id == id)
             .and_then(|w| w.review.as_ref()).map(|review| review.hit(mutations::Choice::Discard))
         {
@@ -849,6 +870,11 @@ impl KuiOs {
     }
 
     pub fn tick(&mut self) {
+        #[cfg(feature = "lab-https")]
+        if crate::wifi_desktop() {
+            let active = self.wifi_active() && self.shell.menu.is_none() && !self.boot_console.visible();
+            self.wifi.poll(self.state.pci_devices(), active);
+        }
         let now = pic_pit::ticks();
         let hz = u64::from(pic_pit::timer_hz().max(1));
         if now.saturating_sub(self.last_ping_tick) >= 2 * hz {
@@ -1490,6 +1516,14 @@ impl KuiOs {
         if self.menu_key(key) {
             return;
         }
+        #[cfg(feature = "lab-https")]
+        if self.wifi_active() {
+            if self.wifi.key(key) { return; }
+            if key == KeyEvent::Escape {
+                if let Some(id) = self.active_id() { self.close(id); }
+                return;
+            }
+        }
         if key == KeyEvent::F3 {
             self.open_shell(WindowKind::Terminal);
             return;
@@ -1661,6 +1695,8 @@ impl KuiOs {
                 let max_h = self.area.h - win.rect.y;
                 let min_w = match win.kind {
                     _ if win.review.is_some() => mutations::MIN_WIDTH,
+                    #[cfg(feature = "lab-https")]
+                    WindowKind::Wifi => wifi::WIDTH,
                     WindowKind::Files => 536,
                     WindowKind::Viewer(_) => 480,
                     _ => 320,
@@ -1672,6 +1708,8 @@ impl KuiOs {
                         if self.chrome_style == ChromeStyle::Compact => 148,
                     WindowKind::SetupPreview if self.chrome_style == ChromeStyle::Compact => 204,
                     WindowKind::Gateway => GATEWAY_MIN_HEIGHT,
+                    #[cfg(feature = "lab-https")]
+                    WindowKind::Wifi => wifi::HEIGHT,
                     WindowKind::Files => 320,
                     WindowKind::Viewer(_) => 240,
                     WindowKind::System => system_inspector::MIN_HEIGHT,
@@ -1806,6 +1844,8 @@ impl KuiOs {
             HitKind::Pin => {
                 self.pin_window(id, None);
             }
+            #[cfg(feature = "lab-https")]
+            HitKind::Wifi(action) => self.wifi.action(action),
             HitKind::Gateway(forget) => {
                 self.gateway_setup(if forget { "forget" } else { "pair" });
             }
@@ -1873,6 +1913,10 @@ impl KuiOs {
                 self.focus_control(id, &target);
             }
             let activate = match &target.kind {
+                #[cfg(feature = "lab-https")]
+                HitKind::Wifi(_) => up && self.shell.pressed.is_some_and(|(window, x, y)| {
+                    window == id && target.rect.contains(x, y)
+                }),
                 HitKind::Inspector(action) if !action.on_release() => down,
                 HitKind::File(_) | HitKind::Inspector(_) => up && self.shell.pressed.is_some_and(|(window, x, y)| {
                     window == id && target.rect.contains(x, y)

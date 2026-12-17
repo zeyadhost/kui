@@ -41,6 +41,8 @@ pub enum HitKind {
     PreviewChoice(bool),
     Review(crate::os::mutations::ReviewHit),
     ConfirmPower,
+    #[cfg(feature = "lab-https")]
+    Wifi(crate::os::wifi::Action),
     Gateway(bool),
     Action(Vec<ResolvedAction>),
     TextVar(String, FieldView),

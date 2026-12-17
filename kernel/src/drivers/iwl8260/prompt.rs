@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Lab-only local keyboard input, before radio bus mastering or USB init.
+//! Local WPA2 entry before radio bus mastering. The panel reuses credential derivation.
 use super::{
     firmware::Result,
     retry::Session,
@@ -97,7 +97,9 @@ impl Session {
         if crate::wifi_lab() {
             log("wifi: WPA2 lab, US keyboard, input hidden. Enter accepts, Esc cancels (120s).");
         } else {
-            log("wifi: WPA2 desktop, US keyboard, input hidden. Enter accepts, Esc cancels (120s).");
+            log(
+                "wifi: WPA2 desktop, US keyboard, input hidden. Enter accepts, Esc cancels (120s).",
+            );
         }
         if self.ssid.is_none() {
             log("wifi: type the SSID of your access point");
@@ -145,7 +147,11 @@ impl Session {
     }
 }
 
-fn credentials(ssid: Zeroizing<Vec<u8>>, password: &mut [u8]) -> Result<Credentials> {
+pub(super) fn credentials(ssid: Zeroizing<Vec<u8>>, password: &mut [u8]) -> Result<Credentials> {
+    if __cpuid(1).ecx & (1 << 30) == 0 {
+        password.zeroize();
+        return Err("no hardware random source");
+    }
     let mut keys = Credentials::new(ssid, password)?;
     random(&mut keys.snonce)?;
     Ok(keys)

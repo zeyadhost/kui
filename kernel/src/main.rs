@@ -320,6 +320,8 @@ pub extern "C" fn _start() -> ! {
         if home::with(|fs| Ok(fs.status() == "persistent")) != Ok(true) {
             boot_log(&mut fb, &mut console,
                 "wifi: desktop mode requires a mounted tagged /home. Intel 8260 disabled.");
+        } else if iwl8260::desktop::panel_boot() {
+            boot_log(&mut fb, &mut console, "wifi: desktop mode. Tagged /home mounted. Choose Wi-Fi in Start.");
         } else {
             boot_log(&mut fb, &mut console,
                 "wifi: desktop mode. Tagged /home mounted. Gateway keys persist across reboots.");
@@ -506,7 +508,8 @@ fn wifi_lab() -> bool {
 // Never upgrade an existing lab command line to a disk-enabled boot.
 #[cfg(feature = "lab-https")]
 pub(crate) fn wifi_desktop() -> bool {
-    !wifi_lab() && boot_argument(b"intel-wifi=desktop")
+    static DESKTOP: spin::Once<bool> = spin::Once::new();
+    *DESKTOP.call_once(|| !wifi_lab() && boot_argument(b"intel-wifi=desktop"))
 }
 
 #[cfg(feature = "wifi-probe")]

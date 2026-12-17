@@ -134,8 +134,16 @@ fn reset(dev: &PciDevice, t: Timer, log: &mut Log) -> Result<bool> {
     Err("missing PCIe capability")
 }
 
+pub(super) enum Operation<'a> {
+    Boot(Option<&'a mut retry::Session>),
+    #[cfg(feature = "lab-https")]
+    Scan,
+    #[cfg(feature = "lab-https")]
+    Join(wpa::Credentials, u16),
+}
+
 fn run(dev: &PciDevice, t: Timer, output: &mut Output) -> core::result::Result<(), StopError> {
-    run_attempts(|input| attempt(dev, t, input, output))
+    run_attempts(|input| attempt(dev, t, Operation::Boot(input), output))
 }
 
 fn run_attempts(
@@ -157,7 +165,7 @@ fn run_attempts(
 fn attempt(
     dev: &PciDevice,
     t: Timer,
-    input: Option<&mut retry::Session>,
+    operation: Operation,
     output: &mut Output,
 ) -> core::result::Result<Outcome, StopError> {
     let log = &mut |s: &str| output(s, None);
@@ -192,7 +200,7 @@ fn attempt(
     ));
     let dma = pmm::alloc_dma32(transport::PAGES).ok_or("DMA32 allocation")?;
     let mut radio = transport::Radio::new(dev, t, mmio, dma as u32);
-    let result = radio.run(&fw, rev, l1, input, output);
+    let result = radio.run(&fw, rev, l1, operation, output);
     let log = &mut |s: &str| output(s, None);
     if let Err(why) | Ok(Outcome::HandshakeFailed(why) | Outcome::NetworkFailed(why)) = &result {
         radio.report(why, log);
@@ -200,6 +208,7 @@ fn attempt(
     #[cfg(feature = "lab-https")]
     if matches!(result, Ok(Outcome::Complete)) && crate::wifi_desktop() {
         if let Some(link) = radio.handoff.take() {
+            desktop::connected(link.network());
             desktop::attach(
                 link.mac,
                 link.lease,
@@ -213,6 +222,8 @@ fn attempt(
         Ok(()) => pmm::free_contiguous(dma, transport::PAGES),
         Err(StopError::Contained(why)) => {
             radio.report(why, log);
+            #[cfg(feature = "lab-https")]
+            desktop::retire_session();
             return Err("PCI master off, DMA arena retained".into());
         }
         Err(fault) => return Err(fault),

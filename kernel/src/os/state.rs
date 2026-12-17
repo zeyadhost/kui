@@ -93,6 +93,8 @@ pub(super) enum WindowKind {
     AppPreview,
     ControlPreview,
     About,
+    #[cfg(feature = "lab-https")]
+    Wifi,
     Gateway,
     Power(crate::drivers::power::Action),
 }

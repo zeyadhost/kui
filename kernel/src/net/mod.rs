@@ -337,6 +337,12 @@ fn run_dhcp_discovery(mac: [u8; 6], timeout_ms: u32) -> Option<DhcpMessage> {
     None
 }
 
+#[cfg(feature = "lab-https")]
+pub(crate) fn forget_wifi_lease() {
+    without_interrupts(|| *NET.lock() = NetState::new());
+    crate::home::clear_resolver();
+}
+
 /// Initializes the primary NIC and runs DHCPv4 auto-configuration (with QEMU SLIRP fallback).
 pub fn init(pci_devices: &[PciDevice], report: &mut dyn FnMut(&str)) -> bool {
     #[cfg(feature = "lab-https")]
@@ -344,7 +350,11 @@ pub fn init(pci_devices: &[PciDevice], report: &mut dyn FnMut(&str)) -> bool {
         // Never switch a requested radio session to a different device.
         // Adopt the verified ACK instead of probing again with a new xid.
         let Some((mac, lease)) = nic::init_wifi() else {
-            report("[net] Intel 8260 offline. See F1 for the last Wi-Fi stage.");
+            if crate::iwl8260::desktop::panel_boot() {
+                report("[net] Intel 8260 offline. Connect from the Wi-Fi window.");
+            } else {
+                report("[net] Intel 8260 offline. See F1 for the last Wi-Fi stage.");
+            }
             return false;
         };
         without_interrupts(|| {

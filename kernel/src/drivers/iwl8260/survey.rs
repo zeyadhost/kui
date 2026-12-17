@@ -10,16 +10,39 @@ use zeroize::Zeroizing;
 
 const ROWS: usize = 8;
 
-struct Row {
-    name: Zeroizing<Vec<u8>>,
-    channel: u16,
-    dbm: i16,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Security {
+    Open,
+    Locked,
+    Wpa2,
+}
+
+#[derive(Clone)]
+pub struct Row {
+    pub name: Zeroizing<Vec<u8>>,
+    pub channel: u16,
+    pub dbm: i16,
+    pub security: Security,
     requested: bool,
+}
+
+#[cfg(feature = "lab-https")]
+impl Row {
+    pub fn associated(ssid: &[u8], channel: u16, dbm: i16) -> Self {
+        Self {
+            name: Zeroizing::new(ssid.to_vec()),
+            channel,
+            dbm,
+            security: Security::Wpa2,
+            requested: true,
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct Survey {
     target: Option<Zeroizing<Vec<u8>>>,
+    channel: Option<u16>,
     rows: Vec<Row>,
     truncated: bool,
     nearest: Option<i16>,
@@ -32,6 +55,17 @@ impl Survey {
             target: Some(Zeroizing::new(target.to_vec())),
             ..Self::default()
         }
+    }
+
+    pub fn on_channel(mut self, channel: Option<u16>) -> Self {
+        self.channel = channel;
+        self
+    }
+
+    pub fn snapshot(&self) -> Vec<Row> {
+        let mut rows = self.rows.clone();
+        rows.sort_unstable_by_key(|r| core::cmp::Reverse(r.dbm));
+        rows
     }
 
     fn report_bands(&self, output: &mut dyn FnMut(&str, Option<&str>)) {
@@ -55,19 +89,16 @@ impl Survey {
         let Some(ad) = advertisement(data, channel) else {
             return;
         };
-        if let Some(target) = &self.target {
-            // Include observations displaced by the eight-row display limit.
+        let requested = self.target.as_ref().is_some_and(|target| {
             let delta = ad.ssid.len() as i16 - target.len() as i16;
             if self.nearest.is_none_or(|old| delta.abs() < old.abs()) {
                 self.nearest = Some(delta);
             }
-            let requested = target.as_slice() == ad.ssid;
-            self.record(ad.ssid, channel, dbm, requested);
-            if !requested {
-                return;
-            }
-        } else {
-            self.record(ad.ssid, channel, dbm, false);
+            target.as_slice() == ad.ssid
+        });
+        self.record(ad, channel, dbm, requested);
+        if (self.target.is_some() && !requested) || self.channel.is_some_and(|c| c != channel) {
+            return;
         }
         if self.result.as_ref().is_some_and(|old| old.dbm >= dbm) {
             return;
@@ -86,7 +117,26 @@ impl Survey {
 
     // One strongest observation per visible name and band. Pin the requested name
     // even if eight other networks are louder. Never bound selection by rows.
-    fn record(&mut self, name: &[u8], channel: u16, dbm: i16, requested: bool) {
+    fn record(
+        &mut self,
+        ad: super::association::Advertisement<'_>,
+        channel: u16,
+        dbm: i16,
+        requested: bool,
+    ) {
+        let name = ad.ssid;
+        let security = || {
+            if !ad.private() {
+                Security::Open
+            } else if ad
+                .eligible(dbm)
+                .is_some_and(|mut ap| ap.enable_wpa(name).is_ok())
+            {
+                Security::Wpa2
+            } else {
+                Security::Locked
+            }
+        };
         if let Some(row) = self
             .rows
             .iter_mut()
@@ -95,6 +145,7 @@ impl Survey {
             if row.dbm < dbm {
                 row.channel = channel;
                 row.dbm = dbm;
+                row.security = security();
             }
             return;
         }
@@ -116,6 +167,7 @@ impl Survey {
         }
         self.rows.push(Row {
             name: Zeroizing::new(name.to_vec()),
+            security: security(),
             channel,
             dbm,
             requested,

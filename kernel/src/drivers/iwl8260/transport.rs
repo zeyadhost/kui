@@ -476,15 +476,23 @@ impl Radio {
         fw: &Firmware,
         rev: u32,
         l1: bool,
-        mut input: Option<&mut Session>,
+        operation: super::Operation,
         output: &mut Output,
     ) -> Result<Outcome> {
         let log = &mut |s: &str| output(s, None);
-        let keys = if let Some(input) = input.as_deref_mut() {
-            self.stage = "local WPA2 input";
-            Some(input.read(self.timer, log)?)
-        } else {
-            None
+        let (input, keys, scan_only, channel) = match operation {
+            super::Operation::Boot(mut session) => {
+                self.stage = "local WPA2 input";
+                let keys = session
+                    .as_deref_mut()
+                    .map(|s| s.read(self.timer, log))
+                    .transpose()?;
+                (session, keys, false, None)
+            }
+            #[cfg(feature = "lab-https")]
+            super::Operation::Scan => (None, None, true, None),
+            #[cfg(feature = "lab-https")]
+            super::Operation::Join(keys, channel) => (None, Some(keys), false, Some(channel)),
         };
         self.boot(&fw.init, rev, l1, fw.phy, "INIT", log)?;
         self.stage = "calibrate";
@@ -529,13 +537,15 @@ impl Radio {
         self.write(0x460, 0x100);
         self.command(0x1d, &wire::AUX_QUEUE)?;
         self.command(0x18, &wire::aux())?;
-        self.scan(output, keys, input)
+        self.scan(output, keys, input, scan_only, channel)
     }
     fn scan(
         &mut self,
         output: &mut Output,
         keys: Option<Credentials>,
         input: Option<&mut Session>,
+        scan_only: bool,
+        channel: Option<u16>,
     ) -> Result<Outcome> {
         self.stage = "scan config";
         // OpenBSD if_iwm.c IWM_WFMP_MAC_ADDR_0/1 fallback byte order.
@@ -547,7 +557,7 @@ impl Radio {
         }
         self.command(0x10c, &wire::config(mac))?;
         if let Some(k) = &keys {
-            self.events.survey = super::survey::Survey::for_network(&k.ssid);
+            self.events.survey = super::survey::Survey::for_network(&k.ssid).on_channel(channel);
         }
         for band in association::Band::ALL {
             self.stage = match band {
@@ -561,6 +571,13 @@ impl Radio {
             self.events.begin_scan(band)?;
             self.command(0x10d, &wire::scan(band))?;
             self.receive(5_000_000, "scan completion timeout", |e| e.complete)?;
+        }
+        #[cfg(feature = "lab-https")]
+        if crate::wifi_desktop() {
+            super::desktop::scanned(self.events.survey.snapshot());
+        }
+        if scan_only {
+            return Ok(Outcome::Complete);
         }
         self.stage = "network selection";
         let ap = core::mem::take(&mut self.events.survey).finish(output)?;
@@ -1000,6 +1017,13 @@ pub(super) struct Handoff {
     ap: Beacon,
     keys: DataKeys,
     start: u64,
+}
+
+#[cfg(feature = "lab-https")]
+impl Handoff {
+    pub(super) fn network(&self) -> super::survey::Row {
+        super::survey::Row::associated(self.ap.name(), self.ap.channel, self.ap.dbm)
+    }
 }
 
 #[cfg(feature = "lab-https")]
