@@ -543,7 +543,10 @@ impl ExprParser {
                 } else {
                     Vec::new()
                 };
-                Ok(Expr::Action(ActionExpr { name, args }))
+                match crate::functions::Function::named(&name) {
+                    Some(function) => Ok(Expr::Function { function, args }),
+                    None => Ok(Expr::Action(ActionExpr { name, args })),
+                }
             }
             Token::Ident(name) => {
                 if matches!(self.peek(), Token::LParen) {
@@ -665,6 +668,7 @@ impl StreamingParser {
         if let Some(e) = self.failure {
             return Err(e);
         }
+        self.program.streaming = true;
         let result = self.feed(chunk, false);
         self.failure = result
             .as_ref()
@@ -678,6 +682,7 @@ impl StreamingParser {
         if let Some(e) = self.failure {
             return Err(e);
         }
+        self.program.streaming = false;
         let result = self.feed("", true);
         self.failure = result.as_ref().err().copied();
         result

@@ -93,7 +93,9 @@ pub(crate) struct Tools {
 // Follow aliases as well as direct members. Visit each named expression
 // once per dependency walk, including cycles in non-tool declarations.
 fn dependencies<'a>(p: &'a Program, args: &'a [Expr]) -> BTreeSet<String> {
-    let mut todo: Vec<_> = args.iter().take(2).collect();
+    // The request and refresh interval are evaluated at dispatch. The
+    // fallback (index 2) is lazy and must never block the request.
+    let mut todo: Vec<_> = args.iter().take(2).chain(args.get(3)).collect();
     let mut seen = BTreeSet::new();
     let mut deps = BTreeSet::new();
     while let Some(e) = todo.pop() {
@@ -125,7 +127,9 @@ fn dependencies<'a>(p: &'a Program, args: &'a [Expr]) -> BTreeSet<String> {
                 todo.push(then_expr);
                 todo.push(else_expr);
             }
-            Expr::Array(xs) | Expr::Call { args: xs, .. } => todo.extend(xs),
+            Expr::Array(xs) | Expr::Call { args: xs, .. } | Expr::Function { args: xs, .. } => {
+                todo.extend(xs)
+            }
             Expr::Object(kvs) => todo.extend(kvs.iter().map(|(_, v)| v)),
             _ => {}
         }
@@ -233,7 +237,7 @@ impl Runtime {
         id: &str,
         expr: &Expr,
         p: &Program,
-        host: &mut dyn KernelHost,
+        host: &mut CheckedHost<'_>,
         depth: usize,
     ) -> Option<Value> {
         if self.sampled {
@@ -244,15 +248,33 @@ impl Runtime {
             return None;
         };
         match name.as_str() {
+            // Static dependencies order the poll. Only a query actually read
+            // by this request must be ready, including in a ternary interval.
+            "Query"
+                if host.polling_request
+                    && tools
+                        .queries
+                        .get(id)
+                        .is_none_or(|q| q.state.status != Status::Success) =>
+            {
+                Some(host.pending_value())
+            }
             "Query" => Some(
                 tools
                     .queries
                     .get(id)
                     .and_then(|q| q.state.data.clone())
                     .unwrap_or_else(|| {
-                        args.get(2)
+                        // A missing snapshot is distinct from a loaded Null.
+                        // Keep the window pollable while its props are pending.
+                        let fallback = args
+                            .get(2)
                             .map(|e| self.eval_value(e, p, host, depth + 1))
-                            .unwrap_or(Value::Null)
+                            .unwrap_or(Value::Null);
+                        match fallback {
+                            Value::Null => host.pending_value(),
+                            value => value,
+                        }
                     }),
             ),
             "Mutation" => Some(
@@ -265,15 +287,6 @@ impl Runtime {
             ),
             _ => None,
         }
-    }
-
-    fn request(&self, args: &[Expr], p: &Program, host: &mut dyn KernelHost) -> (String, Value) {
-        let eval = |i: usize, host: &mut dyn KernelHost| {
-            args.get(i)
-                .map(|e| self.eval_value(e, p, host, 0))
-                .unwrap_or(Value::Null)
-        };
-        (eval(0, host).to_display_string(), eval(1, host))
     }
 
     // True suspends the rest of this action list. A failed mutation drops it.
@@ -325,11 +338,7 @@ impl Runtime {
         if self.sampled || (t.initialized && t.job.is_none() && t.order.is_empty()) {
             return Ok(Vec::new());
         }
-        let mut host = CheckedHost {
-            budget: preflight(p, self)?,
-            inner: host,
-            error: None,
-        };
+        let mut host = CheckedHost::new(host, preflight(p, self)?);
         let tools = &mut self.tools;
         if !tools.initialized {
             tools.initialize(p);
@@ -348,30 +357,37 @@ impl Runtime {
             }
             return Ok(Vec::new());
         }
+        host.polling_request = true;
         let order = tools.order.clone();
         for id in order {
             let Some(Expr::Call { args, .. }) = p.find(&id).map(|s| &s.expr) else {
                 continue;
             };
-            let tools = &self.tools;
-            let Some(q) = tools.queries.get(&id) else {
-                continue;
+            let pending = host.pending;
+            let offset = p.find(&id).map_or(0, |s| s.offset);
+            let mut eval = |i: usize| {
+                args.get(i)
+                    .map(|e| self.eval_value(e, p, &mut host, 0))
+                    .unwrap_or(Value::Null)
             };
-            if q.deps.iter().any(|d| {
-                tools
-                    .queries
-                    .get(d)
-                    .is_none_or(|dep| dep.state.status != Status::Success)
-            }) {
+            let name = eval(0);
+            let params = eval(1);
+            let interval = eval(3);
+            host.check(offset)?;
+            if host.pending != pending {
                 continue;
             }
-            let request = self.request(args, p, &mut host);
-            let interval = args
-                .get(3)
-                .map(|e| self.eval_value(e, p, &mut host, 0).as_f64())
-                .filter(|s| *s > 0.0);
-            let offset = p.find(&id).map_or(0, |s| s.offset);
-            host.check(offset)?;
+            let Value::Str(name) = name else {
+                return Err(Diagnostic::syntax("expected query name").at(offset));
+            };
+            let request = (name, params);
+            let interval = match interval {
+                Value::Null => None,
+                Value::Num(n) if n.is_finite() => (n > 0.0).then_some(n),
+                _ => {
+                    return Err(Diagnostic::syntax("expected a finite refresh interval").at(offset))
+                }
+            };
             let tools = &mut self.tools;
             let Some(q) = tools.queries.get_mut(&id) else {
                 continue;

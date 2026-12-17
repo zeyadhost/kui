@@ -72,46 +72,19 @@ impl fmt::Display for Diagnostic {
     }
 }
 
-// Positional contracts for the built-in renderer, host queries and actions.
-// Restricted proposal dialects use their own validators, not this library.
-fn check_call(name: &str, argc: usize, action: bool) -> Result<(), Diagnostic> {
-    let range = if action {
-        match name {
-            "Set" | "RunLinuxText" => 2..=2,
-            "PinApp" | "InstallApp" => 0..=1,
-            "Reset" => 1..=MAX_NODES,
-            "NativeStopwatch" | "Run" | "ToAssistant" => 1..=1,
-            "Syscall" => 1..=2,
-            "TestStopwatchFault" | "CloseWindow" => 0..=0,
-            _ => {
-                return Err(Diagnostic::new(
-                    ErrorCode::UnknownAction,
-                    "unsupported action",
-                ))
-            }
-        }
-    } else {
-        match name {
-            "Divider" => 0..=0,
-            "Window" | "Slider" => 4..=4,
-            "GroupBox" | "TextField" | "Toggle" | "Switch" | "Col" | "FsWrite" => 2..=2,
-            "Callout" | "Progress" | "TabItem" | "KernelModule" => 3..=3,
-            "Sparkline" | "Table" | "Action" => 1..=1,
-            "Stat" | "Button" | "SyscallDef" => 2..=3,
-            "BarChart" => 2..=6,
-            "Canvas" => 3..=4,
-            "Input" => 1..=5,
-            "Theme" => 1..=4,
-            "Query" => 1..=4,
-            "LogView" | "Mutation" | "KernelTask" | "Form" | "FormControl" => 1..=3,
-            "KernelPatch" | "HardwareDriver" | "Header" | "CardHeader" | "Text" | "TextContent"
-            | "Badge" | "Stack" | "Row" | "Column" | "Card" | "Buttons" | "Tabs" => 1..=2,
-            _ => {
-                return Err(Diagnostic::new(
-                    ErrorCode::UnknownComponent,
-                    "unsupported component",
-                ))
-            }
+fn check_action(name: &str, argc: usize) -> Result<(), Diagnostic> {
+    let range = match name {
+        "Set" | "RunLinuxText" => 2..=2,
+        "PinApp" | "InstallApp" => 0..=1,
+        "Reset" => 1..=MAX_NODES,
+        "NativeStopwatch" | "Run" | "ToAssistant" => 1..=1,
+        "Syscall" => 1..=2,
+        "TestStopwatchFault" | "CloseWindow" => 0..=0,
+        _ => {
+            return Err(Diagnostic::new(
+                ErrorCode::UnknownAction,
+                "unsupported action",
+            ))
         }
     };
     if !range.contains(&argc) {
@@ -142,7 +115,11 @@ impl Budget {
     }
 
     pub(crate) fn text(&mut self, s: &str) -> Result<(), Diagnostic> {
-        self.bytes = self.bytes.saturating_add(s.len());
+        self.output(s.len())
+    }
+
+    pub(crate) fn output(&mut self, bytes: usize) -> Result<(), Diagnostic> {
+        self.bytes = self.bytes.saturating_add(bytes);
         if self.bytes > MAX_EXPANDED_BYTES {
             return Err(Diagnostic::budget("expanded text too large"));
         }
@@ -181,11 +158,21 @@ impl Budget {
         self.charge(depth)?;
         let children = match expr {
             Expr::Call { name, args } => {
-                check_call(name, args.len(), false)?;
+                crate::contracts::component(name)?.check_args(args)?;
+                if name == "Action"
+                    && !matches!(args.first(), Some(Expr::Array(steps))
+                    if steps.iter().all(|step| matches!(step, Expr::Action(_))))
+                {
+                    return Err(Diagnostic::syntax("expected a list of actions"));
+                }
+                args
+            }
+            Expr::Function { function, args } => {
+                function.check(args.len())?;
                 args
             }
             Expr::Action(a) => {
-                check_call(&a.name, a.args.len(), true)?;
+                check_action(&a.name, a.args.len())?;
                 &a.args
             }
             Expr::Array(items) => items,
