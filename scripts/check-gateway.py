@@ -27,7 +27,11 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 live = "--live" in sys.argv
-desktop_wifi = "--desktop-wifi" in sys.argv
+desktop_usb = "--desktop-usb" in sys.argv
+desktop_wifi = "--desktop-wifi" in sys.argv or desktop_usb
+if desktop_usb:
+    builder = runpy.run_path("scripts/make-lab-usb.py")
+    offset = builder["HOME_START"] * 512
 if live and desktop_wifi:
     raise SystemExit("The desktop Wi-Fi fixture is offline only")
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
@@ -133,8 +137,13 @@ def advance_utc_during_pairing():
     keys("meta_l", "down", "ret", "up", "up", "ret")
     keys("tab", "left", "tab", "ret", "tab", "tab", "tab", "tab", "ret")
     read_clock = runpy.run_path("scripts/check-clock.py")["clock_rows"]
-    raw, desktop, utc = read_clock(snap("pair-clock-step"))
-    assert raw == desktop != utc, "Failed to advance guest UTC while pairing"
+    # The settings commit can span several frames on a USB home.
+    for _ in range(5):
+        raw, desktop, utc = read_clock(snap("pair-clock-step"))
+        if raw == desktop != utc:
+            break
+    else:
+        raise AssertionError("Failed to advance guest UTC while pairing")
     setup_menu()  # Return to the same pending session.
 
 
@@ -162,7 +171,7 @@ def guest_pair():
                     advance_utc_during_pairing()
             finally:
                 resume.set()
-        print("Pairing code stayed visible through a failed fetch and recovery")
+        print("Masked pairing display stayed visible through a failed fetch and recovery")
         assert sent.wait(35), "Start did not pair"
         time.sleep(1)
         snap("setup-paired")
@@ -188,7 +197,9 @@ def guest_check():
     time.sleep(.5)
     type_line("gateway key")
     wait_for("\n"+fingerprint+"\n", "reboot")
-    print("Guest retrieved fingerprint after reboot")
+    type_line("gateway status")
+    wait_for("Gateway key "+fingerprint+r" \(persistent\)", "stored")
+    print("Guest retrieved persistent fingerprint after reboot")
     if not live:
         test_ask()
         setup_menu()
@@ -205,6 +216,29 @@ def guest_check():
 
 def openssl(*args):
     subprocess.run(["openssl", *args], cwd=temp, check=True, stderr=subprocess.PIPE)
+
+
+def desktop_input(keys, log):
+    # Exercise the real early keyboard path before the simulated lease.
+    def wait(marker):
+        for _ in range(300):
+            if marker in log.read_bytes():
+                return
+            time.sleep(.1)
+        raise AssertionError("Missing desktop stage: " + marker.decode())
+    network, phrase = secrets.token_hex(5), secrets.token_hex(6)
+    wait(b"F2 connects for this desktop session")
+    keys("f2")
+    wait(b"type the SSID")
+    keys(*network, "ret")
+    wait(b"type passphrase")
+    keys(*phrase, "ret")
+    wait(b"retype passphrase")
+    keys(*phrase, "ret")
+    wait(b"KUI_HELLO")
+    if any(value.encode() in log.read_bytes() for value in (network, phrase)):
+        raise AssertionError("Unexpected keyboard input in boot log")
+    print("Desktop F2 and hidden confirmation passed")
 
 
 def install_desktop_fixture(root):
@@ -224,6 +258,13 @@ def install_desktop_fixture(root):
         use crate::drivers::virtio_net as nic;
         if crate::wifi_desktop() {
             if let Some(mac) = nic::init(devices) {
+                if crate::boot_argument(b"home=desktop-usb") {
+                    let mut session = retry::Session::default();
+                    if session.read(Timer::new().unwrap(), &mut |msg| output(msg, None)).is_err() {
+                        output("fixture: desktop input failed", None);
+                        return Ok(());
+                    }
+                }
                 struct TestRadio(Timer);
                 impl desktop::Device for TestRadio {
                     fn send(&mut self, f: &[u8]) -> Result<()> {
@@ -249,6 +290,8 @@ def install_desktop_fixture(root):
     subprocess.run(["cargo", "build", "--release", "--locked", "--features", "lab-https"],
                    cwd=kernel, check=True, env=dict(os.environ, KUI_BUILD_SHA="0"*40))
     shutil.copyfile(kernel/"target/x86_64-unknown-none/release/kui-kernel", root/"boot/kui-kernel")
+    if desktop_usb:
+        return  # Exercise the image builder's actual Limine entry.
     cfg = root/"boot/limine/limine.conf"
     cfg.write_text(cfg.read_text().replace("    protocol: limine",
         "    protocol: limine\n    cmdline: intel-wifi=desktop wifi-wpa2=prompt", 1))
@@ -283,9 +326,9 @@ def provision_tls():
         s.settimeout(80)
     tcp.listen(4)
 
-    # Only the temporary ISO trusts this CA. Never replace build/kui.iso.
+    # Only the temporary guest trusts this CA. Keep production images intact.
     root = temp/"iso_root"
-    shutil.copytree("build/iso_root", root)
+    shutil.copytree("build/wifi-root" if desktop_usb else "build/iso_root", root)
     if desktop_wifi:
         install_desktop_fixture(root)
     subprocess.run(["build/tools/sdk/bin/musl-gcc", "-Os", "-march=x86-64", "-mno-avx", "-static",
@@ -294,9 +337,15 @@ def provision_tls():
                     "-o", root/"boot/gateway.elf", "userspace/gateway.c",
                     "build/tools/bearssl-0.6/build/libbearssl.a"], check=True)
     subprocess.run([sys.executable, "scripts/pack-bin.py", root/"boot"], check=True)
-    subprocess.run(["xorriso", "-as", "mkisofs", "-R", "-r", "-J", "-b", "boot/limine/limine-bios-cd.bin",
-                    "-no-emul-boot", "-boot-load-size", "4", "-boot-info-table", root, "-o", image],
-                   check=True, stderr=subprocess.PIPE)
+    if desktop_usb:
+        builder["create"](root, image, timeout="0", desktop=True)
+        with image.open("r+b") as f:
+            f.seek(offset)
+            f.write(disk.read_bytes())  # Disposable home with the test CA.
+    else:
+        subprocess.run(["xorriso", "-as", "mkisofs", "-R", "-r", "-J", "-b", "boot/limine/limine-bios-cd.bin",
+                        "-no-emul-boot", "-boot-load-size", "4", "-boot-info-table", root, "-o", image],
+                       check=True, stderr=subprocess.PIPE)
 
     def serve():
         token = encode(os.urandom(32))
@@ -478,7 +527,7 @@ def pairing_errors():
 
 
 def offline_demo():
-    # A new boot must have lost the forgotten key. No network and no COM1 peer.
+    # No stored key or usable route. An unrelated NIC must not change that.
     keys("f3")
     time.sleep(.5)
     type_line("gateway status")
@@ -512,7 +561,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         temp = Path(folder)
         disk = temp/"home"
-        image = temp/("production.iso" if live else "fixture.iso")
+        image = temp/("fixture.img" if desktop_usb else "production.iso" if live else "fixture.iso")
         provision()
         devices = ("-drive", f"file={disk},if=none,id=home,format=raw", "-device", "virtio-blk-pci,drive=home",
                    "-netdev", "user,id=nic", "-device", "virtio-net-pci,netdev=nic,disable-legacy=on")
@@ -521,15 +570,26 @@ if __name__ == "__main__":
             live_vector()
         elif not desktop_wifi:
             pairing_errors()
+        medium = dict(boot_iso=image)
+        if desktop_usb:
+            medium = dict(boot_usb=image, boot_input=desktop_input)
+            devices = devices[4:]
+            before = image.read_bytes()
         for label, test in [("first", guest_pair), ("again", guest_check)]:
-            with boot(temp, label, boot_iso=image, devices=devices, delay=.085, captures=temp) as (keys, snap):
+            with boot(temp, label, **medium, devices=devices, delay=.13 if desktop_usb else .085,
+                      captures=temp) as (keys, snap):
                 test()
             if desktop_wifi:
                 assert b"[net] Intel 8260 online, DHCP bound" in (temp/(label+".log")).read_bytes()
-            if secret in disk.read_bytes() or secret in (temp/(label+".log")).read_bytes():
+            storage = (image if desktop_usb else disk).read_bytes()
+            if desktop_usb:
+                assert storage[:offset+512] == before[:offset+512], "boot media or marker modified"
+                assert storage[offset+512:] != before[offset+512:], "no USB home commit"
+                before = storage
+            if secret in storage or secret in (temp/(label+".log")).read_bytes():
                 raise AssertionError("unexpected plaintext on disk or serial")
         if desktop_wifi:
-            with boot(temp, "disconnect", boot_iso=image, devices=devices, delay=.085,
+            with boot(temp, "disconnect", **medium, devices=devices, delay=.085,
                       captures=temp, controls=True) as (keys, snap, rpc):
                 rpc("set_link", name="nic", up=False)
                 keys("f3")
@@ -539,7 +599,40 @@ if __name__ == "__main__":
                 assert "Intel 8260 offline: fixture disconnected" in history
                 assert history.count("desktop disconnected, DMA off") == 1
                 print("Simulated disconnect retired the interface once.")
-        with boot(temp, "offline", boot_iso=image if desktop_wifi else None,
-                  devices=devices[:4], delay=.085, captures=temp) as (keys, snap):
-            offline_demo()
+        if desktop_usb:
+            # Fresh production image, no simulated 8260. The available
+            # Ethernet NIC and separate tagged disk must both be ignored.
+            stick = temp/"production.img"
+            shutil.copyfile("build/kui-8260-desktop.img", stick)
+            decoy = disk.read_bytes()
+            spare = ("-drive", f"file={disk},if=none,id=decoy,format=raw",
+                     "-device", "virtio-blk-pci,drive=decoy", "-netdev", "user,id=lan,restrict=on",
+                     "-device", "virtio-net-pci,netdev=lan")
+            with boot(temp, "offline", boot_usb=stick, devices=spare, delay=.085,
+                      captures=temp) as (keys, snap):
+                report = (temp/"offline.log").read_bytes()
+                assert b"[block] home=usb-partition sectors=8192" in report
+                assert b"[net] Intel 8260 offline" in report
+                offline_demo()
+            other = shutil.copyfile(stick, temp/"duplicate.img")
+            duplicate = ("-drive", f"file={other},if=none,id=duplicate,format=raw",
+                         "-device", "usb-storage,bus=xhci.0,drive=duplicate,removable=on")
+            with boot(temp, "duplicate", boot_usb=stick, devices=duplicate, captures=temp):
+                report = (temp/"duplicate.log").read_bytes()
+                assert b"multiple desktop USB homes" in report and b"[home] RAM only" in report
+            assert other.read_bytes() == stick.read_bytes()
+            # Removing the marker must not send the key to another disk.
+            with stick.open("r+b") as f:
+                f.seek(offset)
+                f.write(bytes(512))
+            with boot(temp, "untagged", boot_usb=stick, devices=spare, captures=temp):
+                report = (temp/"untagged.log").read_bytes()
+                assert b"requires a mounted tagged /home" in report
+                assert b"[net] Intel 8260 offline" in report and b"[home] RAM only" in report
+            assert decoy == disk.read_bytes()
+            print("Production UEFI USB selected only its tagged home and refused Ethernet fallback")
+        else:
+            with boot(temp, "offline", boot_iso=image if desktop_wifi else None,
+                      devices=devices[:4], delay=.085, captures=temp) as (keys, snap):
+                offline_demo()
         print("Guest forget, demo fallback and plaintext checks passed")

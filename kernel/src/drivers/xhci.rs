@@ -506,7 +506,19 @@ fn firmware_handoff(base: u64, hcc: u32) -> bool {
 }
 
 #[cfg(feature = "wifi-probe")]
-pub(super) fn rescan_for_lab_log() {
+pub(super) fn pause_ms(ms: u64) {
+    let start = crate::arch::pic_pit::uptime_ms();
+    for _ in 0..ms * 100_000 {
+        if crate::arch::pic_pit::uptime_ms().saturating_sub(start) >= ms {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(feature = "wifi-probe")]
+pub(super) fn retry_storage_discovery() {
+    pause_ms(350);
     for controller in STATE.lock().iter_mut() {
         controller.retry_unbound();
     }

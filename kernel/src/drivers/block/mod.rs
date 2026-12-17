@@ -3,6 +3,8 @@
 //! DMA is confined to driver-owned frames. A timeout takes a device offline
 //! rather than reusing a buffer while the controller may still own it.
 mod ahci;
+#[cfg(feature = "lab-https")]
+mod desktop_usb;
 mod fat;
 mod partition;
 pub use fat::imports;
@@ -33,6 +35,8 @@ enum Transport {
     Nvme(nvme::Controller),
     Ata(ata::Ide),
     Usb(super::xhci::Volume),
+    #[cfg(feature = "lab-https")]
+    DesktopUsb(super::xhci::Volume),
 }
 
 struct Disk {
@@ -83,9 +87,17 @@ impl Disk {
             Transport::Nvme(_) => "nvme",
             Transport::Ata(_) => "ata",
             Transport::Usb(_) => "usb",
+            #[cfg(feature = "lab-https")]
+            Transport::DesktopUsb(_) => "usb-partition",
         }
     }
     fn accepts(&mut self) -> bool {
+        #[cfg(feature = "lab-https")]
+        if let Transport::DesktopUsb(volume) = &self.transport {
+            if !desktop_usb::layout(volume) {
+                return false;
+            }
+        }
         let mut first = [0u8; SECTOR];
         self.sectors >= MIN_SECTORS
             && self.io(0, Request::Read(&mut first))
@@ -101,6 +113,16 @@ impl Disk {
             Transport::Nvme(n) => n.io(lba, request),
             Transport::Ata(a) => a.io(lba, request),
             Transport::Usb(u) => u.io(lba, request),
+            #[cfg(feature = "lab-https")]
+            Transport::DesktopUsb(u) => {
+                // SYNCHRONIZE CACHE uses the same device-wide CDB as raw USB.
+                let physical = if matches!(request, Request::Flush) {
+                    0
+                } else {
+                    desktop_usb::START + lba
+                };
+                u.io(physical, request)
+            }
         };
         if !ok {
             self.failed = true;
@@ -188,6 +210,11 @@ pub fn init() {
     if crate::wifi_lab() {
         return;
     }
+    #[cfg(feature = "lab-https")]
+    if desktop_usb::requested() {
+        desktop_usb::bind();
+        return;
+    }
     let devices = pci::scan_all();
     let mut paravirtual = None;
     for dev in &devices {
@@ -226,6 +253,11 @@ pub fn mount_capacity() -> Option<u64> {
     }
     without_interrupts(|| {
         let mut home = HOME.lock();
+        // The self-contained image never switches to another disk on remount.
+        #[cfg(feature = "lab-https")]
+        if desktop_usb::requested() {
+            return home.as_ref().filter(|d| !d.failed).map(|d| d.sectors);
+        }
         if home.is_none() {
             for volume in super::xhci::volumes() {
                 let mut disk = Disk::new(volume.sectors, Transport::Usb(volume));
@@ -242,7 +274,12 @@ pub fn mount_capacity() -> Option<u64> {
 pub fn release_usb() {
     without_interrupts(|| {
         let mut home = HOME.lock();
-        if matches!(home.as_ref().map(|disk| &disk.transport), Some(Transport::Usb(_))) {
+        if home.as_ref().is_some_and(|disk| match disk.transport {
+            Transport::Usb(_) => true,
+            #[cfg(feature = "lab-https")]
+            Transport::DesktopUsb(_) => true,
+            _ => false,
+        }) {
             *home = None;
         }
     })

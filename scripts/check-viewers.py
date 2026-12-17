@@ -20,18 +20,29 @@ iso = Path("build/kui.iso").resolve()
 
 @contextlib.contextmanager
 def boot(temp, label, image=None, demo=False, *, delay=.16, captures=None,
-         nic="none", devices=(), controls=False, manual_bridge=False, observe=None, boot_iso=None):
+         nic="none", devices=(), controls=False, manual_bridge=False, observe=None,
+         boot_iso=None, boot_usb=None, boot_input=None):
     qmp, uart = temp / "qmp", temp / "uart"
     for path in (qmp, uart):
         path.unlink(missing_ok=True)
     folder = captures or out
     log = folder / (label + ".log")
-    args = ["qemu-system-x86_64", "-display", "none", "-m", "512M", "-smp", "2",
-            "-drive", f"file={boot_iso or iso},format=raw,if=none,id=boot,readonly=on,media=cdrom",
-            "-device", "ide-cd,drive=boot,bus=ide.1,unit=0,bootindex=1",
-            "-drive", f"file={temp/'state'},format=raw,if=none,id=state",
-            "-device", "ide-hd,drive=state,bus=ide.0,unit=1,serial=kui-widget-state",
-            "-qmp", f"unix:{qmp},server=on,wait=off", "-nic", nic, *devices]
+    args = ["qemu-system-x86_64", "-display", "none", "-m", "512M", "-smp", "2"]
+    if boot_usb:
+        assert not boot_iso
+        firmware = Path(os.getenv("OVMF_DIR", "/usr/share/edk2/x64"))
+        variables = shutil.copyfile(firmware/"OVMF_VARS.4m.fd", temp/"vars.fd")
+        args += ["-drive", f"if=pflash,format=raw,readonly=on,file={firmware}/OVMF_CODE.4m.fd",
+                 "-drive", f"if=pflash,format=raw,file={variables}",
+                 "-device", "qemu-xhci,id=xhci",
+                 "-drive", f"if=none,id=stick,aio=io_uring,format=raw,file={boot_usb}",
+                 "-device", "usb-storage,bus=xhci.0,drive=stick,removable=on,bootindex=1"]
+    else:
+        args += ["-drive", f"file={boot_iso or iso},format=raw,if=none,id=boot,readonly=on,media=cdrom",
+                 "-device", "ide-cd,drive=boot,bus=ide.1,unit=0,bootindex=1"]
+    args += ["-drive", f"file={temp/'state'},format=raw,if=none,id=state",
+             "-device", "ide-hd,drive=state,bus=ide.0,unit=1,serial=kui-widget-state",
+             "-qmp", f"unix:{qmp},server=on,wait=off", "-nic", nic, *devices]
     if not os.getenv("KUI_TCG") and os.access("/dev/kvm", os.R_OK | os.W_OK):
         args += ["-enable-kvm", "-cpu", "host"]
     else:
@@ -55,7 +66,7 @@ def boot(temp, label, image=None, demo=False, *, delay=.16, captures=None,
             for _ in range(300):
                 if vm.poll() is not None:
                     raise RuntimeError("QEMU exited")
-                if log.exists() and b"KUI_HELLO" in log.read_bytes():
+                if log.exists() and (boot_input or b"KUI_HELLO" in log.read_bytes()):
                     break
                 time.sleep(.1)
             else:
@@ -87,6 +98,8 @@ def boot(temp, label, image=None, demo=False, *, delay=.16, captures=None,
                 return path
 
             rpc("qmp_capabilities")
+            if boot_input:
+                boot_input(keys, log)
             time.sleep(.8)
             with observe(vm, rpc, log) if observe else contextlib.nullcontext():
                 yield (keys, snap, rpc) if controls else (keys, snap)

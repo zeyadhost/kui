@@ -179,8 +179,7 @@ pub fn finish(mut report: impl FnMut(&str)) {
     let mut attempted_append = false;
     let reason = loop {
         if attempt > 1 {
-            pause_ms(350);
-            xhci::rescan_for_lab_log();
+            xhci::retry_storage_discovery();
         }
         drives = xhci::volumes()
             .into_iter()
@@ -230,15 +229,5 @@ pub fn finish(mut report: impl FnMut(&str)) {
     }
     report(&format!("lab-log: ERROR {reason}"));
     report("lab-log: continuing to desktop in 5 seconds. Press F1 there to review the boot log.");
-    pause_ms(5000);
-}
-
-fn pause_ms(ms: u64) {
-    let start = crate::arch::pic_pit::uptime_ms();
-    for _ in 0..ms * 100_000 {
-        if crate::arch::pic_pit::uptime_ms().saturating_sub(start) >= ms {
-            break;
-        }
-        core::hint::spin_loop();
-    }
+    xhci::pause_ms(5000);
 }
