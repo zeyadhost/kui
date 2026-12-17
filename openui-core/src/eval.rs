@@ -18,7 +18,8 @@ pub(crate) struct CheckedHost<'a> {
     // Preserve the innermost referenced statement's location, including byte 0.
     origin: Option<usize>,
     // Counter so a pending sibling cannot hide a real error in another prop.
-    pending: usize,
+    pub(crate) pending: usize,
+    pub(crate) polling_request: bool,
 }
 
 impl<'a> CheckedHost<'a> {
@@ -29,6 +30,7 @@ impl<'a> CheckedHost<'a> {
             error: None,
             origin: None,
             pending: 0,
+            polling_request: false,
         }
     }
 
@@ -415,7 +417,7 @@ impl Runtime {
         let mut external = Vec::new();
         for (completed, step) in steps.iter().enumerate() {
             match self.run_step(step, program, host, &mut external, &steps[completed + 1..]) {
-                Ok(true) => break, // the pending mutation owns the continuation
+                Ok(true) => break, // queued mutation or stale action with pending inputs
                 Ok(false) => {}
                 Err(diagnostic) => {
                     return Err(ActionFailure {
@@ -452,6 +454,10 @@ impl Runtime {
                         .map(|e| self.eval_value(e, program, host, 0))
                         .unwrap_or(Value::Null);
                     host.check(offset)?;
+                    // A hit target can outlive the snapshot it was drawn from.
+                    if host.pending != 0 {
+                        return Ok(true);
+                    }
                     let mut candidate = self.clone();
                     candidate.vars.insert(var_name.clone(), val);
                     preflight(program, &candidate)?;
@@ -478,6 +484,9 @@ impl Runtime {
                                 let qname =
                                     args.first().map(|e| self.eval_value(e, program, host, 0));
                                 host.check(stmt.offset)?;
+                                if host.pending != 0 {
+                                    return Ok(true);
+                                }
                                 let Some(Value::Str(qname)) = qname else {
                                     return Err(Diagnostic::syntax(
                                         "expected query or mutation name",
@@ -489,6 +498,9 @@ impl Runtime {
                                     .map(|e| self.eval_value(e, program, host, 0))
                                     .unwrap_or(Value::Null);
                                 host.check(stmt.offset)?;
+                                if host.pending != 0 {
+                                    return Ok(true);
+                                }
                                 if !self.sampled {
                                     return Ok(self.schedule(
                                         ref_name,
@@ -572,8 +584,11 @@ impl Runtime {
         let stmt = program.find(root_name)?;
         if let Expr::Call { name, args } = &stmt.expr {
             if name == "KernelPatch" {
-                // Find the first UI node inside KernelPatch([...])
-                if let Some(Expr::Array(items)) = args.first() {
+                if let Some(first) = args.first() {
+                    let items = match first {
+                        Expr::Array(items) => items.as_slice(),
+                        item => core::slice::from_ref(item),
+                    };
                     let mut ui_children = Vec::new();
                     for item in items {
                         if let Some(node) = self.eval_ui_node(
@@ -596,6 +611,9 @@ impl Runtime {
                             args: alloc::vec![UiProp::Nodes(ui_children)],
                         });
                     }
+                }
+                if host.error.is_some() {
+                    return None;
                 }
                 // Fallback: look for a Window statement if KernelPatch referenced items still streaming
                 if let Some(s) = program.first_window() {
@@ -670,8 +688,12 @@ impl Runtime {
                 let mut resolved_args = Vec::with_capacity(args.len());
                 for (i, (arg, slot)) in args.iter().zip(contract.slots).enumerate() {
                     let pending = host.pending;
-                    let prop = self.eval_prop(arg, *slot, (hint_id, i), program, host, depth + 1);
-                    if pending == host.pending {
+                    let mut prop =
+                        self.eval_prop(arg, *slot, (hint_id, i), program, host, depth + 1);
+                    if pending != host.pending && matches!(slot, Slot::Action) {
+                        // Never expose a partial action list as an active hit target.
+                        prop = UiProp::Val(Value::Null);
+                    } else if pending == host.pending {
                         if let Err(error) = contract.check_prop(i, &prop) {
                             host.fail(error);
                             return None;
@@ -788,8 +810,18 @@ impl Runtime {
         host: &mut CheckedHost<'_>,
         depth: usize,
     ) -> ResolvedAction {
-        let args = act
-            .args
+        // @Run needs the target's request inputs, not the result of the
+        // operation the button is supposed to start.
+        let inputs = match (act.name.as_str(), act.args.first()) {
+            ("Run", Some(Expr::Ident(id))) => match program.find(id).map(|s| &s.expr) {
+                Some(Expr::Call { name, args }) if name == "Query" || name == "Mutation" => {
+                    &args[..args.len().min(2)]
+                }
+                _ => act.args.as_slice(),
+            },
+            _ => act.args.as_slice(),
+        };
+        let args = inputs
             .iter()
             .map(|a| self.eval_value(a, program, host, depth + 1))
             .collect();

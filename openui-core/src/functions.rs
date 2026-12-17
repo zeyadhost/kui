@@ -73,7 +73,14 @@ impl Function {
                     }
                     // Scaling an exact integer can lose low bits before division.
                     if libm::trunc(*n) != *n {
-                        *n = libm::round(*n * factor) / factor;
+                        let scaled = n.abs() * factor;
+                        let mut rounded = libm::round(scaled);
+                        // Multiplication can round up to a false midpoint.
+                        // FMA recovers the signed residual in one rounding.
+                        if rounded - scaled == 0.5 && libm::fma(n.abs(), factor, -scaled) < 0.0 {
+                            rounded -= 1.0;
+                        }
+                        *n = libm::copysign(rounded / factor, *n);
                     }
                 }
                 Ok(value)

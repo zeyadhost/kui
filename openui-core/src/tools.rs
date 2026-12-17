@@ -248,6 +248,17 @@ impl Runtime {
             return None;
         };
         match name.as_str() {
+            // Static dependencies order the poll. Only a query actually read
+            // by this request must be ready, including in a ternary interval.
+            "Query"
+                if host.polling_request
+                    && tools
+                        .queries
+                        .get(id)
+                        .is_none_or(|q| q.state.status != Status::Success) =>
+            {
+                Some(host.pending_value())
+            }
             "Query" => Some(
                 tools
                     .queries
@@ -257,8 +268,8 @@ impl Runtime {
                         // A missing snapshot is distinct from a loaded Null.
                         // Keep the window pollable while its props are pending.
                         match args.get(2) {
+                            None | Some(Expr::Null) => host.pending_value(),
                             Some(e) => self.eval_value(e, p, host, depth + 1),
-                            None => host.pending_value(),
                         }
                     }),
             ),
@@ -342,23 +353,13 @@ impl Runtime {
             }
             return Ok(Vec::new());
         }
+        host.polling_request = true;
         let order = tools.order.clone();
         for id in order {
             let Some(Expr::Call { args, .. }) = p.find(&id).map(|s| &s.expr) else {
                 continue;
             };
-            let tools = &self.tools;
-            let Some(q) = tools.queries.get(&id) else {
-                continue;
-            };
-            if q.deps.iter().any(|d| {
-                tools
-                    .queries
-                    .get(d)
-                    .is_none_or(|dep| dep.state.status != Status::Success)
-            }) {
-                continue;
-            }
+            let pending = host.pending;
             let offset = p.find(&id).map_or(0, |s| s.offset);
             let mut eval = |i: usize| {
                 args.get(i)
@@ -369,6 +370,9 @@ impl Runtime {
             let params = eval(1);
             let interval = eval(3);
             host.check(offset)?;
+            if host.pending != pending {
+                continue;
+            }
             let Value::Str(name) = name else {
                 return Err(Diagnostic::syntax("expected query name").at(offset));
             };

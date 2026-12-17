@@ -395,3 +395,152 @@ fn round_preserves_exact_integers() {
     let view = render("root = Text(@Round(2251799813685199, 1) == 2251799813685199)").unwrap();
     assert_eq!(view.bool_arg(0), Some(true));
 }
+
+fn completed(source: &str) -> openui_core::Program {
+    let mut parser = StreamingParser::new();
+    parser.push_chunk(source).unwrap();
+    parser.finish().unwrap();
+    parser.program
+}
+
+#[test]
+fn patch_checks_single_item_before_window_fallback() {
+    let p = completed("other = Window(\"Unrelated\", 400, 200, [])\nroot = KernelPatch(42)");
+    let err = Runtime::new()
+        .evaluate(&p, &mut Host::default())
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::UnexpectedToken);
+    assert_eq!(err.offset, p.find("root").unwrap().offset);
+    assert_eq!(
+        render("root = KernelPatch(Text(\"ok\"))")
+            .unwrap()
+            .display_arg(0),
+        "ok"
+    );
+}
+
+#[test]
+fn pending_actions_are_unavailable_and_rechecked_on_click() {
+    let p = completed(
+        r#"$x = "keep"
+q = Query("live")
+byName = Mutation(@Lower(q), {})
+byArgs = Mutation("store", {v: q})
+root = Row([Button("Copy", @Set($x, @Upper(q))),
+            Button("Name", @Run(byName)),
+            Button("Args", Action([@Run(byArgs), @Set($x, "ran")]))])"#,
+    );
+    let mut h = Host::default();
+    let mut rt = Runtime::new();
+    let pending = rt.evaluate(&p, &mut h).unwrap().root.unwrap();
+    assert!(pending
+        .children_arg(0)
+        .iter()
+        .all(|b| b.action_arg(1).is_none()));
+    for tick in 0..2 {
+        rt.poll_tools(&p, &mut h, tick).unwrap();
+    }
+    let ready = rt.evaluate(&p, &mut h).unwrap().root.unwrap();
+    let buttons = ready.children_arg(0);
+    rt.run_actions(buttons[0].action_arg(1).unwrap(), &p, &mut h)
+        .unwrap();
+    assert_eq!(rt.get_var("x"), Value::Str("SERVER".into()));
+
+    // Old hit targets can outlive a snapshot. Do not write, schedule or
+    // continue the rest of an action list with unresolved inputs.
+    rt.reset();
+    rt.evaluate(&p, &mut h).unwrap();
+    for button in buttons {
+        rt.run_actions(button.action_arg(1).unwrap(), &p, &mut h)
+            .unwrap();
+        assert_eq!(rt.get_var("x"), Value::Str("keep".into()));
+    }
+    rt.poll_tools(&p, &mut h, 2).unwrap(); // Host panics on any mutation.
+    assert_eq!(h.0, 1);
+}
+
+#[test]
+fn round_distinguishes_below_midpoint_from_exact_tie() {
+    let view = render("root = Sparkline(@Round([0.44999999999999996, -0.44999999999999996, 0.45, 1.25, -1.25], 1))").unwrap();
+    assert_eq!(
+        view.args[0],
+        openui_core::eval::UiProp::Val(Value::Array(
+            [0.4, -0.4, 0.5, 1.3, -1.3]
+                .into_iter()
+                .map(Value::Num)
+                .collect()
+        ))
+    );
+}
+
+#[test]
+fn only_selected_interval_dependencies_block_polling() {
+    use openui_core::tools::Status;
+    let p = completed(
+        r#"a = Query("live", {}, null, $live ? z.used_kb : 1)
+z = Query("missing", {}, {used_kb: 5})
+root = Text("ok")"#,
+    );
+    let mut h = Host::default();
+    let mut rt = Runtime::new();
+    rt.set_var("live", Value::Bool(true));
+    for tick in 0..2 {
+        rt.poll_tools(&p, &mut h, tick).unwrap();
+    }
+    assert_eq!(rt.tool_state("z").unwrap().status, Status::Error);
+    assert_eq!(rt.tool_state("a").unwrap().status, Status::Idle);
+    rt.set_var("live", Value::Bool(false));
+    for tick in 2..4 {
+        rt.poll_tools(&p, &mut h, tick).unwrap();
+    }
+    assert_eq!(rt.tool_state("a").unwrap().status, Status::Success);
+    assert_eq!(h.0, 2);
+}
+
+#[test]
+fn null_fallback_waits_but_a_null_snapshot_is_checked() {
+    for name in ["sys.mem", "null"] {
+        let p = completed(&format!(
+            "q = Query(\"{name}\", {{}}, null, 1)\nroot = Progress(\"Memory\", q.used_kb, 100)"
+        ));
+        let mut rt = Runtime::new();
+        let mut h = Host::default();
+        for tick in 0..2 {
+            assert!(rt.evaluate(&p, &mut h).unwrap().root.is_some());
+            rt.poll_tools(&p, &mut h, tick).unwrap();
+        }
+        let loaded = rt.evaluate(&p, &mut h);
+        if name == "null" {
+            assert_eq!(loaded.unwrap_err().code, ErrorCode::UnexpectedToken);
+        } else {
+            assert_eq!(loaded.unwrap().root.unwrap().num_arg(1), Some(42.));
+        }
+    }
+}
+
+#[test]
+fn poll_waits_for_pending_inputs_but_accepts_null_parameters() {
+    use openui_core::tools::Status;
+    for args in [
+        r#""live", {v: $filter}"#,
+        r#"@Lower($filter), null"#,
+        r#""live", null, null, @Len($filter)"#,
+    ] {
+        let p = completed(&format!(
+            "a = Query({args})\n$filter = @Upper(z)\nz = Query(\"live\")\nroot = Text(\"ok\")"
+        ));
+        let mut rt = Runtime::new();
+        let mut h = Host::default();
+        rt.evaluate(&p, &mut h).unwrap();
+        for tick in 0..2 {
+            rt.poll_tools(&p, &mut h, tick).unwrap();
+            assert_eq!(rt.tool_state("a").unwrap().status, Status::Idle);
+        }
+        assert_eq!(h.0, 1);
+        rt.evaluate(&p, &mut h).unwrap();
+        for tick in 2..4 {
+            rt.poll_tools(&p, &mut h, tick).unwrap();
+        }
+        assert_eq!(h.0, 2);
+    }
+}
