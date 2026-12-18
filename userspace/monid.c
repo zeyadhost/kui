@@ -5,13 +5,14 @@
 #include <sys/wait.h>
 
 static char key[513];
-static int radio;
+static int radio, summary_only;
 static const char host[] = "api.monid.ai";
 
 static enum result post(enum operation op, const char *json, const char *provider,
                         const char *endpoint, struct charge *cost) {
     const char *path = op == DISCOVER  ? "/v1/discover/endpoints"
                        : op == INSPECT ? "/v1/inspect"
+                       : summary_only  ? "/v1/run?output=omit"
                                        : "/v1/run";
     memset(&reply, 0, sizeof reply);
     char header[1024];
@@ -95,6 +96,9 @@ static int fail(enum result result) {
 
 static int worker(int argc, char **argv) {
     const char *provider = DEMO_PROVIDER, *endpoint = DEMO_ENDPOINT, *input = DEMO_INPUT;
+    // The default search only displays the receipt. Its inline output can
+    // exceed MAX_REPLY after billing. Keep full error checks for custom tools.
+    summary_only = argc == 0;
     static char data[4097];
     if (argc == 3) {
         provider = argv[0];

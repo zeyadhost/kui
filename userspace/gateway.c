@@ -11,7 +11,7 @@
 enum { LOAD = 0x4b10, STORE, FORGET, PERSISTENT, KEYPAIR, CANCELLED, NET_STATE, NET_INTERFACE };
 static int ai, nebius;
 // No caller-provided host. A paired credential only ever goes to Thesys.
-static const char nebius_model[] = "deepseek-ai/DeepSeek-R1-0528";
+static const char nebius_model[] = "Qwen/Qwen3-30B-A3B-Instruct-2507";
 static char adapter[32];
 static const char *route;
 static void select_route(void) {

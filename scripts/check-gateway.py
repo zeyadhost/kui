@@ -552,7 +552,7 @@ def provision_tls():
                         raise AssertionError("incorrect bearer")
                     if provider_keys:
                         assert headers[b"host"] == b"api.tokenfactory.nebius.com"
-                        assert data["model"] == "deepseek-ai/DeepSeek-R1-0528"
+                        assert data["model"] == "Qwen/Qwen3-30B-A3B-Instruct-2507"
                     assert data["stream"] and "OpenUI Lang" in data["messages"][0]["content"]
                     assert data["messages"][1]["content"].endswith("User request: test window")
                     channel.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")

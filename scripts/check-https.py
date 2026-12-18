@@ -209,7 +209,8 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket
                 conn.settimeout(10)
                 with conn, context.wrap_socket(conn, server_side=True) as channel:
                     source = channel.makefile("rb")
-                    assert source.readline() == f"POST /v1/{op} HTTP/1.1\r\n".encode()
+                    target = "run?output=omit" if op == "run" else "inspect"
+                    assert source.readline() == f"POST /v1/{target} HTTP/1.1\r\n".encode()
                     headers = dict(line.rstrip().split(b": ", 1) for line in
                                    iter(source.readline, b"\r\n"))
                     assert headers[b"Authorization"] == b"Bearer " + token
@@ -223,7 +224,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket
                                   price=dict(type="PER_CALL", amount=dict(currency="USD", value=.00188)))
                     if op == "run":
                         result.update(status="COMPLETED", providerResponse=dict(httpStatus=200),
-                                      output={"items": []}, billing={"reportedCost": dict(
+                                      outputSizeBytes=103164, billing={"reportedCost": dict(
                                           currency="USD", unit="MICRO_DOLLAR", value=1880)})
                     raw = json.dumps(result).encode()
                     print(f"{op} JSON request {len(body)} B, response {len(raw)} B", flush=True)
