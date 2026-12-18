@@ -4,10 +4,34 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-18
+
+Type `/pulse` in Run to watch kui schedule a task in its bytecode VM. Approve the module and task, then switch from 2 Hz to 10 Hz. The window shows how many calls have run and how many timer ticks elapsed between them. Pause the task and the counter holds still. You can try this offline on the standard ISO. (`53fb561`, [#66](https://github.com/zeyadhost/kui/pull/66))
+
 ### Added
 
-- In Run, `/weather` compares a seven-day forecast against your rain and temperature limits. `/help` looks up a compiler diagnostic on Stack Overflow and lets you request answers separately. `/issues` shortlists public GitHub issues and pull requests for a Markdown worklist in `/home` after approval.
-- The three windows share the Reddit and Terminal Monid budget. Each purchase checks the fixed price first. Browsing cached results is free. Offline samples are labelled. QEMU covers these tools with a local TLS fixture. Live provider responses remain unverified.
+- Open **Start → Apps → Reddit search** or type `/reddit` in Run. Each search checks Monid's $0.001880 quote before sending one paid request. Browse up to 25 posts without another call. (`2bc8d67`, [#65](https://github.com/zeyadhost/kui/pull/65))
+- In Run, `/weather` picks the driest day in a seven-day forecast within your rain and temperature limits. Type a compiler diagnostic into `/help` to search Stack Overflow, then choose whether to pay for answers. In `/issues`, shortlist public GitHub issues and pull requests and approve a save to `/home/worklist.md`. ([`944b0c7`](https://github.com/zeyadhost/kui/commit/944b0c7de4934e25a0ea127a75a8f50d43e3387d), [#69](https://github.com/zeyadhost/kui/pull/69))
+- These three tools share the $0.01 per-boot Monid budget with Reddit search and Terminal. Each checks the fixed price before a purchase. Browsing cached results is free. The windows label offline samples. QEMU tests used a local TLS fixture. Live responses for the three new tools remain unverified. ([#69](https://github.com/zeyadhost/kui/pull/69))
+- Use `/keys` in Run to save, replace or forget a Monid or Nebius Token Factory key. The masked dialog opens with an empty field. The root-only files need a persistent `/home` and are unencrypted on disk. (`94d5a7f`, [#62](https://github.com/zeyadhost/kui/pull/62))
+- In an unpaired guest with a saved Nebius key, Run sends prompts directly to `deepseek-ai/DeepSeek-V4.1-Flash-1017`. The host bridge also accepts a separate Nebius profile for the global or US North endpoint. (`94d5a7f`, [#62](https://github.com/zeyadhost/kui/pull/62), `a7513ff`, [#64](https://github.com/zeyadhost/kui/pull/64))
+- Press **F3** and run `print 192.0.2.40 a4` with your printer's IPv4 address and paper size. The guest checks the printer's capabilities and sends one 600 dpi practice receipt with an eight-character code over IPP. QEMU tests cover Letter, A4 and A5. A physical HP LaserJet M15w print from the Latitude 5450 over Wi-Fi remains unverified. (`53c7e84`, [#67](https://github.com/zeyadhost/kui/pull/67))
+- Build a separate UEFI stick with `make desktop-usb`. It boots the Intel 8260 desktop and keeps the Gateway vault on a tagged 4 MiB home partition. Reboot from the same stick to keep the pairing. (`1359489`, [#59](https://github.com/zeyadhost/kui/pull/59))
+- Choose a network in **Start → Wi-Fi** on an 8260 desktop build. The window shows signal strength and security, accepts a WPA2 passphrase and shows IPv4 and DNS details after joining. Restart to join again after disconnecting. A real Gateway reply over the Latitude's 8260 desktop connection remains unverified. (`f8b444e`, [#60](https://github.com/zeyadhost/kui/pull/60))
+- A dedicated GPT partition on a 512-byte-sector NVMe drive can hold `/home`. kui checks both partition tables, rejects ambiguous or overlapping layouts and rechecks the volume marker and bounds before each write batch. Whole-drive homes still work. (`1e6a46d`, [#61](https://github.com/zeyadhost/kui/pull/61))
+
+### Changed
+
+- OpenUI windows can inspect one VM task with `sys.task` or list tasks with `sys.tasks`. You can review a request to pause a task, resume it or change its rate. Discarding a request cancels the rest of its action list. (`53fb561`, [#66](https://github.com/zeyadhost/kui/pull/66))
+- The offline guest and demo bridge share the desktop examples. Hardware plots heap use, Synth compares notes with concert A and Plasma lets you pause two traces. The libretro sample scores ten attempts at a drill. The Lua samples track flashcard retries and daily reading targets. (`8d4c571`, [#63](https://github.com/zeyadhost/kui/pull/63))
+- The shared prompt shows how to refresh dashboard readings once a second and connect a text field to a named mutation. It asks for a plain window unless the user requests a kernel change. (`a7513ff`, [#64](https://github.com/zeyadhost/kui/pull/64))
+
+### Fixed
+
+- OpenUI actions could stop a task or change the system timer without asking. Both `@Run` and `@Syscall` now require fresh approval for every scheduler or timer edit. Replacing the task or its module invalidates a pending review. (`53fb561`, [#66](https://github.com/zeyadhost/kui/pull/66))
+- The default `monid` search and `make monid-smoke` request only the receipt with `output=omit`. A large result list could previously hide the charge by exceeding the client's reply limit. (`94d5a7f`, [#62](https://github.com/zeyadhost/kui/pull/62))
+- Demo edits use the installed revision of an app or widget, so the next edit can follow one you already accepted. (`8d4c571`, [#63](https://github.com/zeyadhost/kui/pull/63))
+- The guest now waits up to 120 seconds per idle read for the first Nebius response chunk. Later reads keep the 60-second timeout. The guest never repeats the POST automatically. (`a7513ff`, [#64](https://github.com/zeyadhost/kui/pull/64))
 
 ## [0.3.0] - 2026-12-17
 
@@ -153,7 +177,8 @@ The boot ISO grew from 5.35 MB to 28.30 MB. The sources, licenses and build inpu
 - Compact tables keep descenders visible. Text fields align the caret, selection, and horizontal scrolling with the displayed glyphs.
 - In Compact Run, Enter submits and Esc cancels. Keyboard focus is distinct from the default action, and the resize grip and separate action targets remain usable in narrow windows.
 
-[Unreleased]: https://github.com/zeyadhost/kui/compare/v0.3.0...main
+[Unreleased]: https://github.com/zeyadhost/kui/compare/v0.4.0...main
+[0.4.0]: https://github.com/zeyadhost/kui/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/zeyadhost/kui/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/zeyadhost/kui/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/zeyadhost/kui/compare/v0.1.0...v0.2.0
