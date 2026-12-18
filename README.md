@@ -8,11 +8,11 @@
 
 kui is an experimental x86-64 Rust kernel with a framebuffer desktop. It reads OpenUI Lang, draws the controls and connects them to kernel data.
 
-[Release v0.3.0](https://github.com/zeyadhost/kui/releases/tag/v0.3.0) · [Download the x86-64 ISO for BIOS and UEFI](https://github.com/zeyadhost/kui/releases/download/v0.3.0/kui-v0.3.0-x86_64.iso) · [SHA256SUMS](https://github.com/zeyadhost/kui/releases/download/v0.3.0/SHA256SUMS)
+[Release v0.4.0](https://github.com/zeyadhost/kui/releases/tag/v0.4.0) · [Download the x86-64 ISO for BIOS and UEFI](https://github.com/zeyadhost/kui/releases/download/v0.4.0/kui-v0.4.0-x86_64.iso) · [SHA256SUMS](https://github.com/zeyadhost/kui/releases/download/v0.4.0/SHA256SUMS)
 
-Save the ISO and `SHA256SUMS` in the same directory. Run `sha256sum -c --ignore-missing SHA256SUMS` there and look for `kui-v0.3.0-x86_64.iso: OK` before booting. Limine starts Compact by default. You can also choose Classic.
+Save the ISO and `SHA256SUMS` in the same directory. Run `sha256sum -c --ignore-missing SHA256SUMS` there and look for `kui-v0.4.0-x86_64.iso: OK` before booting. Limine starts Compact by default. You can also choose Classic.
 
-The ISO includes Gateway pairing and the `monid` Terminal command. For the [Intel 8260 lab](#intel-8260-probe-and-experimental-desktop-mode), build a separate image with `make wifi-probe`.
+For an offline demo, open **Start → Run** and type [`/pulse`](#edit-a-running-vm-task). The standard ISO also includes Gateway pairing, [Monid tools](#plan-a-day-look-up-a-compiler-error-or-triage-a-repository), [Reddit search](#search-reddit-with-monid) and [receipt printing](#print-a-session-receipt). [Intel 8260 Wi-Fi](#intel-8260-probe-and-experimental-desktop-mode) requires a separate build. Use `make desktop-usb` for the UEFI stick or `make wifi-probe` for the lab ISO and custom desktop entry.
 
 In v0.2.0, the ISO grew from 5.35 MB to 28.30 MB. Of the 14.75 MB in `/userspace-source`, 9.37 MB is the glmark2 archive with the models. The SDK adds 3.92 MB, the program archive 1.45 MB and Intel firmware 0.32 MB.
 
@@ -46,7 +46,7 @@ Use `/widget`, `/widget memory` or `/widget output` in Run to show packets, free
 
 ### Edit a running VM task
 
-Build from source and type `/pulse` in Run. This local [OpenUI program](bridge/examples/pulse.oui) works offline. Press **Right** to review the second change, then **Enter** to load the interval module and schedule the pulse task. **Esc** discards both. The module measures elapsed timer ticks between calls. The desktop samples its result once a second.
+Type `/pulse` in Run. This local [OpenUI program](bridge/examples/pulse.oui) works offline. Press **Right** to review the second change, then **Enter** to load the interval module and schedule the pulse task. **Esc** discards both. The module measures elapsed timer ticks between calls. The desktop samples its result once a second.
 
 [![Pulse asking for permission to pause a running VM task in QEMU](assets/pulse/review.png)](assets/pulse/fast.png)
 
@@ -159,8 +159,8 @@ Open **Start → Run**, type `/keys` and press Enter. Wait for **API keys** befo
 
 This requires a persistent tagged home. The files `/home/.kui-keys/monid` and `/home/.kui-keys/nebius` are root-owned, mode `0600`, in a `0700` directory. **The disk is unencrypted.** Anyone with the image can recover secrets, including older snapshots after replacement or deletion. Keep it private. Forgetting a key does not revoke it.
 
-- Open **Start → Apps → Reddit search** or type `/reddit` in Run to use the saved Monid key. The Terminal command `monid` prints a receipt. The separate Wi-Fi lab meter still uses its boot vault.
-- With no paired Gateway, Run sends the prompt and kernel context directly from kui to `https://api.tokenfactory.nebius.com/v1/chat/completions` using `deepseek-ai/DeepSeek-V4.1-Flash-1017`. This can spend credit. The guest needs network access and the account must support that model. After sending the request, kui waits up to 120 seconds per idle read until the first response chunk and 60 seconds thereafter. It never retries the POST automatically. The phone pairing page and `gateway ask` still target the OpenUI Gateway.
+- Open **Start → Apps → Reddit search** or type `/reddit` in Run. The same saved Monid key works with `/weather`, `/help` and `/issues`. The Terminal command `monid` prints a receipt. The separate Wi-Fi lab meter still uses its boot vault.
+- With a saved Nebius key and no paired Gateway, Run sends the prompt and kernel context directly from kui to `https://api.tokenfactory.nebius.com/v1/chat/completions` using `deepseek-ai/DeepSeek-V4.1-Flash-1017`. This can spend credit. The guest needs network access and the account must support that model. After sending the request, kui waits up to 120 seconds per idle read until the first response chunk and 60 seconds thereafter. It never retries the POST automatically. The phone pairing page and `gateway ask` still target the OpenUI Gateway.
 - To use a **host** key instead, boot an unpaired guest without a saved Nebius key. Set `OPENUI_API_KEY` on the host and run `make run`, or use `make iso` then `./scripts/run.sh --nebius`. The latter reads `~/.config/kui/nebius.env`, a regular file owned by you with mode `0600`. Give it three unquoted `NAME=value` lines for `OPENUI_API_KEY`, `OPENUI_BASE_URL` (`https://api.tokenfactory.nebius.com/v1` or `https://api.tokenfactory.us-north1.nebius.com/v1`) and `OPENUI_MODEL`. The bridge appends `/chat/completions`. Neither path copies keys between guest and host.
 
 `make check-provider-keys` uses temporary credentials and local TLS servers to test masking, file permissions, reboot persistence and both guest clients in QEMU. It checks the direct Nebius model and the [dashboard example](bridge/examples/dashboard.oui) embedded in the shared prompt. It makes no paid requests. To test a slow first reply, run `python3 scripts/check-gateway.py --provider-keys --slow-first-chunk` after building the ISO. The local server waits 65 seconds before responding.
@@ -195,7 +195,9 @@ Each window reads up to seven results from memory through a private OpenUI query
 
 The client checks the fixed USD price before each purchase and sets `maxCost` to that exact amount. A price change or metered quote stops at inspection. A missing saved key or exhausted boot budget stops before network access. The window separates the verified price from the reported charge and labels missing billing. Failures show **Sample** and a reason. Closing a window leaves its job running up to the 45-second deadline. There are no automatic retries. Check Monid runs after a timeout.
 
-`make check-monid-tools` uses a local TLS fixture in QEMU and saves frames under `build/monid-tools/`. These four endpoints still need a live check through Monid.
+`make check-monid-tools` uses a local TLS fixture in QEMU and saves frames under `build/monid-tools/`. The fixture makes no paid calls.
+
+On 18 December 2026 we also ran all four requests against live Monid from QEMU/KVM. `/weather` showed seven days for Cairo. In `/help`, `implicit declaration` brought up seven questions. We chose Stack Overflow question 8440816 and saw seven answer excerpts, including the accepted answer. `/issues` showed seven items from `rust-lang/rust`, with separate labels for issues and pull requests. Each reported charge matched the quote above, for a total of $0.001400.
 
 ## Search Reddit with Monid
 
@@ -249,7 +251,7 @@ Terminal shows the destination, `Checking printer...`, then the code and `Sendin
 
 The Ring-3 command sends IPP 2.0 over plain HTTP to `/ipp/print` on port 631. Use `IPv4:port` for another port. Use a trusted LAN only. Get-Printer-Attributes has eight seconds to confirm `image/pwg-raster`, `sgray_8`, 600×600 dpi PWG support and the selected medium. A missing capability stops the command before Print-Job. Submission has 30 seconds. There are no redirects or automatic retries. If the reply is lost, check the queue before resubmitting. There is no IPPS, authentication, discovery, arbitrary file, PDF or PostScript printing, scanner or printer administration.
 
-`make check-print` uses a local IPP fixture and QEMU. It checks all three full-page rasters, the job response and nine failure paths. The HP LaserJet M15w still needs a physical print over the 8260.
+`make check-print` uses a local IPP fixture and QEMU. It checks all three full-page rasters, the job response and nine failure paths. A physical print from the Latitude 5450 to the HP LaserJet M15w over the 8260 remains unverified.
 
 ### From the host (rung A)
 
@@ -448,9 +450,9 @@ Jobs with a data grant cannot use the network. Responses need a content length o
 
 The SDK includes `esp_at.h` with station status, DNS and TCP functions. Use `resolve -w example.org` to query the station resolver. Local applications take turns owning the serial interface.
 
-An optional ESP32 with [ESP-AT](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/Wi-Fi_AT_Commands.html) on COM2 at 115200 8N1 can use a previously configured station profile. Use `fetch -w` for status, `fetch -w reconnect` to rejoin and `fetch -w https://example.org/` for HTTPS with module DNS and TCP. The radio must support [passive receive](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/TCP-IP_AT_Commands.html). Gateway also tries the station when the guest has no resolver file. kui has no native PCI or USB wireless network interface.
+An optional ESP32 with [ESP-AT](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/Wi-Fi_AT_Commands.html) on COM2 at 115200 8N1 can use a previously configured station profile. Use `fetch -w` for status, `fetch -w reconnect` to rejoin and `fetch -w https://example.org/` for HTTPS with module DNS and TCP. The radio must support [passive receive](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/TCP-IP_AT_Commands.html). Gateway tries the station when the guest has no readable resolver file, except when the Intel 8260 is selected. The standard ISO omits the native Intel 8260 driver. See the separate builds below for desktop Wi-Fi.
 
-`make check-dns` exercises musl getaddrinfo with DHCP and DNS on an isolated virtual link. `make check-https` runs a local DNS and TLS server with a temporary CA, checks name and trust rejection, then boots without a NIC to test the emulated serial adapter. The test requires OpenSSL and a guest CPU with RDRAND. Physical radio operation remains unverified.
+`make check-dns` exercises musl getaddrinfo with DHCP and DNS on an isolated virtual link. `make check-https` runs a local DNS and TLS server with a temporary CA, checks name and trust rejection, then boots without a NIC to test the emulated serial adapter. The test requires OpenSSL and a guest CPU with RDRAND. This test does not exercise a physical ESP32.
 
 ### Intel 8260 probe and experimental desktop mode
 
