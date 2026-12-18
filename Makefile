@@ -117,6 +117,7 @@ monid-smoke:
 	python3 scripts/monid-smoke.py
 
 check-monid: iso
+	python3 scripts/check-https.py --reddit
 	python3 scripts/check-https.py --monid
 
 .PHONY: check-provider-keys

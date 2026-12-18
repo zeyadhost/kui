@@ -282,6 +282,7 @@ impl KuiOs {
                         action: Window(WindowKind::Viewer(app.id())),
                     })
                     .collect();
+                entries.push(Entry::new("Reddit search", Events, Window(WindowKind::Reddit)));
                 entries.extend(self.apps().into_iter().map(|app| {
                     let title = if compact && app == super::KERNEL_APP {
                         String::from("System")

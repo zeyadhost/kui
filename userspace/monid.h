@@ -8,7 +8,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#ifdef MONID_APP
+#define JSON_NODES 8192
+#else
 #define JSON_NODES 4096
+#endif
 #include "gateway-json.h"
 
 enum { CALL_USD_MICRO = 2000, BOOT_USD_MICRO = 10000, MAX_REPLY = 65536 };
@@ -60,13 +64,23 @@ static const char *const message[] = {
 
 #endif
 static struct {
+#ifdef MONID_APP
+    char data[256 * 1024 + 1];
+    size_t limit;
+#else
     char data[MAX_REPLY + 1];
+#endif
     size_t len;
     enum result error;
 } reply;
 
 static int collect(const unsigned char *p, size_t n) {
-    if (n > MAX_REPLY - reply.len)
+    size_t limit = MAX_REPLY;
+#ifdef MONID_APP
+    if (reply.limit)
+        limit = reply.limit;
+#endif
+    if (n > limit - reply.len)
         reply.error = TOO_BIG;
     else if (memchr(p, 0, n))
         reply.error = MALFORMED;
@@ -101,6 +115,12 @@ static int utf8(const unsigned char *p) {
 static int object_json(char *s) {
     if (!utf8((const unsigned char *)s) || !parse(s))
         return 0;
+#ifdef MONID_APP
+    // Only desktop runs use the expanded parser budget. Keep the old
+    // limit for CLI replies, free inspections and user-supplied JSON.
+    if (!reply.limit && used > 4096)
+        return 0;
+#endif
     for (int root = 0; root < used; root++) {
         if (nodes[root].kind != '{')
             continue;
@@ -318,7 +338,9 @@ static int load_key(char *key, size_t cap, const char *path) {
     "buildathon\",\"filter\":\"posts\",\"sort\":\"relevance\"}}"
 
 static char inspection[512], request[4608];
-static int prepare(const char *provider, const char *endpoint, const char *input) {
+static int prepare_capped(const char *provider, const char *endpoint, const char *input, unsigned cap) {
+    if (!cap || cap > CALL_USD_MICRO)
+        return 0;
     static const char alphabet[] =
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.";
     if (!provider[0] || !endpoint[0] || strlen(provider) > 64 || strlen(endpoint) > 192 ||
@@ -341,9 +363,13 @@ static int prepare(const char *provider, const char *endpoint, const char *input
     int n = snprintf(inspection, sizeof inspection, "{\"provider\":\"%s\",\"endpoint\":\"%s\"}",
                      provider, endpoint);
     int m = snprintf(request, sizeof request,
-                     "{\"provider\":\"%s\",\"endpoint\":\"%s\",\"maxCost\":0.%06d,\"input\":%s}",
-                     provider, endpoint, CALL_USD_MICRO, input);
+                     "{\"provider\":\"%s\",\"endpoint\":\"%s\",\"maxCost\":0.%06u,\"input\":%s}",
+                     provider, endpoint, cap, input);
     return n > 0 && n < (int)sizeof inspection && m > 0 && m < (int)sizeof request;
+}
+
+static int prepare(const char *provider, const char *endpoint, const char *input) {
+    return prepare_capped(provider, endpoint, input, CALL_USD_MICRO);
 }
 
 typedef enum result (*post_fn)(enum operation, const char *, const char *, const char *,

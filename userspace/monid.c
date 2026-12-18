@@ -1,11 +1,15 @@
-// One synchronous Monid call. No retries, tool loop, UI or vault access.
+// One synchronous Monid call. No retries or model-selected tools.
+#ifndef MONID_HOST
+#define MONID_APP
+#endif
 #include "https.h"
 #include "monid.h"
+#include "reddit.h"
 #include <signal.h>
 #include <sys/wait.h>
 
 static char key[513];
-static int radio, summary_only;
+static int radio, summary_only, desktop;
 static const char host[] = "api.monid.ai";
 
 static enum result post(enum operation op, const char *json, const char *provider,
@@ -15,9 +19,17 @@ static enum result post(enum operation op, const char *json, const char *provide
                        : summary_only  ? "/v1/run?output=omit"
                                        : "/v1/run";
     memset(&reply, 0, sizeof reply);
+#ifdef MONID_APP
+    if (desktop && op == RUN)
+        reply.limit = sizeof reply.data - 1;
+#endif
     char header[1024];
     read_timeout = 10000;
+#ifdef MONID_FIXTURE
+    const char *error = connect_tls(host, MONID_FIXTURE, FIXTURE_DNS, NULL, radio);
+#else
     const char *error = connect_tls(host, 443, NULL, NULL, radio);
+#endif
     enum result result = CONNECT_FAILED;
     if (!error) {
         int n = snprintf(header, sizeof header,
@@ -32,7 +44,7 @@ static enum result post(enum operation op, const char *json, const char *provide
             result = TLS_FAILED;
         else {
             int status = response_body(collect, 1);
-            if (status > 0)
+            if (!desktop && status > 0)
                 printf("Monid %s HTTP %d\n", op == RUN ? "run" : op == INSPECT ? "inspect" : "discovery", status);
             if (reply.error)
                 result = reply.error;
@@ -40,6 +52,12 @@ static enum result post(enum operation op, const char *json, const char *provide
                 result = br_ssl_engine_last_error(&client.eng) ? TLS_FAILED : HTTP_ERROR;
             else
                 result = decode(op, status, provider, endpoint, cost);
+            if (desktop && result == DONE) {
+                if (op == INSPECT && cost->micros != SEARCH_MICROS)
+                    result = BLOCKED;
+                if (op == RUN)
+                    result = reddit_results(cost, key);
+            }
         }
         if (radio)
             wifi_close();
@@ -58,7 +76,8 @@ static enum result post(enum operation op, const char *json, const char *provide
 
 static enum result run(const char *provider, const char *endpoint, const char *input,
                        struct charge *cost) {
-    if (!prepare(provider, endpoint, input))
+    if (!(desktop ? prepare_capped(provider, endpoint, input, SEARCH_MICROS)
+                  : prepare(provider, endpoint, input)))
         return INVALID_INPUT;
 #ifdef MONID_HOST
     char path[4096];
@@ -82,7 +101,7 @@ static enum result run(const char *provider, const char *endpoint, const char *i
         return NO_KEY;
     if (n)
         key[n] = 0;
-    else if (!load_key(key, sizeof key, "/home/monid.env"))
+    else if (desktop || !load_key(key, sizeof key, "/home/monid.env"))
         return NO_KEY;
     const char *dir = "/tmp";
 #endif
@@ -90,7 +109,13 @@ static enum result run(const char *provider, const char *endpoint, const char *i
 }
 
 static int fail(enum result result) {
-    fprintf(stderr, "monid: %s\n", message[result]);
+    if (desktop) {
+        const char *reason = result == NO_KEY ? "Save a Monid key in Run /keys first." :
+                             result == BLOCKED ? "Price changed or blocked. Check Monid." :
+                             result == TOO_BIG ? "Result too large. Check Monid runs." : message[result];
+        fprintf(stderr, "%s\n", reason);
+    } else
+        fprintf(stderr, "monid: %s\n", message[result]);
     return 1;
 }
 
@@ -98,9 +123,15 @@ static int worker(int argc, char **argv) {
     const char *provider = DEMO_PROVIDER, *endpoint = DEMO_ENDPOINT, *input = DEMO_INPUT;
     // The default search only displays the receipt. Its inline output can
     // exceed MAX_REPLY after billing. Keep full error checks for custom tools.
-    summary_only = argc == 0;
+    summary_only = !desktop && argc == 0;
     static char data[4097];
-    if (argc == 3) {
+    if (desktop) {
+        char query[97];
+        ssize_t n = read(0, query, sizeof query);
+        if (!reddit_input(query, n, data, sizeof data))
+            return fail(INVALID_INPUT);
+        input = data;
+    } else if (argc == 3) {
         provider = argv[0];
         endpoint = argv[1];
         FILE *f = fopen(argv[2], "rb");
@@ -119,6 +150,8 @@ static int worker(int argc, char **argv) {
     clear_bytes(key, sizeof key);
     if (result != DONE)
         return fail(result);
+    if (desktop)
+        return 0;
     // Print only locally formatted numeric data, never arbitrary output,
     // upstream error text, headers, credentials or request parameters.
     printf("COMPLETED %s USD %u.%06u\n", cost.billed ? "charged" : "listed price",
@@ -133,6 +166,12 @@ int main(int argc, char **argv) {
     if (argc)
         return fail(INVALID_INPUT);
 #else
+    // The desktop owns and times out this captured task directly. No
+    // descendant may outlive the job or bypass its private output buffer.
+    if (argc == 1 && !strcmp(*argv, "--reddit")) {
+        desktop = 1;
+        return worker(0, NULL);
+    }
     if (argc && !strcmp(*argv, "-w")) {
         radio = 1;
         --argc;

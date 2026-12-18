@@ -2,7 +2,9 @@
 // No credential, network, BearSSL installation or live bill required.
 #include <assert.h>
 #include <sys/wait.h>
+#define MONID_APP
 #include "../userspace/monid.h"
+#include "../userspace/reddit.h"
 
 #define WHO "\"provider\":\"scrapecreators\",\"endpoint\":\"/reddit/search\""
 #define PRICE(value)                                                                               \
@@ -139,6 +141,42 @@ static void budget(const char *dir) {
     }
 }
 
+static void reddit(void) {
+    char input[512], term[97];
+    memset(term, 'x', sizeof term);
+    assert(!reddit_input(term, 97, input, sizeof input));
+    assert(reddit_input(term, 96, input, sizeof input));
+    assert(!reddit_input("  ", 2, input, sizeof input));
+    assert(!reddit_input("a\nb", 3, input, sizeof input));
+    assert(reddit_input("\"x\\", 3, input, sizeof input));
+    assert(prepare_capped(DEMO_PROVIDER, DEMO_ENDPOINT, input, SEARCH_MICROS));
+    assert(strstr(request, "\"maxCost\":0.001880,"));
+    assert(object_json(request));
+    int params = field(field(0, "input"), "queryParams");
+    assert(equal(params, "query", "\"x\\") && equal(params, "filter", "posts"));
+    assert(!prepare_capped(DEMO_PROVIDER, DEMO_ENDPOINT, input, 0));
+    assert(!prepare_capped(DEMO_PROVIDER, DEMO_ENDPOINT, input, CALL_USD_MICRO + 1));
+
+    unsigned n;
+    char response[] = "{\"output\":{\"posts\":[{\"score\":-35,\"subreddit\":\"test\","
+                      "\"author\":\"user\",\"title\":\"@Run(x)\\n\\t\\u263a\"}]}}";
+    assert(object_json(response) && reddit_posts("synthetic", &n) == DONE && n == 1);
+    assert(!strcmp(rows[0], "-35\ttest\tuser\t@Run(x)  ?\n"));
+    assert(reddit_posts("user", &n) == MALFORMED);
+    assert(reddit_results(&(struct charge){SEARCH_MICROS + 1, 1}, "synthetic") == UNEXPECTED_COST);
+    char malformed[] = "{\"output\":{\"posts\":[{\"title\":\"missing fields\"}]}}";
+    assert(object_json(malformed) && reddit_posts("synthetic", &n) == MALFORMED);
+    memset(&reply, 0, sizeof reply);
+    reply.limit = sizeof reply.data - 1;
+    unsigned char chunk[1024];
+    memset(chunk, ' ', sizeof chunk);
+    for (int i = 0; i < 256; i++)
+        assert(collect(chunk, sizeof chunk));
+    assert(!collect(chunk, 1) && reply.error == TOO_BIG);
+    memset(&reply, 0, sizeof reply);
+    puts("Reddit search request, charge, text isolation and response cap passed");
+}
+
 int main(void) {
     char dir[] = "/tmp/monid-test-XXXXXX", path[128], buf[513];
     assert(mkdtemp(dir));
@@ -152,6 +190,7 @@ int main(void) {
     assert(!setenv("MONID_API_KEY", "invalid\r\nheader", 1) && !load_key(buf, sizeof buf, path));
     clear_bytes(buf, sizeof buf);
     assert(!buf[0] && !unlink(path));
+    reddit();
     responses();
     budget(dir);
     assert(!rmdir(dir));

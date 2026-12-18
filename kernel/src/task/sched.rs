@@ -43,7 +43,7 @@ use process::Process;
 pub mod tty;
 #[cfg(feature = "selftest")]
 pub use ipc::spawn_job;
-pub use ipc::{run_pipeline, spawn_terminal, take_job, JobOutput, Stage};
+pub use ipc::{reddit_search, run_pipeline, spawn_terminal, take_job, JobOutput, Stage};
 
 // Bound interrupt-time round-robin scans. Grow storage only in spawn context.
 const MAX_TASKS: usize = 256;

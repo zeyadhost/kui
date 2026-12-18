@@ -1,6 +1,8 @@
 """Guest DNS, TCP and TLS, using a disposable loopback server and CA."""
 from pathlib import Path
+from hashlib import sha256
 import json
+import select
 import secrets
 import shutil
 import sys
@@ -124,6 +126,96 @@ def command(line, expected, label):
             raise AssertionError((expected, text))
 
 
+def reddit_test():
+    # Every packet is to a loopback fixture. Verify the complete request,
+    # including the quote and the client-controlled endpoint.
+    def respond(op, term, pricing="PER_CALL", value=.00188, posts=None):
+        query, sender = udp.recvfrom(1024)
+        assert query[12:] == b"\x03api\x05monid\x02ai\0\0\1\0\1"
+        udp.sendto(query[:2]+bytes.fromhex("81800001000100000000")+query[12:] +
+                   bytes.fromhex("c00c000100010000003c00040a000202"), sender)
+        sock, _ = tcp.accept()
+        with sock, context.wrap_socket(sock, server_side=True) as channel:
+            with channel.makefile("rb") as source:
+                assert source.readline() == f"POST /v1/{op} HTTP/1.1\r\n".encode()
+                h = dict(line.rstrip().split(b": ", 1) for line in iter(source.readline, b"\r\n"))
+                assert h[b"Authorization"] == b"Bearer " + token
+                request = json.loads(source.read(int(h[b"Content-Length"])))
+                target = dict(provider="scrapecreators", endpoint="/reddit/search")
+                result = dict(target, price=dict(type=pricing, amount=dict(currency="USD", value=value)))
+                if op == "run":
+                    params = dict(query=term, sort="relevance", filter="posts", trim=True)
+                    target.update(maxCost=.00188, input=dict(queryParams=params))
+                    result.update(status="COMPLETED", providerResponse=dict(httpStatus=200),
+                                  output=dict(posts=posts), billing={"reportedCost": dict(
+                                      currency="USD", unit="MICRO_DOLLAR", value=1880)})
+                assert request == target
+                raw = json.dumps(result).encode()
+                channel.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(raw) + raw)
+
+    def search(term):
+        keys("ctrl+a", *term, "ret", "ret")
+
+    def quiet():
+        assert not select.select([tcp, udp], [], [], .6)[0], "Unexpected retry or billed call"
+
+    # Compact 1280x720. Compare just the status and results, excluding
+    # the blinking editor and live desktop counters.
+    def screen(name, digest):
+        deadline = time.monotonic() + 4
+        while True:
+            pixels = editor["region"](snap("reddit-" + name), "674x331+301+182")
+            actual = sha256(pixels).hexdigest()[:20]
+            if actual == digest:
+                return
+            assert time.monotonic() < deadline, (name, actual)
+
+    udp.settimeout(10)
+    tcp.settimeout(6)
+    with boot(temp, "reddit", devices=devices+net, delay=.11, captures=out, boot_iso=iso) as (keys, snap):
+        keys("meta_l", "ret")
+        time.sleep(.4)
+        keys("slash", *"reddit", "ret")
+        snap("reddit-ready")
+        search("kernel")
+        screen("pending", "dfcabaf5d03efcb7aacc")
+        respond("inspect", "kernel")
+        posts = [dict(title=f"Scheduler design {i}", author="guest", subreddit="osdev", score=70+i)
+                 for i in range(12)]
+        respond("run", "kernel", posts=posts)
+        quiet()
+        screen("results", "0341e2b884473796f4db")
+        keys("pgdn")
+        screen("next", "b8350f532bf86ce39f0d")
+        keys("pgup", "ret")
+        screen("return", "0341e2b884473796f4db")
+        quiet()
+        search("metered")
+        respond("inspect", "metered", "PER_RESULT")
+        quiet()
+        screen("metered", "537d505c7315af29f402")
+        search("changed")
+        respond("inspect", "changed", value=.00189)
+        quiet()
+        screen("changed", "c66406bfaf77c356d7a5")
+        search("empty")
+        respond("inspect", "empty")
+        respond("run", "empty", posts=[])
+        quiet()
+        screen("empty", "54ffd147b164e06cd203")
+        search("echo")
+        respond("inspect", "echo")
+        posts[0]["title"] = token.decode()
+        respond("run", "echo", posts=posts)
+        quiet()
+        screen("secret", "f0405c98e508288b87b2")
+        search("limit")
+        quiet()
+        screen("limit", "4eb785d9a2c1ed382dc7")
+    assert token not in (out/"reddit.log").read_bytes()
+    print("Reddit desktop search and shared reservation limits passed")
+
+
 with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
     temp = Path(tmp)
     (temp/"state").write_bytes(b"kui-widget-state-v1\n".ljust(262144,b"\0"))
@@ -145,11 +237,12 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket
     ca = (temp/"ca.der").read_bytes()
     path = b"/home/ca.der"
     payload = struct.pack("<5I", 0o100644, 1000, 1000, len(path), len(ca)) + path + ca
-    popup = "--provider-keys" in sys.argv
+    reddit = "--reddit" in sys.argv
+    popup = "--provider-keys" in sys.argv or reddit
     monid = "--monid" in sys.argv or popup
     if monid:
         token = secrets.token_hex(16).encode()
-    if monid and not popup:
+    if monid and (not popup or reddit):
         path = b"/home/monid.env"
         data = b"MONID_API_KEY=" + token + b"\n"
         payload += struct.pack("<5I", 0o100600, 1000, 1000, len(path), len(data)) + path + data
@@ -166,8 +259,8 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket
     uart = ("-chardev", f"socket,id=radio,path={temp/'radio'},server=on,wait=off",
             "-device", "isa-serial,index=1,chardev=radio")
     if monid:
-        # Change only the packed CA bundle in a disposable image. Boot the
-        # actual shipping binary, with no external NIC or real credentials.
+        # Replace the roots only in this disposable ISO. The desktop fixture
+        # also directs DNS and HTTPS to loopback ports on the host.
         root = temp/"root"
         shutil.copytree("build/iso_root", root)
         sdk = root/"boot/sdk.bin"
@@ -184,6 +277,13 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket
             offset = start + size
         else:
             raise AssertionError("CA bundle missing")
+        if reddit:
+            subprocess.run(["build/tools/sdk/bin/musl-gcc", "-Os", "-march=x86-64", "-mno-avx",
+                            "-static", "-fno-pie", "-no-pie", "-Wl,-z,separate-code",
+                            "-Ibuild/tools/bearssl-0.6/inc", f"-DMONID_FIXTURE={tcp.getsockname()[1]}",
+                            f'-DFIXTURE_DNS="10.0.2.2:{udp.getsockname()[1]}"', "-o", root/"boot/monid.elf",
+                            "userspace/monid.c", "build/tools/bearssl-0.6/build/libbearssl.a"], check=True)
+            subprocess.run([sys.executable, "scripts/pack-bin.py", root/"boot"], check=True)
         iso = temp/"client.iso"
         subprocess.run(["xorriso", "-as", "mkisofs", "-R", "-r", "-J",
                         "-b", "boot/limine/limine-bios-cd.bin", "-no-emul-boot",
@@ -191,11 +291,26 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket
                        check=True, stderr=subprocess.PIPE)
         if popup:
             editor = runpy.run_path("scripts/check-provider-keys.py")
-            with boot(temp, "enter", devices=devices, captures=temp, delay=.105,
+            with boot(temp, "enter", devices=devices + (net if reddit else ()), captures=temp, delay=.105,
                       boot_iso=iso) as (keys, snap):
+                if reddit:
+                    # With only the legacy CLI file, the native window must
+                    # refuse locally before inspecting or reserving a call.
+                    keys("meta_l", "down", "right", "ret")
+                    time.sleep(.35)
+                    keys(*"linux", "ret")
+                    time.sleep(.6)
+                    pixels = editor["region"](snap("reddit-no-key"), "674x331+301+182")
+                    assert sha256(pixels).hexdigest()[:20] == "8ff1cc356a20a8275311"
+                    assert not select.select([tcp, udp], [], [], .2)[0]
+                    shutil.copyfile(temp/"reddit-no-key.png", out/"reddit-no-key.png")
+                    keys("esc")
                 editor["enter"](keys, "monid", token)
             editor["verify_disk"](disk, "monid", token)
             assert token not in (temp/"enter.log").read_bytes()
+        if reddit:
+            reddit_test()
+            sys.exit(0)
         with boot(temp, "monid", devices=devices+uart, delay=.09, captures=out,
                   boot_iso=iso) as (keys, snap):
             radio = threading.Thread(target=radio_peer, args=(True,), daemon=True)
