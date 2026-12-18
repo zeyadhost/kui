@@ -350,6 +350,7 @@ def join_panel(label):
         shutil.copyfile(path, out/path.name)
 
     wait(b"fixture: BAR pair restored")
+    wait(b"wifi: CHUB id=01c9 flags=00000000 len=4 mcc=3030 source=7 n=2")
     wait(b"wifi: NVM req id=1 off=0 len=2048 reply off=0 len=64 type=0 status=0 rx=72")
     wait(b"wifi: NVM req id=12 off=0 len=2048 reply off=0 len=8 type=0 status=0 rx=16")
     if label == "first":

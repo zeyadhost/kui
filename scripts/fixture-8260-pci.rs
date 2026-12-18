@@ -169,7 +169,35 @@ pub fn plan(log: &mut super::Log) -> super::Result<super::regulatory::ChannelPla
     for slot in [0, 10, 15] {
         profile[16 + 4 * slot..20 + 4 * slot].copy_from_slice(&0x109u32.to_le_bytes());
     }
-    let plan = board.plan(Some(&profile), false)?;
+    // Model a boot-time CHUB notification beside the legacy Q0 reply.
+    // A passive scan must still finish. A join gets a fresh GET_CURRENT.
+    let mut notice = vec![0; 64];
+    notice[..12].copy_from_slice(&[8, 0, 0, 0, 0xc9, 1, 0, 0x80, b'0', b'0', 7, 0]);
+    let mut reply = ((4 + profile.len()) as u32).to_le_bytes().to_vec();
+    reply.extend([0xc8, 0, reads, 0]);
+    reply.extend(profile);
+    rx.expect_reply(0xc8, reads)?;
+    rx.pending = Some((0xc8, reads));
+    let mut page = notice.clone();
+    page.extend_from_slice(&reply);
+    rx.page(&page)?;
+    let plan = board.plan(rx.reply.take().as_deref(), false)?;
+    rx.begin_scan(super::association::Band::High, &plan)?;
+    rx.page(&notice)?;
+    let mut done = [0; 24];
+    done[0] = 20;
+    done[4] = 0x0f;
+    done[7] = 0x80;
+    done[14] = 1;
+    rx.page(&done)?;
+    assert!(rx.complete && rx.needs_profile());
+    rx.log_chub(log);
+    rx.expect_reply(0xc8, reads + 1)?;
+    rx.pending = Some((0xc8, reads + 1));
+    reply[6] += 1;
+    rx.page(&reply)?;
+    let plan = board.plan(rx.reply.take().as_deref(), false)?;
+    assert!(!rx.needs_profile());
     let cfg = super::wire::config([0; 6], &plan);
     assert_eq!(&cfg[36..40], &[1, 11, 40, 0]);
     assert_eq!((cfg[4], cfg[8]), (1, 2));

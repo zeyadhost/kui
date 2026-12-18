@@ -179,6 +179,17 @@ impl KeyEvents {
     }
 }
 
+// OpenBSD iwm_mcc_chub_notif and Linux v6.12 iwl_mcc_chub_notif:
+// LE16 MCC, source byte, reserved byte. Geo belongs to the 0xc8 reply.
+// Coalesce bursts without retaining a DMA payload or logging inside page().
+struct Chub {
+    id: u16,
+    flags: u32,
+    len: usize,
+    fields: Option<(u16, u8)>,
+    count: u32,
+}
+
 // FreeBSD if_iwm.c iwm_handle_rxb, OpenBSD if_iwmreg.h iwm_rx_packet.
 // A completed page may contain several 64-byte-aligned notifications.
 // Keep asynchronous events even if they arrive beside a command response.
@@ -197,6 +208,9 @@ pub struct Events {
     pub keys: Option<KeyEvents>,
     pub data: Option<super::ccmp::Probe>,
     plan: Option<ChannelPlan>,
+    chub: Option<Chub>,
+    policy_dirty: bool,
+    tx_armed: bool,
     primary: Option<u16>,
     epoch: u32,
     capture: Option<(u16, u8, usize)>,
@@ -223,7 +237,56 @@ impl Events {
         if self.pending.is_some() || self.capture.is_some() || self.reply.is_some() {
             return Err("command still pending");
         }
+        // Only a query issued AFTER the notice can supersede it. A notice
+        // alongside its reply remains pending, regardless of packet order.
+        // The caller must validate the reply before arming the station.
+        if id == 0xc8 {
+            if self.tx_armed {
+                return Err("cannot refresh an active station");
+            }
+            self.policy_dirty = false;
+        }
         self.capture = Some((id, slot, limit));
+        Ok(())
+    }
+
+    pub fn log_chub(&mut self, log: &mut dyn FnMut(&str)) {
+        if let Some(n) = self.chub.take() {
+            let fields = match n.fields {
+                Some((mcc, source)) => format!("mcc={mcc:04x} source={source}"),
+                None => "mcc=? source=?".into(),
+            };
+            log(&format!(
+                "wifi: CHUB id={:04x} flags={:08x} len={} {fields} n={}",
+                n.id, n.flags, n.len, n.count
+            ));
+        }
+    }
+
+    pub fn needs_profile(&self) -> bool {
+        self.policy_dirty
+    }
+
+    pub fn arm_station(&mut self, ap: &mut Beacon, plan: &ChannelPlan) -> Result<()> {
+        if self.policy_dirty || self.capture.is_some() || self.reply.is_some() {
+            return Err("MCC profile unsettled. Rescan before joining.");
+        }
+        ap.authorize(plan)?;
+        self.tx_armed = true;
+        Ok(())
+    }
+
+    pub fn check_tx(&self) -> Result<()> {
+        if !self.tx_armed {
+            return Err("station has no authorized channel");
+        }
+        self.check_policy()
+    }
+
+    pub fn check_policy(&self) -> Result<()> {
+        if self.tx_armed && self.policy_dirty {
+            return Err("MCC update during connection. Rescan before joining.");
+        }
         Ok(())
     }
 
@@ -502,9 +565,21 @@ impl Events {
                         self.plan = None;
                     }
                     0xc9 | 0x1c9 => {
-                        self.reset_phy();
-                        self.plan = None;
-                        return Err("MCC changed. Scan again.");
+                        // A hint, never a channel grant. Finish this page
+                        // (including Q0 replies) and all passive scan passes.
+                        self.policy_dirty = true;
+                        self.chub = Some(Chub {
+                            id,
+                            flags: raw & !0x3fff,
+                            len: data.len(),
+                            fields: match data {
+                                [lo, hi, source, _] => {
+                                    Some((u16::from_le_bytes([*lo, *hi]), *source))
+                                }
+                                _ => None,
+                            },
+                            count: self.chub.as_ref().map_or(1, |n| n.count.saturating_add(1)),
+                        });
                     }
                     0x2a => self.time_event_notice(data)?,
                     _ => {}

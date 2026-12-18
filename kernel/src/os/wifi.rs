@@ -229,6 +229,9 @@ impl Panel {
         active: bool,
         console: &mut crate::gfx::boot_console::BootConsole,
     ) {
+        if let Some(line) = desktop::take_chub() {
+            console.record(line);
+        }
         if self.current.is_some() && !desktop::link_up() {
             self.offline();
             self.status = "Link lost or lease expired. Restart to reconnect.";

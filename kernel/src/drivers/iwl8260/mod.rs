@@ -137,6 +137,7 @@ fn attempt(
     let mut radio = transport::Radio::new(dev, t, mmio, dma as u32);
     let result = radio.run(&fw, rev, l1, operation, output);
     let log = &mut |s: &str| output(s, None);
+    radio.log_chub(log);
     if let Err(why) | Ok(Outcome::HandshakeFailed(why) | Outcome::NetworkFailed(why)) = &result {
         radio.report(why, log);
     }
