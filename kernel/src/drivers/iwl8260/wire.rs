@@ -3,6 +3,7 @@
 //! layout crosses the device boundary. Numbers below are wire offsets.
 use super::association::{self, Band, Beacon, Exchange};
 use super::firmware::{word, Result};
+use super::regulatory::ChannelPlan;
 use super::{survey::Survey, wpa};
 use alloc::{format, vec::Vec};
 use zeroize::Zeroizing;
@@ -88,25 +89,28 @@ pub fn aux() -> [u8; 48] {
 
 const CAPACITY: usize = 52;
 pub const TAIL: usize = 48 + 8 * CAPACITY;
-pub fn config(mac: [u8; 6]) -> [u8; 36 + CAPACITY] {
+pub fn config(mac: [u8; 6], plan: &ChannelPlan) -> [u8; 36 + CAPACITY] {
     let mut body = [0; 36 + CAPACITY];
     // Linux mvm/scan.c iwl_mvm_fill_scan_config_v1 lists both bands
     // in one config. Version 7 channel descriptors carry the channel number.
-    let channels = Band::ALL.into_iter().flat_map(Band::channels);
-    let count = channels.clone().count();
+    let channels = Band::ALL.into_iter().flat_map(|band| plan.channels(band));
+    let count = Band::ALL
+        .into_iter()
+        .map(|b| plan.channels(b).count())
+        .sum::<usize>();
     put(&mut body, 0, 0x2ef09 | ((count as u32) << 26));
-    put(&mut body, 4, 3);
-    put(&mut body, 8, 3);
+    put(&mut body, 4, plan.tx.into());
+    put(&mut body, 8, plan.rx.into());
     put(&mut body, 12, 0x0fff0fff);
     body[24..28].copy_from_slice(&[10, 110, 44, 90]);
     body[28..34].copy_from_slice(&mac);
     body[34] = 1;
-    for (n, &channel) in channels.enumerate() {
+    for (n, channel) in channels.enumerate() {
         body[36 + n] = channel;
     }
     body
 }
-pub fn scan(band: Band) -> [u8; TAIL + 1220] {
+pub fn scan(band: Band, plan: &ChannelPlan) -> [u8; TAIL + 1220] {
     let mut body = [0; TAIL + 1220];
     put(&mut body, 8, 2);
     // Passive, pass all, iteration complete, adaptive dwell. No probe
@@ -114,8 +118,8 @@ pub fn scan(band: Band) -> [u8; TAIL + 1220] {
     put(&mut body, 12, 0x202c);
     body[16..24].copy_from_slice(&[10, 110, 44, 2, 10, 0, 44, 1]);
     put(&mut body, 40, 2);
-    body[45] = band.channels().len() as u8;
-    for (n, &channel) in band.channels().iter().enumerate() {
+    body[45] = plan.channels(band).count() as u8;
+    for (n, channel) in plan.channels(band).enumerate() {
         body[48 + 8 * n + 4] = channel;
         body[48 + 8 * n + 5] = 1;
     }
@@ -126,14 +130,14 @@ pub fn scan(band: Band) -> [u8; TAIL + 1220] {
 // OpenBSD if_iwmreg.h iwm_rx_phy_info, iwm_rx_mpdu_res_start and
 // NetBSD if_iwm.c iwm_get_signal_strength. Energy is the magnitude in dBm.
 pub fn signal(data: &[u8]) -> Option<(u16, i16)> {
-    let channel = u16::from_le_bytes(data.get(22..24)?.try_into().ok()?);
+    let data = data.get(..68)?; // require the full legacy PHY notification
+    let channel = u16::from_le_bytes(data[22..24].try_into().ok()?);
     let energy = data
         .get(28..31)?
         .iter()
         .copied()
         .filter(|n| *n != 0)
         .min()?;
-    Band::for_channel(channel)?;
     Some((channel, -i16::from(energy)))
 }
 // At most one incoming EAPOL-Key. M1 can share the association RX page,
@@ -192,7 +196,11 @@ pub struct Events {
     auth_retried: bool,
     pub keys: Option<KeyEvents>,
     pub data: Option<super::ccmp::Probe>,
-    phy_gp2: u32,
+    plan: Option<ChannelPlan>,
+    primary: Option<u16>,
+    epoch: u32,
+    capture: Option<(u16, u8, usize)>,
+    pub reply: Option<Vec<u8>>,
     pub session_active: bool,
     pub disconnect: Option<(&'static str, u16)>,
     session_uid: Option<u32>,
@@ -202,17 +210,45 @@ pub struct Events {
     pub last_len: usize,
     pub pending: Option<(u16, u8)>,
     pub last: u16,
-    pub status: u32,
-    phy: Option<(u16, i16)>,
+    phy: Option<(u16, i16, u32, u32)>,
 }
 impl Events {
+    // Only these two read-only commands may copy a bounded reply from DMA.
+    pub fn expect_reply(&mut self, id: u16, slot: u8) -> Result<()> {
+        let limit = match id {
+            0x88 => 8 + 2048,
+            0xc8 => 16 + 51 * 4,
+            _ => return Err("unexpected reply command"),
+        };
+        if self.pending.is_some() || self.capture.is_some() || self.reply.is_some() {
+            return Err("command still pending");
+        }
+        self.capture = Some((id, slot, limit));
+        Ok(())
+    }
+
+    fn reset_phy(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.phy = None;
+        self.primary = None;
+    }
+
+    pub fn begin_station(&mut self, primary: u16) {
+        self.reset_phy();
+        self.primary = Some(primary);
+    }
+
     // Reuse the firmware scan slot only after its completion notification.
-    pub fn begin_scan(&mut self, band: Band) -> Result<()> {
+    pub fn begin_scan(&mut self, band: Band, plan: &ChannelPlan) -> Result<()> {
         if self.scanning {
             return Err("previous scan still active");
         }
+        if plan.channels(band).next().is_none() {
+            return Err("empty scan pass");
+        }
         self.complete = false;
-        self.phy = None;
+        self.reset_phy();
+        self.plan = Some(plan.clone());
         self.scan_band = band;
         self.scanning = true;
         Ok(())
@@ -298,7 +334,7 @@ impl Events {
     }
 
     pub fn begin_exchange(&mut self, exchange: Exchange) {
-        self.phy = None;
+        self.begin_station(exchange.channel);
         self.exchange_frames = 0;
         self.exchange = Some(exchange);
     }
@@ -338,7 +374,7 @@ impl Events {
         if self.exchange.is_some() {
             self.exchange_frames = self.exchange_frames.saturating_add(1);
         }
-        let Some((channel, dbm)) = self.phy.take() else {
+        let Some((channel, dbm, gp2, _)) = self.phy.filter(|p| p.3 == self.epoch) else {
             if let Some(probe) = &mut self.data {
                 probe.rx.missing_phy = probe.rx.missing_phy.saturating_add(1);
             }
@@ -353,8 +389,8 @@ impl Events {
             return Ok(());
         }
         if self.scanning {
-            if Band::for_channel(channel) == Some(self.scan_band) {
-                self.survey.observe(data, channel, dbm, self.phy_gp2);
+            if let Some(plan) = &self.plan {
+                self.survey.observe(data, channel, dbm, gp2, plan);
             }
         } else if let Some(exchange) = &mut self.exchange {
             exchange.reply(data, channel);
@@ -381,15 +417,20 @@ impl Events {
             let id = u16::from_le_bytes([page[4], page[5]]);
             self.last = id;
             self.last_len = data.len();
-            self.status = word(data, 0).unwrap_or(0);
             if id == 2 {
                 return Err("firmware error response");
             }
             if page[7] == 0 && self.pending == Some((id, page[6])) {
-                if id == 0x17 && (data.len() != 4 || self.status != 1) {
+                if let Some((cmd, slot, limit)) = self.capture.take() {
+                    if (cmd, slot) != (id, page[6]) || data.len() > limit {
+                        return Err("invalid command reply");
+                    }
+                    self.reply = Some(data.to_vec());
+                }
+                if id == 0x17 && (data.len() != 4 || word(data, 0)? != 1) {
                     return Err("CCMP station key rejected");
                 }
-                if id == 0x18 && (data.len() < 4 || self.status & 0xff != 1) {
+                if id == 0x18 && (data.len() < 4 || word(data, 0)? & 0xff != 1) {
                     return Err("station status");
                 }
                 if id == 0x2b && word(data, 0)? != 0 {
@@ -434,8 +475,19 @@ impl Events {
                         || self.keys.is_some()
                         || self.data.is_some() =>
                     {
-                        self.phy = signal(data);
-                        self.phy_gp2 = word(data, 4).unwrap_or(0);
+                        // One PHY can describe several MPDUs. A malformed or
+                        // out-of-pass notification invalidates the old sample.
+                        self.phy = signal(data).and_then(|(ch, dbm)| {
+                            let allowed = if self.scanning {
+                                self.plan
+                                    .as_ref()?
+                                    .get(ch)
+                                    .is_some_and(|c| c.may_listen && c.band == self.scan_band)
+                            } else {
+                                self.primary == Some(ch)
+                            };
+                            allowed.then_some((ch, dbm, word(data, 4).ok()?, self.epoch))
+                        });
                     }
                     0xc1 => self.mpdu(data)?,
                     // iwl_umac_scan_complete, UID zero. An iteration or a beacon
@@ -446,7 +498,13 @@ impl Events {
                         }
                         self.complete = true;
                         self.scanning = false;
-                        self.phy = None;
+                        self.reset_phy();
+                        self.plan = None;
+                    }
+                    0xc9 | 0x1c9 => {
+                        self.reset_phy();
+                        self.plan = None;
+                        return Err("MCC changed. Scan again.");
                     }
                     0x2a => self.time_event_notice(data)?,
                     _ => {}

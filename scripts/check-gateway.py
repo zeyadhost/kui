@@ -281,8 +281,12 @@ fn execute(devices: &[PciDevice], operation: Operation, log: &mut super::Log) ->
     if matches!(operation, Operation::Scan) && JOINS.load(Ordering::Relaxed) == 1 {
         return Err("fixture scan failure");
     }
-    let mut survey = Survey::default();
-    for (i, ch) in [6u8, 1, 11].into_iter().enumerate() {
+    let plan = super::fixture::plan()?;
+    let mut survey = match &operation {
+        Operation::Join(keys, selected) => Survey::for_network(&keys.ssid).select(Some(*selected)),
+        _ => Survey::default(),
+    };
+    for (i, ch) in [40u8, 1, 11].into_iter().enumerate() {
         let mut f = alloc::vec![0u8; 36];
         f[0] = 0x80;
         f[4..10].fill(255);
@@ -290,18 +294,24 @@ fn execute(devices: &[PciDevice], operation: Operation, log: &mut super::Log) ->
         f[16] = 2;
         f[32] = 100;
         f[34] = if i == 1 { 1 } else { 17 };
-        f.extend([0, 1, 65 + ch, 1, 4, 0x82, 0x84, 11, 22, 3, 1, ch, 5, 4, 1, 2, 0, 0]);
+        f.extend([0, 1, 65 + ch]);
+        if i == 0 { f.extend([1, 8, 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108]); }
+        else { f.extend([1, 4, 0x82, 0x84, 11, 22]); }
+        f.extend([3, 1, ch, 5, 4, 1, 2, 0, 0]);
         if i == 0 { f.extend(super::wpa::RSNE); }
         let mut data = (f.len() as u32).to_le_bytes().to_vec();
         data.extend(f);
         data.extend(3u32.to_le_bytes());
-        survey.observe(&data, ch.into(), -42 - 17 * i as i16, 1);
+        survey.observe(&data, ch.into(), -42 - 17 * i as i16, 1, &plan);
     }
     let rows = survey.snapshot();
     assert!(rows.len() == 3 && rows[0].security == Security::Wpa2);
     scanned(rows.clone());
-    if let Operation::Join(keys, channel) = operation {
-        assert!(keys.ssid == rows[0].name && channel == rows[0].channel);
+    if let Operation::Join(keys, selected) = operation {
+        assert!(keys.ssid == rows[0].name && selected == rows[0].identity);
+        let ap = survey.result.ok_or("fixture station missing")?;
+        assert_eq!(&ap.phy()[16..20], &[0, 40, 0, 0]);
+        log("fixture: approved OFDM primary 40, width 20 MHz");
         let join = JOINS.fetch_add(1, Ordering::Relaxed);
         if join == 0 { return Err("M3 timeout"); }
         super::ccmp::acquire(42, |slot, _, _, _| {
@@ -385,6 +395,7 @@ def join_panel(label):
                 if label == "first":
                     capture("stale")
             keys("ret")
+    assert log.read_bytes().count(b"fixture: approved OFDM primary 40") == 5
     assert log.read_bytes().count(b"fixture: BAR pair restored") == 10
     if label == "first":
         keys("ret")

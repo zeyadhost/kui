@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Keep selection independent of the eight-row display budget.
 use super::{
-    association::{advertisement, Beacon},
+    association::{advertisement, Band, Beacon},
     firmware::Result,
+    regulatory::ChannelPlan,
 };
 use alloc::{format, string::String, vec::Vec};
 use core::fmt::Write;
@@ -14,24 +15,41 @@ const ROWS: usize = 8;
 pub enum Security {
     Open,
     Locked,
+    ListenOnly,
     Wpa2,
+}
+
+// Never format the station identity for serial or the exported log.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Identity {
+    pub band: Band,
+    pub channel: u16,
+    pub bssid: [u8; 6],
 }
 
 #[derive(Clone)]
 pub struct Row {
     pub name: Zeroizing<Vec<u8>>,
-    pub channel: u16,
+    pub identity: Identity,
     pub dbm: i16,
     pub security: Security,
     requested: bool,
 }
 
 impl Row {
-    pub fn associated(ssid: &[u8], channel: u16, dbm: i16) -> Self {
+    pub fn high(&self) -> bool {
+        self.identity.band == Band::High
+    }
+
+    pub fn associated(ap: &Beacon) -> Self {
         Self {
-            name: Zeroizing::new(ssid.to_vec()),
-            channel,
-            dbm,
+            name: Zeroizing::new(ap.name().to_vec()),
+            identity: Identity {
+                band: ap.band,
+                channel: ap.channel,
+                bssid: ap.bssid,
+            },
+            dbm: ap.dbm,
             security: Security::Wpa2,
             requested: true,
         }
@@ -41,7 +59,7 @@ impl Row {
 #[derive(Default)]
 pub struct Survey {
     target: Option<Zeroizing<Vec<u8>>>,
-    preferred: Option<u16>,
+    selected: Option<Identity>,
     rows: Vec<Row>,
     truncated: bool,
     nearest: Option<i16>,
@@ -56,8 +74,8 @@ impl Survey {
         }
     }
 
-    pub fn prefer_channel(mut self, channel: Option<u16>) -> Self {
-        self.preferred = channel;
+    pub fn select(mut self, selected: Option<Identity>) -> Self {
+        self.selected = selected;
         self
     }
 
@@ -71,8 +89,8 @@ impl Survey {
         if self.target.is_none() {
             return;
         }
-        let low = self.rows.iter().any(|r| r.requested && r.channel <= 11);
-        let high = self.rows.iter().any(|r| r.requested && r.channel > 11);
+        let low = self.rows.iter().any(|r| r.requested && !r.high());
+        let high = self.rows.iter().any(|r| r.requested && r.high());
         output(
             match (low, high) {
                 (true, true) => "wifi: requested network heard on both 2.4 GHz and 5 GHz",
@@ -84,7 +102,10 @@ impl Survey {
         );
     }
 
-    pub fn observe(&mut self, data: &[u8], channel: u16, dbm: i16, gp2: u32) {
+    pub fn observe(&mut self, data: &[u8], channel: u16, dbm: i16, gp2: u32, plan: &ChannelPlan) {
+        let Some(rule) = plan.get(channel).filter(|c| c.may_listen) else {
+            return;
+        };
         let Some(ad) = advertisement(data, channel) else {
             return;
         };
@@ -95,21 +116,27 @@ impl Survey {
             }
             target.as_slice() == ad.ssid
         });
-        self.record(ad, channel, dbm, requested);
-        if self.target.is_some() && !requested {
-            return;
-        }
-        // A panel row is a prior observation. Rank fresh eligible beacons
-        // across both bands and use the selected channel only to break ties.
-        if self.result.as_ref().is_some_and(|old| {
-            old.dbm > dbm
-                || (old.dbm == dbm && (self.preferred != Some(channel) || old.channel == channel))
-        }) {
+        let identity = Identity {
+            band: rule.band,
+            channel,
+            bssid: ad.bssid,
+        };
+        self.record(ad, identity, dbm, requested, plan);
+        // A typed lab name can select any eligible candidate. A panel join
+        // requires the exact row again, even across firmware restarts.
+        if !rule.may_join
+            || (self.target.is_some() && !requested)
+            || self.selected.is_some_and(|selected| selected != identity)
+            || self.result.as_ref().is_some_and(|old| old.dbm >= dbm)
+        {
             return;
         }
         let Some(mut ap) = ad.eligible(dbm) else {
             return;
         };
+        if ap.authorize(plan).is_err() {
+            return;
+        }
         if let Some(target) = &self.target {
             if ap.enable_wpa(target).is_err() {
                 return;
@@ -119,37 +146,38 @@ impl Survey {
         self.result = Some(ap);
     }
 
-    // One strongest observation per visible name and band. Pin the requested name
+    // Prefer a joinable AP within each name and band. Pin the requested name
     // even if eight other networks are louder. Never bound selection by rows.
     fn record(
         &mut self,
         ad: super::association::Advertisement<'_>,
-        channel: u16,
+        identity: Identity,
         dbm: i16,
         requested: bool,
+        plan: &ChannelPlan,
     ) {
         let name = ad.ssid;
-        let security = || {
-            if !ad.private() {
-                Security::Open
-            } else if ad
-                .eligible(dbm)
-                .is_some_and(|mut ap| ap.enable_wpa(name).is_ok())
-            {
-                Security::Wpa2
-            } else {
-                Security::Locked
-            }
+        let security = if !plan.get(identity.channel).is_some_and(|c| c.may_join) {
+            Security::ListenOnly
+        } else if !ad.private() {
+            Security::Open
+        } else if ad
+            .eligible(dbm)
+            .is_some_and(|mut ap| ap.authorize(plan).is_ok() && ap.enable_wpa(name).is_ok())
+        {
+            Security::Wpa2
+        } else {
+            Security::Locked
         };
         if let Some(row) = self
             .rows
             .iter_mut()
-            .find(|r| r.name.as_slice() == name && (r.channel <= 11) == (channel <= 11))
+            .find(|r| r.name.as_slice() == name && r.identity.band == identity.band)
         {
-            if row.dbm < dbm {
-                row.channel = channel;
+            if (security == Security::Wpa2, dbm) > (row.security == Security::Wpa2, row.dbm) {
+                row.identity = identity;
                 row.dbm = dbm;
-                row.security = security();
+                row.security = security;
             }
             return;
         }
@@ -171,8 +199,8 @@ impl Survey {
         }
         self.rows.push(Row {
             name: Zeroizing::new(name.to_vec()),
-            security: security(),
-            channel,
+            security,
+            identity,
             dbm,
             requested,
         });
@@ -213,7 +241,7 @@ impl Survey {
                 &format!(
                     "wifi: #{} channel={} RSSI={} dBm requested={}",
                     i + 1,
-                    row.channel,
+                    row.identity.channel,
                     row.dbm,
                     if self.target.is_none() {
                         "n/a"
@@ -255,7 +283,9 @@ impl Survey {
         if self.target.is_none() {
             return self.result.ok_or("no eligible infrastructure beacon");
         }
-        self.result.ok_or(if self.rows.iter().any(|r| r.requested) {
+        self.result.ok_or(if self.selected.is_some() {
+            "Selected AP unavailable or restricted. Scan again."
+        } else if self.rows.iter().any(|r| r.requested) {
             "requested network heard but no compatible WPA2 AP"
         } else {
             "requested network not found on scanned 2.4 or 5 GHz channels"

@@ -16,6 +16,7 @@ mod firmware;
 mod log_record;
 mod pci_reset;
 mod prompt;
+mod regulatory;
 #[cfg(feature = "lab-https")]
 mod reply;
 mod retry;
@@ -90,7 +91,7 @@ pub(super) enum Operation<'a> {
     #[cfg(feature = "lab-https")]
     Scan,
     #[cfg(feature = "lab-https")]
-    Join(wpa::Credentials, u16),
+    Join(wpa::Credentials, survey::Identity),
 }
 
 fn run(dev: &PciDevice, t: Timer, output: &mut Output) -> core::result::Result<(), StopError> {

@@ -15,6 +15,7 @@ fn setup() -> (association::Beacon, wpa::DataKeys, wire::Events) {
         rsc: 4,
     };
     let mut e = wire::Events::default();
+    e.begin_station(ap.channel);
     e.data = Some(ccmp::Probe::new(&ap, LOCAL, XID, &keys));
     (ap, keys, e)
 }
@@ -415,8 +416,8 @@ fn dhcp_counts_filtered_frames_and_stops_on_disconnect_before_lease() {
         .transmit(&ap, &k, 4, 0x1000)
         .unwrap();
     let wrong = response(2, true, 6, |b| b[4] ^= 1);
+    e.page(&wrong[128..]).unwrap(); // no PHY in this epoch yet
     e.page(&wrong).unwrap();
-    e.page(&wrong[128..]).unwrap(); // no PHY, do not reuse an old channel
     e.page(&wrong).unwrap(); // replay, not counted as verified twice
     let data = e.data.as_ref().unwrap();
     let rx = &data.rx;

@@ -156,14 +156,13 @@ impl Radio {
             self.read(LOAD)
         ));
         log(&format!(
-            "wifi: rx={}/{} wp={:x} idle={:08x} service={:08x} last={:04x}/{:08x} rx_len={} PCI={:08x}",
+            "wifi: rx={}/{} wp={:x} idle={:08x} service={:08x} last={:04x} rx_len={} PCI={:08x}",
             self.rx,
             self.closed(),
             self.read(RX_WRITE),
             self.read(0x1c44),
             self.read(0x1e20),
             self.events.last,
-            self.events.status,
             self.events.last_len,
             self.dev.read32(4)
         ));
@@ -451,6 +450,12 @@ impl Radio {
         self.write(0x460, u32::from(self.tx));
         self.receive(1_000_000, "command timeout", |e| e.pending.is_none())
     }
+    fn command_reply(&mut self, id: u16, data: &[u8]) -> Result<Vec<u8>> {
+        self.events.expect_reply(id, self.tx)?;
+        self.command(id, data)?;
+        self.events.reply.take().ok_or("missing command reply")
+    }
+
     fn boot(
         &mut self,
         image: &Image,
@@ -487,9 +492,9 @@ impl Radio {
         self.stage = "scheduler";
         self.scheduler(alive.scd)
     }
-    fn phy(&mut self, fw: &Firmware, image: &Image) -> Result<()> {
+    fn phy(&mut self, phy: u32, image: &Image) -> Result<()> {
         let mut payload = [0; 12];
-        payload[..4].copy_from_slice(&fw.phy.to_le_bytes());
+        payload[..4].copy_from_slice(&phy.to_le_bytes());
         payload[4..].copy_from_slice(image.calibration);
         self.command(0x6a, &payload)
     }
@@ -506,7 +511,7 @@ impl Radio {
         output: &mut Output,
     ) -> Result<Outcome> {
         let log = &mut |s: &str| output(s, None);
-        let (input, keys, scan_only, channel) = match operation {
+        let (input, keys, scan_only, selected) = match operation {
             super::Operation::Boot(mut session) => {
                 self.stage = "local WPA2 input";
                 let keys = session
@@ -518,12 +523,18 @@ impl Radio {
             #[cfg(feature = "lab-https")]
             super::Operation::Scan => (None, None, true, None),
             #[cfg(feature = "lab-https")]
-            super::Operation::Join(keys, channel) => (None, Some(keys), false, Some(channel)),
+            super::Operation::Join(keys, selected) => (None, Some(keys), false, Some(selected)),
         };
         self.boot(&fw.init, rev, l1, fw.phy, "INIT", log)?;
+        self.stage = "read NVM";
+        let board = super::regulatory::BoardProfile::read(fw.phy, |request| {
+            self.command_reply(0x88, request)
+        })?;
+        let phy =
+            (fw.phy & !0x00ff_0000) | (u32::from(board.tx) << 16) | (u32::from(board.rx) << 20);
         self.stage = "calibrate";
-        self.command(0x98, &3u32.to_le_bytes())?;
-        self.phy(fw, &fw.init)?;
+        self.command(0x98, &u32::from(board.tx).to_le_bytes())?;
+        self.phy(phy, &fw.init)?;
         self.receive(3_000_000, "INIT_COMPLETE timeout", |e| e.init_done)?;
         let mut db: Vec<_> = core::mem::take(&mut self.events.calibration);
         if db.is_empty() {
@@ -552,18 +563,32 @@ impl Radio {
         self.store(CSS + PAGE, fw.runtime.pages[1]);
         self.command(0x14f, &wire::paging(self.address(CSS)))?;
         self.stage = "runtime PHY";
-        self.command(0x98, &3u32.to_le_bytes())?;
+        self.command(0x98, &u32::from(board.tx).to_le_bytes())?;
         for row in db {
             self.command(0x6c, &row)?
         }
-        self.phy(fw, &fw.runtime)?;
+        self.phy(phy, &fw.runtime)?;
         self.command(0x9b, &[3, 0, 0, 0, 16, 0, 0, 0])?;
         self.stage = "DQA";
         self.command(0x500, &[0; 4])?;
         self.write(0x460, 0x100);
         self.command(0x1d, &wire::AUX_QUEUE)?;
         self.command(0x18, &wire::aux())?;
-        self.scan(output, keys, input, scan_only, channel)
+        self.stage = "channel policy";
+        let profile = if board.lar {
+            if !fw.supports_mcc() {
+                return Err("unsupported LAR firmware profile");
+            }
+            Some(self.command_reply(0xc8, &super::regulatory::mcc_request())?)
+        } else {
+            None
+        };
+        let plan = board.plan(
+            profile.as_deref(),
+            crate::boot_argument(b"wifi-indoor=confirmed"),
+        )?;
+        log(&format!("wifi: {}", plan.summary()));
+        self.scan(output, keys, input, scan_only, selected, &plan)
     }
     fn scan(
         &mut self,
@@ -571,7 +596,8 @@ impl Radio {
         keys: Option<Credentials>,
         input: Option<&mut Session>,
         scan_only: bool,
-        channel: Option<u16>,
+        selected: Option<super::survey::Identity>,
+        plan: &super::regulatory::ChannelPlan,
     ) -> Result<Outcome> {
         self.stage = "scan config";
         // OpenBSD if_iwm.c IWM_WFMP_MAC_ADDR_0/1 fallback byte order.
@@ -581,22 +607,25 @@ impl Radio {
         if a & 1 != 0 || mac == [0; 6] {
             return Err("no valid WFMP address");
         }
-        self.command(0x10c, &wire::config(mac))?;
+        self.command(0x10c, &wire::config(mac, plan))?;
         if let Some(k) = &keys {
-            self.events.survey =
-                super::survey::Survey::for_network(&k.ssid).prefer_channel(channel);
+            self.events.survey = super::survey::Survey::for_network(&k.ssid).select(selected);
         }
         for band in association::Band::ALL {
+            let channels: Vec<_> = plan.channels(band).collect();
+            if channels.is_empty() {
+                continue;
+            }
             self.stage = match band {
                 association::Band::Low => "2.4 GHz passive scan",
                 association::Band::High => "5 GHz passive scan",
             };
             output(
-                &format!("wifi: {} channels {:?}", self.stage, band.channels()),
+                &format!("wifi: {} channels {:?}", self.stage, channels),
                 None,
             );
-            self.events.begin_scan(band)?;
-            self.command(0x10d, &wire::scan(band))?;
+            self.events.begin_scan(band, plan)?;
+            self.command(0x10d, &wire::scan(band, plan))?;
             self.receive(5_000_000, "scan completion timeout", |e| e.complete)?;
         }
         #[cfg(feature = "lab-https")]
@@ -609,11 +638,20 @@ impl Radio {
         self.stage = "network selection";
         let ap = core::mem::take(&mut self.events.survey).finish(output)?;
         let log = &mut |s: &str| output(s, None);
+        let channel = plan
+            .get(ap.channel)
+            .filter(|c| c.may_join)
+            .ok_or("selected channel no longer permitted")?;
         log(&format!(
-            "wifi: scan complete, strongest channel={} RSSI={} dBm ({} GHz)",
+            "wifi: scan complete, selected channel={} RSSI={} dBm ({} GHz) 20 MHz limits={:?}",
             ap.channel,
             ap.dbm,
-            if ap.channel > 14 { "5" } else { "2.4" }
+            if ap.band == association::Band::High {
+                "5"
+            } else {
+                "2.4"
+            },
+            channel.tx_limit_source
         ));
         self.associate(mac, &ap, output, keys, input)
     }
@@ -1056,7 +1094,7 @@ pub(super) struct Handoff {
 #[cfg(feature = "lab-https")]
 impl Handoff {
     pub(super) fn network(&self) -> super::survey::Row {
-        super::survey::Row::associated(self.ap.name(), self.ap.channel, self.ap.dbm)
+        super::survey::Row::associated(&self.ap)
     }
 }
 

@@ -73,9 +73,7 @@ impl Panel {
     fn update_scan(&mut self) {
         let (mut rows, current) = desktop::take_scan();
         if let Some(active) = &current {
-            rows.retain(|row| {
-                row.name != active.name || (row.channel <= 11) != (active.channel <= 11)
-            });
+            rows.retain(|row| row.name != active.name || row.high() != active.high());
             self.status = "Connected. Open Start > Gateway setup to pair.";
         } else {
             self.status = if rows.is_empty() {
@@ -138,7 +136,7 @@ impl Panel {
                 self.selected = index;
                 self.details = true;
                 self.status = if self.editable() {
-                    "Enter joins the strongest matching AP. F2 shows or hides."
+                    "Enter joins this access point. F2 shows or hides."
                 } else if self.current.is_some() && index == 0 {
                     "Connected. Signal is from the joining scan."
                 } else if self.current.is_some() || desktop::ended() {
@@ -314,6 +312,7 @@ fn label(row: &Row) -> Zeroizing<String> {
 }
 fn security(row: &Row) -> &'static str {
     match row.security {
+        Security::ListenOnly => "Listen only",
         Security::Open => "Open",
         Security::Locked => "Locked",
         Security::Wpa2 => "WPA2-PSK",
@@ -357,16 +356,16 @@ impl Panel {
             );
             fb.draw_text_clipped(x + 98, y + 6, w - 98, &label(row), p.text, true);
             c.style.rule(fb, x, y + 40, w);
-            let band = if row.channel <= 11 {
-                "2.4 GHz"
-            } else {
-                "5 GHz"
-            };
+            let band = if !row.high() { "2.4 GHz" } else { "5 GHz" };
             let mut detail = |i, title: &str, value: &str| {
                 fb.draw_text_clipped(x, y + 56 + i * 29, 144, title, p.muted, false);
                 fb.draw_text_clipped(x + 150, y + 56 + i * 29, w - 150, value, p.text, true);
             };
-            detail(0, "Band / channel", &format!("{band}  /  {}", row.channel));
+            detail(
+                0,
+                "Band / channel",
+                &format!("{band}  /  {}", row.identity.channel),
+            );
             detail(1, "Signal", &format!("{} dBm", row.dbm));
             detail(
                 2,
@@ -510,7 +509,7 @@ impl Panel {
                 x + w - 140,
                 top + 8,
                 52,
-                &format!("ch {}", row.channel),
+                &format!("ch {}", row.identity.channel),
                 p.muted,
                 false,
             );

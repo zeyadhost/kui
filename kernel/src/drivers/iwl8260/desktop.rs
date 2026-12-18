@@ -150,7 +150,7 @@ pub(crate) fn request(
             }
             Operation::Join(
                 super::prompt::credentials(row.name.clone(), password)?,
-                row.channel,
+                row.identity,
             )
         }
     };
