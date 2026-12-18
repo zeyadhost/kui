@@ -37,7 +37,7 @@ impl Search {
         self.first = 0;
         self.posts.clear();
         self.submitted = self.query.trim().into();
-        if let Some(pid) = task::sched::reddit_search(self.submitted.as_bytes()) {
+        if let Some(pid) = task::sched::monid_job("--reddit", self.submitted.as_bytes()) {
             self.job = Some((pid, pic_pit::uptime_ms() + 45_000));
             self.status = "Checking the fixed price and searching Reddit...".into();
         } else {

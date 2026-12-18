@@ -79,7 +79,7 @@ fn window_icon(style: ChromeStyle, kind: WindowKind, title: &str, name: Option<&
         WindowKind::Power(_) => IconKind::Power,
         #[cfg(feature = "lab-https")]
         WindowKind::Wifi => IconKind::Watch,
-        WindowKind::Reddit => IconKind::Events,
+        WindowKind::Desk(_) | WindowKind::Reddit => IconKind::Events,
         WindowKind::Gateway => IconKind::Gateway,
         WindowKind::ControlPreview => IconKind::Computer,
         WindowKind::OpenUi | WindowKind::AppPreview => match app_icon(title) {
@@ -128,7 +128,7 @@ fn pane_label(fb: &mut Framebuffer, r: Rect, label: &str, pal: &Win95Palette) {
 pub(super) struct NativeControls<'a> {
     pub style: ControlStyle,
     pub(super) input: ControlInput<'a>,
-    hits: Vec<HitTarget>,
+    pub(super) hits: Vec<HitTarget>,
 }
 
 impl NativeControls<'_> {
@@ -218,7 +218,7 @@ impl KuiOs {
         pointed: bool,
     ) -> WindowView {
         // Do not let a palette supplied by the same reply hide native consent.
-        let trusted = self.shell.windows[index].review.is_some() || self.shell.windows[index].kind == WindowKind::Reddit;
+        let trusted = self.shell.windows[index].review.is_some() || matches!(self.shell.windows[index].kind, WindowKind::Reddit | WindowKind::Desk(_));
         #[cfg(feature = "lab-https")]
         let trusted = trusted || self.shell.windows[index].kind == WindowKind::Wifi;
         let base = if trusted {
@@ -247,7 +247,7 @@ impl KuiOs {
                 WindowKind::Surface(_) | WindowKind::Terminal | WindowKind::Files | WindowKind::Viewer(_) => WindowFooter::ResizeOnly,
                 #[cfg(feature = "lab-https")]
                 WindowKind::Wifi => WindowFooter::None,
-                WindowKind::About | WindowKind::Reddit => WindowFooter::None,
+                WindowKind::About | WindowKind::Desk(_) | WindowKind::Reddit => WindowFooter::None,
                 WindowKind::Run | WindowKind::Power(_) | WindowKind::Gateway
                     if controls.is_compact() => WindowFooter::ResizeOnly,
                 _ => WindowFooter::Status,
@@ -286,6 +286,16 @@ impl KuiOs {
             WindowKind::About => self.draw_about(fb, chrome.body, controls),
             #[cfg(feature = "lab-https")]
             WindowKind::Wifi => self.wifi.draw(fb, chrome.body, &mut native, active),
+            WindowKind::Desk(tool) => {
+                let app = &mut self.desks[tool.slot()];
+                app.draw(fb, chrome.body, &mut native, active, &mut self.shell.windows[index]);
+                if let Some(review) = &self.shell.windows[index].review {
+                    native.hits.clear();
+                    let h = super::mutations::HEIGHT;
+                    let panel = Rect::new(chrome.body.x, chrome.body.y + chrome.body.h - h, chrome.body.w, h);
+                    native.review(fb, panel, review);
+                }
+            }
             WindowKind::Reddit => self.reddit.draw(fb, chrome.body, &mut native, active),
             WindowKind::Gateway => self.draw_gateway_setup(fb, chrome.body, &mut native),
             WindowKind::Power(action) => {

@@ -58,7 +58,7 @@ impl KernelHost for View<'_> {
                 Vec::new(),
                 Vec::new(),
             );
-            for row in rows {
+            for (i, row) in rows.iter().enumerate() {
                 let Row::Day {
                     date,
                     high,
@@ -74,10 +74,12 @@ impl KernelHost for View<'_> {
                 {
                     best = Some((*rain, date, high, condition));
                 }
-                dates.push(text(date));
-                highs.push(text(format!("{high} C")));
-                chances.push(text(format!("{rain}%")));
-                conditions.push(text(condition));
+                if (self.index..self.index + 4).contains(&i) {
+                    dates.push(text(date));
+                    highs.push(text(format!("{high} C")));
+                    chances.push(text(format!("{rain}%")));
+                    conditions.push(text(condition));
+                }
                 labels.push(text(format!("{}  {rain}%", date.get(5..)?)));
                 values.push(Value::Num(*rain as f64));
             }

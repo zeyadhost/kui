@@ -237,7 +237,8 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket
     ca = (temp/"ca.der").read_bytes()
     path = b"/home/ca.der"
     payload = struct.pack("<5I", 0o100644, 1000, 1000, len(path), len(ca)) + path + ca
-    reddit = "--reddit" in sys.argv
+    tools = "--monid-tools" in sys.argv
+    reddit = "--reddit" in sys.argv or tools
     popup = "--provider-keys" in sys.argv or reddit
     monid = "--monid" in sys.argv or popup
     if monid:
@@ -246,6 +247,13 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket
         path = b"/home/monid.env"
         data = b"MONID_API_KEY=" + token + b"\n"
         payload += struct.pack("<5I", 0o100600, 1000, 1000, len(path), len(data)) + path + data
+    if tools:
+        # Give /resume a real, harmless stored document with an interval query.
+        framed = (b']]>openui:content\nroot = Window("Clock", 400, 180, [Text(clock.time)])\n'
+                  b'clock = Query("sys.rtc", {}, null, 1)\n\n]]>openui:end\n')
+        for path, mode, data in [(b"/home/.kui-openui", 0o40700, b""),
+                                 (b"/home/.kui-openui/latest", 0o100600, framed)]:
+            payload += struct.pack("<5I", mode, 0, 0, len(path), len(data)) + path + data
     header = struct.pack("<8sQI", b"KUIHOME1", 1, len(payload))
     with disk.open("r+b") as f:
         f.seek(disk.stat().st_size//2)
@@ -291,6 +299,10 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket
                        check=True, stderr=subprocess.PIPE)
         if popup:
             editor = runpy.run_path("scripts/check-provider-keys.py")
+            if tools:
+                runpy.run_path("scripts/check-monid-tools.py")["check"](
+                    boot, temp, devices+net, iso, editor, disk, token, udp, tcp, context)
+                sys.exit(0)
             with boot(temp, "enter", devices=devices + (net if reddit else ()), captures=temp, delay=.105,
                       boot_iso=iso) as (keys, snap):
                 if reddit:

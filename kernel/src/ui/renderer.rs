@@ -44,6 +44,8 @@ pub enum HitKind {
     #[cfg(target_os = "none")]
     #[cfg(feature = "lab-https")]
     Wifi(crate::os::wifi::Action),
+    #[cfg(target_os = "none")]
+    Desk(crate::os::desk::Action),
     RedditSearch,
     RedditPage(bool),
     RedditInput(FieldView),

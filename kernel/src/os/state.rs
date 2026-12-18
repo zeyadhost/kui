@@ -89,6 +89,7 @@ pub(super) enum WindowKind {
     About,
     #[cfg(feature = "lab-https")]
     Wifi,
+    Desk(super::desk_snapshot::Tool),
     Reddit,
     Gateway,
     Power(crate::drivers::power::Action),

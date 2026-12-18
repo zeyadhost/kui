@@ -39,6 +39,7 @@ pub(super) fn replay_receipt(count: usize, reference: &str) -> String {
 
 enum Proposal {
     Declarations(Pending),
+    Worklist(String),
     Action(Edit, ReviewCall),
 }
 
@@ -50,6 +51,11 @@ pub(super) struct Review {
 }
 
 impl Review {
+    pub(super) fn worklist(id: PayloadId, text: String) -> Self {
+        let effect = format!("Create /home/worklist.md ({} bytes). Never overwrite an existing file.", text.len());
+        Self::from_effects(id, Proposal::Worklist(text), alloc::vec![effect])
+    }
+
     pub fn new(batch: Pending) -> Self {
         let effects = batch
             .changes()
@@ -227,6 +233,17 @@ impl KuiOs {
         let reference = review.reference();
         let batch = match review.proposal {
             Proposal::Declarations(batch) => batch,
+            Proposal::Worklist(text) => {
+                let approved = hit.choice == Choice::Approve;
+                let status = if approved {
+                    super::desk::write_worklist(&text)
+                } else {
+                    "Discarded worklist. No file written.".into()
+                };
+                self.desks[super::desk_snapshot::Tool::Issues.slot()].notice = status.clone();
+                self.state.log(format!("[REVIEW] {status} ({reference})"));
+                return;
+            }
             Proposal::Action(edit, call) => {
                 let result = if matches!(hit.choice, Choice::Approve) {
                     self.state.commit_edit(edit)
