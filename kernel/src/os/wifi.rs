@@ -258,6 +258,9 @@ impl Panel {
         if let Some(line) = desktop::take_chub() {
             console.record(line);
         }
+        if let Some(reason) = desktop::take_link_error() {
+            console.record(alloc::format!("wifi: Intel 8260 offline: {reason}"));
+        }
         if self.current.is_some() && !desktop::link_up() {
             self.offline("Link lost or lease expired. Press R to scan again.");
         }

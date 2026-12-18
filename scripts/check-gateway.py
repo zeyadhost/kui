@@ -185,6 +185,32 @@ def guest_pair():
         assert sent.wait(35), "Start did not pair"
         time.sleep(1)
         snap("setup-paired")
+        if desktop_wifi:
+            # First request on the original lease, before Terminal or reboot.
+            keys("meta_l", "ret")
+            time.sleep(.5)
+            type_line("make a network meter")
+            check_render("meter")
+            keys("meta_l", "ret")
+            time.sleep(.5)
+            type_line("fixture stop")
+            time.sleep(.8)
+            snap("stop")
+            keys("meta_l", "ret")
+            time.sleep(.5)
+            type_line("fixture fault")
+            time.sleep(.8)
+            keys("f1")
+            path = snap("stop-history")
+            has_row = runpy.run_path("scripts/check-boot-console.py")["has_row"]
+            for line in ("paired", "connected, POST sent", "HTTP 200", "first statement", "end",
+                         "stopped at request: exit 42", "stopped at request: CPU fault 6"):
+                assert has_row(path, "gateway: " + line + " [Intel 8260 bound]"), line
+            trace = (temp/"first.log").read_bytes()
+            assert b"gateway: stopped at request: exit 42 [Intel 8260 bound]" in trace
+            assert b"make a network meter" not in trace and fingerprint.encode() not in trace
+            print("Paired Run streamed before reboot. F1 distinguished exit 42 and CPU fault 6 from link loss.")
+            keys("esc")
         keys("f3")
         time.sleep(.5)
         type_line("gateway status")
@@ -444,6 +470,12 @@ def join_panel(label):
         def pixels(name, crop):
             return subprocess.check_output([shutil.which("magick") or "convert",
                 temp/(name + ".png"), "-crop", crop, "-depth", "8", "gray:-"])
+        # Compact tray, 1280x720. Compare the actual 16x16 glyph, not the clock.
+        icon = "16x16+1133+694"
+        down = pixels("available", icon)
+        up = pixels("connected", icon)
+        assert down == pixels("dhcp-offer", icon) and down != up
+        assert len(set(down)) > 1 and len(set(up)) > 1
         # Verify distinct error messages and the IPv4/DNS rows appear at 1280x720.
         status = "480x18+379+528"
         errors = [pixels(name, status) for name in ("handshake-error", "dhcp-offer", "dhcp-ack", "dhcp-nak")]
@@ -453,6 +485,9 @@ def join_panel(label):
     if label in ("first", "disconnect"):
         keys("d")
         wait(b"desktop disconnected, DMA off")
+        if label == "first":
+            capture("disconnected")
+            assert pixels("disconnected", icon) == down
         keys("r")
         wait(b"fixture: prior TCP and UDP handles retired")
         keys("ret", "ret")
@@ -470,6 +505,9 @@ def join_panel(label):
             assert log.read_bytes().count(b"fixture: BAR pair restored") == 12
             print("Contained stop blocked further scans.")
         else:
+            capture("reconnected")
+            assert pixels("reconnected", icon) == up
+            print("Tray followed DHCP, disconnect and rejoin.")
             print("Manual rescan required fresh input and adopted a second lease.")
     print("Wi-Fi panel restored both BAR words across 10 operations, handled M3, OFFER/ACK timeouts and NAK, then adopted the lease")
 
@@ -607,10 +645,21 @@ def provision_tls():
     shutil.copytree("build/wifi-root" if desktop_usb else "build/iso_root", root)
     if desktop_wifi:
         install_desktop_fixture(root)
-    subprocess.run(["build/tools/sdk/bin/musl-gcc", "-Os", "-march=x86-64", "-mno-avx", "-static",
+    # Abort just the test client after BEGIN, before any network access.
+    client = Path("userspace/gateway.c")
+    if desktop_wifi:
+        src = client.read_text()
+        marker = '    int ok = 0;\n    if (!n) {'
+        assert src.count(marker) == 1
+        client = temp/"gateway.c"
+        client.write_text(src.replace(marker, """
+    if (!strcmp(prompt, "fixture stop")) _exit(42);
+    if (!strcmp(prompt, "fixture fault")) __builtin_trap();
+""" + marker))
+    subprocess.run(["build/tools/sdk/bin/musl-gcc", "-Iuserspace", "-Os", "-march=x86-64", "-mno-avx", "-static",
                     "-fno-pie", "-no-pie", "-Wl,-z,separate-code", "-Ibuild/tools/bearssl-0.6/inc", "-Ibuild",
                     f"-DGATEWAY_FIXTURE={tcp.getsockname()[1]}", f'-DFIXTURE_DNS="10.0.2.2:{udp.getsockname()[1]}"',
-                    "-o", root/"boot/gateway.elf", "userspace/gateway.c",
+                    "-o", root/"boot/gateway.elf", client,
                     "build/tools/bearssl-0.6/build/libbearssl.a"], check=True)
     subprocess.run([sys.executable, "scripts/pack-bin.py", root/"boot"], check=True)
     if desktop_usb:
@@ -626,7 +675,10 @@ def provision_tls():
     def serve():
         token = encode(os.urandom(32))
         errors = [] if desktop_wifi else ["date", "dns", "tls", "skew", "publish", "cancel"]
-        actions = errors + ["publish", "fetch", "fetch", "fetch", "dns", "ask", "desktop"]
+        actions = errors + ["publish", "fetch", "fetch", "fetch"]
+        if desktop_wifi:
+            actions.append("meter")
+        actions += ["dns", "ask", "desktop"]
         for action in (["desktop"] if provider_keys else actions):
             query, address = udp.recvfrom(1024)
             dns_name = b"\x03api\x0ctokenfactory\x06nebius\x03com" if provider_keys else b"\x02ok\x04test"
@@ -666,7 +718,7 @@ def provision_tls():
                     channel.sendall(b"HTTP/1.1 400 Bad Request\r\nDate: "+date+b"\r\nContent-Length: 0\r\n\r\n")
                     req.close()
                     continue
-                if action in ("ask", "desktop"):
+                if action in ("ask", "desktop", "meter"):
                     assert path == b"/v1/chat/completions"
                     if not secrets.compare_digest(headers[b"authorization"], b"Bearer " + secret):
                         raise AssertionError("incorrect bearer")
@@ -677,7 +729,8 @@ def provision_tls():
                     assert data["stream"] and "OpenUI Lang" in prompt
                     assert prompt == runpy.run_path("bridge/bridge.py")["SYSTEM_PROMPT"]
                     assert Path("bridge/examples/dashboard.oui").read_text(encoding="utf-8") in prompt
-                    assert data["messages"][1]["content"].endswith("User request: test window")
+                    question = "make a network meter" if action == "meter" else "test window"
+                    assert data["messages"][1]["content"].endswith("User request: " + question)
                     if first_chunk_delay:
                         print(f"Holding first reply for {first_chunk_delay}s", flush=True)
                         time.sleep(first_chunk_delay)
@@ -686,7 +739,7 @@ def provision_tls():
                     for chunk in ['root = Window("Sta', 'tus", 440, 280, [ok, warn])\n',
                                   'ok = Callout("success", "Saved", "Stored on disk.")\n',
                                   'warn = Callout("warning", "Low space", "Remove a saved tool.")']:
-                        if action == "desktop":
+                        if action != "ask":
                             chunk = chunk.replace('"warning"', '"error"')
                         delta = {"choices":[{"delta":{"content":chunk}}]}
                         stream += b"data: "+json.dumps(delta).encode()+b"\r\n\r\n"
@@ -747,6 +800,24 @@ sent = threading.Event()
 served = threading.Event()
 
 
+def check_render(cmd):
+    until = time.monotonic() + first_chunk_delay + 24
+    while time.monotonic() < until:
+        path = snap(cmd)
+        pixels = subprocess.check_output([shutil.which("magick") or "convert", str(path), "-depth", "8", "rgb:-"])
+        # Same rendered semantic bars as check-generated.py. Auto-placement
+        # changes the origin between terminal and native Run submissions.
+        def bars(colour):
+            rgb = bytes.fromhex(colour)*3
+            return sum(pixels[i:i+9] == rgb and pixels[i+3840*32:i+3840*32+9] == rgb
+                       for i in (m.start() for m in re.finditer(re.escape(rgb), pixels)))
+        if bars("236542") and bars("875100" if cmd == "terminal" else "A03535"):
+            break
+        time.sleep(.5)
+    else:
+        raise AssertionError("Missing rendered callouts in " + cmd)
+
+
 def test_ask():
     if not provider_keys:
         type_line('gateway ask "test window"')
@@ -758,21 +829,7 @@ def test_ask():
             keys("meta_l","ret")
             time.sleep(.5)
             type_line("test window")
-        until = time.monotonic() + first_chunk_delay + 24
-        while time.monotonic() < until:
-            path = snap(cmd)
-            pixels = subprocess.check_output([shutil.which("magick") or "convert", str(path), "-depth", "8", "rgb:-"])
-            # Same rendered semantic bars as check-generated.py. Auto-placement
-            # changes the origin between terminal and native Run submissions.
-            def bars(colour):
-                rgb = bytes.fromhex(colour)*3
-                return sum(pixels[i:i+9] == rgb and pixels[i+3840*32:i+3840*32+9] == rgb
-                           for i in (m.start() for m in re.finditer(re.escape(rgb), pixels)))
-            if bars("236542") and bars("875100" if cmd == "terminal" else "A03535"):
-                break
-            time.sleep(.5)
-        else:
-            raise AssertionError("Missing rendered callouts in " + cmd)
+        check_render(cmd)
     assert served.wait(3)
     print("Nebius fixture authenticated and rendered in Run after reboot" if provider_keys else
           "Authenticated TLS 1.2 POST and evaluated SSE from Terminal and Run")
@@ -910,6 +967,9 @@ if __name__ == "__main__":
                 history = (temp/"disconnect.log").read_text()
                 if not panel:
                     assert "Intel 8260 offline: fixture disconnected" in history
+                    keys("f1")
+                    has_row = runpy.run_path("scripts/check-boot-console.py")["has_row"]
+                    assert has_row(snap("loss-history"), "wifi: Intel 8260 offline: fixture disconnected")
                 assert history.count("desktop disconnected, DMA off") == 1
                 print("Simulated disconnect retired the interface once.")
         if panel:

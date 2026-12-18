@@ -178,6 +178,7 @@ pub struct KuiOs {
     gateway_status: String,
     gateway_retry: String,
     gateway_stream: bool,
+    gateway_stage: &'static str,
     ai_linked: bool,
     rx_line: Vec<u8>,
     rx_line_overflow: bool,
@@ -264,6 +265,7 @@ impl KuiOs {
             gateway_status: String::new(),
             gateway_retry: String::new(),
             gateway_stream: false,
+            gateway_stage: "startup",
             ai_linked: false,
             rx_line: Vec::new(),
             rx_line_overflow: false,
@@ -905,7 +907,11 @@ impl KuiOs {
         if local {
             let input = format!("{}\n{}", prompt.replace(['\r', '\n'], " "), ctx);
             self.gateway_stream = gateway::launch(if nebius { "nebius" } else { "desktop" }, input.into_bytes());
-            if !self.gateway_stream {
+            if self.gateway_stream {
+                self.gateway_stage = "startup";
+                self.gateway_trace("started");
+            } else {
+                self.gateway_trace("launch failed");
                 self.handle_ai_line("KUI_ERR:Could not start Gateway");
                 self.handle_ai_line("KUI_END");
             }
@@ -968,38 +974,87 @@ impl KuiOs {
         }
     }
 
+    // Only fixed lifecycle labels and numeric outcomes enter F1 and serial.
+    // STATUS, KEY, prompts, provider data and arbitrary error text stay private.
+    fn gateway_trace(&mut self, label: &str) {
+        let net = crate::net::stats();
+        let state = if !net.link_up { "down" } else if net.dhcp_bound { "bound" } else { "no lease" };
+        let line = format!("gateway: {label} [{} {state}]", crate::net::gateway_interface());
+        crate::serial_println!("{line}");
+        self.boot_console.record(line);
+    }
+
     fn poll_gateway(&mut self) {
-        for line in gateway::take() {
-            if let Some(text) = line.strip_prefix("RETRY:") {
+        let (frames, exit) = gateway::take();
+        for line in frames {
+            if let Some(stage) = line.strip_prefix("STAGE:") {
+                self.gateway_stage = match stage {
+                    "pairing" => "pairing",
+                    "credentials" => "credentials",
+                    "input" => "input",
+                    "DNS/TCP" => "DNS/TCP",
+                    "TLS" => "TLS",
+                    "connected" => "connected, POST sent",
+                    "DNS" => "DNS",
+                    "TCP" => "TCP",
+                    "reply timeout" => "reply timeout",
+                    _ => continue,
+                };
+                self.gateway_trace(self.gateway_stage);
+            } else if let Some(value) = line.strip_prefix("HTTP:") {
+                if let Ok(code @ 100..=599) = value.parse::<u16>() {
+                    self.gateway_trace(&format!("HTTP {code}"));
+                }
+            } else if let Some(text) = line.strip_prefix("RETRY:") {
                 self.gateway_retry = text.into();
             } else if let Some(text) = line.strip_prefix("STATUS:") {
                 self.gateway_retry.clear();
                 self.gateway_status = text.into();
             } else if let Some(fp) = line.strip_prefix("KEY:") {
                 self.gateway_retry.clear();
+                self.gateway_trace("paired");
                 self.gateway_key = Some(fp.into());
                 self.gateway_status = "Paired with OpenUI Gateway".into();
             } else if line == "EMPTY" {
                 self.gateway_key = None;
-            } else if line == "EXIT" {
-                self.gateway_retry.clear();
-                if self.gateway_status.starts_with("kernelui.pages.dev/pair  ") {
-                    self.gateway_status = "Pairing stopped. Request a new code.".into();
-                }
-                if self.gateway_stream {
-                    self.handle_ai_line("KUI_ERR:Gateway stopped before completion");
-                    self.handle_ai_line("KUI_END");
-                    self.gateway_stream = false;
-                }
             } else if line == "KUI_BEGIN" {
                 if self.shell.stream_target.is_none() || self.gateway_stream {
                     self.gateway_stream = true;
+                    self.gateway_stage = "request";
+                    self.gateway_trace("request");
                     self.handle_ai_line(&line);
                 }
             } else if self.gateway_stream {
+                if line.starts_with("OUI:") && self.gateway_stage != "stream" {
+                    self.gateway_stage = "stream";
+                    self.gateway_trace("first statement");
+                } else if line.starts_with("KUI_ERR:") {
+                    self.gateway_trace(&format!("error at {}", self.gateway_stage));
+                }
                 self.handle_ai_line(&line);
-                if line == "KUI_END" { self.gateway_stream = false; }
+                if line == "KUI_END" {
+                    self.gateway_stream = false;
+                    self.gateway_trace("end");
+                }
             }
+        }
+        if let Some(reason) = exit {
+            self.gateway_retry.clear();
+            let stage = self.gateway_stage;
+            if self.gateway_stream || !matches!(reason, gateway::Exit::Code(0)) {
+                self.gateway_trace(&format!("stopped at {stage}: {reason}"));
+            } else {
+                self.gateway_trace("client finished");
+            }
+            if self.gateway_status.starts_with("kernelui.pages.dev/pair  ") {
+                self.gateway_status = format!("Pairing stopped ({reason}). Request a new code.");
+            }
+            if self.gateway_stream {
+                self.handle_ai_line(&format!("KUI_ERR:Gateway {stage}: {reason}"));
+                self.handle_ai_line("KUI_END");
+                self.gateway_stream = false;
+            }
+            self.gateway_stage = "startup";
         }
     }
 

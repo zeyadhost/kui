@@ -26,6 +26,11 @@ static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
 
 // After desktop handoff there is no synchronous panel log callback.
 // Retain one sanitized notice for the next desktop frame, even if minimized.
+static LINK_ERROR: Mutex<Option<&'static str>> = Mutex::new(None);
+pub(crate) fn take_link_error() -> Option<&'static str> {
+    without_interrupts(|| LINK_ERROR.lock().take())
+}
+
 static CHUB_LINE: Mutex<Option<String>> = Mutex::new(None);
 pub(super) fn record_chub(line: &str) {
     crate::serial_println!("{line}");
@@ -82,6 +87,7 @@ fn with_device<T>(op: impl FnOnce(&mut dyn Device) -> Result<T>) -> Option<T> {
         match op(slot.as_mut()?.device.as_mut()) {
             Ok(value) => Some(value),
             Err(why) => {
+                *LINK_ERROR.lock() = Some(why);
                 crate::serial_println!("wifi: Intel 8260 offline: {why}");
                 if let Some(active) = slot.take() {
                     retire(active);
