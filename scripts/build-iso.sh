@@ -74,6 +74,10 @@ build/tools/sdk/bin/musl-gcc -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie
   -Ibuild/tools/bearssl-0.6/inc -o "$ISO_ROOT/boot/fetch.elf" userspace/fetch.c build/tools/bearssl-0.6/build/libbearssl.a
 build/tools/sdk/bin/musl-gcc -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie -Wl,-z,separate-code \
   -Ibuild/tools/bearssl-0.6/inc -o "$ISO_ROOT/boot/monid.elf" userspace/monid.c build/tools/bearssl-0.6/build/libbearssl.a
+rustc --edition=2021 --crate-type staticlib --target x86_64-unknown-none -C panic=abort \
+  -C opt-level=s -C relocation-model=static -C lto=fat userspace/print/main.rs -o build/libprint.a
+build/tools/sdk/bin/musl-gcc -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie -Wl,-z,separate-code,--gc-sections -s \
+  -o "$ISO_ROOT/boot/print.elf" userspace/print/socket.c build/libprint.a
 python3 scripts/gateway-prompt.py >build/gateway-prompt.h
 build/tools/sdk/bin/musl-gcc -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie -Wl,-z,separate-code \
   -Ibuild/tools/bearssl-0.6/inc -Ibuild -o "$ISO_ROOT/boot/gateway.elf" userspace/gateway.c build/tools/bearssl-0.6/build/libbearssl.a
@@ -152,7 +156,9 @@ cp limine/limine-uefi-cd.bin "$ISO_ROOT/boot/limine/"
 cp limine/BOOTX64.EFI "$ISO_ROOT/EFI/BOOT/"
 
 echo "==> Creating bootable UEFI + BIOS ISO ($OUT_ISO)..."
+# Keep print.elf for fixture repacks. Only boot/bin.tar needs it on-disc.
 xorriso -as mkisofs \
+  -m print.elf \
   -R -r -J \
   -b boot/limine/limine-bios-cd.bin \
   -no-emul-boot -boot-load-size 4 -boot-info-table \

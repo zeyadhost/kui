@@ -6,6 +6,8 @@ mod ipp;
 mod pwg;
 #[path = "../../../kernel/src/monid/receipt.rs"]
 mod receipt;
+mod sheet;
+mod wire;
 
 use openui_core::{KernelHost, Runtime, StreamingParser, UiNode, Value};
 use std::{env, fs, io::Read, process::ExitCode};
@@ -13,7 +15,6 @@ use std::{env, fs, io::Read, process::ExitCode};
 const USAGE: &str = "openui-paper (FILE.oui | --monid CODE) (--file PATH.pwg | --printer ipp://HOST/ipp/print) [--code KUI7V2PM] [--media letter|a4|a5]";
 const BASE32: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const MAX_SOURCE: u64 = 32768;
-const BODY: usize = 7;
 
 struct Paper;
 impl KernelHost for Paper {
@@ -25,27 +26,7 @@ impl KernelHost for Paper {
     }
 }
 
-#[derive(Debug)]
-enum Band {
-    Text {
-        x: usize,
-        y: usize,
-        scale: usize,
-        text: String,
-    },
-    Rule {
-        x: usize,
-        y: usize,
-        width: usize,
-    },
-}
-
-struct Sheet {
-    bands: Vec<Band>,
-    width: usize,
-    height: usize,
-    y: usize,
-}
+use sheet::{Band, Sheet};
 
 impl Sheet {
     fn layout(source: &str, code: &str, media: pwg::Media) -> Result<Self, String> {
@@ -64,80 +45,9 @@ impl Sheet {
         if !result.new_mutations.is_empty() {
             return Err("kernel declarations cannot be printed".into());
         }
-        let mut page = Sheet {
-            bands: Vec::new(),
-            width: media.width(),
-            height: media.height(),
-            y: 300,
-        };
-        page.line("kui  /  SESSION RECEIPT", 6, false)?;
-        page.rule()?;
+        let mut page = Sheet::start(media)?;
         page.node(&root)?;
-        page.y += 64;
-        page.rule()?;
-        page.line("SESSION CODE", BODY, true)?;
-        page.line(code, 36, true)?;
-        page.rule()?;
-        Ok(page)
-    }
-
-    fn span(&self) -> usize {
-        (self.width - 600).min(3360)
-    }
-    fn cols(&self, scale: usize) -> usize {
-        self.span() / (font::CHAR_W as usize * scale)
-    }
-
-    fn advance(&mut self, pixels: usize) -> Result<(), String> {
-        self.y += pixels;
-        if self.y > self.height - 300 {
-            return Err("content exceeds one printable page".into());
-        }
-        Ok(())
-    }
-
-    fn rule(&mut self) -> Result<(), String> {
-        self.bands.push(Band::Rule {
-            x: (self.width - self.span()) / 2,
-            y: self.y + 24,
-            width: self.span(),
-        });
-        self.advance(64)
-    }
-
-    fn line(&mut self, text: &str, scale: usize, center: bool) -> Result<(), String> {
-        if !text.bytes().all(|c| (32..=126).contains(&c)) {
-            return Err("bitmap print host requires printable ASCII".into());
-        }
-        if text.len() > self.cols(scale) {
-            return Err("line too wide for selected medium".into());
-        }
-        let width = if center {
-            text.len() * font::CHAR_W as usize * scale
-        } else {
-            self.span()
-        };
-        self.bands.push(Band::Text {
-            x: (self.width - width) / 2,
-            y: self.y,
-            scale,
-            text: text.into(),
-        });
-        self.advance(font::CHAR_H as usize * scale + 20)
-    }
-
-    fn paragraph(&mut self, text: &str) -> Result<(), String> {
-        let cols = self.cols(BODY);
-        for mut part in text.lines() {
-            while part.len() > cols {
-                let prefix = part.get(..cols).ok_or("bitmap print host requires ASCII")?;
-                let end = prefix.rfind(' ').filter(|&i| i > 0).unwrap_or(cols);
-                self.line(&part[..end], BODY, false)?;
-                part = part[end..].trim_start_matches(' ');
-            }
-            self.line(part, BODY, false)?;
-        }
-        Ok(())
+        page.finish(code)
     }
 
     fn node(&mut self, n: &UiNode) -> Result<(), String> {
@@ -167,11 +77,7 @@ impl Sheet {
             "Text" | "TextContent" => self.paragraph(&n.display_arg(0)),
             "Stat" => {
                 let (label, value) = (n.display_arg(0), n.display_arg(1));
-                let gap = self.cols(BODY).saturating_sub(label.len() + value.len());
-                if gap == 0 {
-                    return Err("stat too wide for selected medium".into());
-                }
-                self.line(&format!("{label}{}{value}", " ".repeat(gap)), BODY, false)?;
+                self.stat(&label, &value)?;
                 self.paragraph(&n.display_arg(2))
             }
             "Divider" => self.rule(),
@@ -282,3 +188,10 @@ fn printed_meter_matches_the_display_code() {
     }
     assert!(!text.contains("Authorization") && !text.contains("Bearer"));
 }
+
+#[cfg(test)]
+#[path = "../../../userspace/print/client.rs"]
+mod client;
+#[cfg(test)]
+#[path = "../../../userspace/print/http.rs"]
+mod http;

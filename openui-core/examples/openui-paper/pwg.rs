@@ -1,6 +1,7 @@
 //! PWG 5102.4, page header and row compression. Match CUPS's
 //! cupsRasterInitPWGHeader for one-sided sgray_8 at 600 dpi.
 use super::{font, Band, Sheet};
+use alloc::{string::String, vec, vec::Vec};
 
 const DPI: usize = 600;
 const HEADER: usize = 1796;
