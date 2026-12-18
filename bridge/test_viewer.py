@@ -30,9 +30,12 @@ class ViewerProtocolTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bridge.nebius_settings(file)
             file.chmod(0o600)
+            self.assertEqual(bridge.nebius_settings(file)[1], url)
+            regional = "https://api.tokenfactory.us-north1.nebius.com/v1"
+            file.write_text(file.read_text().replace(url, regional))
             key, base, model = bridge.nebius_settings(file)
             def post(request, timeout):
-                self.assertEqual(request.full_url, url + "/chat/completions")
+                self.assertEqual(request.full_url, regional + "/chat/completions")
                 self.assertTrue(secrets.compare_digest(request.get_header("Authorization"), "Bearer " + token))
                 self.assertEqual(json.loads(request.data)["model"], "test/model")
                 delta = {"choices": [{"delta": {"content": 'root = Text("ok")'}}]}
@@ -44,7 +47,7 @@ class ViewerProtocolTests(unittest.TestCase):
                 lines, log = exchange_line("KUI_PROMPT:test|||")
             self.assertTrue(token not in log and all(token not in s for s in lines))
             self.assertEqual(lines, ["KUI_BEGIN", 'OUI:root = Text("ok")', "KUI_END"])
-            file.write_text(file.read_text().replace(url, "https://example.invalid/v1"))
+            file.write_text(file.read_text().replace(regional, regional.replace(".com/", ".com.example.invalid/")))
             with self.assertRaises(ValueError):
                 bridge.nebius_settings(file)
 

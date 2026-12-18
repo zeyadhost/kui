@@ -652,7 +652,11 @@ def nebius_settings(path):
     if set(settings) != {"OPENUI_API_KEY", "OPENUI_BASE_URL", "OPENUI_MODEL"}:
         raise ValueError
     url = settings["OPENUI_BASE_URL"].rstrip("/")
-    if url not in ("https://api.tokenfactory.nebius.com/v1", "https://api.studio.nebius.com/v1"):
+    if url not in (
+        "https://api.tokenfactory.nebius.com/v1",
+        "https://api.tokenfactory.us-north1.nebius.com/v1",
+        "https://api.studio.nebius.com/v1",
+    ):
         raise ValueError
     model = settings["OPENUI_MODEL"]
     if not re.fullmatch(r"[a-zA-Z0-9./_:-]{1,160}", model):
