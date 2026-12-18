@@ -32,41 +32,64 @@ fn half(bytes: &[u8], at: usize) -> Result<u16> {
     Ok(u16::from_le_bytes([b[0], b[1]]))
 }
 
-// Only read the requested prefix. All three mandatory prefixes fit in at
-// most two chunks. The section offsets below are in bytes, not NVM words.
+// Section offsets are byte offsets. The largest prefix (2576 bytes) needs
+// 41 reads at 64 bytes per reply. Bound even a stream of tiny successes.
+const MAX_READS: usize = 64;
 fn section(
     exchange: &mut impl FnMut(&[u8]) -> Result<Vec<u8>>,
+    log: &mut dyn FnMut(&str),
     id: u16,
     needed: usize,
 ) -> Result<Vec<u8>> {
-    let mut data = Vec::new();
-    for offset in [0u16, CHUNK as u16] {
+    let mut data = Vec::with_capacity(needed);
+    let mut reported_type = false;
+    for read in 0..MAX_READS {
+        let offset = data.len() as u16;
         let mut cmd = [0; 8]; // read, cache
         cmd[2..4].copy_from_slice(&id.to_le_bytes());
         cmd[4..6].copy_from_slice(&offset.to_le_bytes());
         cmd[6..8].copy_from_slice(&(CHUNK as u16).to_le_bytes());
         let reply = exchange(&cmd)?;
-        if half(&reply, 0)? != offset || half(&reply, 4)? != id {
-            return Err("NVM reply section or offset mismatch");
+        if reply.len() < 8 {
+            log(&format!(
+                "wifi: NVM req id={id} off={offset} len={CHUNK} short header rx={}",
+                reply.len()
+            ));
+            return Err("short NVM reply header");
         }
+        let at = half(&reply, 0)?;
         let len = usize::from(half(&reply, 2)?);
-        match half(&reply, 6)? {
+        let kind = half(&reply, 4)?;
+        let status = half(&reply, 6)?;
+        // As in iwm_nvm_read_chunk, type is diagnostic. The sole outstanding
+        // read is matched by command and Q0 slot before we see its payload.
+        let invalid = len == 0 || len > CHUNK || reply.len() != 8 + len;
+        if read == 0 || status != 0 || at != offset || invalid || (kind != id && !reported_type) {
+            log(&format!(
+                "wifi: NVM req id={id} off={offset} len={CHUNK} reply off={at} \
+                 len={len} type={kind} status={status} rx={}",
+                reply.len()
+            ));
+            reported_type |= kind != id;
+        }
+        // Failed reads do not carry usable offset or length fields.
+        match status {
             0 => {}
-            1 if offset != 0 && !data.is_empty() => break, // end at chunk boundary
+            1 if offset != 0 => return Err("short mandatory NVM section"),
             _ => return Err("NVM section read refused"),
         }
-        if len > CHUNK || reply.len() != 8 + len {
+        if at != offset {
+            return Err("NVM reply offset mismatch");
+        }
+        if invalid {
             return Err("invalid NVM chunk length");
         }
-        data.extend_from_slice(&reply[8..]);
-        if data.len() >= needed {
+        data.extend_from_slice(&reply[8..8 + len.min(needed - data.len())]);
+        if data.len() == needed {
             return Ok(data);
         }
-        if len != CHUNK {
-            break;
-        }
     }
-    Err("short mandatory NVM section")
+    Err("NVM section read limit")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -196,13 +219,17 @@ fn region(resp: &[u8]) -> Result<Region<'_>> {
 }
 
 impl BoardProfile {
-    pub fn read(phy: u32, mut exchange: impl FnMut(&[u8]) -> Result<Vec<u8>>) -> Result<Self> {
+    pub fn read(
+        phy: u32,
+        log: &mut dyn FnMut(&str),
+        mut exchange: impl FnMut(&[u8]) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
         // FreeBSD iwm_get_nvm_version uses the full extended 8000 field.
         // Truncating to 16 bits can select the old LAR offset.
-        let version = word(&section(&mut exchange, 1, 4)?, 0)?;
+        let version = word(&section(&mut exchange, log, 1, 4)?, 0)?;
         let lar_at = 2 * if version < 0x0e39 { 0x4c7 } else { 0x507 };
-        let reg = section(&mut exchange, 3, lar_at + 2)?;
-        let board = section(&mut exchange, 12, 8)?;
+        let reg = section(&mut exchange, log, 3, lar_at + 2)?;
+        let board = section(&mut exchange, log, 12, 8)?;
         let radio = word(&board, 0)?;
         let mut flags = [0; SLOT_COUNT];
         for (i, item) in flags.iter_mut().enumerate() {
@@ -274,7 +301,7 @@ mod tests {
     const ENABLE: u16 = VALID | ACTIVE | WIDTH_20;
     fn read_board(version: u32, lar_word: usize, radio: u32, sku: u32) -> Result<BoardProfile> {
         let mut chunks = Vec::new();
-        let board = BoardProfile::read(0x00330000, |req| {
+        let board = BoardProfile::read(0x00330000, &mut |_| {}, |req| {
             assert_eq!(req.len(), 8);
             assert_eq!(half(req, 0)?, 0);
             assert_eq!(half(req, 6)?, 2048);
@@ -342,13 +369,107 @@ mod tests {
     }
 
     #[test]
+    fn nvm_72_byte_sw_reply_without_section_echo() {
+        let mut lines = Vec::new();
+        let sw = section(
+            &mut |req| {
+                assert_eq!(req, [0, 0, 1, 0, 0, 0, 0, 8]);
+                let mut r = vec![0; 72];
+                r[2] = 64;
+                r[8..12].copy_from_slice(&0xe39u32.to_le_bytes());
+                Ok(r)
+            },
+            &mut |line| lines.push(String::from(line)),
+            1,
+            4,
+        )
+        .unwrap();
+        assert_eq!(
+            lines,
+            ["wifi: NVM req id=1 off=0 len=2048 reply off=0 len=64 type=0 status=0 rx=72"]
+        );
+        assert_eq!(word(&sw, 0).unwrap(), 0xe39);
+    }
+
+    #[test]
+    fn nvm_regulatory_prefix_follows_short_chunks() {
+        let mut reads = 0;
+        let reg = section(
+            &mut |req| {
+                assert_eq!(half(req, 4)?, reads * 64);
+                reads += 1;
+                let mut r = vec![0; 72];
+                r[..2].copy_from_slice(&req[4..6]);
+                r[2] = 64;
+                r[4] = 3;
+                Ok(r)
+            },
+            &mut |_| {},
+            3,
+            2576,
+        )
+        .unwrap();
+        assert_eq!(reads, 41);
+        assert_eq!(reg.len(), 2576);
+    }
+
+    #[test]
+    fn nvm_offset_mismatch_logs_header_only_and_status_takes_precedence() {
+        let mut r = vec![0; 72];
+        r[0] = 32;
+        r[2] = 64;
+        r[4] = 1;
+        r[8..].fill(0xab);
+        let mut lines = Vec::new();
+        let err = section(
+            &mut |_| Ok(r.clone()),
+            &mut |line| lines.push(String::from(line)),
+            1,
+            4,
+        );
+        assert_eq!(err, Err("NVM reply offset mismatch"));
+        assert_eq!(
+            lines,
+            ["wifi: NVM req id=1 off=0 len=2048 reply off=32 len=64 type=1 status=0 rx=72"]
+        );
+        r[6] = 1;
+        assert_eq!(
+            section(&mut |_| Ok(r.clone()), &mut |_| {}, 1, 4),
+            Err("NVM section read refused")
+        );
+    }
+
+    #[test]
+    fn nvm_rejects_truncated_oversized_and_nonprogressing_reads() {
+        for len in [0, 7, 8, 8 + CHUNK + 1] {
+            let mut r = vec![0; len];
+            if len > 8 {
+                r[2..4].copy_from_slice(&((CHUNK + 1) as u16).to_le_bytes());
+            }
+            assert!(section(&mut |_| Ok(r.clone()), &mut |_| {}, 3, 2576).is_err());
+        }
+        let mut calls = 0;
+        let err = section(
+            &mut |req| {
+                calls += 1;
+                Ok(vec![req[4], req[5], 1, 0, 3, 0, 0, 0, 0])
+            },
+            &mut |_| {},
+            3,
+            2576,
+        );
+        assert_eq!(err, Err("NVM section read limit"));
+        assert_eq!(calls, MAX_READS);
+    }
+
+    #[test]
     fn nvm_refuses_wrong_reply_and_short_mandatory_section() {
-        for pos in [0, 2, 4, 6] {
+        for pos in [0, 2, 6] {
             let mut r = vec![0; 12];
             r[2] = 4;
             r[4] = 1;
             r[pos] ^= 1;
-            assert!(section(&mut |_| Ok(r.clone()), 1, 4).is_err());
+            assert!(section(&mut |_| Ok(r.clone()), &mut |_| {}, 1, 4).is_err());
         }
         let result = section(
             &mut |req| {
@@ -363,6 +484,7 @@ mod tests {
                 }
                 Ok(r)
             },
+            &mut |_| {},
             3,
             2576,
         );

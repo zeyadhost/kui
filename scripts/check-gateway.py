@@ -281,7 +281,7 @@ fn execute(devices: &[PciDevice], operation: Operation, log: &mut super::Log) ->
     if matches!(operation, Operation::Scan) && JOINS.load(Ordering::Relaxed) == 1 {
         return Err("fixture scan failure");
     }
-    let plan = super::fixture::plan()?;
+    let plan = super::fixture::plan(log)?;
     let mut survey = match &operation {
         Operation::Join(keys, selected) => Survey::for_network(&keys.ssid).select(Some(*selected)),
         _ => Survey::default(),
@@ -350,6 +350,8 @@ def join_panel(label):
         shutil.copyfile(path, out/path.name)
 
     wait(b"fixture: BAR pair restored")
+    wait(b"wifi: NVM req id=1 off=0 len=2048 reply off=0 len=64 type=0 status=0 rx=72")
+    wait(b"wifi: NVM req id=12 off=0 len=2048 reply off=0 len=8 type=0 status=0 rx=16")
     if label == "first":
         capture("available")
         keys("down", "ret", "esc", "up")

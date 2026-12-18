@@ -527,7 +527,7 @@ impl Radio {
         };
         self.boot(&fw.init, rev, l1, fw.phy, "INIT", log)?;
         self.stage = "read NVM";
-        let board = super::regulatory::BoardProfile::read(fw.phy, |request| {
+        let board = super::regulatory::BoardProfile::read(fw.phy, log, |request| {
             self.command_reply(0x88, request)
         })?;
         let phy =

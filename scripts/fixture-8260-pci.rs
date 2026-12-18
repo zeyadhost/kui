@@ -124,12 +124,19 @@ pub fn cycle(timer: super::Timer, log: &mut super::Log) -> super::Result<()> {
 
 // Synthetic 8000 NVM, GET_CURRENT and a single permitted high primary.
 // Exercise the section offsets and policy used by the real panel.
-pub fn plan() -> super::Result<super::regulatory::ChannelPlan> {
+pub fn plan(log: &mut super::Log) -> super::Result<super::regulatory::ChannelPlan> {
     use alloc::vec;
-    let board = super::regulatory::BoardProfile::read(0x00330000, |req| {
+    let mut rx = super::wire::Events::default();
+    let mut reads = 0u8;
+    let board = super::regulatory::BoardProfile::read(0x00330000, log, |req| {
+        reads += 1;
         let offset = u16::from_le_bytes([req[4], req[5]]) as usize;
         let section = match req[2] {
-            1 => 0xe39u32.to_le_bytes().to_vec(),
+            1 => {
+                let mut sw = vec![0; 64];
+                sw[..4].copy_from_slice(&0xe39u32.to_le_bytes());
+                sw
+            }
             3 => {
                 let mut data = vec![0; 2576];
                 data[..102].copy_from_slice(&0x109u16.to_le_bytes().repeat(51));
@@ -139,14 +146,22 @@ pub fn plan() -> super::Result<super::regulatory::ChannelPlan> {
             12 => vec![0, 0, 0, 0x21, 7, 0, 0, 0],
             _ => return Err("unexpected fixture NVM read"),
         };
-        let data = &section[offset..section.len().min(offset + 2048)];
+        let data = &section[offset..section.len().min(offset + 64)];
         let mut reply = vec![0; 8];
         reply[..2].copy_from_slice(&req[4..6]);
         reply[2..4].copy_from_slice(&(data.len() as u16).to_le_bytes());
-        reply[4..6].copy_from_slice(&req[2..4]);
+        // No type echo. Q0 supplies the request identity.
         reply.extend_from_slice(data);
-        Ok(reply)
+        let slot = reads - 1;
+        rx.expect_reply(0x88, slot)?;
+        rx.pending = Some((0x88, slot));
+        let mut page = ((4 + reply.len()) as u32).to_le_bytes().to_vec();
+        page.extend([0x88, 0, slot, 0]);
+        page.extend(reply);
+        rx.page(&page)?;
+        rx.reply.take().ok_or("missing fixture NVM response")
     })?;
+    assert_eq!(reads, 1 + 41 + 1);
     let mut profile = vec![0; 16 + 51 * 4];
     profile[4..6].copy_from_slice(b"00");
     profile[7] = 7;
