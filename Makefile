@@ -103,6 +103,10 @@ check-dns: iso
 check-clock: iso
 	python3 scripts/check-clock.py
 
+.PHONY: check-print
+check-print: iso
+	python3 scripts/check-print.py
+
 .PHONY: check-gateway check-gateway-live
 check-gateway: iso
 	cc -no-pie -Ibuild/tools/bearssl-0.6/inc scripts/test-gateway.c build/tools/bearssl-0.6/build/libbearssl.a -o build/test-gateway

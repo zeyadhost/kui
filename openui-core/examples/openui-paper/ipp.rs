@@ -4,7 +4,11 @@ use super::pwg::Media;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-const ID: [u8; 4] = 1u32.to_be_bytes();
+#[cfg(test)]
+use super::wire::attribute;
+use super::wire::{field, request, PRINT_ID};
+
+const ID: [u8; 4] = PRINT_ID.to_be_bytes();
 
 fn endpoint(uri: &str) -> Result<String, String> {
     let (scheme, rest) = uri.split_once("://").ok_or("missing IPP scheme")?;
@@ -31,40 +35,6 @@ fn endpoint(uri: &str) -> Result<String, String> {
         ""
     };
     Ok(format!("{protocol}://{authority}{port}/{path}"))
-}
-
-fn attribute(body: &mut Vec<u8>, tag: u8, name: &str, value: &[u8]) {
-    body.push(tag);
-    for field in [name.as_bytes(), value] {
-        body.extend_from_slice(&(field.len() as u16).to_be_bytes());
-        body.extend_from_slice(field);
-    }
-}
-
-fn request(uri: &str, media: Media, raster: &[u8]) -> Vec<u8> {
-    let mut data = vec![2, 0, 0, 2]; // IPP 2.0, Print-Job
-    data.extend_from_slice(&ID);
-    data.push(1);
-    attribute(&mut data, 0x47, "attributes-charset", b"utf-8");
-    attribute(&mut data, 0x48, "attributes-natural-language", b"en");
-    attribute(&mut data, 0x45, "printer-uri", uri.as_bytes());
-    attribute(&mut data, 0x42, "requesting-user-name", b"kui");
-    attribute(&mut data, 0x42, "job-name", b"OpenUI receipt");
-    attribute(&mut data, 0x49, "document-format", b"image/pwg-raster");
-    data.push(2);
-    attribute(&mut data, 0x44, "media", media.name.as_bytes());
-    attribute(&mut data, 0x44, "sides", b"one-sided");
-    attribute(&mut data, 0x21, "copies", &1u32.to_be_bytes());
-    data.push(3);
-    data.extend_from_slice(raster);
-    data
-}
-
-fn field<'a>(d: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let n = u16::from_be_bytes(d.get(..2)?.try_into().ok()?) as usize;
-    let data = d.get(2..2 + n)?;
-    *d = &d[2 + n..];
-    Some(data)
 }
 
 fn response(bytes: &[u8]) -> Result<i32, String> {

@@ -221,6 +221,20 @@ After `make wifi-probe`, run `python3 scripts/check-monid-lab.py` for a local TL
 
 ## Print a session receipt
 
+### From kui Terminal (rung B)
+
+Press **F3** and run `print 192.0.2.40 a4`, replacing the example address with the printer’s IPv4 address. **Enter sends one real job if the checks pass.** Choose `letter`, `a4` or `a5` to match the tray. The command prints the [practice log](openui-core/examples/openui-paper/receipt.oui) with a fresh eight-character base32 code. It does not register the code, read files or use an API key.
+
+For the Latitude 5450, run `make wifi-probe` on CachyOS. Use the matching kernel and modules from `build/wifi-root/boot/` in the **kui (8260 desktop)** Limine entry, including the updated `bin.tar` that carries `/bin/print`. Keep the tagged home attached and set `intel-wifi=desktop wifi-wpa2=panel`. Boot that entry, join the printer’s LAN in **Start → Wi-Fi** and check that the connected row shows an IPv4 address before opening Terminal. The disposable probe shuts down its radio.
+
+Terminal shows the destination, `Checking printer...`, then the code and `Sending … PWG bytes...`. Look for `IPP accepted job 31: processing` with the printer’s own job ID and state. Check the queue for **OpenUI receipt** and match the code on the sheet to the one on screen. Acceptance alone does not confirm paper output.
+
+The Ring-3 command sends IPP 2.0 over plain HTTP to `/ipp/print` on port 631. Use `IPv4:port` for another port. Use a trusted LAN only. Get-Printer-Attributes has eight seconds to confirm `image/pwg-raster`, `sgray_8`, 600×600 dpi PWG support and the selected medium. A missing capability stops the command before Print-Job. Submission has 30 seconds. There are no redirects or automatic retries. If the reply is lost, check the queue before resubmitting. There is no IPPS, authentication, discovery, arbitrary file, PDF or PostScript printing, scanner or printer administration.
+
+`make check-print` uses a local IPP fixture and QEMU. It checks all three full-page rasters, the job response and nine failure paths. The HP LaserJet M15w still needs a physical print over the 8260.
+
+### From the host (rung A)
+
 The host-only Rust example evaluates a trusted local OpenUI file and writes one 600 dpi PWG Raster page. The [sample](openui-core/examples/openui-paper/receipt.oui) prints a practice summary, a note and a large eight-character session code. Supply an existing handle with `--code` (uppercase A–Z and 2–7), or omit it to generate one from the host's random source. This tool does not register a session.
 
 ```sh
