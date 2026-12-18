@@ -170,7 +170,13 @@ fn region(resp: &[u8]) -> Result<Region<'_>> {
     if !(1..=SLOT_COUNT).contains(&count) || resp.len() != 16 + count * 4 {
         return Err("invalid MCC profile length");
     }
-    let cc = half(resp, 4)?.to_be_bytes();
+    // Intel v6.12 mvm/nvm.c documents two encodings of the world
+    // domain. Normalize only its display code. Permissions still come
+    // from the validated channel words, including for the world profile.
+    let cc = match half(resp, 4)? {
+        0 => *b"00",
+        value => value.to_be_bytes(),
+    };
     let source = resp[7];
     if (!cc.iter().all(u8::is_ascii_uppercase) && cc != *b"00")
         || cc == *b"ZZ"
@@ -387,6 +393,20 @@ mod tests {
         assert!(plan.get(40).unwrap().may_join);
         assert!(plan.get(44).is_none());
         assert!(plan.get(149).is_none());
+    }
+
+    #[test]
+    fn zero_world_code_grants_only_explicit_firmware_channels() {
+        let board = read_board(0xe39, 0x507, 0, 7).unwrap();
+        let mut profile = mcc(16);
+        profile[4..6].fill(0);
+        profile[16 + 15 * 4] &= !(ACTIVE as u8);
+        let plan = board.plan(Some(&profile), false).unwrap();
+        assert!(plan.summary().contains("MCC=00"));
+        assert!(!plan.get(40).unwrap().may_join);
+        assert!(plan.get(149).is_none());
+        profile[7] = 8;
+        assert!(board.plan(Some(&profile), false).is_err());
     }
 
     #[test]
