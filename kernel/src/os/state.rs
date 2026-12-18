@@ -20,6 +20,7 @@ use openui_core::parser::StreamingParser;
 use openui_core::themes::{ThemeDefinition, ThemeHistory};
 use openui_core::vm::{HostCall, KuiVm};
 use openui_core::widgets::{WidgetCommand, WidgetRegistry};
+use super::vm_tasks::{Edit, Scheduler};
 use openui_core::Value;
 
 use super::desktop_store::{DesktopSave, DesktopStore, DesktopView, SetupUndo};
@@ -70,14 +71,6 @@ widgets_page = widgets.count > 0 ? widget_table : empty_widgets
 widget_table = Table([Col("ID", widgets.ids), Col("Label", widgets.labels), Col("Value", widgets.values), Col("Revision", widgets.revisions)])
 empty_widgets = TextContent("Try widget memory in Run to show free heap space.", "muted")
 "#;
-
-struct ScheduledTask {
-    name: String,
-    hz: u32,
-    module: String,
-    last_tick: u64,
-    runs: u64,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum WindowKind {
@@ -166,7 +159,8 @@ impl OsWindow {
     }
 
     pub fn evaluate(&mut self, state: &mut KernelState) -> Result<EvalResult, openui_core::Diagnostic> {
-        self.runtime.set_streaming(self.streaming);
+        // A query resolving during review must not replace the painted proposal.
+        self.runtime.set_streaming(self.streaming || self.review.is_some());
         let mut result = self.runtime.evaluate(&self.parser.program, state)?;
         if self.stream_error.is_none() && !result.new_mutations.is_empty() {
             let (immediate, held) = state.approvals.stage(core::mem::take(&mut result.new_mutations));
@@ -207,6 +201,10 @@ impl OsWindow {
                 }
             }
         }
+        self.ensure_review_space(area);
+    }
+
+    pub(super) fn ensure_review_space(&mut self, area: Rect) {
         if self.review.is_some() {
             let rect = self.restore_rect.as_mut().unwrap_or(&mut self.rect);
             rect.w = rect.w.max(super::mutations::MIN_WIDTH).min(area.w);
@@ -239,7 +237,7 @@ pub(super) struct KernelState {
     pub drivers: Vec<String>,
     pub modules: BTreeMap<String, KuiVm>,
     custom_syscalls: BTreeMap<String, KuiVm>,
-    tasks: Vec<ScheduledTask>,
+    pub(super) tasks: Scheduler,
     pub vfs: BTreeMap<String, String>,
     pub widgets: WidgetRegistry,
     pub installed_apps: AppRegistry,
@@ -320,7 +318,7 @@ impl KernelState {
             drivers,
             modules: BTreeMap::new(),
             custom_syscalls: BTreeMap::new(),
-            tasks: Vec::new(),
+            tasks: Scheduler::default(),
             vfs: BTreeMap::new(),
             widgets: WidgetRegistry::default(),
             installed_apps: AppRegistry::default(),
@@ -389,20 +387,26 @@ impl KernelState {
     }
 
     pub fn run_tasks(&mut self, now: u64) {
-        let timer_hz = pic_pit::timer_hz().max(1) as u64;
-        for task in &mut self.tasks {
-            let hz = task.hz.max(1) as u64;
-            let period = (timer_hz / hz).max(1);
-            if now.saturating_sub(task.last_tick) >= period {
-                task.last_tick = now;
-                task.runs += 1;
-                let runs = task.runs as i32;
-                if let Some(vm) = self.modules.get_mut(&task.module) {
-                    let mut host = TaskVmHost { ticks: now as u32 };
-                    let _ = vm.run(&[("t", now as i32), ("step", runs)], &mut host, 30_000);
-                }
-            }
+        self.tasks.poll(now, pic_pit::timer_hz(), |module, step| {
+            let vm = self.modules.get_mut(module)?;
+            let mut host = TaskVmHost { ticks: now as u32 };
+            Some(vm.run(&[("t", now as i32), ("step", step)], &mut host, 30_000))
+        });
+    }
+
+    pub(super) fn set_timer(&mut self, hz: u32) {
+        pic_pit::set_timer_rate(hz);
+        self.events.push(DesktopEvent::KernelProfile(hz));
+        self.log(format!("[timer] Rate set to {} Hz", hz));
+    }
+
+    pub(super) fn commit_edit(&mut self, edit: Edit) -> Result<Value, &'static str> {
+        let mut rate = None;
+        let result = self.tasks.apply(edit, pic_pit::ticks(), pic_pit::timer_hz(), |hz| rate = Some(hz))?;
+        if let Some(hz) = rate {
+            self.set_timer(hz);
         }
+        Ok(result)
     }
 
     pub fn apply_widget(&mut self, command: WidgetCommand) -> Result<String, String> {
@@ -848,6 +852,7 @@ impl KernelState {
             KernelMutation::KernelModule { name, kind, code } => match KuiVm::compile(&code) {
                 Ok(vm) => {
                     let ops = vm.program.ops.len();
+                    self.tasks.module_replaced(&name);
                     self.modules.insert(name.clone(), vm);
                     self.log(format!(
                         "[VM] Loaded {} module '{}' ({} ops)",
@@ -878,18 +883,7 @@ impl KernelState {
                 }
             },
             KernelMutation::KernelTask { name, hz, module } => {
-                if let Some(existing) = self.tasks.iter_mut().find(|t| t.name == name) {
-                    existing.hz = hz;
-                    existing.module = module.clone();
-                } else {
-                    self.tasks.push(ScheduledTask {
-                        name: name.clone(),
-                        hz,
-                        module: module.clone(),
-                        last_tick: pic_pit::ticks(),
-                        runs: 0,
-                    });
-                }
+                self.tasks.schedule(name.clone(), module.clone(), hz, pic_pit::ticks());
                 self.log(format!(
                     "[TASK] Scheduled '{}' @ {}Hz -> {}",
                     name, hz, module
@@ -932,6 +926,10 @@ fn mixer_output(registry: &AppRegistry) -> (u8, i8) {
 }
 
 impl KernelHost for KernelState {
+    fn requires_review(&self, name: &str) -> bool {
+        Edit::handles(name)
+    }
+
     fn query(&mut self, name: &str, args: &Value) -> Option<Value> {
         match name {
             "sys.events" => Some(self.events.query(
@@ -1011,7 +1009,7 @@ impl KernelHost for KernelState {
                 ("irqs", Value::Num(pic_pit::irq_count() as f64)),
                 ("drivers", Value::Num(self.drivers.len() as f64)),
                 ("modules", Value::Num(self.modules.len() as f64)),
-                ("tasks", Value::Num(self.tasks.len() as f64)),
+                ("tasks", Value::Num(self.tasks.count() as f64)),
                 ("speaker_hz", Value::Num(pcspeaker::current_hz() as f64)),
             ])),
             "sys.rtc" => {
@@ -1049,24 +1047,8 @@ impl KernelHost for KernelState {
                     ("ids", Value::Array(ids)),
                 ]))
             }
-            "sys.tasks" => {
-                let names = self
-                    .tasks
-                    .iter()
-                    .map(|t| Value::Str(t.name.clone()))
-                    .collect();
-                let hzs = self.tasks.iter().map(|t| Value::Num(t.hz as f64)).collect();
-                let runs = self
-                    .tasks
-                    .iter()
-                    .map(|t| Value::Num(t.runs as f64))
-                    .collect();
-                Some(Value::object_from(vec![
-                    ("names", Value::Array(names)),
-                    ("hz", Value::Array(hzs)),
-                    ("runs", Value::Array(runs)),
-                ]))
-            }
+            "sys.tasks" => Some(self.tasks.list()),
+            "sys.task" => Some(self.tasks.detail(args.get_field("name").as_str()?)),
             "sys.procs" => {
                 let procs = task::snapshot();
                 let pids = procs
@@ -1282,13 +1264,6 @@ impl KernelHost for KernelState {
                     Value::Null
                 }
             }
-            "pit.set_hz" => {
-                let hz = args.get_field("hz").as_i64().clamp(20, 1000) as u32;
-                pic_pit::set_timer_rate(hz);
-                self.events.push(DesktopEvent::KernelProfile(hz));
-                self.log(format!("[timer] Rate set to {} Hz", hz));
-                Value::Num(hz as f64)
-            }
             "theme.set" => {
                 let accent = openui_core::eval::parse_hex_color(
                     &args.get_field("accent").to_display_string(),
@@ -1300,12 +1275,8 @@ impl KernelHost for KernelState {
                 self.theme = Win95Palette::from_theme(bg, self.theme.face, accent, self.theme.text);
                 Value::Bool(true)
             }
-            "task.stop" => {
-                let tname = args.get_field("name").to_display_string();
-                self.tasks.retain(|t| t.name != tname);
-                self.log(format!("[TASK] Stopped '{}'", tname));
-                Value::Bool(true)
-            }
+            // Reserved names never fall through to a custom VM syscall.
+            _ if Edit::handles(name) => Value::Null,
             _ => {
                 // Execute AI-installed custom Ring-0 syscall!
                 if let Some(vm) = self.custom_syscalls.get_mut(name) {

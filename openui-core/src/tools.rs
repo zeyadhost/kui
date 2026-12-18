@@ -81,8 +81,19 @@ struct Job {
     rest: Vec<ResolvedAction>,
 }
 
+/// Taken by the native window immediately after dispatch. Never sent to
+/// poll_tools or the unreviewed syscall path, even on a sampled dashboard.
+#[derive(Clone, Debug)]
+pub struct ReviewCall {
+    pub tool: String,
+    pub args: Value,
+    binding: Option<String>,
+    rest: Vec<ResolvedAction>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Tools {
+    review: Option<ReviewCall>,
     queries: BTreeMap<String, Query>,
     order: Vec<String>,
     mutations: BTreeMap<String, ResultState>,
@@ -143,8 +154,7 @@ impl Tools {
         for stmt in p.statements.iter().filter(|s| !s.is_var) {
             if let Expr::Call { name, args } = &stmt.expr {
                 if name == "Mutation" {
-                    self.mutations
-                        .insert(stmt.name.clone(), ResultState::default());
+                    self.mutations.entry(stmt.name.clone()).or_default();
                 } else if name == "Query" {
                     self.queries.insert(
                         stmt.name.clone(),
@@ -286,6 +296,54 @@ impl Runtime {
                     .object(),
             ),
             _ => None,
+        }
+    }
+
+    pub(crate) fn defer_review(
+        &mut self,
+        id: Option<&str>,
+        tool: String,
+        args: Value,
+        rest: &[ResolvedAction],
+    ) {
+        if self.tools.job.is_some() || self.tools.review.is_some() {
+            return;
+        }
+        if let Some(id) = id {
+            let state = self.tools.mutations.entry(id.into()).or_default();
+            state.data = None;
+            state.start();
+        }
+        self.tools.review = Some(ReviewCall {
+            tool,
+            args,
+            binding: id.map(String::from),
+            rest: rest.to_vec(),
+        });
+    }
+
+    pub fn take_review(&mut self) -> Option<ReviewCall> {
+        self.tools.review.take()
+    }
+
+    pub fn finish_review(
+        &mut self,
+        call: ReviewCall,
+        result: Result<Value, &'static str>,
+    ) -> Vec<ResolvedAction> {
+        let success = result.is_ok();
+        if let Some(id) = call.binding {
+            self.tools
+                .mutations
+                .entry(id)
+                .or_default()
+                .finish(result.map_err(String::from));
+        }
+        self.tools.invalidate();
+        if success {
+            call.rest
+        } else {
+            Vec::new()
         }
     }
 

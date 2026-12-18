@@ -44,6 +44,28 @@ Use `/widget`, `/widget memory` or `/widget output` in Run to show packets, free
 
 `make check-examples` boots the eleven menu choices in separate QEMU guests with disposable state disks. It saves the captures under `build/examples/`.
 
+### Edit a running VM task
+
+Build from source and type `/pulse` in Run. This local [OpenUI program](bridge/examples/pulse.oui) works offline. Press **Right** to review the second change, then **Enter** to load the interval module and schedule the pulse task. **Esc** discards both. The module measures elapsed timer ticks between calls. The desktop samples its result once a second.
+
+[![Pulse asking for permission to pause a running VM task in QEMU](assets/pulse/review.png)](assets/pulse/fast.png)
+
+Choose **Pause** and approve it. The call count holds steady. Choose **Resume**, then **10 Hz**, approving each change. Compare the last interval with the [10 Hz capture](assets/pulse/fast.png). The target is approximate because the desktop polls tasks. A pause counts towards the next measured interval. **Stop** removes the schedule and leaves the module loaded. Reopening the same approved patch in this boot never reinstalls it.
+
+`Query("sys.tasks", {}, null, 1)` returns parallel arrays of names, modules, target rates (`hz`), pause flags (`paused`) and call counts (`runs`). For one task, check `present` before reading its fields.
+
+```text
+root = Window("Pulse control", 480, 200, [status, control])
+task = Query("sys.task", {name: "pulse"}, null, 1)
+status = Text(task.present ? task.runs + " calls" : "No pulse task")
+pause = Mutation("task.pause", {name: "pulse"})
+control = task.present && !task.paused ? Button("Pause", @Run(pause)) : null
+```
+
+Every `task.pause`, `task.resume`, `task.rate` (integer `hz` from 1 to 100), `task.stop` and `pit.set_hz` (20 to 1000) needs a fresh native approval through either `@Run` or `@Syscall`. A rejected edit cancels the remaining actions. A task or module replacement invalidates an open review. These changes last until reboot. They affect kui's bytecode scheduler or system timer. The interface exposes no raw kernel memory, native code loading or disk writes.
+
+Run `python3 scripts/check-pulse.py` after `make iso` for the QEMU keyboard and framebuffer checks. Captures go to `build/pulse/`.
+
 ### Read the boot console
 
 The console scrolls as messages arrive. From the desktop, press **F1** to see the newest boot messages. **Up** and **Down** move a page at a time while history is open. **Page Up** and **Page Down** also work. **Home** and **End** jump to the oldest and newest retained rows. **Esc** returns to the desktop.

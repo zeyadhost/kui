@@ -22,6 +22,7 @@ pub(crate) mod system_inspector;
 mod system_windows;
 mod setups;
 mod state;
+mod vm_tasks;
 #[cfg(feature = "lab-https")]
 pub(crate) mod wifi;
 mod terminal;
@@ -765,6 +766,11 @@ impl KuiOs {
         if self.local_app_command(prompt) {
             return;
         }
+        if prompt == "/pulse" {
+            self.launch("Pulse", include_str!("../../../bridge/examples/pulse.oui"),
+                self.center_window(524, 360), None);
+            return;
+        }
         if prompt == "/events" {
             self.open_app("events");
             return;
@@ -1127,6 +1133,7 @@ impl KuiOs {
     fn fail_stream(&mut self, id: usize, message: String) {
         let shell = &mut self.shell;
         if let Some(win) = shell.windows.iter_mut().find(|w| w.id == id) {
+            win.review = None;
             // A later transport error must not hide the original diagnostic.
             shell.hud_status = win.stream_error.get_or_insert(message).clone();
         }
@@ -1792,6 +1799,7 @@ impl KuiOs {
                         failure.external
                     }
                 };
+                self.review_call(id);
                 for action in external {
                     let arg = action.args.first().map(Value::to_display_string);
                     match action.name.as_str() {
