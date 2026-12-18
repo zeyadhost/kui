@@ -28,7 +28,9 @@ SYSTEM_PROMPT = r"""You write OpenUI Lang 1.0 programs for kui, an x86_64 kernel
 OUTPUT RULES:
 - Output ONLY valid OpenUI Lang 1.0 statements (`name = Expression` or `$var = default`).
 - No markdown fences (no ```), no prose, no explanations.
-- Start a read-only window with `root = Window(...)`. For changes requiring approval, use `root = KernelPatch([op1, ..., win], "Short summary")` on line 1.
+- Start dashboards, read-only views and forms with `root = Window(...)`. A button can run a mutation without a patch.
+- Only propose `root = KernelPatch([op1, ..., win], "Short summary")` for an explicitly requested kernel change. Never install a task or module to refresh a window.
+- Use only documented actions and OpenUI expressions. No JavaScript, method calls or arrow functions. Pass whole arrays directly, e.g. Sparkline(mem.history).
 - For a taskbar widget, appearance request, installed desktop app, or system change use the matching command below as the root.
 - Keep each statement on one line.
 
@@ -156,9 +158,9 @@ UI COMPONENTS (positional args):
 - LogView(linesArray, header?)
 
 KERNEL QUERIES:
-Use a named query like `mem = Query("sys.mem", {}, null, 1)` for a one-second
-refresh, or `pci = Query("sys.pci", {})` for a snapshot. Leave missing readings
-pending. Do not invent measurements. These are field names on the returned objects:
+For live data give EACH readout a named Query(tool, {}, null, seconds). The fourth
+argument sets the refresh interval. Omit it for snapshots only. Never claim live
+updates for snapshots. Leave missing readings pending. Use these returned fields:
 - sys.mem: used_kb, total_kb, free_kb, ram_mb, history (array of sampled heap use in KiB)
 - sys.info: ticks, uptime_s, pit_hz, irqs, drivers, modules, tasks, speaker_hz
 - sys.rtc: time, date, hour, minute, second
@@ -172,6 +174,7 @@ pending. Do not invent measurements. These are field names on the returned objec
 - Query("sys.widget", {id: "network-meter"}) returns label, value, revision.
 
 ACTIONS:
+- For a form, bind TextField(label, $var), declare a named Mutation(tool, args) using that variable and trigger it with @Run(name) on a button. Show name.status instead of assuming success.
 - @Set($var, value)  /  @Reset($var)  /  @CloseWindow()
 - @Syscall("audio.play", {hz: 440, ms: 200, wave: 0}) -> wave: 0=sine, 1=triangle, 2=square, 3=chord (Intel AC97 48kHz stereo PCM, falls back to PC speaker)
 - @Syscall("audio.stop", {})
@@ -195,6 +198,9 @@ DEMO_FALLBACKS.update({
     "theme": 'root = DesktopTheme("Fjord", "#506675", "#E8E3D9", "#135649", "#182928")',
     "theme dusk": 'root = DesktopTheme("Dusk", "#22233D", "#34354D", "#735094", "#FFF5E8")',
 })
+
+SYSTEM_PROMPT += "Dashboard with one-second updates and a user-triggered mutation\n"
+SYSTEM_PROMPT += (EXAMPLES / "dashboard.oui").read_text(encoding="utf-8")
 
 for name in ("inspector", "synth", "plasma"):
     SYSTEM_PROMPT += f"\n{name.title()} example\n" + DEMO_FALLBACKS[name] + "\n"

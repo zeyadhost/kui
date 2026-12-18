@@ -31,6 +31,10 @@ desktop_usb = "--desktop-usb" in sys.argv
 panel = "--desktop-panel" in sys.argv
 desktop_wifi = "--desktop-wifi" in sys.argv or desktop_usb or panel
 provider_keys = "--provider-keys" in sys.argv
+# Optional regression for an idle first read longer than the normal 60 s stream wait.
+first_chunk_delay = 65 if "--slow-first-chunk" in sys.argv else 0
+if first_chunk_delay and not provider_keys:
+    raise SystemExit("--slow-first-chunk requires --provider-keys")
 if provider_keys and (live or desktop_wifi):
     raise SystemExit("Provider fixture requires local TLS and the standard ISO")
 if panel and desktop_usb:
@@ -552,9 +556,15 @@ def provision_tls():
                         raise AssertionError("incorrect bearer")
                     if provider_keys:
                         assert headers[b"host"] == b"api.tokenfactory.nebius.com"
-                        assert data["model"] == "Qwen/Qwen3-30B-A3B-Instruct-2507"
-                    assert data["stream"] and "OpenUI Lang" in data["messages"][0]["content"]
+                        assert data["model"] == "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+                    prompt = data["messages"][0]["content"]
+                    assert data["stream"] and "OpenUI Lang" in prompt
+                    assert prompt == runpy.run_path("bridge/bridge.py")["SYSTEM_PROMPT"]
+                    assert Path("bridge/examples/dashboard.oui").read_text(encoding="utf-8") in prompt
                     assert data["messages"][1]["content"].endswith("User request: test window")
+                    if first_chunk_delay:
+                        print(f"Holding first reply for {first_chunk_delay}s", flush=True)
+                        time.sleep(first_chunk_delay)
                     channel.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
                     stream = b": comment\r\n\r\n"
                     for chunk in ['root = Window("Sta', 'tus", 440, 280, [ok, warn])\n',
@@ -632,7 +642,7 @@ def test_ask():
             keys("meta_l","ret")
             time.sleep(.5)
             type_line("test window")
-        until = time.monotonic()+24
+        until = time.monotonic() + first_chunk_delay + 24
         while time.monotonic() < until:
             path = snap(cmd)
             pixels = subprocess.check_output([shutil.which("magick") or "convert", str(path), "-depth", "8", "rgb:-"])

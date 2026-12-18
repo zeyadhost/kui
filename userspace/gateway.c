@@ -10,7 +10,7 @@
 enum { LOAD = 0x4b10, STORE, FORGET, PERSISTENT, KEYPAIR, CANCELLED, NET_STATE, NET_INTERFACE };
 static int ai, nebius;
 // No caller-provided host. A paired credential only ever goes to Thesys.
-static const char nebius_model[] = "Qwen/Qwen3-30B-A3B-Instruct-2507";
+static const char nebius_model[] = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
 static char adapter[32];
 static const char *route;
 static void select_route(void) {
@@ -102,6 +102,13 @@ static int relay_skew(void) {
     return 0;
 }
 
+enum { STREAM_IDLE_MS = 60000, NEBIUS_FIRST_CHUNK_MS = 120000 };
+
+static int stream_chunk(const unsigned char *data, size_t len) {
+    read_timeout = STREAM_IDLE_MS;
+    return sse(data, len);
+}
+
 static const char *failure;
 static int post(const char *path, const char *json, const char *key) {
     const char *host = !key ? "kernelui.pages.dev" :
@@ -118,7 +125,7 @@ static int post(const char *path, const char *json, const char *key) {
     length = 0;
     wipe(reply, sizeof reply);
     char headers[KEY_MAX + 512];
-    read_timeout = key ? 60000 : 12000;
+    read_timeout = key ? STREAM_IDLE_MS : 12000;
     // With no LAN resolver, use the already associated ESP-AT station.
     select_route();
     int radio = strcmp(adapter, "Intel 8260") && !server && access("/etc/resolv.conf", R_OK) != 0;
@@ -145,7 +152,11 @@ static int post(const char *path, const char *json, const char *key) {
                br_sslio_write_all(&tls, json, strlen(json)) || br_sslio_flush(&tls)) {
         failure = tls_error(br_ssl_engine_last_error(&client.eng));
     } else {
-        status = response(key ? sse : collect);
+        // A long first generation can exceed the normal idle wait. Keep the
+        // original handshake and inter-chunk timeouts and never replay a POST.
+        if (key && nebius)
+            read_timeout = NEBIUS_FIRST_CHUNK_MS;
+        status = response(key ? stream_chunk : collect);
         if (status == 400 && !key && relay_skew())
             failure = "Clock skew. Correct UTC in System > Clock.";
         else if (!status)

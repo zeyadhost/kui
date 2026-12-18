@@ -1,0 +1,6 @@
+root = Window("Workers", 480, 360, [stats, Sparkline(mem.history), TextField("Name", $worker), Button("Start", @Run(start), "primary"), Callout("info", "Start request", start.status)])
+mem = Query("sys.mem", {}, null, 1)
+info = Query("sys.info", {}, null, 1)
+stats = Row([Stat("Heap (KiB)", mem.used_kb), Stat("Interrupts", info.irqs)])
+$worker = "worker"
+start = Mutation("proc.spawn", {name: $worker})
