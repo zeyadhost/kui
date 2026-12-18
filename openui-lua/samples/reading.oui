@@ -1,15 +1,37 @@
-$title = "Orbit"
-$pages = 12
-entry = { chapters: [12, 16, 20] }
-total = @Sum(entry.chapters)
-root = Card([
-  Input("title", "Book", null, null, $title),
-  Row([Stat("Pages", $pages), Stat("Total", total)]),
-  Progress("Book", $pages, total),
-  Button("Next chapter", @Set($pages, @Min([$pages + 16, total]))),
-  Button("Start over", @Set($pages, 0)),
-  Text($pages >= total ? "Finished " + $title : "Reading " + $title),
-  Divider(),
-  Header("Notes", "Type to edit the book title."),
-  Text("Use Tab to move and Enter to choose a chapter.")
-], "Reading list")
+$title = ""
+$total = ""
+$read = ""
+$days = ""
+$advance = false
+pages = $total * 1
+done = $read * 1
+left = $days * 1
+book = pages >= 1 && pages <= 9999 && pages == @Floor(pages)
+place = done >= 0 && done <= pages && done == @Floor(done)
+days = left >= 1 && left <= 999 && left == @Floor(left)
+ready = book && place && days
+remaining = pages - done
+quota = @Ceil(remaining / left)
+target = done + quota
+hint = !book ? "Enter page count (1 to 9999)." : !place ? "Check the last page read." : "Set days left (1 to 999)."
+plan = "Read " + quota + (quota == 1 ? " page" : " pages") + " to page " + target + "."
+status = book && place && remaining == 0 ? "Book complete!" : ready ? plan : hint
+log = Action([
+  @Set($advance, ready && remaining > 0),
+  @Set($read, $advance ? "" + target : $read),
+  @Set($days, $advance ? "" + (left - 1) : $days)
+])
+root = Column([
+  Card([
+    Input("book", "Book", null, null, $title),
+    Row([TextField("Pages", $total), TextField("Days", $days)]),
+    TextField("Last page read", $read),
+    Divider(),
+    Text(status, "accent"),
+    Progress("Finished", book && place ? done : 0, book ? pages : 1),
+    Buttons([Button("Log today", log), Button("New book", @Reset($title, $total, $read, $days, $advance))])
+  ], "Reading plan"),
+  Header("How to plan"),
+  Text("Include today in the days left. Leave the last page blank to start at the beginning.", "muted"),
+  Text("Log today after you reach the target. Edit the last page to adjust your pace.", "muted")
+])

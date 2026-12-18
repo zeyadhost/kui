@@ -74,7 +74,7 @@ class ViewerProtocolTests(unittest.TestCase):
             lines, out = exchange_line("KUI_VIEWER:7:log")
             self.assertEqual(
                 lines,
-                ['KUI_VIEWER_REPLY:7:root = FileViewer("Log viewer", Lines(), [Search(), ErrorsOnly()])'],
+                ['KUI_VIEWER_REPLY:7:root = FileViewer("Log search", Lines(), [Search(), ErrorsOnly()])'],
             )
             self.assertIn("[BRIDGE][DEMO][VIEWER]", out)
             self.assertIn("fixture:", out)
@@ -82,7 +82,7 @@ class ViewerProtocolTests(unittest.TestCase):
             lines, out = exchange_line("KUI_VIEWER:42:csv")
             self.assertEqual(
                 lines,
-                ['KUI_VIEWER_REPLY:42:root = FileViewer("CSV viewer", Csv(), [Search()])'],
+                ['KUI_VIEWER_REPLY:42:root = FileViewer("CSV table", Csv(), [Search()])'],
             )
             self.assertIn("[BRIDGE][DEMO][VIEWER]", out)
 

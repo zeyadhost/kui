@@ -1,0 +1,23 @@
+root = KernelPatch([speaker, win], "Register PC speaker fallback")
+speaker = HardwareDriver("pcspeaker", {port: 0x61, baseHz: 440})
+$ms = 320
+$hz = 440
+$wave = 0
+hw = Query("sys.hw", {})
+win = Window("Synth - Pitch reference", 520, 380, [meters, octave, sound, transport])
+meters = Row([Stat("Selected pitch", $hz + " Hz", $hz == 440 ? "Concert A" : "Replay to compare"), Stat("Output", hw.audio_name, hw.ac97 || hw.hda ? hw.audio_rate + " Hz PCM" : "Single tone only")])
+octave = GroupBox("One octave", [low, high])
+low = Row([c, d, e, f])
+high = Row([g, a, b, top])
+c = Button("C4   262 Hz", Action([@Set($hz, 262), @Syscall("audio.play", {hz: $hz, ms: $ms, wave: $wave})]))
+d = Button("D4   294 Hz", Action([@Set($hz, 294), @Syscall("audio.play", {hz: $hz, ms: $ms, wave: $wave})]))
+e = Button("E4   330 Hz", Action([@Set($hz, 330), @Syscall("audio.play", {hz: $hz, ms: $ms, wave: $wave})]))
+f = Button("F4   349 Hz", Action([@Set($hz, 349), @Syscall("audio.play", {hz: $hz, ms: $ms, wave: $wave})]))
+g = Button("G4   392 Hz", Action([@Set($hz, 392), @Syscall("audio.play", {hz: $hz, ms: $ms, wave: $wave})]))
+a = Button("A4   440 Hz", Action([@Set($hz, 440), @Syscall("audio.play", {hz: $hz, ms: $ms, wave: $wave})]))
+b = Button("B4   494 Hz", Action([@Set($hz, 494), @Syscall("audio.play", {hz: $hz, ms: $ms, wave: $wave})]))
+top = Button("C5   523 Hz", Action([@Set($hz, 523), @Syscall("audio.play", {hz: $hz, ms: $ms, wave: $wave})]))
+sound = GroupBox("Playback", [Slider("Duration (ms)", 40, 1000, $ms), timbre])
+timbre = hw.ac97 || hw.hda ? voices : Text("The PC speaker plays one pitch at a time.", "muted")
+voices = Buttons([Button("Sine", @Set($wave, 0), $wave == 0 ? "primary" : "secondary"), Button("Triangle", @Set($wave, 1), $wave == 1 ? "primary" : "secondary"), Button("Square", @Set($wave, 2), $wave == 2 ? "primary" : "secondary"), Button("Major chord", @Set($wave, 3), $wave == 3 ? "primary" : "secondary")])
+transport = Buttons([Button("Replay", @Syscall("audio.play", {hz: $hz, ms: $ms, wave: $wave})), Button("Stop", @Syscall("audio.stop", {})), Button("Reset", @Reset($hz, $ms, $wave))])

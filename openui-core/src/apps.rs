@@ -126,18 +126,18 @@ impl AppLayout {
                     format!("Button({label:?}, @RunLinuxText({:?}, $input))", mode.arg())
                 }).collect::<Vec<_>>().join(", ");
                 format!(
-                    "root = Window({title:?}, 550, 350, [input, buttons, status, log])\n\
+                    "root = Window({title:?}, 550, 374, [input, buttons, status, log])\n\
                      $input = \"\"\n\
                      input = TextField(\"Standard input\", $input)\n\
-                     buttons = Buttons([{buttons}], \"row\")\n\
+                     buttons = Buttons([{buttons}, Button(\"Clear input\", @Reset($input))], \"row\")\n\
                      app = Query(\"sys.linux-text\", {{}}, {{}})\n\
-                     status = Stat(\"Linux x86-64\", app.status, app.command)\n\
+                     status = Row([Stat(\"Input length\", @Len($input) + \" characters\"), Stat(\"Linux x86-64\", app.status, app.command)])\n\
                      log = LogView(app.lines, \"Program output\")\n"
                 )
             }
             Self::Mixer { title, faders } => {
                 let mut source =
-                    format!("root = Window({:?}, 460, 260, [controls, footer])\n", title);
+                    format!("root = Window({:?}, 476, 288, [device, controls, footer])\n", title);
                 let mut controls = Vec::new();
                 let mut variables = Vec::new();
                 for (i, fader) in faders.iter().enumerate() {
@@ -150,7 +150,10 @@ impl AppLayout {
                     variables.push(var);
                 }
                 source.push_str(&format!(
-                    "controls = GroupBox(\"Channels\", [{}])\nfooter = Buttons([Button(\"Reset\", @Reset({}), \"secondary\"), Button(\"Close\", @CloseWindow(), \"primary\")], \"row\")\n",
+                    "hw = Query(\"sys.hw\", {{}})\n\
+                     device = Stat(\"Audio output\", hw.audio_name, hw.ac97 || hw.hda ? \"PCM mixer\" : \"Settings only. PC speaker has no mixer.\")\n\
+                     controls = GroupBox(\"Playback\", [{}])\n\
+                     footer = Buttons([hw.ac97 || hw.hda ? Button(\"Test tone\", @Syscall(\"audio.play\", {{hz: 440, ms: 250, wave: 0}}), \"primary\") : null, Button(\"Reset faders\", @Reset({}))])\n",
                     controls.join(", "), variables.join(", ")
                 ));
                 source
@@ -163,39 +166,39 @@ impl AppLayout {
                 };
                 let (width, height, rule, trigger) = if let Some(theme) = offline {
                     (
-                        570,
-                        340,
+                        578,
+                        406,
                         ", rule",
                         format!(
                             "rule = GroupBox(\"Local rule\", [Text({:?})])\n",
-                            format!("Ethernet down opens {}. Ethernet up restores your desktop.", theme.name)
+                            format!("A link drop opens {}. Reconnecting restores the desktop.", theme.name)
                         ),
                     )
                 } else {
-                    (490, 300, "", String::new())
+                    (526, 332, "", String::new())
                 };
                 format!(
-                    "root = Window({title:?}, {width}, {height}, [current{rule}, history, footer])\n\
+                    "root = Window({title:?}, {width}, {height}, [current{rule}, history])\n\
                      watch = Query(\"sys.network-watch\", {{downtime: {downtime}}}, {{}})\n\
-                     current = Stat(\"Link\", watch.status)\n\
+                     net = Query(\"sys.net\", {{}})\n\
+                     current = Row([Stat(\"Link\", watch.status, net.adapter), Stat(\"Received\", net.rx, \"Packets\"), Stat(\"Sent\", net.tx, \"Packets\")])\n\
                      {trigger}\
-                     history = GroupBox(\"Last ten transitions\", [LogView(watch.lines, {heading:?})])\n\
-                     footer = Button(\"Close\", @CloseWindow(), \"primary\")\n"
+                     history = GroupBox(\"Last ten transitions\", [LogView(watch.lines, {heading:?})])\n"
                 )
             }
-            Self::Stopwatch { title, elapsed, buttons: [start, pause, reset], recover: false } => format!(
-                "root = Window({title:?}, 400, 180, [display, controls])\n\
-                 clock = Query(\"sys.stopwatch\", {{}}, {{}})\n\
-                 display = Stat({elapsed:?}, clock.elapsed, clock.state)\n\
-                 controls = Buttons([Button({start:?}, @NativeStopwatch(1), \"primary\"), Button({pause:?}, @NativeStopwatch(2)), Button({reset:?}, @NativeStopwatch(3))], \"row\")\n"
-            ),
-            Self::Stopwatch { title, elapsed, buttons: [start, pause, reset], recover: true } => format!(
-                "root = Window({title:?}, 506, 255, [display, guard, controls])\n\
-                 clock = Query(\"sys.stopwatch\", {{}}, {{}})\n\
-                 display = Stat({elapsed:?}, clock.elapsed, clock.state)\n\
-                 guard = GroupBox(\"Process protection\", [Text(\"On fault: relaunch from the last checkpoint\"), Text(clock.recovery)])\n\
-                 controls = Buttons([Button({start:?}, @NativeStopwatch(1), \"primary\"), Button({pause:?}, @NativeStopwatch(2)), Button({reset:?}, @NativeStopwatch(3)), Button(\"Test crash\", @TestStopwatchFault())], \"row\")\n"
-            ),
+            Self::Stopwatch { title, elapsed, buttons: [start, pause, reset], recover } => {
+                let (width, height, guard) = if *recover {
+                    (506, 260, r#", GroupBox("Process recovery", [Text("Restart from the last checkpoint after a fault."), Text(clock.recovery, "accent"), Button("Test crash", @TestStopwatchFault(), "danger")])"#)
+                } else {
+                    (412, 170, "")
+                };
+                format!(
+                    "root = Window({title:?}, {width}, {height}, [display, controls{guard}])\n\
+                     clock = Query(\"sys.stopwatch\", {{}})\n\
+                     display = Row([Stat({elapsed:?}, clock.elapsed, \"min : sec . hundredths\"), Stat(\"Process\", clock.state)])\n\
+                     controls = Buttons([Button({start:?}, @NativeStopwatch(1), \"primary\"), Button({pause:?}, @NativeStopwatch(2)), Button({reset:?}, @NativeStopwatch(3))], \"row\")\n"
+                )
+            }
         }
     }
 }

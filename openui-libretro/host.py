@@ -39,14 +39,18 @@ def save_png(path, rgb):
 
 # Raw RGB digests, independent of PNG compression and native XRGB byte order.
 # The sample exercises both TextField and Input, actions and the scrolled view.
+CHECK_FRAMES = 26
 GOLDENS = {
-    0: ("initial", "83a1b917ede7d7ab9631f0efdbf0f83cfe566e6e57a893a343f3125539762682"),
-    1: ("edited drill", "4f69bae87d659842dab85130c8abfaf73c44976d55fd9113c839a24bc90473be"),
-    3: ("@Set to 5", "4c71e7d4f50ef6f818fc885810c935bc6995eb38e26c587e1ed29fe7e7f391ec"),
-    6: ("@Run and count 1", "16a816f8814534421e8192c31d9e8668636dbc9668ad38147ca4a2f5b4f5c63d"),
-    8: ("@Reset fields", "e02d3ed764852b14eb3bef7f535a84634dfbc9f1071f31f49b55263c83851498"),
-    10: ("edited notes", "dbbb29fc64016a844856fe9df9b5db2a66db7080f28da5d6c7f986d2375843a1"),
-    12: ("scrolled echo", "1b2903daea2c80d440dd2e5a12b8c79c6589705c9c74a0ecd569f08040e138fa"),
+    0: ("empty session", "e78ab9700186c34a98187566f81ae0faa440b86d7647710fbd700b7ae58edc38"),
+    1: ("drill name", "8d82550cc96fa15e1185f69f3211c0adde1d9a590b416300c337d21ce0401179"),
+    3: ("first hit", "b11b210cee210a6a6229ad9fcb6ea8e82033261eacac9f9fd1d1dc90764f6c89"),
+    6: ("one hit and one miss", "d79513cb23dec80f8ddab709b57d520813f2c8a91dee4c07af986b8da08e5a00"),
+    8: ("@Reset partial set", "6a8fa9977cf4c4fc230bb5f8f79ebf6fabf46203a66c22c171c320af48f29d08"),
+    10: ("practice cue", "910fccc37dc0bbf014238c8fe1ab2264323b8f76e6d9e8735d6d7e385221fe33"),
+    16: ("7 of 10, ready to log", "78b3c7c2d475735dadc10d68b7dc171d84dc28338df97c3f8444b510ba86e527"),
+    18: ("@Run, best 7 and count 1", "368d1a4c10e66cd85c7b8cf220184f95d1f64f25d7f2a65ad3fb69c70d89038f"),
+    21: ("4 of 6, new set", "2fb3c5b39b53fc9eaa092ccbe9b8e0048e56f637d4d834a493c2a672688ae772"),
+    23: ("last score after paging", "359ce5b42325678e89338cb6eb74ea577058414a2e9200e82afedae05f0617c9"),
 }
 
 
@@ -54,7 +58,7 @@ def verify(hashes):
     for index, (scenario, expected) in GOLDENS.items():
         if hashes[index] != expected:
             raise AssertionError(f"frame {index} ({scenario}) got {hashes[index]}, expected {expected}")
-    if hashes[3] != hashes[4] or hashes[13] != hashes[0]:
+    if hashes[3] != hashes[4] or hashes[-1] != hashes[0]:
         raise AssertionError("held A repeated or retro_reset did not restore the first frame")
     print("Golden RGB, keyboard, RetroPad, local actions, scrolling and reset passed")
 
@@ -101,15 +105,21 @@ def run(core, content, out, frames, check):
         polls += 1
         if check:
             # Deliver UTF-32 during input_poll, as a real frontend can.
-            for letter in {1: "!", 10: "Clean landing"}.get(i, ""):
+            for letter in {1: "Wall jumps", 10: "Release at the apex"}.get(i, ""):
                 keyboard(True, 0, ord(letter), 0)
-            if i == 8:
+            if i in (11, 12, 13):
+                keyboard(True, 273, 0, 0)
+                keyboard(False, 273, 0, 0)
+            # Reset a partial set, score 7/10, then start a fresh set.
+            for _ in range({8: 1, 14: 7, 16: 3, 19: 4, 21: 2}.get(i, 0)):
                 keyboard(True, 13, 0, 0)
                 keyboard(False, 13, 0, 0)
 
     def state(port, device, index, button):
-        # Down, A, held A, Down, A, Down, Enter via keyboard, Down, L and R.
-        presses = {2: 5, 3: 8, 4: 8, 5: 5, 6: 8, 7: 5, 9: 5, 11: 10, 12: 11}
+        # Hold A on Hit, score a miss, then navigate to restart and the cue.
+        # Use keyboard arrows for consecutive moves (held pads never repeat).
+        presses = {2: 5, 3: 8, 4: 8, 5: 5, 6: 8, 7: 5, 9: 5,
+                   15: 5, 17: 4, 18: 8, 20: 5, 23: 11, 24: 10}
         return int(check and (port, device, index, button) == (0, 1, 0, presses.get(i)))
 
     if api("api_version", c.c_uint)() != 1:
@@ -136,7 +146,7 @@ def run(core, content, out, frames, check):
             raise RuntimeError("incorrect AV geometry, timing or pixel format")
         hashes = []
         for i in range(frames):
-            if check and i == 13:
+            if check and i == frames - 1:
                 api("reset")()
             api("run")()
             if len(delivered) != 1 or polls != i + 1 or audio != 800 * (i + 1):
@@ -166,11 +176,11 @@ if __name__ == "__main__":
     parser.add_argument("content", type=Path, nargs="?", default=Path(__file__).with_name("practice.oui"))
     parser.add_argument("--out", type=Path, default=Path("build/libretro"))
     parser.add_argument("--frames", type=int, default=1)
-    parser.add_argument("--check", action="store_true", help="exercise the sample over 14 frames")
+    parser.add_argument("--check", action="store_true", help=f"exercise the sample over {CHECK_FRAMES} frames")
     args = parser.parse_args()
     if args.frames < 1:
         parser.error("--frames must be positive")
     if args.core.is_dir():
         library = {"darwin": "libopenui_libretro.dylib", "win32": "openui_libretro.dll"}
         args.core /= library.get(sys.platform, "libopenui_libretro.so")
-    run(args.core, args.content, args.out, 14 if args.check else args.frames, args.check)
+    run(args.core, args.content, args.out, CHECK_FRAMES if args.check else args.frames, args.check)

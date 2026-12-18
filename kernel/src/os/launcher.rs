@@ -25,7 +25,7 @@ pub(super) const DEMOS: [(&str, &str, IconKind); 11] = [
     ),
     (
         "Hardware",
-        "Build a hardware monitor with memory graph, PCI device list, and timer rate controls",
+        "Build a hardware monitor with memory history, PCI devices and live activity",
         IconKind::Computer,
     ),
     (
