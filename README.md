@@ -195,7 +195,9 @@ Each window reads up to seven results from memory through a private OpenUI query
 
 The client checks the fixed USD price before each purchase and sets `maxCost` to that exact amount. A price change or metered quote stops at inspection. A missing saved key or exhausted boot budget stops before network access. The window separates the verified price from the reported charge and labels missing billing. Failures show **Sample** and a reason. Closing a window leaves its job running up to the 45-second deadline. There are no automatic retries. Check Monid runs after a timeout.
 
-`make check-monid-tools` uses a local TLS fixture in QEMU and saves frames under `build/monid-tools/`. These four endpoints still need a live check through Monid.
+`make check-monid-tools` uses a local TLS fixture in QEMU and saves frames under `build/monid-tools/`. The fixture makes no paid calls.
+
+On 18 December 2026 we also ran all four requests against live Monid from QEMU/KVM. `/weather` showed seven days for Cairo. In `/help`, `implicit declaration` brought up seven questions. We chose Stack Overflow question 8440816 and saw seven answer excerpts, including the accepted answer. `/issues` showed seven items from `rust-lang/rust`, with separate labels for issues and pull requests. Each reported charge matched the quote above, for a total of $0.001400.
 
 ## Search Reddit with Monid
 
