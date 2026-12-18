@@ -4,7 +4,9 @@ from pathlib import Path
 import json
 import re
 import select
+import shutil
 import struct
+import subprocess
 import time
 
 OUT = Path("build/monid-tools").resolve()
@@ -63,6 +65,18 @@ def visible(pixels, text):
         if re.search(gap.join(pattern), mask):
             return True
     return False
+
+
+def result_frames():
+    # Keep the untouched full screenshots too. The result area excludes
+    # the blinking input caret, the desktop clock and the live heap graphs.
+    stable = OUT / "results"
+    stable.mkdir(exist_ok=True)
+    for name in ("forecast", "filtered", "questions", "answers", "untrusted",
+                 "issues", "pull-request", "saved", "exists", "limit", "timeout"):
+        subprocess.run([shutil.which("magick") or "convert", OUT / f"{name}.png",
+                        "-crop", "720x426+280+171", "+repage", "-strip",
+                        stable / f"{name}.png"], check=True)
 
 
 def check(boot, temp, devices, iso, editor, disk, token, udp, tcp, context):
@@ -256,4 +270,5 @@ def check(boot, temp, devices, iso, editor, disk, token, udp, tcp, context):
         exchange("weather", "run", timeout=True)
         see("timeout", "Sample", "Timed out")
         quiet()
+    result_frames()
     print("Desktop Monid local TLS, snapshots, worklist, price and budget refusals passed")
