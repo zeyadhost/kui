@@ -9,10 +9,12 @@ import json
 import os
 import re
 import socket
+import stat
 import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 SOCK_PATH = os.environ.get("KUI_SOCK", "/tmp/kui-ai.sock")
 BASE_URL = os.environ.get("OPENUI_BASE_URL", "https://api.thesys.dev/v1").rstrip("/")
@@ -397,6 +399,7 @@ def stream_openui_gateway(sock: socket.socket, prompt: str, os_ctx: str) -> None
     finish_reason = None
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
+            print(f"[BRIDGE][HTTP {resp.status}]")
             for raw_line in resp:
                 decoded = raw_line.decode("utf-8", errors="ignore").strip()
                 if not decoded.startswith("data:"):
@@ -417,8 +420,6 @@ def stream_openui_gateway(sock: socket.socket, prompt: str, os_ctx: str) -> None
                 chunk = delta.get("content") or ""
                 if not chunk:
                     continue
-                sys.stdout.write(chunk)
-                sys.stdout.flush()
                 line_buf += chunk
                 while "\n" in line_buf:
                     one_line, line_buf = line_buf.split("\n", 1)
@@ -434,13 +435,14 @@ def stream_openui_gateway(sock: socket.socket, prompt: str, os_ctx: str) -> None
         print("\n[BRIDGE] Stream finished -> KUI_END")
         send_line(sock, "KUI_END")
     except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="ignore")[:180]
-        print(f"[BRIDGE][HTTP {e.code}] {err_body}")
+        # A provider error can echo the Authorization header.
+        e.close()
+        print(f"[BRIDGE][HTTP {e.code}]")
         send_line(sock, f"KUI_ERR:HTTP {e.code}")
         send_line(sock, "KUI_END")
     except Exception as e:
-        print(f"[BRIDGE][ERR] {e}")
-        send_line(sock, f"KUI_ERR:{str(e)[:80]}")
+        print(f"[BRIDGE][ERR] {type(e).__name__}")
+        send_line(sock, "KUI_ERR:Bridge request failed")
         send_line(sock, "KUI_END")
 
 
@@ -562,7 +564,7 @@ def request_viewer_gateway(kind: str, request_id: str) -> str | None:
         print(f"[BRIDGE][VIEWER][HTTP {e.code}] id={request_id}")
         return None
     except Exception as e:
-        print(f"[BRIDGE][VIEWER][ERR] id={request_id} {e}")
+        print(f"[BRIDGE][VIEWER][ERR] id={request_id} {type(e).__name__}")
         return None
 
     if not isinstance(body, dict):
@@ -629,8 +631,57 @@ def handle_serial_line(sock: socket.socket, line: str) -> None:
         print(f"[KERNEL] {line}")
 
 
+def nebius_settings(path):
+    """Read the host-only bridge profile without sourcing shell commands."""
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        info = os.fstat(f.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or not 0 < info.st_size <= 8192):
+            raise ValueError
+        data = f.read(8193)
+    if len(data) != info.st_size:
+        raise ValueError
+    settings = {}
+    for line in data.decode("ascii").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        name, sep, value = line.partition("=")
+        if not sep or name in settings or not re.fullmatch(r"[!-~]+", value):
+            raise ValueError
+        settings[name] = value
+    if set(settings) != {"OPENUI_API_KEY", "OPENUI_BASE_URL", "OPENUI_MODEL"}:
+        raise ValueError
+    url = settings["OPENUI_BASE_URL"].rstrip("/")
+    if url not in (
+        "https://api.tokenfactory.nebius.com/v1",
+        "https://api.tokenfactory.us-north1.nebius.com/v1",
+        "https://api.studio.nebius.com/v1",
+    ):
+        raise ValueError
+    model = settings["OPENUI_MODEL"]
+    if not re.fullmatch(r"[a-zA-Z0-9./_:-]{1,160}", model):
+        raise ValueError
+    return settings["OPENUI_API_KEY"], url, model
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    # Do not forward a Bearer header to a redirect target.
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def main() -> None:
-    mode = f"LIVE OpenUI Gateway ({MODEL} @ {BASE_URL})" if not DEMO_MODE else "DEMO MODE (set OPENUI_API_KEY for live OpenUI Gateway)"
+    global API_KEY, BASE_URL, MODEL, DEMO_MODE
+    if "--nebius" in sys.argv:
+        if "--demo" in sys.argv:
+            sys.exit("Choose --demo or --nebius")
+        try:
+            API_KEY, BASE_URL, MODEL = nebius_settings(Path.home()/".config/kui/nebius.env")
+        except (OSError, ValueError):
+            sys.exit("Check ~/.config/kui/nebius.env (private mode 0600, key, base URL and model)")
+        urllib.request.install_opener(urllib.request.build_opener(NoRedirect()))
+        DEMO_MODE = False
+    mode = f"LIVE ({MODEL} @ {BASE_URL})" if not DEMO_MODE else "DEMO MODE (set OPENUI_API_KEY for live OpenUI Gateway)"
     print(f"[BRIDGE] kui /dev/ai0 Serial Bridge starting — {mode}")
     print(f"[BRIDGE] Waiting for QEMU serial socket at {SOCK_PATH} ...")
 

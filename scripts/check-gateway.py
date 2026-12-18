@@ -30,6 +30,9 @@ live = "--live" in sys.argv
 desktop_usb = "--desktop-usb" in sys.argv
 panel = "--desktop-panel" in sys.argv
 desktop_wifi = "--desktop-wifi" in sys.argv or desktop_usb or panel
+provider_keys = "--provider-keys" in sys.argv
+if provider_keys and (live or desktop_wifi):
+    raise SystemExit("Provider fixture requires local TLS and the standard ISO")
 if panel and desktop_usb:
     raise SystemExit("Choose one desktop fixture at a time")
 if desktop_usb:
@@ -457,7 +460,7 @@ def provision_tls():
     openssl("x509", "-in", "ca.pem", "-outform", "der", "-out", "ca.der")
     openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", "server.key",
             "-out", "server.csr", "-subj", "/CN=ok.test")
-    (temp/"ext").write_text("subjectAltName=DNS:ok.test\nbasicConstraints=CA:FALSE\n")
+    (temp/"ext").write_text("subjectAltName=DNS:ok.test,DNS:api.tokenfactory.nebius.com\nbasicConstraints=CA:FALSE\n")
     openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "root.key",
             "-CAcreateserial", "-days", "1", "-out", "server.pem", "-extfile", "ext")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -503,9 +506,11 @@ def provision_tls():
     def serve():
         token = encode(os.urandom(32))
         errors = [] if desktop_wifi else ["date", "dns", "tls", "skew", "publish", "cancel"]
-        for action in errors + ["publish", "fetch", "fetch", "fetch", "dns", "ask", "desktop"]:
+        actions = errors + ["publish", "fetch", "fetch", "fetch", "dns", "ask", "desktop"]
+        for action in (["desktop"] if provider_keys else actions):
             query, address = udp.recvfrom(1024)
-            assert query[12:] == b"\x02ok\x04test\x00\x00\x01\x00\x01"
+            dns_name = b"\x03api\x0ctokenfactory\x06nebius\x03com" if provider_keys else b"\x02ok\x04test"
+            assert query[12:] == dns_name + b"\x00\x00\x01\x00\x01"
             if action == "dns":
                 udp.sendto(query[:2]+bytes.fromhex("81830001000000000000")+query[12:], address)
                 continue
@@ -545,6 +550,9 @@ def provision_tls():
                     assert path == b"/v1/chat/completions"
                     if not secrets.compare_digest(headers[b"authorization"], b"Bearer " + secret):
                         raise AssertionError("incorrect bearer")
+                    if provider_keys:
+                        assert headers[b"host"] == b"api.tokenfactory.nebius.com"
+                        assert data["model"] == "Qwen/Qwen3-30B-A3B-Instruct-2507"
                     assert data["stream"] and "OpenUI Lang" in data["messages"][0]["content"]
                     assert data["messages"][1]["content"].endswith("User request: test window")
                     channel.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
@@ -614,9 +622,10 @@ served = threading.Event()
 
 
 def test_ask():
-    type_line('gateway ask "test window"')
-    wait_for("gateway: DNS failed", "ask-dns", timeout=20)
-    for cmd in ("terminal", "desktop"):
+    if not provider_keys:
+        type_line('gateway ask "test window"')
+        wait_for("gateway: DNS failed", "ask-dns", timeout=20)
+    for cmd in (("desktop",) if provider_keys else ("terminal", "desktop")):
         if cmd == "terminal":
             type_line('gateway ask "test window"')
         else:
@@ -639,7 +648,8 @@ def test_ask():
         else:
             raise AssertionError("Missing rendered callouts in " + cmd)
     assert served.wait(3)
-    print("Authenticated TLS 1.2 POST and evaluated SSE from Terminal and Run")
+    print("Nebius fixture authenticated and rendered in Run after reboot" if provider_keys else
+          "Authenticated TLS 1.2 POST and evaluated SSE from Terminal and Run")
 
 
 def expect_pair_error(expected, label):
@@ -718,6 +728,17 @@ if __name__ == "__main__":
         provision()
         devices = ("-drive", f"file={disk},if=none,id=home,format=raw", "-device", "virtio-blk-pci,drive=home",
                    "-netdev", "user,id=nic", "-device", "virtio-net-pci,netdev=nic,disable-legacy=on")
+        if provider_keys:
+            editor = runpy.run_path("scripts/check-provider-keys.py")
+            with boot(temp, "enter", boot_iso=image, devices=devices[:4], delay=.105,
+                      captures=temp) as (keys, snap):
+                editor["enter"](keys, "nebius", secret)
+            editor["verify_disk"](disk, "nebius", secret)
+            with boot(temp, "request", boot_iso=image, devices=devices, delay=.105,
+                      captures=temp) as (keys, snap):
+                test_ask()
+            assert all(secret not in log.read_bytes() for log in temp.glob("*.log"))
+            sys.exit(0)
         if panel:
             # Boot independently of an already tagged, whole-disk USB home.
             devices = ("-device", "qemu-xhci,id=xhci",

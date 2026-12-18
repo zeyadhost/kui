@@ -5,13 +5,14 @@
 #include <sys/wait.h>
 
 static char key[513];
-static int radio;
+static int radio, summary_only;
 static const char host[] = "api.monid.ai";
 
 static enum result post(enum operation op, const char *json, const char *provider,
                         const char *endpoint, struct charge *cost) {
     const char *path = op == DISCOVER  ? "/v1/discover/endpoints"
                        : op == INSPECT ? "/v1/inspect"
+                       : summary_only  ? "/v1/run?output=omit"
                                        : "/v1/run";
     memset(&reply, 0, sizeof reply);
     char header[1024];
@@ -31,6 +32,8 @@ static enum result post(enum operation op, const char *json, const char *provide
             result = TLS_FAILED;
         else {
             int status = response_body(collect, 1);
+            if (status > 0)
+                printf("Monid %s HTTP %d\n", op == RUN ? "run" : op == INSPECT ? "inspect" : "discovery", status);
             if (reply.error)
                 result = reply.error;
             else if (!status)
@@ -72,7 +75,14 @@ static enum result run(const char *provider, const char *endpoint, const char *i
     puts("Discovery OK");
     const char *dir = NULL;
 #else
-    if (!load_key(key, sizeof key, "/home/monid.env"))
+    // The kernel grants this only to the immutable client. Zero means
+    // there is no desktop credential. Never mask a damaged private record.
+    long n = syscall(0x4b07, key, sizeof key - 1);
+    if (n < 0 || n >= (long)sizeof key)
+        return NO_KEY;
+    if (n)
+        key[n] = 0;
+    else if (!load_key(key, sizeof key, "/home/monid.env"))
         return NO_KEY;
     const char *dir = "/tmp";
 #endif
@@ -86,6 +96,9 @@ static int fail(enum result result) {
 
 static int worker(int argc, char **argv) {
     const char *provider = DEMO_PROVIDER, *endpoint = DEMO_ENDPOINT, *input = DEMO_INPUT;
+    // The default search only displays the receipt. Its inline output can
+    // exceed MAX_REPLY after billing. Keep full error checks for custom tools.
+    summary_only = argc == 0;
     static char data[4097];
     if (argc == 3) {
         provider = argv[0];

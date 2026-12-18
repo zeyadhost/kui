@@ -15,6 +15,7 @@ mod events;
 pub(crate) mod files;
 mod installed_apps;
 mod launcher;
+mod keys;
 mod messages;
 pub(crate) mod system_inspector;
 mod system_windows;
@@ -149,6 +150,7 @@ struct DesktopShell {
 }
 
 pub struct KuiOs {
+    keys: Option<keys::Popup>,
     boot_console: crate::gfx::boot_console::BootConsole,
     terminal: terminal::Terminal,
     pub(crate) data: Result<&'static crate::drivers::data::Volume, &'static str>,
@@ -232,6 +234,7 @@ impl KuiOs {
         boot_console: crate::gfx::boot_console::BootConsole,
     ) -> Self {
         let mut os = Self {
+            keys: None,
             boot_console,
             terminal: terminal::Terminal::new(),
             data: crate::drivers::data::mount(&pci_devices),
@@ -630,6 +633,14 @@ impl KuiOs {
     // OpenUI ToAssistant actions enter send_prompt directly.
     fn submit_run(&mut self) {
         let prompt = self.shell.prompt_input.clone();
+        if prompt.trim() == "/keys" {
+            self.shell.prompt_input.clear();
+            self.shell.prompt_edit.reset(0);
+            self.shell.run_feedback = None;
+            self.shell.pressed = None;
+            self.keys = Some(keys::Popup::new());
+            return;
+        }
         if prompt.trim() == "/resume" {
             if let Err(error) = self.resume_message() {
                 self.shell.run_feedback = Some(RunFeedback::Error(error));
@@ -793,7 +804,10 @@ impl KuiOs {
         };
         // A paired guest never forwards its prompt to COM1. A live bridge
         // still handles unpaired QEMU sessions, including its richer demos.
-        let local = self.gateway_key.is_some() || !self.ai_linked;
+        let nebius = self.gateway_key.is_none() && crate::home::with(|fs| {
+            Ok(fs.status() == "persistent" && fs.provider_key(crate::home::Provider::Nebius)?.is_some())
+        }).unwrap_or(true); // Never redirect a damaged credential to COM1.
+        let local = nebius || self.gateway_key.is_some() || !self.ai_linked;
         if gateway::busy() {
             if let Some(id) = run {
                 self.show_run_feedback(id, prompt, RunFeedback::Waiting("Gateway is busy."));
@@ -853,7 +867,7 @@ impl KuiOs {
         );
         if local {
             let input = format!("{}\n{}", prompt.replace(['\r', '\n'], " "), ctx);
-            self.gateway_stream = gateway::launch("desktop", input.into_bytes());
+            self.gateway_stream = gateway::launch(if nebius { "nebius" } else { "desktop" }, input.into_bytes());
             if !self.gateway_stream {
                 self.handle_ai_line("KUI_ERR:Could not start Gateway");
                 self.handle_ai_line("KUI_END");
@@ -1498,6 +1512,10 @@ impl KuiOs {
 
     fn handle_key(&mut self, key: KeyEvent) {
         use crate::gfx::boot_console::Navigation;
+        if let Some(popup) = &mut self.keys {
+            if popup.key(key) { self.keys = None; }
+            return;
+        }
         if self.boot_console.visible() {
             self.boot_console.navigate(match key {
                 KeyEvent::Up | KeyEvent::PageUp => Navigation::Older,
@@ -1950,6 +1968,13 @@ impl KuiOs {
         let down = mouse.left && !self.shell.prev_left;
         let up = !mouse.left && self.shell.prev_left;
         self.shell.prev_left = mouse.left;
+        if let Some(popup) = &mut self.keys {
+            draw_desktop(fb, &self.chrome_style.palette(Win95Palette::default()));
+            if popup.draw(fb, self.chrome_style, mouse, down, up, self.gateway_key.is_some()) {
+                self.keys = None;
+            }
+            return;
+        }
         if mouse.left || up {
             self.drag(mouse);
         }

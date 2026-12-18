@@ -9,7 +9,9 @@
 #include <sys/syscall.h>
 
 enum { LOAD = 0x4b10, STORE, FORGET, PERSISTENT, KEYPAIR, CANCELLED, NET_STATE, NET_INTERFACE };
-static int ai;
+static int ai, nebius;
+// No caller-provided host. A paired credential only ever goes to Thesys.
+static const char nebius_model[] = "Qwen/Qwen3-30B-A3B-Instruct-2507";
 static char adapter[32];
 static const char *route;
 static void select_route(void) {
@@ -103,11 +105,13 @@ static int relay_skew(void) {
 
 static const char *failure;
 static int post(const char *path, const char *json, const char *key) {
-    const char *host = key ? "api.thesys.dev" : "kernelui.pages.dev";
+    const char *host = !key ? "kernelui.pages.dev" :
+                       nebius ? "api.tokenfactory.nebius.com" : "api.thesys.dev";
     int port = 443, status = 0;
     char *server = NULL, *root = NULL;
 #ifdef GATEWAY_FIXTURE
-    host = "ok.test";
+    if (!nebius)
+        host = "ok.test";
     port = GATEWAY_FIXTURE;
     server = FIXTURE_DNS;
     root = "/home/ca.der";
@@ -352,7 +356,7 @@ static int ask(const char *prompt, const char *ctx, int n) {
                               : strstr(prompt, "theme") ? demo_theme
                                                         : demo_inspector;
         ok = content(example) && emit_statement();
-    } else if (n > 0 && valid_key(plain, n) && append("{\"model\":\"") && escape(model) &&
+    } else if (n > 0 && valid_key(plain, n) && append("{\"model\":\"") && escape(nebius ? nebius_model : model) &&
                append("\",\"stream\":true,\"temperature\":0.35,\"messages\":[{\"role\":\"system\","
                       "\"content\":\"") &&
                escape(instructions) &&
@@ -360,8 +364,12 @@ static int ask(const char *prompt, const char *ctx, int n) {
                escape(ctx) && append("\\nUser request: ") && escape(prompt) && append("\"}]}")) {
         int status = post("/v1/chat/completions", request, (char *)plain);
         ok = status == 200 && finish_stream();
-        if (!ok && !failure)
-            fprintf(stderr, "gateway: incomplete response (HTTP %d) via %s\n", status, route);
+        if (!ok && !failure) {
+            static char why[80];
+            snprintf(why, sizeof why, "%s incomplete response (HTTP %d)",
+                     nebius ? "Nebius" : "Gateway", status);
+            failure = why;
+        }
     }
     if (!ok) {
         if (failure)
@@ -391,10 +399,19 @@ int main(int argc, char **argv) {
             frame("EMPTY");
         notice(ok ? "Key forgotten" : "Could not forget key");
     } else {
-        int n = load();
+        nebius = argc == 2 && !strcmp(argv[1], "nebius");
+        int n = nebius ? (int)syscall(0x4b07, plain, KEY_MAX - 1) : load();
+        if (nebius) {
+            if (n <= 0 || n >= KEY_MAX) {
+                n = -1;  // no demo or fallback to a different provider
+                failure = "Nebius key unavailable. Open /keys in Run.";
+            } else {
+                plain[n] = 0;
+            }
+        }
         if (!strcmp(argv[1], "ask") && argc == 3)
             ok = ask(argv[2], "", n);
-        else if (!strcmp(argv[1], "desktop") && argc == 2) {
+        else if (nebius || (!strcmp(argv[1], "desktop") && argc == 2)) {
             static char input[16385];
             size_t len = fread(input, 1, sizeof input - 1, stdin);
             char *ctx = memchr(input, '\n', len);

@@ -1,4 +1,7 @@
 import json
+import secrets
+import tempfile
+from pathlib import Path
 import urllib.request
 
 import contextlib
@@ -17,6 +20,50 @@ def exchange_line(line):
 
 
 class ViewerProtocolTests(unittest.TestCase):
+    def test_nebius_private_profile_and_stream(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "nebius.env"
+            token = secrets.token_hex(16)
+            url = "https://api.tokenfactory.nebius.com/v1"
+            file.write_text(f"OPENUI_API_KEY={token}\nOPENUI_BASE_URL={url}/\nOPENUI_MODEL=test/model\n")
+            file.chmod(0o644)
+            with self.assertRaises(ValueError):
+                bridge.nebius_settings(file)
+            file.chmod(0o600)
+            self.assertEqual(bridge.nebius_settings(file)[1], url)
+            regional = "https://api.tokenfactory.us-north1.nebius.com/v1"
+            file.write_text(file.read_text().replace(url, regional))
+            key, base, model = bridge.nebius_settings(file)
+            def post(request, timeout):
+                self.assertEqual(request.full_url, regional + "/chat/completions")
+                self.assertTrue(secrets.compare_digest(request.get_header("Authorization"), "Bearer " + token))
+                self.assertEqual(json.loads(request.data)["model"], "test/model")
+                delta = {"choices": [{"delta": {"content": 'root = Text("ok")'}}]}
+                stream = io.BytesIO(b"data: " + json.dumps(delta).encode() + b"\n\ndata: [DONE]\n")
+                stream.status = 200
+                return stream
+            with (mock.patch.multiple(bridge, API_KEY=key, BASE_URL=base, MODEL=model, DEMO_MODE=False),
+                  mock.patch.object(urllib.request, "urlopen", side_effect=post)):
+                lines, log = exchange_line("KUI_PROMPT:test|||")
+            self.assertTrue(token not in log and all(token not in s for s in lines))
+            self.assertEqual(lines, ["KUI_BEGIN", 'OUI:root = Text("ok")', "KUI_END"])
+            file.write_text(file.read_text().replace(regional, regional.replace(".com/", ".com.example.invalid/")))
+            with self.assertRaises(ValueError):
+                bridge.nebius_settings(file)
+
+    def test_bridge_does_not_echo_upstream_error_details(self):
+        for err in (urllib.error.HTTPError("https://mock.invalid", 401, "failed", {},
+                                           io.BytesIO(b"private response")),
+                    urllib.error.URLError("private response")):
+            with (mock.patch.object(bridge, "DEMO_MODE", False),
+                  mock.patch.object(urllib.request, "urlopen", side_effect=err),
+                  mock.patch.object(bridge, "send_line") as send,
+                  contextlib.redirect_stdout(io.StringIO()) as output):
+                bridge.stream_openui_gateway(None, "test window", "")
+                self.assertNotIn("private response", output.getvalue())
+                self.assertNotIn("private response", str(send.call_args_list))
+                self.assertTrue(send.call_args_list[-2].args[1].startswith("KUI_ERR:"))
+
     def test_demo_fixtures_exact_and_isolated(self):
         with (
             mock.patch.object(bridge, "DEMO_MODE", True),

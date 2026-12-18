@@ -145,9 +145,11 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket
     ca = (temp/"ca.der").read_bytes()
     path = b"/home/ca.der"
     payload = struct.pack("<5I", 0o100644, 1000, 1000, len(path), len(ca)) + path + ca
-    monid = "--monid" in sys.argv
+    popup = "--provider-keys" in sys.argv
+    monid = "--monid" in sys.argv or popup
     if monid:
         token = secrets.token_hex(16).encode()
+    if monid and not popup:
         path = b"/home/monid.env"
         data = b"MONID_API_KEY=" + token + b"\n"
         payload += struct.pack("<5I", 0o100600, 1000, 1000, len(path), len(data)) + path + data
@@ -187,6 +189,13 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket
                         "-b", "boot/limine/limine-bios-cd.bin", "-no-emul-boot",
                         "-boot-load-size", "4", "-boot-info-table", root, "-o", iso],
                        check=True, stderr=subprocess.PIPE)
+        if popup:
+            editor = runpy.run_path("scripts/check-provider-keys.py")
+            with boot(temp, "enter", devices=devices, captures=temp, delay=.105,
+                      boot_iso=iso) as (keys, snap):
+                editor["enter"](keys, "monid", token)
+            editor["verify_disk"](disk, "monid", token)
+            assert token not in (temp/"enter.log").read_bytes()
         with boot(temp, "monid", devices=devices+uart, delay=.09, captures=out,
                   boot_iso=iso) as (keys, snap):
             radio = threading.Thread(target=radio_peer, args=(True,), daemon=True)
@@ -200,7 +209,8 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket
                 conn.settimeout(10)
                 with conn, context.wrap_socket(conn, server_side=True) as channel:
                     source = channel.makefile("rb")
-                    assert source.readline() == f"POST /v1/{op} HTTP/1.1\r\n".encode()
+                    target = "run?output=omit" if op == "run" else "inspect"
+                    assert source.readline() == f"POST /v1/{target} HTTP/1.1\r\n".encode()
                     headers = dict(line.rstrip().split(b": ", 1) for line in
                                    iter(source.readline, b"\r\n"))
                     assert headers[b"Authorization"] == b"Bearer " + token
@@ -214,7 +224,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket
                                   price=dict(type="PER_CALL", amount=dict(currency="USD", value=.00188)))
                     if op == "run":
                         result.update(status="COMPLETED", providerResponse=dict(httpStatus=200),
-                                      output={"items": []}, billing={"reportedCost": dict(
+                                      outputSizeBytes=103164, billing={"reportedCost": dict(
                                           currency="USD", unit="MICRO_DOLLAR", value=1880)})
                     raw = json.dumps(result).encode()
                     print(f"{op} JSON request {len(body)} B, response {len(raw)} B", flush=True)

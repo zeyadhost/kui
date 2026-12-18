@@ -10,7 +10,7 @@ sha1 = { optional = true, version = "0.11", default-features = false, features =
 hmac = { optional = true, version = "0.13", default-features = false, features = ["zeroize"] }
 pbkdf2 = { optional = true, version = "0.13", default-features = false, features = ["hmac"] }
 aes-kw = { optional = true, version = "0.3", default-features = false, features = ["zeroize"] }
-zeroize = { optional = true, version = "1.9", default-features = false, features = ["alloc"] }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 subtle = { optional = true, version = "2.6", default-features = false }
 sha2 = { version = "0.10", optional = true, default-features = false, features = ["force-soft"] }
 openui-core = { path = "../openui-core" }
@@ -29,6 +29,6 @@ lto = false
 
 [features]
 lab-https = ["wifi-probe", "dep:smoltcp"]
-wifi-probe = ["dep:vault-sha2", "dep:sha2", "dep:sha1", "dep:hmac", "dep:pbkdf2", "dep:aes-kw", "dep:zeroize", "dep:subtle"]
+wifi-probe = ["dep:vault-sha2", "dep:sha2", "dep:sha1", "dep:hmac", "dep:pbkdf2", "dep:aes-kw", "dep:subtle"]
 selftest = []
 gpu-profile = []
