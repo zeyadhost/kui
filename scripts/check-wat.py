@@ -17,7 +17,7 @@ guide = b"wat: guide mkdir=1 retry=0 typo=0"
 
 
 def command(line):
-    codes = {" ": "spc", "/": "slash"}
+    codes = {" ": "spc", "/": "slash", "-": "minus"}
     keys(*(codes.get(c, c) for c in line), "ret")
     time.sleep(.3)
 
@@ -50,7 +50,10 @@ def paper(path):
 
 
 def click(offset):
-    x, y = left + offset, bottom - 35
+    point(left + offset, bottom - 35)
+
+
+def point(x, y):
     rpc("input-send-event", events=[
         dict(type="abs", data=dict(axis="x", value=round(x * 32767 / 1279))),
         dict(type="abs", data=dict(axis="y", value=round(y * 32767 / 719)))])
@@ -133,7 +136,74 @@ with tempfile.TemporaryDirectory() as folder:
         snap("11-persistent-guide")
         assert b"wat: approved" not in log.read_bytes()
     verify_home()
-    for name in ("repair", "reboot"):
+    with boot(temp, "actions", **opts) as (keys, snap, rpc):
+        log = out / "actions.log"
+        keys("f3")
+        time.sleep(.4)
+        command("wat")
+        assert any("no failed command" in r for r in rows(snap("12-no-failure")))
+        for mode in ("wat", "wat-nebius"):
+            command("clear")
+            command("gateway " + mode)
+            assert any("Wat requires a desktop" in r for r in rows(snap("13-blocked-" + mode)))
+
+        # A successful intervening command leaves the failure available.
+        # The existing folder gets an exact retry only, never another mkdir.
+        command("cd /home/retry")
+        command("mkdir /home/retry")
+        command("wat")
+        wait(b"wat: sample ready")
+        left, bottom = paper(snap("14-retry"))
+        click(95)
+        wait(b"wat: review")
+        snap("15-retry-review")
+        click(510)
+        wait(b"wat: replay exit 0")
+        click(265)
+        wait(b"wat: guide mkdir=1 retry=1 typo=0")
+        keys("esc", "esc")
+        command("pwd")
+        assert "/home/retry" in rows(snap("16-retried"))
+
+        command("pdw")
+        command("wat")
+        wait(b"wat: sample ready", 2)
+        click(95)
+        wait(b"wat: review", 2)
+        snap("17-spelling-review")
+        click(510)
+        wait(b"wat: replay exit 0", 2)
+        click(265)
+        wait(b"wat: guide mkdir=1 retry=1 typo=1")
+        snap("18-all-repairs")
+        keys("esc", "esc")
+        command("unknown")
+        command("wat")
+        wait(b"wat: sample ready", 3)
+        paper(snap("19-explanation"))
+        click(95)
+        assert log.read_bytes().count(b"wat: review") == 2
+
+        # Change just the shell epoch, leaving the cwd and target unchanged.
+        # A click on the old review must no longer authorize the mkdir.
+        command("cd /home/stale")
+        command("wat")
+        wait(b"wat: sample ready", 4)
+        click(95)
+        wait(b"wat: review", 3)
+        keys("f3")
+        command("pwd")
+        point(911, 146)  # Minimize the focused 684px Terminal in Compact.
+        paper(snap("20-old-review"))
+        click(510)
+        paper(snap("21-stale-refusal"))
+        assert log.read_bytes().count(b"wat: approved") == 2
+        assert log.read_bytes().count(b"wat: replay exit") == 2
+    generations = snapshots(disk)
+    assert "/home/stale" not in generations[max(generations)]
+    assert generations[max(generations)]["/home/.wat-guide"] == b"WAT1 1 1 1\n"
+    print("Blocked both internal modes, retried an existing path, corrected pdw, refused unknown and stale actions")
+    for name in ("repair", "reboot", "actions"):
         data = (out / (name + ".log")).read_bytes()
         assert b"KUI_PROMPT:" not in data and b"/home/sketch" not in data and b"/home/other" not in data
     print("Tagged home retained the directory and one guide entry across a guest reboot")
