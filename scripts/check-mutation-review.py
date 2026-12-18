@@ -155,3 +155,24 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as u
         wait_for("[THEME] Mutated")
         assert receipt().count("[REVIEW] Approved") == 4
         print("Mutation preview, keyboard, pointer, replay, changed content, Synth and Theme passed")
+
+        # A computed direct syscall has the same gate as a named Mutation.
+        # The second syscall must neither run on discard nor inherit consent.
+        reply('root = Window("Clock", 480, 250, [go])',
+              '$tool = "pit.set_hz"',
+              'go = Button("Change", Action([@Syscall($tool, {hz: 150}), @Syscall($tool, {hz: 200})]))')
+        keys("tab", "ret")
+        snap("timer-held")
+        assert "[timer] Rate set" not in receipt()
+        keys("esc")
+        wait_for("[REVIEW] Discarded pit.set_hz")
+        keys("tab", "ret")
+        snap("timer-again")
+        assert "[timer] Rate set" not in receipt()
+        keys("ret")
+        wait_for("[timer] Rate set to 150 Hz")
+        snap("timer-second")
+        keys("esc")
+        wait_for("[REVIEW] Discarded pit.set_hz", 2)
+        assert receipt().count("[timer] Rate set") == 1
+        print("Dynamic @Syscall timer edits each needed their own approval")

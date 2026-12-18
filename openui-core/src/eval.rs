@@ -203,6 +203,10 @@ pub enum KernelMutation {
 }
 
 pub trait KernelHost {
+    /// Reserved host operations suspend the action list for a native decision.
+    fn requires_review(&self, _name: &str) -> bool {
+        false
+    }
     fn query(&mut self, name: &str, args: &Value) -> Option<Value>;
     fn syscall(&mut self, name: &str, args: &Value) -> Value;
     fn fetch(&mut self, name: &str, args: &Value) -> Result<Value, String> {
@@ -504,6 +508,10 @@ impl Runtime {
                                 if host.pending != 0 {
                                     return Ok(true);
                                 }
+                                if name == "Mutation" && host.inner.requires_review(&qname) {
+                                    self.defer_review(Some(ref_name), qname, qargs, rest);
+                                    return Ok(true);
+                                }
                                 if !self.sampled {
                                     return Ok(self.schedule(
                                         ref_name,
@@ -530,6 +538,10 @@ impl Runtime {
                     .map(|v| v.to_display_string())
                     .unwrap_or_default();
                 let sargs = step.args.get(1).cloned().unwrap_or(Value::Null);
+                if host.inner.requires_review(&sname) {
+                    self.defer_review(None, sname, sargs, rest);
+                    return Ok(true);
+                }
                 host.syscall(&sname, &sargs);
                 self.tools.invalidate();
             }

@@ -1192,7 +1192,7 @@ impl KuiOs {
                 }
             }
             InspectorTarget::Timer(rate) => {
-                self.state.syscall("pit.set_hz", &Value::object_from(vec![("hz", Value::Num(f64::from(rate)))]));
+                self.state.set_timer(rate);
             }
             InspectorTarget::Clock(change) => rtc::edit(change),
             InspectorTarget::Report => self.open_hardware_report(),

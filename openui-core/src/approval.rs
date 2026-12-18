@@ -165,7 +165,10 @@ fn fingerprint(changes: &[KernelMutation]) -> PayloadId {
 }
 
 #[derive(Default)]
-pub struct Approvals(BTreeSet<PayloadId>);
+pub struct Approvals {
+    accepted: BTreeSet<PayloadId>,
+    serial: u64,
+}
 
 pub enum Stage {
     VisualOnly,
@@ -195,6 +198,18 @@ impl Pending {
 }
 
 impl Approvals {
+    /// Interactive reviews are single-use. Bind the painted hit to the
+    /// request and a fresh instance even if a user clicks the same button.
+    pub fn action_id(&mut self, call: &crate::tools::ReviewCall) -> PayloadId {
+        self.serial += 1;
+        let mut hash = Sha256::new();
+        hash.update(b"kui-interactive-v1");
+        hash.update(self.serial.to_le_bytes());
+        field(&mut hash, &call.tool);
+        value(&mut hash, &call.args);
+        hash.finalize().into()
+    }
+
     /// Return the immediate effects and one frozen proposal. Replaying an
     /// approved batch must not repeat a write, re-register a device or run code.
     pub fn stage(&self, changes: Vec<KernelMutation>) -> (Vec<KernelMutation>, Stage) {
@@ -206,7 +221,7 @@ impl Approvals {
         }
         let id = fingerprint(&held);
         let batch = Pending { id, changes: held };
-        let stage = if self.0.contains(&id) {
+        let stage = if self.accepted.contains(&id) {
             Stage::AlreadyApproved {
                 count: batch.changes.len(),
                 reference: batch.reference(),
@@ -220,7 +235,7 @@ impl Approvals {
     /// The caller supplies the identity painted on the control. The proposal
     /// owns its values, so no query, variable or source is read again here.
     pub fn approve(&mut self, pending: Pending, shown: PayloadId) -> Option<Vec<KernelMutation>> {
-        if pending.id != shown || !self.0.insert(shown) {
+        if pending.id != shown || !self.accepted.insert(shown) {
             return None;
         }
         Some(pending.changes)

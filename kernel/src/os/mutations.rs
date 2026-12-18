@@ -2,7 +2,9 @@
 use alloc::{format, string::String, vec::Vec};
 use openui_core::approval::{PayloadId, Pending};
 
+use super::vm_tasks::Edit;
 use super::{HitKind, KeyEvent, KuiOs};
+use openui_core::tools::ReviewCall;
 
 pub(super) const HEIGHT: i32 = 120;
 pub(super) const MIN_WIDTH: i32 = 464;
@@ -35,20 +37,40 @@ pub(super) fn replay_receipt(count: usize, reference: &str) -> String {
     format!("Already approved {count} {noun}, not re-applied ({reference})")
 }
 
+enum Proposal {
+    Declarations(Pending),
+    Action(Edit, ReviewCall),
+}
+
 pub(super) struct Review {
-    pub batch: Pending,
+    id: PayloadId,
+    proposal: Proposal,
     pub pages: Vec<[String; 2]>,
     pub page: usize,
 }
 
 impl Review {
     pub fn new(batch: Pending) -> Self {
+        let effects = batch
+            .changes()
+            .iter()
+            .map(|change| change.effect())
+            .collect();
+        Self::from_effects(batch.id(), Proposal::Declarations(batch), effects)
+    }
+
+    pub fn reference(&self) -> String {
+        let id = self.id;
+        format!("{:02x}{:02x}{:02x}{:02x}", id[0], id[1], id[2], id[3])
+    }
+
+    fn from_effects(id: PayloadId, proposal: Proposal, effects: Vec<String>) -> Self {
         let mut pages = Vec::new();
-        for change in batch.changes() {
+        for effect in effects {
             // Keep control bytes and non-ASCII characters out of the bitmap
             // font. Never ellipsize the part of a path that distinguishes it.
             let mut text = String::new();
-            for c in change.effect().chars() {
+            for c in effect.chars() {
                 if c.is_ascii_graphic() || c == ' ' {
                     text.push(c);
                 } else {
@@ -74,7 +96,8 @@ impl Review {
             }
         }
         Self {
-            batch,
+            id,
+            proposal,
             pages,
             page: 0,
         }
@@ -86,7 +109,7 @@ impl Review {
 
     pub fn hit(&self, choice: Choice) -> HitKind {
         HitKind::Review(ReviewHit {
-            id: self.batch.id(),
+            id: self.id,
             page: self.page,
             choice,
         })
@@ -94,6 +117,44 @@ impl Review {
 }
 
 impl KuiOs {
+    pub(super) fn review_call(&mut self, id: usize) {
+        let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == id) else {
+            return;
+        };
+        let Some(call) = win.runtime.take_review() else {
+            return;
+        };
+        let edit =
+            match self
+                .state
+                .tasks
+                .propose(&call.tool, &call.args, crate::arch::pic_pit::timer_hz())
+            {
+                Ok(edit) => edit,
+                Err(error) => {
+                    win.runtime.finish_review(call, Err(error));
+                    self.shell.hud_status = format!("[REVIEW] Refused: {error}");
+                    self.state.log(self.shell.hud_status.clone());
+                    return;
+                }
+            };
+        let token = self.state.approvals.action_id(&call);
+        let effects = alloc::vec![edit.effect()];
+        win.review = Some(Review::from_effects(
+            token,
+            Proposal::Action(edit, call),
+            effects,
+        ));
+        win.fit_content = true;
+        win.ensure_review_space(self.area);
+        self.shell.control_hits = None;
+        self.shell.control_focus = None;
+        self.shell.pressed = None;
+        self.shell.text_focus = None;
+        self.shell.dragging_slider = None;
+        self.shell.text_drag = None;
+    }
+
     pub(super) fn review_key(&mut self, key: KeyEvent) -> bool {
         let Some(id) = self.active_id() else {
             return false;
@@ -139,7 +200,7 @@ impl KuiOs {
         let Some(review) = win.review.as_mut() else {
             return;
         };
-        if review.batch.id() != hit.id || review.page != hit.page {
+        if win.stream_error.is_some() || review.id != hit.id || review.page != hit.page {
             return;
         }
         self.shell.pressed = None;
@@ -163,12 +224,35 @@ impl KuiOs {
             return;
         };
         win.fit_content = true;
-        let count = review.batch.changes().len();
+        let reference = review.reference();
+        let batch = match review.proposal {
+            Proposal::Declarations(batch) => batch,
+            Proposal::Action(edit, call) => {
+                let result = if matches!(hit.choice, Choice::Approve) {
+                    self.state.commit_edit(edit)
+                } else {
+                    Err("discarded")
+                };
+                let outcome = match &result {
+                    Ok(_) => "Applied",
+                    Err("discarded") => "Discarded",
+                    Err(_) => "Refused stale",
+                };
+                self.shell.hud_status = format!("{outcome} {} ({reference})", call.tool);
+                self.state
+                    .log(format!("[REVIEW] {}", self.shell.hud_status));
+                let tail = win.runtime.finish_review(call, result);
+                if !tail.is_empty() {
+                    self.dispatch_widget(id, HitKind::Action(tail), 0);
+                }
+                return;
+            }
+        };
+        let count = batch.changes().len();
         let noun = if count == 1 { "change" } else { "changes" };
-        let reference = review.batch.reference();
         let receipt = match hit.choice {
             Choice::Approve => {
-                if let Some(changes) = self.state.approvals.approve(review.batch, hit.id) {
+                if let Some(changes) = self.state.approvals.approve(batch, hit.id) {
                     let mut applied = 0;
                     for change in changes {
                         if self.state.apply_mutation(change) {

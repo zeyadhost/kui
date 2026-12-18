@@ -132,8 +132,8 @@ KERNEL PATCH COMPONENTS:
   - Builtins: px(x,y,col), rect(x,y,rw,rh,col), clear(col), beep(hz,ms), ticks(), rand(), sin(deg), cos(deg), rgb(r,g,b), hsv(h,s,v), abs(n), min(a,b), max(a,b), clamp(v,lo,hi)
   - For smooth Canvas rendering, draw blocks with rect(x, y, 8, 8, col).
 - SyscallDef(nameStr, vmCodeStr, descStr) -> adds callable @Syscall("name", {a: ..., b: ...})
-- KernelTask(nameStr, hzInt, moduleNameStr) -> runs module at hz (1..20)
-- FsWrite(pathStr, contentStr) -> writes a file into VFS
+- KernelTask(nameStr, hzInt, moduleNameStr) -> schedules a VM module at a target of 1..100 Hz. Task variables are t (tick) and step (call count from 1).
+- FsWrite(pathStr, contentStr) -> writes to the in-memory desktop VFS only. No /home or disk access.
 
 UI COMPONENTS (positional args):
 - Window(title, width, height, childrenArray) -> width 440..600; compositor auto-fits height
@@ -165,7 +165,8 @@ updates for snapshots. Leave missing readings pending. Use these returned fields
 - sys.info: ticks, uptime_s, pit_hz, irqs, drivers, modules, tasks, speaker_hz
 - sys.rtc: time, date, hour, minute, second
 - sys.pci: count, vendors, classes, ids
-- sys.tasks: names, hz, runs
+- sys.tasks: parallel arrays names, modules, hz, paused, runs for VM tasks only (not process IDs).
+- Query("sys.task", {name: "pulse"}, null, 1): present. Only when present: module, hz (target), paused, runs (VM calls), last (integer result or null), fault (last call failed). Guard absent fields with present.
 - sys.procs: count, pids, names, rings, ticks, syscalls, switches, total_syscalls
 - sys.net: present, adapter, link, dhcp, ip, gateway, dns, mac, rx, tx, ping_label
 - sys.hw: cpus_online, cpus_total, usb_present, usb_ports, usb_connected, audio_name, audio_rate, ac97, hda
@@ -181,8 +182,8 @@ ACTIONS:
 - @Syscall("pcspeaker.tone", {hz: 440, ms: 140})  /  @Syscall("pcspeaker.stop", {})
 - @Syscall("proc.spawn", {name: "worker"})  /  @Syscall("proc.kill", {pid: 2})
 - @Syscall("net.ping", {ip: "10.0.2.2"})
-- @Syscall("pit.set_hz", {hz: 200})
-- @Syscall("task.stop", {name: "..."})
+- VM task controls require native approval on every click. Use named Mutation("task.pause", {name: "pulse"}) with @Run, likewise task.resume and task.stop (removes task only). Mutation("task.rate", {name: "pulse", hz: 5}) sets a whole number 1..100. Only target an existing task requested by the user.
+- The same review applies to direct @Syscall forms and pit.set_hz ({hz: 20..1000}, integer). A discard or stale edit fails the mutation and cancels later steps.
 - @ToAssistant("follow-up prompt")
 - Action([@Set(...), @Syscall(...)])
 

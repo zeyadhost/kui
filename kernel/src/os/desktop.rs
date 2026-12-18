@@ -166,7 +166,7 @@ impl NativeControls<'_> {
         fb.draw_text_clipped(x + 42, panel.y + 15, w - 216, "Review kernel changes", p.text, true);
         let row = Rect::new(x, panel.y + panel.h - compact::ACTION_HEIGHT - 8, w, compact::ACTION_HEIGHT);
         let [approve, discard] = dialog_actions(row);
-        let count = format!("{}   {} / {}", review.batch.reference(), review.page.saturating_add(1), review.pages.len());
+        let count = format!("{}   {} / {}", review.reference(), review.page.saturating_add(1), review.pages.len());
         fb.draw_mono_text_clipped(x + w - count.len() as i32 * CHAR_W, panel.y + 15, w, &count, p.muted, false);
         let Some(lines) = review.pages.get(review.page) else {
             fb.draw_text_clipped(x, panel.y + 43, w, "Preview unavailable. Discard these changes.", p.text, false);
