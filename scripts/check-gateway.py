@@ -298,12 +298,14 @@ fn execute(devices: &[PciDevice], operation: Operation, log: &mut super::Log) ->
         Operation::Join(keys, selected) => Survey::for_network(&keys.ssid).select(Some(*selected)),
         _ => Survey::default(),
     };
-    for (i, ch) in [40u8, 1, 11].into_iter().enumerate() {
+    for (i, ch) in [40u8, 1, 11, 1, 11, 1, 11, 1, 11, 1].into_iter().enumerate() {
         let mut f = alloc::vec![0u8; 36];
         f[0] = 0x80;
         f[4..10].fill(255);
         f[10] = 2;
         f[16] = 2;
+        f[15] = i as u8;
+        f[21] = i as u8;
         f[32] = 100;
         f[34] = if i == 1 { 1 } else { 17 };
         f.extend([0, 1, 65 + ch]);
@@ -311,13 +313,23 @@ fn execute(devices: &[PciDevice], operation: Operation, log: &mut super::Log) ->
         else { f.extend([1, 4, 0x82, 0x84, 11, 22]); }
         f.extend([3, 1, ch, 5, 4, 1, 2, 0, 0]);
         if i == 0 { f.extend(super::wpa::RSNE); }
+        if i == 9 {
+            let mut sae = super::wpa::RSNE.to_vec();
+            sae[19] = 8;
+            sae[20] = 0xc0;
+            f.extend(sae);
+        }
         let mut data = (f.len() as u32).to_le_bytes().to_vec();
         data.extend(f);
         data.extend(3u32.to_le_bytes());
-        survey.observe(&data, ch.into(), -42 - 17 * i as i16, 1, &plan);
+        survey.observe(&data, ch.into(), -42 - 5 * i as i16, 1, &plan);
     }
     let rows = survey.snapshot();
-    assert!(rows.len() == 3 && rows[0].security == Security::Wpa2);
+    assert!(rows.len() == 10 && rows[0].security == Security::Wpa2);
+    assert!(rows[9].security == Security::Sae);
+    if matches!(operation, Operation::Scan) {
+        survey.report(&mut |line, _| log(line));
+    }
     scanned(rows.clone());
     if let Operation::Join(keys, selected) = operation {
         assert!(keys.ssid == rows[0].name && selected == rows[0].identity);
@@ -372,8 +384,15 @@ def join_panel(label):
     wait(b"wifi: NVM req id=1 off=0 len=2048 reply off=0 len=64 type=0 status=0 rx=72")
     wait(b"wifi: NVM req id=12 off=0 len=2048 reply off=0 len=8 type=0 status=0 rx=16")
     if label == "first":
+        wait(b"unique BSS=10 saturated=no")
+        wait(b"SAE=1 transition=0 MFPR=1 MFPC=1")
         capture("available")
-        keys("down", "ret", "esc", "up")
+        keys("pgdn", "end")
+        capture("crowded")
+        keys("ret", "ret")
+        capture("sae")
+        assert log.read_bytes().count(b"fixture: BAR pair restored") == 1, "SAE attempted a join"
+        keys("esc", "home", "down", "ret", "esc", "up")
     keys("ret")
     if label == "first":
         capture("passphrase")

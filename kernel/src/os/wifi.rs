@@ -22,6 +22,7 @@ pub(super) const HEIGHT: i32 = 446;
 pub(crate) enum Action {
     Scan,
     Select(usize),
+    Page(bool),
     Back,
     Reveal,
     Connect,
@@ -32,6 +33,7 @@ pub(super) struct Panel {
     rows: Vec<Row>,
     current: Option<Row>,
     selected: usize,
+    page_size: usize,
     details: bool,
     password: Zeroizing<Vec<u8>>,
     reveal: bool,
@@ -58,6 +60,7 @@ impl Panel {
             rows: Vec::new(),
             current: None,
             selected: 0,
+            page_size: 1,
             details: false,
             password: Zeroizing::new(Vec::with_capacity(63)),
             reveal: false,
@@ -73,7 +76,7 @@ impl Panel {
     fn update_scan(&mut self) {
         let (mut rows, current) = desktop::take_scan();
         if let Some(active) = &current {
-            rows.retain(|row| row.name != active.name || row.high() != active.high());
+            rows.retain(|row| row.identity != active.identity);
             self.status = "Connected. Open Start > Gateway setup to pair.";
         } else {
             self.status = if rows.is_empty() {
@@ -131,6 +134,14 @@ impl Panel {
                 self.dismiss();
                 self.schedule(action, "Scanning 2.4 and 5 GHz...");
             }
+            Action::Page(next) if !self.details => {
+                self.selected = if next {
+                    let n = self.rows().count();
+                    (self.selected + self.page_size).min(n.saturating_sub(1))
+                } else {
+                    self.selected.saturating_sub(self.page_size)
+                };
+            }
             Action::Select(index) if self.rows().nth(index).is_some() => {
                 self.dismiss();
                 self.selected = index;
@@ -144,7 +155,7 @@ impl Panel {
                 } else if self.current.is_some() {
                     "Disconnect before joining another network."
                 } else {
-                    "Only compatible WPA2-PSK / CCMP networks can be joined."
+                    blocked_reason(self.rows[index].security)
                 };
             }
             Action::Back => {
@@ -203,6 +214,13 @@ impl Panel {
             return true;
         }
         match key {
+            KeyEvent::PageUp => self.action(Action::Page(false)),
+            KeyEvent::PageDown => self.action(Action::Page(true)),
+            KeyEvent::Home => self.selected = 0,
+            KeyEvent::End => {
+                let n = self.rows().count();
+                self.selected = n.saturating_sub(1);
+            }
             KeyEvent::Up => self.selected = self.selected.saturating_sub(1),
             KeyEvent::Down => {
                 let n = self.rows().count();
@@ -315,6 +333,9 @@ impl Panel {
 }
 
 fn label(row: &Row) -> Zeroizing<String> {
+    if row.name.is_empty() {
+        return Zeroizing::new("Hidden network".into());
+    }
     // Treat untrusted bytes as local display data only.
     Zeroizing::new(
         row.name
@@ -329,7 +350,31 @@ fn security(row: &Row) -> &'static str {
         Security::ListenOnly => "Listen only",
         Security::Open => "Open",
         Security::Locked => "Locked",
+        Security::Wpa2 if row.transition() => "WPA2/3",
         Security::Wpa2 => "WPA2-PSK",
+        Security::Hidden => "Hidden",
+        Security::Sae => "WPA3-SAE",
+        Security::PmfRequired => "PMF req.",
+        Security::Enterprise => "802.1X",
+        Security::Cipher => "Cipher",
+        Security::Mode => "Mode",
+        Security::InvalidRsn => "Bad RSN",
+    }
+}
+
+fn blocked_reason(security: Security) -> &'static str {
+    match security {
+        Security::Hidden => "Hidden name. A visible network is required to join.",
+        Security::ListenOnly => "Listen only. Transmission is restricted on this channel.",
+        Security::Sae => "WPA3-SAE is unsupported. WPA2-PSK is required.",
+        Security::PmfRequired => "Mandatory protected management frames are unsupported.",
+        Security::Enterprise => "Enterprise authentication (802.1X) is unsupported.",
+        Security::Cipher => "Unsupported cipher. CCMP is required for WPA2.",
+        Security::Mode => "Unsupported network mode or mandatory rates.",
+        Security::InvalidRsn => "Invalid or unsupported security information (RSN).",
+        Security::Open => "Open networks are unsupported. WPA2-PSK is required.",
+        Security::Locked => "No compatible WPA2-PSK security advertised.",
+        Security::Wpa2 => "Select a network to view details.",
     }
 }
 
@@ -384,12 +429,14 @@ impl Panel {
             detail(
                 2,
                 "Security",
-                if row.security == Security::Wpa2 {
-                    "WPA2-PSK / CCMP"
-                } else {
-                    security(row)
-                },
+                row.authentication().unwrap_or_else(|| security(row)),
             );
+            if self.current.is_none() || self.selected != 0 {
+                detail(3, "Mgmt. frames", row.protection());
+                if row.security == Security::ListenOnly {
+                    detail(4, "Channel", "Listen only");
+                }
+            }
             if self.current.is_some() && self.selected == 0 {
                 let stats = net::stats();
                 detail(3, "IPv4", &net::format_ipv4(stats.ip));
@@ -449,10 +496,41 @@ impl Panel {
         } else {
             "Available networks"
         };
+        // Leave space for the status rule and, when connected, the section
+        // heading. Keep absolute row indices for both keyboard and pointer.
+        let reserve = if connected { 28 } else { 0 };
+        self.page_size = ((bottom - 26 - y - 39 - reserve) / 34).max(1) as usize;
+        let total = self.rows().count();
+        let first = self.selected / self.page_size * self.page_size;
+        let end = (first + self.page_size).min(total);
+        let paged = total > self.page_size;
+        if paged {
+            for (next, offset, text, key, enabled) in [
+                (false, 308, "<", "wifi-prev", first > 0),
+                (true, 168, ">", "wifi-next", end < total),
+            ] {
+                c.button(
+                    fb,
+                    Rect::new(x + w - offset, y, 36, 28),
+                    text,
+                    key,
+                    ButtonRole::Normal,
+                    (!busy && enabled).then_some(HitKind::Wifi(Action::Page(next))),
+                );
+            }
+            fb.draw_text_clipped(
+                x + w - 264,
+                y + 6,
+                90,
+                &format!("{}-{end} / {total}", first + 1),
+                p.text,
+                false,
+            );
+        }
         fb.draw_text_clipped(
             x,
             y + 6,
-            w - 140,
+            w - if paged { 316 } else { 140 },
             title,
             if connected { p.ok } else { p.text },
             true,
@@ -475,8 +553,8 @@ impl Panel {
             (!busy && !desktop::quarantined()).then_some(HitKind::Wifi(action)),
         );
         let mut top = y + 39;
-        for (index, row) in self.rows().enumerate() {
-            if index == 1 && connected {
+        for (index, row) in self.rows().enumerate().skip(first).take(self.page_size) {
+            if index == first.max(1) && connected {
                 fb.draw_text_clipped(
                     x,
                     top + 4,

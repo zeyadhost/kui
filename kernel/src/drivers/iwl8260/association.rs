@@ -20,7 +20,7 @@ impl Band {
 
     pub fn channels(self) -> &'static [u8] {
         match self {
-            Self::Low => &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            Self::Low => &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
             Self::High => &[36, 40, 44, 48, 149, 153, 157, 161, 165],
         }
     }
@@ -136,7 +136,7 @@ fn ack_mask(basic: u8, mandatory: u8) -> u8 {
 // exclude association. Validate frame and channel before reporting reception.
 #[derive(Clone, Copy)]
 pub struct Advertisement<'a> {
-    frame: &'a [u8],
+    pub(super) frame: &'a [u8],
     pub(super) bssid: [u8; 6],
     pub ssid: &'a [u8],
     channel: u16,
@@ -160,7 +160,7 @@ pub fn advertisement(data: &[u8], channel: u16) -> Option<Advertisement<'_>> {
         let bytes = ies.get(2..2 + size)?;
         match ies[0] {
             0 => {
-                if ssid.is_some() || size > 32 || bytes.iter().all(|&b| b == 0) {
+                if ssid.is_some() || size > 32 {
                     return None;
                 }
                 ssid = Some(bytes);
@@ -191,11 +191,18 @@ pub fn beacon(data: &[u8], (channel, dbm): (u16, i16)) -> Option<Beacon> {
 }
 
 impl Advertisement<'_> {
+    pub fn hidden(&self) -> bool {
+        self.ssid.iter().all(|&b| b == 0)
+    }
+
     pub fn private(&self) -> bool {
         self.frame[34] & 16 != 0
     }
 
     pub fn eligible(self, dbm: i16) -> Option<Beacon> {
+        if self.hidden() {
+            return None;
+        }
         let Self {
             frame: f,
             bssid,

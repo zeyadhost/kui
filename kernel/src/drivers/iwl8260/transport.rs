@@ -648,6 +648,7 @@ impl Radio {
             super::desktop::scanned(self.events.survey.snapshot());
         }
         if scan_only {
+            self.events.survey.report(output);
             return Ok(Outcome::Complete);
         }
         self.stage = "network selection";

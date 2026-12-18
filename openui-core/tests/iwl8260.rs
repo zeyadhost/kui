@@ -59,11 +59,11 @@ fn fh_wrap_and_dma32_tfd() {
 fn passive_v7_request_has_one_iteration_and_no_probe() {
     let req = wire::scan(Band::Low, &ChannelPlan::fixture());
     assert_eq!(req.len(), 1684);
-    assert_eq!(req[45], 11);
+    assert_eq!(req[45], 13);
     assert_eq!(word(&req, 12), Ok(0x202c));
     let cfg = wire::config([1; 6], &ChannelPlan::fixture());
-    assert_eq!(word(&cfg, 0).unwrap() >> 26, 20);
-    for i in 0..11 {
+    assert_eq!(word(&cfg, 0).unwrap() >> 26, 22);
+    for i in 0..13 {
         assert_eq!(
             &req[48 + i * 8..56 + i * 8],
             &[0, 0, 0, 0, cfg[36 + i], 1, 0, 0]
@@ -71,7 +71,7 @@ fn passive_v7_request_has_one_iteration_and_no_probe() {
         assert_eq!(cfg[36 + i], 1 + i as u8);
     }
     assert_eq!(req[466], 1);
-    assert_eq!(req[136..].iter().filter(|v| **v != 0).count(), 1);
+    assert_eq!(req[152..].iter().filter(|v| **v != 0).count(), 1);
     let high = wire::scan(Band::High, &ChannelPlan::fixture());
     assert_eq!(high[45], 9);
     assert_eq!(&high[..45], &req[..45]);
@@ -79,7 +79,7 @@ fn passive_v7_request_has_one_iteration_and_no_probe() {
         .into_iter()
         .enumerate()
     {
-        assert_eq!(cfg[47 + i], channel);
+        assert_eq!(cfg[49 + i], channel);
         assert_eq!(
             &high[48 + 8 * i..56 + 8 * i],
             &[0, 0, 0, 0, channel, 1, 0, 0]
@@ -1003,7 +1003,7 @@ fn same_name_selects_strongest_eligible_bssid() {
     let b = lab_beacon(LOCAL, b"same");
     let (winner, lines) = lab_scan(b"same", &[(a.clone(), 65), (b, 42), (a, 70)]);
     assert_eq!(winner.unwrap().bssid, LOCAL);
-    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.iter().filter(|(_, name)| !name.is_empty()).count(), 2);
     assert!(lines[2].0.contains("RSSI=-42"));
     assert!(lines[1].0.contains("2.4 GHz only"));
 }
@@ -1033,17 +1033,17 @@ fn requested_ap_beyond_eight_names_still_wins_and_is_shown() {
     let mut frames: Vec<_> = (0..12)
         .map(|n| (lab_beacon([2, 0, 0, 0, 0, n], &[b'a' + n]), 20 + n))
         .collect();
-    frames.push((lab_beacon(AP, b"wanted"), 80));
+    frames.push((lab_beacon([2, 0, 0, 0, 0, 99], b"wanted"), 80));
     let (winner, lines) = lab_scan(b"wanted", &frames);
     assert_eq!(winner.unwrap().dbm, -80);
-    assert_eq!(lines.len(), 10);
-    assert!(lines[0].0.contains("limit 8"));
-    assert_eq!(lines[9].1, r#""wanted""#);
-    assert!(lines[9].0.contains("requested=yes"));
+    let names: Vec<_> = lines.iter().filter(|(_, name)| !name.is_empty()).collect();
+    assert_eq!(names.len(), 13);
+    assert_eq!(names[12].1, r#""wanted""#);
+    assert!(names[12].0.contains("requested=yes"));
 }
 
 #[test]
-fn hidden_off_channel_and_out_of_band_frames_are_neither_listed_nor_selected() {
+fn hidden_placeholder_is_not_selectable_and_off_channel_frames_are_ignored() {
     let mut scan = survey::Survey::for_network(b"wanted");
     scan.observe(
         &wrap(&lab_beacon(AP, b"")),
@@ -1064,9 +1064,10 @@ fn hidden_off_channel_and_out_of_band_frames_are_neither_listed_nor_selected() {
     let pos = frame.len() - wpa::RSNE.len() - 6 - 3;
     assert_eq!(&frame[pos..pos + 3], &[3, 1, 6]);
     frame.drain(pos..pos + 3);
-    for channel in [0, 12, 35, 52, 144, 166, 292] {
+    for channel in [0, 14, 35, 52, 144, 166, 292] {
         scan.observe(&wrap(&frame), channel, -20, 0, &ChannelPlan::fixture());
     }
+    assert_eq!(scan.snapshot().len(), 1);
     let mut names = 0;
     let result =
         scan.finish(&mut |line, name| names += usize::from(!line.is_empty() && name.is_some()));
@@ -1476,13 +1477,13 @@ fn desktop_survey_distinguishes_open_locked_and_compatible_beacons() {
     use survey::Security;
     let mut scan = survey::Survey::default();
     let mut open = advertisement(AP);
-    let mut locked = open.clone();
+    let mut locked = advertisement(LOCAL);
     locked[34] |= 16;
     locked[39] = 1;
     scan.observe(&wrap(&open), 6, -71, 1, &ChannelPlan::fixture());
     scan.observe(&wrap(&locked), 6, -57, 1, &ChannelPlan::fixture());
     scan.observe(
-        &wrap(&lab_beacon(AP, &[4, 5])),
+        &wrap(&lab_beacon([2, 3, 4, 5, 6, 7], &[4, 5])),
         6,
         -41,
         1,
@@ -1587,7 +1588,7 @@ fn phy_context_shared_only_within_authorized_pass_and_invalidated_on_change() {
     rx.page(&bare).unwrap();
     assert_eq!(rx.survey.snapshot().len(), 2);
     assert_eq!(rx.survey.result.as_ref().unwrap().gp2, 123);
-    for ch in [40, 12, 0] {
+    for ch in [40, 14, 0] {
         let mut wrong = first[..128].to_vec();
         wrong[30] = ch;
         rx.page(&wrong).unwrap();
