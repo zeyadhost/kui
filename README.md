@@ -25,7 +25,24 @@ rustup target add x86_64-unknown-none
 make demo
 ```
 
-Choose **Start → Examples → Hardware**. The demo bridge streams a built-in OpenUI program without an API key. The guest shows heap use, uptime, interrupts and PCI devices.
+Choose **Start → Examples → Hardware**. Watch the heap graph fill in, then switch to **PCI devices** or **Activity**. The readings come from the running guest. For a local demo, use a fresh home without saved provider credentials. The demo bridge and the offline guest share the [same programs](bridge/examples). A paired guest still sends prompts to its provider.
+
+### Try the desktop examples
+
+| Start → Examples | What to try |
+|---|---|
+| Synth | Review the speaker registration, then play a note and compare it with concert A. Change the duration or replay the selected pitch. Waveforms appear on PCM devices. |
+| Plasma | Approve the canvas module. Pause its two traces, change the phase step and resume. |
+| Theme | Preview Fjord across the desktop. Enter keeps it and Esc reverts it. Run `/theme dusk` for the dark palette. |
+| Room Mixer | Keep the app and move the output fader. Run `/app edit room-mixer add a balance slider` for stereo balance. A PC speaker has no mixer. |
+| Network Watch and Offline Desk | Watch the packet counters and link journal. Offline Desk also changes the desktop on link loss and restores it on reconnect. |
+| Stopwatch and Process Rescue | Keep the app and start the timer. In Process Rescue, **Test crash** exercises the restart rule and shows the recovery result. |
+| Linux Text Tools | Enter text, choose a transformation and check the process status and output. Run `/linux program` to pass input to the boot-loaded ELF instead. |
+| Audio Workspace | Review the Dusk palette, stereo faders and output-device widget together. Run `/setup undo` to revert the setup. |
+
+Use `/widget`, `/widget memory` or `/widget output` in Run to show packets, free heap space or the audio device in the same taskbar slot. `/widget undo` restores the previous definition. **Start → Event Recorder** shows the last ten matching events with timestamps in seconds since boot.
+
+`make check-examples` boots the eleven menu choices in separate QEMU guests with disposable state disks. It saves the captures under `build/examples/`.
 
 ### Read the boot console
 
@@ -67,7 +84,9 @@ python3 openui-libretro/host.py target/release/libopenui_libretro.so --check
 python3 openui-libretro/host.py target/release/libopenui_libretro.so openui-libretro/practice.oui --frames 60 --out build/practice
 ```
 
-`--check` drives the [practice log](openui-libretro/practice.oui) for 14 frames, writes a PNG per frame under `build/libretro/` and compares rendered pixels with known frames. The second invocation captures 60 idle frames. For RetroArch (tested headlessly with 1.22.2 and SDL2), run `retroarch -L target/release/libopenui_libretro.so openui-libretro/practice.oui`.
+In [Ten tries](openui-libretro/practice.oui), name a drill and record hits and misses. After ten attempts, **Log set** updates the session counter and best score. The practice cue stays on screen for the next set.
+
+`--check` drives the sample for 26 frames, writes a PNG per frame under `build/libretro/` and compares rendered pixels with known frames. The second invocation captures 60 idle frames. For RetroArch (tested headlessly with 1.22.2 and SDL2), run `retroarch -L target/release/libopenui_libretro.so openui-libretro/practice.oui`.
 
 **Up / Down** or **Tab / Shift+Tab** moves focus and scrolls it into view. **A / Enter** activates a button, toggle or tab. **Left / Right** adjusts a slider or moves the caret. Type directly into a focused bound `TextField` or `Input`. **L / R** or **Page Up / Page Down** scrolls by a viewport with 32 pixels of overlap and clears focus.
 
@@ -83,6 +102,8 @@ lua5.4 openui-lua/run.lua openui-lua/samples/reading.oui --ascii
 lua5.4 openui-lua/run.lua openui-lua/samples/practice.oui --surface > /tmp/practice.xrgb
 lua5.4 openui-lua/test.lua
 ```
+
+For **Ten flashcards**, use ten cards from your own deck. Mark each **Got it** or **Again** and set the misses aside. **Retry pile** counts just those cards in the next round. **Reading plan** calculates today's target from the page count, days left including today, and last page read. **Log today** advances to that target and subtracts one day. Both samples keep state only for the session.
 
 For keyboard input in a POSIX terminal at least 49 columns by 16 rows, use this subshell to restore the terminal on exit. **Tab / Shift+Tab** or **Down / Up** moves focus. Type into a field, use **Backspace** to erase, **Enter** to activate, **Page Up / Page Down** to scroll and **Ctrl-Q** to quit.
 
@@ -212,7 +233,7 @@ The desktop runs programs as kui (UID 1000). Prefix a pipeline with `guest` to r
 
 ## Open a file from a data disk
 
-For file viewers, run `python3 scripts/make-data.py build/data.iso` once, then `KUI_DATA_DISK=build/data.iso make demo`. Choose **Start → Open file...**, select a file and approve the read-only grant.
+For file viewers, run `python3 scripts/make-data.py build/data.iso` once, then `KUI_DATA_DISK=build/data.iso make demo`. Choose **Start → Open file...**, select a file and approve the read-only grant. In **Log search**, combine a search with **Errors only**. In **CSV table**, filter the rows by typing a value such as `west`.
 
 Reuse the same image with `KUI_DATA_DISK=build/data.iso ./scripts/run.sh --no-bridge` and reopen the viewer from **Start → Apps**. Regenerating the image changes its identity.
 

@@ -1,0 +1,9 @@
+root = KernelPatch([shader, win], "Install the plasma canvas")
+shader = KernelModule("plasma", "canvas", "phase = mem[0]; if (p > 0) { phase = (phase + (t - mem[1]) * p) % 360; } mem[1] = t; mem[0] = phase; clear(rgb(12,30,43)); x = 0; while (x < w) { rect(x,0,1,h,rgb(26,55,69)); x = x + 32; } y = 0; while (y < h) { rect(0,y,w,1,rgb(26,55,69)); y = y + 32; } x = 0; while (x < w) { a = sin(x + phase); b = cos(2 * x - phase); y = h / 2 + a / 23 + b / 32; z = h / 2 + b / 22 - a / 37; rect(x,min(y,z),2,abs(y-z),rgb(18,67,77)); rect(x,y-5,2,12,rgb(28,108,111)); rect(x,y-2,2,6,rgb(92,236,206)); rect(x,z-1,2,4,rgb(255,181,91)); x = x + 2; }")
+$speed = 2
+$hold = false
+win = Window("Plasma - Wave lab", 552, 380, [scope, legend, rate, controls])
+scope = Canvas("plasma", 516, 192, $hold ? 0 : $speed)
+legend = Row([Text("Mint   Sine + cosine", "accent"), Text("Amber   Cosine - sine"), Badge($hold ? "Paused" : "Running", $hold ? "warn" : "success")])
+rate = Slider("Phase step (degrees per tick)", 1, 6, $speed)
+controls = Buttons([Button($hold ? "Resume" : "Pause", @Set($hold, !$hold), "primary"), Button("Slow", @Set($speed, 1)), Button("Fast", @Set($speed, 5)), Button("Reset", @Reset($speed, $hold))])

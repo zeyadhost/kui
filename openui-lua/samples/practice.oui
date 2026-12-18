@@ -1,12 +1,23 @@
-$drill = "Wall jumps"
-$reps = 4
-$warm = true
-root = Window("Practice log", 256, 144, [
-  TextField("Drill", $drill),
-  Toggle("Warmed up", $warm),
-  Divider(),
-  Text($drill + "  /  " + $reps + " reps", "accent"),
-  Progress("Set", $reps, 10),
-  Buttons([Button("Add rep", @Set($reps, @Min([$reps + 1, 10]))), Button("Reset", @Reset($drill, $reps, $warm))]),
-  Text($warm ? "Ready to train" : "Warm up first", "muted")
+$deck = ""
+$known = 0
+$again = 0
+$round = 1
+$last = ""
+$hint = false
+left = 10 - $known - $again
+remember = Action([@Set($last, left > 0 ? "known" : $last), @Set($known, left > 0 ? $known + 1 : $known)])
+repeatCard = Action([@Set($last, left > 0 ? "again" : $last), @Set($again, left > 0 ? $again + 1 : $again)])
+undo = Action([@Set($known, $last == "known" ? $known - 1 : $known), @Set($again, $last == "again" ? $again - 1 : $again), @Set($last, "")])
+retry = Action([@Set($round, $round + 1), @Reset($again, $last)])
+restart = @Reset($known, $again, $round, $last)
+next = left > 0 ? Button("Undo last", undo) : ($again > 0 ? Button("Retry pile", retry) : Button("Next ten", restart))
+note = left == 0 ? ($again == 0 ? "All ten recalled!" : "Repeat the " + $again + " set aside.") : ($hint ? "Set missed cards aside." : "Round " + $round + "  /  " + left + " left")
+root = Window("Ten flashcards", 256, 144, [
+  TextField("Deck", $deck),
+  Row([Stat("Known", $known), Stat("Again", $again)]),
+  Progress("Recalled", $known, 10),
+  Buttons([Button("Got it", remember), Button("Again", repeatCard)]),
+  Buttons([next, Button("Start over", restart)]),
+  Toggle("Show instructions", $hint),
+  Text(note, "accent")
 ])

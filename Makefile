@@ -163,6 +163,10 @@ check-gpu: iso
 check-power: iso
 	python3 scripts/check-power.py
 
+.PHONY: check-examples
+check-examples: iso
+	python3 scripts/check-examples.py
+
 .PHONY: check-desktop
 check-desktop: iso check-clock
 	python3 scripts/check-start.py

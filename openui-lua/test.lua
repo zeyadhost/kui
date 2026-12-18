@@ -46,8 +46,8 @@ local function sample(name, ascii_crc, ansi_crc, frame_crc)
     name, crc(plain), crc(color), crc(pixels), #pixels))
   return wide
 end
-local practice = sample("practice", 0xe4cbd587, 0x872ee6ac, 0x7a7c0130)
-local reading = sample("reading", 0x5b5bf784, 0x52a7aed4, 0x179a7473)
+local practice = sample("practice", 0xbc6715d4, 0x1b3a23c3, 0x2baf9a6a)
+local reading = sample("reading", 0x4b4b4a20, 0xfff14b55, 0x2e760999)
 local function keys(view, s)
   local pos = 0
   local input = {read=function()
@@ -62,16 +62,49 @@ local function keys(view, s)
   return terminal.render(view, true)
 end
 
-local edited = keys(practice, "X\127!\t\r\27[B\r")
-assert(edited:find("Wall jumps!  /  5 reps",1,true))
-assert(edited:find("Warm up first",1,true))
-local reset = keys(practice, "\t\r\27[Z\27[A\27[A")
-assert(crc(reset) == 0xe4cbd587)
-assert(keys(reading, "!\t\r"):find("Reading Orbit!",1,true))
-assert(keys(reading, "\r"):find("Pages: 44",1,true))
-local small = grid.new(reading.session, 32, 9)
-assert(keys(small, "\27[6~"):find("choose a chapter",1,true))
-assert(keys(small, "\27[5~"):find("Reading list",1,true))
+-- Check the same interactions at terminal and surface widths. The extra
+-- framebuffer hashes pin the focused controls and progress after input.
+local function check_drill(view)
+  local edited = keys(view, "BotanX\127y\t\r\r\r\r\r\27[B\r\r")
+  assert(edited:find("Botany",1,true) and edited:find("Round 1  /  3 left",1,true))
+  if view.w == 32 then assert(crc(surface.render(view, atlas)) == 0xba27e048) end
+  local undone = keys(view, "\t\r")
+  assert(undone:find("Again: 1",1,true) and undone:find("4 left",1,true))
+  assert(keys(view, "\r") == undone) -- Only the last mark can be undone.
+  local full = keys(view, "\27[A\r\r\r\r")
+  assert(full:find("Retry pile",1,true) and full:find("Again: 5",1,true))
+  assert(keys(view, "\r") == full)
+  local retry = keys(view, "\t\r")
+  assert(retry:find("Round 2  /  5 left",1,true) and retry:find("Known: 5",1,true))
+  assert(keys(view, "\27[Z\27[A\r\r\r\r\r"):find("All ten recalled!",1,true))
+  local fresh = keys(view, "\t\t\r")
+  assert(fresh:find("Botany",1,true) and fresh:find("10 left",1,true))
+  assert(keys(view, "\t\t\r"):find("Set missed cards aside.",1,true))
+end
+
+local function check_plan(view)
+  local plan = keys(view, "The Odyssey\t240\t6\t120\t")
+  assert(plan:find("Read 20 pages to page 140.",1,true))
+  if view.w == 32 then assert(crc(surface.render(view, atlas)) == 0xe90ffabc) end
+  local tomorrow = keys(view, "\r")
+  assert(tomorrow:find("Days: 5",1,true) and tomorrow:find("Last page read: 140",1,true))
+  local complete = keys(view, "\r\r\r\r\r")
+  assert(complete:find("Book complete!",1,true) and complete:find("100%",1,true))
+  assert(keys(view, "\r") == complete)
+  assert(keys(view, "\t\r\t"):find("Enter page count",1,true))
+  assert(keys(view, "\t5\t0\t\t\r"):find("Set days left",1,true))
+  assert(keys(view, "\27[A6"):find("Check the last page",1,true))
+  assert(keys(view, "\127\27[A\1273"):find("Read 2 pages to page 2.",1,true))
+  assert(keys(view, "\t\t\r\r"):find("Read 1 page to page 5.",1,true))
+end
+
+check_drill(practice)
+check_drill(grid.new(parse(read("samples/practice.oui")), 32, 9))
+check_plan(reading)
+local small = grid.new(parse(read("samples/reading.oui")), 32, 9)
+check_plan(small)
+assert(keys(small, "\27[6~"):find("adjust your pace",1,true))
+assert(keys(small, "\27[5~"):find("Reading plan",1,true))
 local injected = grid.new(parse([[root = Text("\u001b[2J")]]), 32, 9)
 assert(not terminal.render(injected):find("\27[2J",1,true))
 print("keyboard, state, actions, paging and control-byte filtering passed")

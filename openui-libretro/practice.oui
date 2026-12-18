@@ -1,20 +1,38 @@
-$drill = "Wall jumps"
-$reps = 4
+$drill = ""
+$hits = 0
+$misses = 0
+$best = 0
+$last = ""
 $note = ""
 record = Mutation("retro.increment", {})
-takes = Query("retro.count", {}, 0)
-root = Window("Practice log", 640, 480, [
-  TextField("Drill", $drill),
-  Row([Stat("Current drill", $drill, "Practice mode"), Stat("Repetitions", $reps + " of 10", "Current set"), Stat("Logged sets", takes, "This session")]),
-  BarChart(["Set 1", "Set 2", "Set 3", "Set 4", "Set 5", "Current"], [3, 6, 5, 8, 7, $reps]),
-  Progress("Set progress", $reps, 10),
-  Buttons([
-    Button("Add rep", @Set($reps, $reps < 10 ? $reps + 1 : 10), "primary"),
-    Button("Log set", Action([@Run(record), @Set($reps, 0)])),
-    Button("Reset drill", @Reset($drill, $reps, $note))
-  ]),
+sets = Query("retro.count", {}, 0)
+attempts = $hits + $misses
+left = 10 - attempts
+rate = attempts > 0 ? @Round(100 * $hits / attempts) + "%" : "No attempts yet"
+name = $drill == "" ? "Free practice" : $drill
+score = Row([
+  Stat("Accuracy", rate, attempts > 0 ? $hits + " of " + attempts + " landed" : "Mark each hit or miss"),
+  Stat("Best set", sets > 0 ? $best + " / 10" : "Not logged", "This session"),
+  Stat("Sets logged", sets, (sets * 10) + " attempts logged")
+])
+chart = BarChart(["Hits   " + $hits, "Misses   " + $misses, "Remaining   " + left], [$hits, $misses, left])
+restart = Button("Restart set", @Reset($hits, $misses))
+next = Button("Log set", Action([
+  @Set($last, name + "   /   " + $hits + " out of 10"),
+  @Set($best, $hits > $best ? $hits : $best),
+  @Run(record),
+  @Reset($hits, $misses)
+]), "primary")
+hit = Button("Hit", @Set($hits, $hits + 1), "primary")
+miss = Button("Miss", @Set($misses, $misses + 1))
+controls = left > 0 ? Buttons([hit, miss, restart]) : Buttons([next, restart])
+root = Window("Practice   /   Ten tries", 640, 480, [
+  TextField("Drill name", $drill),
+  score,
+  chart,
+  Progress(left > 0 ? attempts + " of 10 attempts" : "Set complete", attempts, 10),
+  controls,
   Divider(),
-  Input("notes", "Session notes", null, null, $note),
-  Text("Notes: " + $note),
-  Callout("info", "Practice data", "The first five bars are examples. Only the current set changes. Logged sets last until you reset or unload the core.")
+  Input("notes", "Practice cue", null, null, $note),
+  Callout("info", sets > 0 ? "Last set: " + $last : "Log a set after ten attempts.", "Resetting or unloading the core clears all scores and the practice cue.")
 ])

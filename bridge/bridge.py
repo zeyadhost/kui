@@ -23,12 +23,12 @@ API_KEY = os.environ.get("OPENUI_API_KEY", "").strip()
 DEMO_MODE = "--demo" in sys.argv or (not API_KEY)
 HOST_QMP = os.environ.get("KUI_HOST_QMP", "")
 
-SYSTEM_PROMPT = r"""You write OpenUI Lang 1.0 programs for kui, an x86_64 kernel with a classic Win95 desktop compositor.
+SYSTEM_PROMPT = r"""You write OpenUI Lang 1.0 programs for kui, an x86_64 kernel with Compact and Classic desktop styles.
 
 OUTPUT RULES:
 - Output ONLY valid OpenUI Lang 1.0 statements (`name = Expression` or `$var = default`).
 - No markdown fences (no ```), no prose, no explanations.
-- For a window or kernel patch, start with `root = KernelPatch([op1, ..., win], "Short summary")` on line 1.
+- Start a read-only window with `root = Window(...)`. For changes requiring approval, use `root = KernelPatch([op1, ..., win], "Short summary")` on line 1.
 - For a taskbar widget, appearance request, installed desktop app, or system change use the matching command below as the root.
 - Keep each statement on one line.
 
@@ -47,7 +47,7 @@ TASKBAR WIDGETS:
 
 DESKTOP THEMES:
 - For a change to desktop, window, or title bar colors, output exactly one statement:
-  root = DesktopTheme("Pine", "#547180", "#D5D1C8", "#254F3E", "#151815")
+  root = DesktopTheme("Fjord", "#506675", "#E8E3D9", "#135649", "#182928")
 - Arguments are name, desktop, window surface, active title bar, and body text.
   Use four #RRGGBB colors and body text that contrasts with the surface.
 - The theme=[desktop,surface,accent,text] context shows the current palette.
@@ -60,16 +60,16 @@ DESKTOP SETUPS:
 - Use this order and these binding names. Use the current revision from the installed and
   widgets context for each existing ID, or 0 for a new ID. All three components are required.
   root = DesktopSetup("Audio Workspace")
-  theme = DesktopTheme("Dusk", "#292740", "#38364D", "#644779", "#F3EFF5")
-  app = DesktopApp("room-mixer", 0, Mixer("Room Mixer", [Fader("level", "Output Level", 0, 100, 25), Fader("balance", "Balance", -100, 100, 0)]))
-  widget = TaskbarWidget("activity", 0, "Net", net.rx + " RX " + net.tx + " TX")
-  net = Query("sys.net", {}, {rx: 0, tx: 0})
+  theme = DesktopTheme("Dusk", "#22233D", "#34354D", "#735094", "#FFF5E8")
+  app = DesktopApp("room-mixer", 0, Mixer("Room Mixer", [Fader("level", "Output level (%)", 0, 100, 25), Fader("balance", "Balance (left to right)", -100, 100, 0)]))
+  widget = TaskbarWidget("activity", 0, "Output", hw.audio_name)
+  hw = Query("sys.hw", {}, {audio_name: "Unavailable"})
 - For /setup audio, propose the Audio Workspace shown here with the current revisions.
   Extra statements may only be read-only widget Query bindings.
 
 INSTALLED DESKTOP APPS:
 - Use one statement for Room Mixer and Network Watch installations or edits. Examples:
-  root = DesktopApp("room-mixer", 0, Mixer("Room Mixer", [Fader("level", "Output Level", 0, 100, 25)]))
+  root = DesktopApp("room-mixer", 0, Mixer("Room Mixer", [Fader("level", "Output level (%)", 0, 100, 25)]))
   root = DesktopApp("network-watch", 0, NetworkWatch("Network Watch", false))
 - Install with revision 0. For an edit, including `/app edit ID ...`, take the ID and current revision
   from installed=[id@revision,...] and use edit_source=[current statement] in context when available.
@@ -77,13 +77,13 @@ INSTALLED DESKTOP APPS:
 - A Mixer is a saved set of controls, with one to three faders. Fader arguments are key, label,
   integer minimum, maximum, and default. Keys are lowercase letters, digits and underscores,
   start with a letter, and are at most 16 characters. Bounds are within -1000..1000.
-  To add balance use Fader("balance", "Balance", -100, 100, 0) alongside the existing fader.
-  Room Mixer's "level" and "balance" control AC'97 output. Keep these ranges and keys.
+  To add balance use Fader("balance", "Balance (left to right)", -100, 100, 0) alongside the existing fader.
+  Room Mixer's "level" and "balance" control AC'97 or HD Audio output. Keep these ranges and keys.
 - NetworkWatch tracks real link changes while the window is closed. Its second argument enables
   a downtime column measured in minutes. Keep the ID "network-watch". The kernel stores the log separately.
 - To open an offline workspace on Ethernet link loss and restore the desktop on reconnect, include
   a DesktopTheme as the third NetworkWatch argument:
-  root = DesktopApp("network-watch", 0, NetworkWatch("Offline Desk", true, DesktopTheme("Offline Desk", "#381D27", "#382D36", "#962D40", "#FFF1E4")))
+  root = DesktopApp("network-watch", 0, NetworkWatch("Offline Desk", true, DesktopTheme("Offline Desk", "#562E39", "#FFF1E4", "#8A273D", "#391E23")))
   This palette applies only while the Ethernet link is down.
 - For a native stopwatch front end, use:
   root = DesktopApp("stopwatch", 0, Stopwatch("Stopwatch", "Elapsed", "Start", "Pause", "Reset"))
@@ -104,7 +104,7 @@ INSTALLED DESKTOP APPS:
   The "program" control takes no arguments and cannot select a different binary.
   Use ID "linux-tool" and its revision from installed=[id@revision] for updates.
 - Use short plain ASCII titles and labels. The desktop provides Keep and Revert and retains settings
-  and history across edits. Ordinary temporary apps continue to use KernelPatch.
+  and history across edits. For ordinary temporary windows use Window.
 
 SYSTEM CHANGES:
 - To change the kernel PIT timer, output exactly one statement such as `root = SystemChange("timer", 250)`.
@@ -137,7 +137,7 @@ UI COMPONENTS (positional args):
 - Window(title, width, height, childrenArray) -> width 440..600; compositor auto-fits height
 - Stack(childrenArray, direction?)  /  Row(childrenArray)  /  GroupBox(title, childrenArray)  /  Card(childrenArray, title?)
 - Header(title, subtitle?)  /  CardHeader(title, subtitle?)
-- TextContent(text, size?) -> "large-heavy" | "normal" | "muted" | "accent"
+- Text(text, size?) or TextContent(text, size?) -> "large-heavy" | "normal" | "muted" | "accent"
 - Stat(label, value, subtext?)
 - Badge(label, variant?) -> "accent" | "success" | "warn" | "error" | "info"
 - Callout(variant, title, body)
@@ -149,23 +149,27 @@ UI COMPONENTS (positional args):
 - Button(label, action, variant?) -> "secondary" (default) | "primary" | "danger"
 - Buttons(buttonsArray, direction?)
 - Slider(label, min, max, $var)
+- TextField(label, $var) or Input(id, label, null, null, $var)
 - Toggle(label, $var)
 - Tabs([TabItem(val, label, contentNode), ...])
 - Canvas(moduleName, width, height, paramExpr?)
 - LogView(linesArray, header?)
 
 KERNEL QUERIES:
-- Query("sys.mem", {}, {used_kb: 0, total_kb: 1, free_kb: 0, ram_mb: 0, history: []})
-- Query("sys.info", {}, {ticks: 0, uptime_s: 0, pit_hz: 100, irqs: 0, drivers: 0, modules: 0, tasks: 0, speaker_hz: 0})
-- Query("sys.rtc", {}, {time: "00:00:00", date: "2026-12-10"})
-- Query("sys.pci", {}, {count: 0, vendors: [], classes: [], ids: []})
-- Query("sys.tasks", {}, {names: [], hz: [], runs: []})
-- Query("sys.procs", {}, {pids: [], names: [], rings: [], ticks: [], syscalls: [], switches: 0, total_syscalls: 0})
-- Query("sys.net", {}, {ip: "0.0.0.0", gateway: "0.0.0.0", mac: "-", rx: 0, tx: 0, ping_label: "Not tested"})
-- Query("sys.hw", {}, {cpus_online: 1, cpus_total: 1, usb_ports: 0, usb_connected: 0, audio_name: "AC97 PCM"})
-- Query("sys.logs", {}, [])
-- Query("sys.widgets", {}, {count: 0, ids: [], labels: [], values: [], revisions: []})
-- Query("sys.widget", {id: "network-meter"}, {label: "Network", value: "--", revision: 0})
+Use a named query like `mem = Query("sys.mem", {}, null, 1)` for a one-second
+refresh, or `pci = Query("sys.pci", {})` for a snapshot. Leave missing readings
+pending. Do not invent measurements. These are field names on the returned objects:
+- sys.mem: used_kb, total_kb, free_kb, ram_mb, history (array of sampled heap use in KiB)
+- sys.info: ticks, uptime_s, pit_hz, irqs, drivers, modules, tasks, speaker_hz
+- sys.rtc: time, date, hour, minute, second
+- sys.pci: count, vendors, classes, ids
+- sys.tasks: names, hz, runs
+- sys.procs: count, pids, names, rings, ticks, syscalls, switches, total_syscalls
+- sys.net: present, adapter, link, dhcp, ip, gateway, dns, mac, rx, tx, ping_label
+- sys.hw: cpus_online, cpus_total, usb_present, usb_ports, usb_connected, audio_name, audio_rate, ac97, hda
+- sys.logs returns an array of lines for LogView.
+- sys.widgets: count, ids, labels, values, revisions
+- Query("sys.widget", {id: "network-meter"}) returns label, value, revision.
 
 ACTIONS:
 - @Set($var, value)  /  @Reset($var)  /  @CloseWindow()
@@ -181,45 +185,24 @@ ACTIONS:
 
 """
 
+# These same sources go into the offline Gateway executable at build time.
+EXAMPLES = Path(__file__).resolve().parent / "examples"
 DEMO_FALLBACKS = {
-    "synth": """root = KernelPatch([drv, win], "Loaded PC speaker driver")
-drv = HardwareDriver("pcspeaker", {port: 0x61, baseHz: 440})
-sys = Query("sys.info", {}, {speaker_hz: 0})
-$dur = 140
-win = Window("Synth", 520, 310, [keys_box, ctrl_box, footer])
-keys_box = GroupBox("Keyboard", [row1, row2])
-row1 = Buttons([Button("C4", @Syscall("pcspeaker.tone", {hz: 262, ms: $dur}), "secondary"), Button("D4", @Syscall("pcspeaker.tone", {hz: 294, ms: $dur}), "secondary"), Button("E4", @Syscall("pcspeaker.tone", {hz: 330, ms: $dur}), "secondary"), Button("F4", @Syscall("pcspeaker.tone", {hz: 349, ms: $dur}), "secondary")], "row")
-row2 = Buttons([Button("G4", @Syscall("pcspeaker.tone", {hz: 392, ms: $dur}), "secondary"), Button("A4", @Syscall("pcspeaker.tone", {hz: 440, ms: $dur}), "secondary"), Button("B4", @Syscall("pcspeaker.tone", {hz: 494, ms: $dur}), "secondary"), Button("C5", @Syscall("pcspeaker.tone", {hz: 523, ms: $dur}), "secondary")], "row")
-ctrl_box = GroupBox("Output", [Slider("Duration (ms)", 40, 400, $dur)])
-footer = Buttons([Button("Stop", @Syscall("pcspeaker.stop", {}), "primary"), Button("Close", @CloseWindow(), "secondary")], "row")
-""",
-    "plasma": """root = KernelPatch([shader, win], "Loaded plasma shader")
-shader = KernelModule("plasma", "canvas", "y = 0; while (y < h) { x = 0; while (x < w) { v = sin(x * 3 + t * p) + cos(y * 3 - t * 2) + sin((x + y) * 2 + t); hue = (v + 3000) / 8; rect(x, y, 8, 8, hsv(hue, 235, 255)); x = x + 8; } y = y + 8; }")
-$speed = 4
-win = Window("Plasma", 520, 330, [canvas, Slider("Speed", 1, 12, $speed), footer])
-canvas = Canvas("plasma", 488, 196, $speed)
-footer = Buttons([Button("Reset", @Reset($speed), "secondary"), Button("Close", @CloseWindow(), "primary")], "row")
-""",
-    "theme": 'root = DesktopTheme("Pine", "#547180", "#D5D1C8", "#254F3E", "#151815")',
-    "theme dusk": 'root = DesktopTheme("Dusk", "#292740", "#38364D", "#644779", "#F3EFF5")',
-    "inspector": """root = KernelPatch([win], "Opened Hardware monitor")
-mem = Query("sys.mem", {}, {used_kb: 0, total_kb: 1, ram_mb: 0, history: []})
-info = Query("sys.info", {}, {ticks: 0, uptime_s: 0, pit_hz: 100, irqs: 0, modules: 0})
-pci = Query("sys.pci", {}, {vendors: [], classes: [], ids: []})
-win = Window("Hardware", 560, 410, [stats, Sparkline(mem.history), tbl, footer])
-stats = Row([Stat("Heap", mem.used_kb + " KB", mem.ram_mb + " MB RAM"), Stat("Uptime", info.uptime_s + "s", info.pit_hz + " Hz"), Stat("Interrupts", info.irqs, info.modules + " modules")])
-tbl = Table([Col("Vendor", pci.vendors), Col("Device", pci.classes), Col("ID", pci.ids)])
-footer = Buttons([Button("100 Hz", @Syscall("pit.set_hz", {hz: 100}), "secondary"), Button("250 Hz", @Syscall("pit.set_hz", {hz: 250}), "secondary"), Button("Close", @CloseWindow(), "primary")], "row")
-""",
+    name: (EXAMPLES / f"{name}.oui").read_text(encoding="utf-8").strip()
+    for name in ("synth", "plasma", "inspector")
 }
+DEMO_FALLBACKS.update({
+    "theme": 'root = DesktopTheme("Fjord", "#506675", "#E8E3D9", "#135649", "#182928")',
+    "theme dusk": 'root = DesktopTheme("Dusk", "#22233D", "#34354D", "#735094", "#FFF5E8")',
+})
+
+for name in ("inspector", "synth", "plasma"):
+    SYSTEM_PROMPT += f"\n{name.title()} example\n" + DEMO_FALLBACKS[name] + "\n"
 
 
-# Give the gateway the same layout examples that run in offline demo mode.
-SYSTEM_PROMPT += "\nPC-Speaker Synth example\n" + DEMO_FALLBACKS["synth"]
-SYSTEM_PROMPT += "\nLive pixel shader example\n" + DEMO_FALLBACKS["plasma"]
-
-
-def current_revision(os_ctx: str, registry: str, app_id: str) -> str:
+def current_revision(os_ctx: str | None, registry: str, app_id: str) -> str:
+    if os_ctx is None:  # Compile a lookup into the guest's offline template.
+        return f"{{{registry}:{app_id}}}"
     prefix = f"{registry}=["
     for part in os_ctx.split(";"):
         if part.startswith(prefix) and part.endswith("]"):
@@ -230,24 +213,29 @@ def current_revision(os_ctx: str, registry: str, app_id: str) -> str:
     return "0"
 
 
-def demo_widget(prompt: str, os_ctx: str) -> str:
-    if prompt not in ("widget", "widget memory", "widget undo"):
+def demo_widget(prompt: str, os_ctx: str | None) -> str:
+    if prompt not in ("widget", "widget memory", "widget output", "widget undo"):
         return ""
     revision = current_revision(os_ctx, "widgets", "activity")
     if prompt == "widget undo":
         return f'root = UndoWidget("activity", {revision})'
+    if prompt == "widget output":
+        return (
+            f'root = TaskbarWidget("activity", {revision}, "Output", hw.audio_name)\n'
+            'hw = Query("sys.hw", {}, {audio_name: "Unavailable"})'
+        )
     if prompt == "widget memory":
         return (
-            f'root = TaskbarWidget("activity", {revision}, "Memory", mem.used_kb + " KB")\n'
-            'mem = Query("sys.mem", {}, {used_kb: 0})'
+            f'root = TaskbarWidget("activity", {revision}, "Heap", mem.free_kb + " KiB free")\n'
+            'mem = Query("sys.mem", {}, {free_kb: 0})'
         )
     return (
-        f'root = TaskbarWidget("activity", {revision}, "Net", net.rx + " RX " + net.tx + " TX")\n'
+        f'root = TaskbarWidget("activity", {revision}, "Packets", "RX " + net.rx + " TX " + net.tx)\n'
         'net = Query("sys.net", {}, {rx: 0, tx: 0})'
     )
 
 
-def demo_app(prompt: str, os_ctx: str) -> str:
+def demo_app(prompt: str, os_ctx: str | None) -> str:
     if prompt == "linux program":
         revision = current_revision(os_ctx, "installed", "linux-tool")
         return f'root = DesktopApp("linux-tool", {revision}, LinuxTool("Linux Input", [Tool("Run program", "program")]))'
@@ -262,7 +250,7 @@ def demo_app(prompt: str, os_ctx: str) -> str:
         return f'root = DesktopApp("stopwatch", {revision}, Stopwatch("Process Rescue", "Elapsed", "Start", "Pause", "Reset", true))'
     if prompt in ("workspace offline", "when ethernet drops, open an offline workspace. restore my desktop when it comes back."):
         revision = current_revision(os_ctx, "installed", "network-watch")
-        theme = 'DesktopTheme("Offline Desk", "#381D27", "#382D36", "#962D40", "#FFF1E4")'
+        theme = 'DesktopTheme("Offline Desk", "#562E39", "#FFF1E4", "#8A273D", "#391E23")'
         return f'root = DesktopApp("network-watch", {revision}, NetworkWatch("Offline Desk", true, {theme}))'
     if prompt == "stopwatch":
         return 'root = DesktopApp("stopwatch", 0, Stopwatch("Stopwatch", "Elapsed", "Start", "Pause", "Reset"))'
@@ -270,11 +258,11 @@ def demo_app(prompt: str, os_ctx: str) -> str:
         revision = current_revision(os_ctx, "installed", "stopwatch")
         return f'root = DesktopApp("stopwatch", {revision}, Stopwatch("Stopwatch", "Time elapsed", "Go", "Hold", "Clear"))'
     if prompt in ("room mixer", "app edit room-mixer add a balance slider"):
-        faders = 'Fader("level", "Output Level", 0, 100, 25)'
+        faders = 'Fader("level", "Output level (%)", 0, 100, 25)'
         revision = "0"
         if prompt.startswith("app edit"):
             revision = current_revision(os_ctx, "installed", "room-mixer")
-            faders += ', Fader("balance", "Balance", -100, 100, 0)'
+            faders += ', Fader("balance", "Balance (left to right)", -100, 100, 0)'
         return f'root = DesktopApp("room-mixer", {revision}, Mixer("Room Mixer", [{faders}]))'
     if prompt in ("network watch", "app edit network-watch show downtime in minutes"):
         editing = prompt.startswith("app edit")
@@ -284,13 +272,13 @@ def demo_app(prompt: str, os_ctx: str) -> str:
     return ""
 
 
-def pick_demo_fallback(prompt: str, os_ctx: str = "") -> str:
+def pick_demo_fallback(prompt: str, os_ctx: str | None = "") -> str:
     low = prompt.lower()
     command = low.lstrip("/").strip()
     if command == "setup audio" or command.startswith("set up an audio workspace"):
         theme = DEMO_FALLBACKS["theme dusk"].replace("root =", "theme =", 1)
         mixer = demo_app("app edit room-mixer add a balance slider", os_ctx).replace("root =", "app =", 1)
-        widget = demo_widget("widget", os_ctx).replace("root =", "widget =", 1)
+        widget = demo_widget("widget output", os_ctx).replace("root =", "widget =", 1)
         return "\n".join(('root = DesktopSetup("Audio Workspace")', theme, mixer, widget))
     if command in ("timer 100", "timer 250"):
         return f'root = SystemChange("timer", {command.split()[1]})'
@@ -450,8 +438,8 @@ VIEWER_TITLE_MAX_LEN = 24
 VIEWER_MAX_RESPONSE_BYTES = 16384
 VIEWER_TIMEOUT_SECONDS = 30
 VIEWER_FIXTURES = {
-    "log": 'root = FileViewer("Log viewer", Lines(), [Search(), ErrorsOnly()])',
-    "csv": 'root = FileViewer("CSV viewer", Csv(), [Search()])',
+    "log": 'root = FileViewer("Log search", Lines(), [Search(), ErrorsOnly()])',
+    "csv": 'root = FileViewer("CSV table", Csv(), [Search()])',
 }
 VIEWER_SPECS = {
     "log": (

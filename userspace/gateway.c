@@ -3,7 +3,6 @@
 #define _GNU_SOURCE
 #include "https.h"
 #include "pair.h"
-#include "gateway-prompt.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/syscall.h>
@@ -346,16 +345,44 @@ static int escape(const char *s) {
     request[posn] = 0;
     return 1;
 }
+// Keep edits tied to the revision the desktop supplied for this request.
+static int demo_revision(const char *ctx, const char *registry, const char *id) {
+    const char *entry = strstr(ctx, registry);
+    if (entry) {
+        entry += strlen(registry);
+        while (*entry && *entry != ']') {
+            if (!strncmp(entry, id, strlen(id))) {
+                const char *digits = entry + strlen(id);
+                size_t n = strspn(digits, "0123456789");
+                char revision[21];
+                if (!n || n >= sizeof revision || (digits[n] != ',' && digits[n] != ']'))
+                    return 0;
+                memcpy(revision, digits, n);
+                revision[n] = 0;
+                return content(revision);
+            }
+            entry += strcspn(entry, ",]");
+            if (*entry == ',')
+                entry++;
+        }
+    }
+    return content("0");
+}
+#include "gateway-prompt.h"
+
 static int ask(const char *prompt, const char *ctx, int n) {
     if (!frame("KUI_BEGIN"))
         return 0;
     int ok = 0;
     if (!n) {
-        const char *example = strstr(prompt, "synth")                                ? demo_synth
-                              : strstr(prompt, "plasma") || strstr(prompt, "shader") ? demo_plasma
-                              : strstr(prompt, "theme") ? demo_theme
-                                                        : demo_inspector;
-        ok = content(example) && emit_statement();
+        int command = demo_command(prompt + (*prompt == '/'), ctx);
+        if (command < 0) {
+            const char *example = strcasestr(prompt, "synth") ? demo_synth
+                                : strcasestr(prompt, "plasma") || strcasestr(prompt, "shader") ? demo_plasma
+                                : strcasestr(prompt, "theme") ? demo_theme : demo_inspector;
+            command = content(example);
+        }
+        ok = command && emit_statement();
     } else if (n > 0 && valid_key(plain, n) && append("{\"model\":\"") && escape(nebius ? nebius_model : model) &&
                append("\",\"stream\":true,\"temperature\":0.35,\"messages\":[{\"role\":\"system\","
                       "\"content\":\"") &&

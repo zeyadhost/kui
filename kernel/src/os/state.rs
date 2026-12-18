@@ -26,48 +26,49 @@ use super::desktop_store::{DesktopSave, DesktopStore, DesktopView, SetupUndo};
 use super::events::{DesktopEvent, EventRecorder};
 use super::mutations::{self, Outcome, Review};
 
-const EVENT_VIEW: &str = r#"root = Window("Event Recorder", 520, 330, [filters, log])
+const EVENT_VIEW: &str = r#"root = Window("Event Recorder", 560, 350, [filters, log, guide])
 $filter = "all"
-filters = Buttons([Button("All", @Set($filter, "all")), Button("Shell", @Set($filter, "shell")), Button("Network", @Set($filter, "network")), Button("Processes", @Set($filter, "process"))], "row")
+filters = Buttons([Button("All", @Set($filter, "all"), $filter == "all" ? "primary" : "secondary"), Button("Shell", @Set($filter, "shell"), $filter == "shell" ? "primary" : "secondary"), Button("Network", @Set($filter, "network"), $filter == "network" ? "primary" : "secondary"), Button("Processes", @Set($filter, "process"), $filter == "process" ? "primary" : "secondary")], "row")
 events = Query("sys.events", {filter: $filter, limit: 10}, {lines: []})
-log = LogView(events.lines, "Uptime     Event (latest first)", events.levels)
+log = LogView(events.lines, "Seconds    Latest events first", events.levels)
+guide = Text("Showing the last ten matches. Times are seconds since boot.", "muted")
 "#;
 
-const LINUX_VIEW: &str = r#"root = Window("Linux Program", 520, 210, [status, log])
+const LINUX_VIEW: &str = r#"root = Window("Linux Program", 540, 240, [status, log, guide])
 app = Query("sys.linux", {}, {})
-status = Stat("Linux x86-64", app.status)
+status = Stat("Linux x86-64 process", app.status, "Boot-loaded ELF")
 log = LogView(app.lines, "Standard output")
+guide = Text("In Run, use /linux to run again or /linux /data/FILE to pass a path.", "muted")
 "#;
 
-const WELCOME_OUI: &str = r#"root = Window("System", 560, 400, [tabs])
-mem = Query("sys.mem", {}, {used_kb: 0, total_kb: 1, ram_mb: 0, history: []})
-sys = Query("sys.info", {}, {ticks: 0, uptime_s: 0, pit_hz: 100, irqs: 0, drivers: 0, modules: 0})
-pci = Query("sys.pci", {}, {vendors: [], classes: [], ids: []})
-procs = Query("sys.procs", {}, {pids: [], names: [], rings: [], ticks: [], syscalls: [], switches: 0, total_syscalls: 0})
-netinfo = Query("sys.net", {}, {adapter: "Unavailable", ip: "0.0.0.0", gateway: "0.0.0.0", mac: "-", rx: 0, tx: 0, ping_label: "Not tested"})
-hw = Query("sys.hw", {}, {cpus_online: 1, cpus_total: 1, usb_ports: 0, usb_connected: 0, audio_name: "PC Speaker"})
-tabs = Tabs([tab_ov, tab_proc, tab_net, tab_hw, tab_widgets])
+const WELCOME_OUI: &str = r#"root = Window("System", 560, 400, [Tabs([tab_ov, tab_proc, tab_net, tab_hw, tab_widgets])])
+mem = Query("sys.mem", {})
+sys = Query("sys.info", {})
+pci = Query("sys.pci", {})
+procs = Query("sys.procs", {})
+netinfo = Query("sys.net", {})
+hw = Query("sys.hw", {})
 tab_ov = TabItem("overview", "General", Stack([stats, mem_box, actions]))
-stats = Row([Stat("Memory", mem.used_kb + " KB", mem.ram_mb + " MB total"), Stat("CPUs", hw.cpus_online + "/" + hw.cpus_total, "SMP online"), Stat("Audio", hw.audio_name, sys.pit_hz + " Hz timer")])
+stats = Row([Stat("Usable RAM", mem.ram_mb + " MiB", "Physical memory"), Stat("CPUs", hw.cpus_online + "/" + hw.cpus_total, "SMP online"), Stat("Audio", hw.audio_name, hw.ac97 || hw.hda ? "PCM output" : "Single tone")])
 mem_box = GroupBox("Heap usage", [Progress("Allocated", mem.used_kb, mem.total_kb), Sparkline(mem.history)])
-actions = Buttons([Button("Play Chord", @Syscall("audio.play", {hz: 523, ms: 220, wave: 3}), "secondary"), Button("Open Synth", @ToAssistant("Build a clean stereo synthesizer with piano keys, waveform selector, and note duration slider"), "primary")], "row")
+actions = Buttons([Button("Test tone", @Syscall("audio.play", {hz: 523, ms: 220, wave: 0}), "secondary"), Button("Open Synth", @ToAssistant("Build a clean stereo synthesizer with piano keys, waveform selector, and note duration slider"), "primary")], "row")
 tab_proc = TabItem("procs", "Processes", Stack([pstats, ptbl, pbtns]))
 pstats = Row([Stat("Context switches", procs.switches, "IRQ0 preemptive"), Stat("int 0x80 calls", procs.total_syscalls, "Ring-3 ABI")])
 ptbl = Table([Col("PID", procs.pids), Col("Name", procs.names), Col("Ring", procs.rings), Col("Ticks", procs.ticks), Col("Syscalls", procs.syscalls)])
 pbtns = Buttons([Button("Spawn User Task", @Syscall("proc.spawn", {name: "worker"}), "primary")], "row")
-tab_net = TabItem("net", "Network", Stack([nstats, nbox, nbtns]))
+tab_net = TabItem("net", "Network", netinfo.present ? Stack([nstats, nbox, nbtns]) : Text("No network adapter detected.", "muted"))
 nstats = Row([Stat("IP Address", netinfo.ip, netinfo.adapter), Stat("Gateway", netinfo.gateway, netinfo.ping_label), Stat("Packets", netinfo.rx + " / " + netinfo.tx, "RX / TX")])
 nbox = GroupBox("Interface", [TextContent("MAC: " + netinfo.mac, "normal")])
-nbtns = Buttons([Button("Ping Gateway", @Syscall("net.ping", {ip: netinfo.gateway}), "primary")], "row")
+nbtns = netinfo.link ? Button("Ping Gateway", @Syscall("net.ping", {ip: netinfo.gateway}), "primary") : Text("Link down", "muted")
 tab_hw = TabItem("hardware", "Hardware", Stack([hw_stats, pci_tbl, timer_box]))
-hw_stats = Row([Stat("USB xHCI", hw.usb_connected + "/" + hw.usb_ports, "ports active"), Stat("Drivers", sys.drivers, sys.modules + " VM modules")])
+hw_stats = Row([Stat("USB xHCI", hw.usb_connected + "/" + hw.usb_ports, "ports active"), Stat("Drivers", sys.drivers, sys.modules + " VM modules"), Stat("Timer", sys.pit_hz + " Hz", sys.ticks + " ticks")])
 pci_tbl = Table([Col("Vendor", pci.vendors), Col("Device", pci.classes), Col("ID", pci.ids)])
 timer_box = GroupBox("System timer", [Buttons([Button("100 Hz", @Syscall("pit.set_hz", {hz: 100}), "secondary"), Button("250 Hz", @Syscall("pit.set_hz", {hz: 250}), "secondary")], "row")])
-widgets = Query("sys.widgets", {}, {count: 0, ids: [], labels: [], values: [], revisions: []})
+widgets = Query("sys.widgets", {})
 tab_widgets = TabItem("widgets", "Widgets", widgets_page)
 widgets_page = widgets.count > 0 ? widget_table : empty_widgets
 widget_table = Table([Col("ID", widgets.ids), Col("Label", widgets.labels), Col("Value", widgets.values), Col("Revision", widgets.revisions)])
-empty_widgets = TextContent("No taskbar widgets installed.", "muted")
+empty_widgets = TextContent("Try widget memory in Run to show free heap space.", "muted")
 "#;
 
 struct ScheduledTask {
@@ -998,7 +999,7 @@ impl KernelHost for KernelState {
                     ("ram_mb", Value::Num(ram_mb as f64)),
                     (
                         "history",
-                        Value::Array(self.heap_history.iter().map(|&v| Value::Num(v)).collect()),
+                        Value::Array(self.heap_samples().iter().map(|&v| Value::Num(v)).collect()),
                     ),
                 ]))
             }
