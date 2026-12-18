@@ -179,6 +179,7 @@ pub struct KuiOs {
     gateway_retry: String,
     gateway_stream: bool,
     gateway_stage: &'static str,
+    gateway_saw_statement: bool,
     ai_linked: bool,
     rx_line: Vec<u8>,
     rx_line_overflow: bool,
@@ -266,6 +267,7 @@ impl KuiOs {
             gateway_retry: String::new(),
             gateway_stream: false,
             gateway_stage: "startup",
+            gateway_saw_statement: false,
             ai_linked: false,
             rx_line: Vec::new(),
             rx_line_overflow: false,
@@ -909,6 +911,7 @@ impl KuiOs {
             self.gateway_stream = gateway::launch(if nebius { "nebius" } else { "desktop" }, input.into_bytes());
             if self.gateway_stream {
                 self.gateway_stage = "startup";
+                self.gateway_saw_statement = false;
                 self.gateway_trace("started");
             } else {
                 self.gateway_trace("launch failed");
@@ -985,7 +988,7 @@ impl KuiOs {
     }
 
     fn poll_gateway(&mut self) {
-        let (frames, exit) = gateway::take();
+        let (frames, exit, fault_detail) = gateway::take();
         for line in frames {
             if let Some(stage) = line.strip_prefix("STAGE:") {
                 self.gateway_stage = match stage {
@@ -998,6 +1001,11 @@ impl KuiOs {
                     "DNS" => "DNS",
                     "TCP" => "TCP",
                     "reply timeout" => "reply timeout",
+                    "closing" => "closing",
+                    "wiping" => "wiping",
+                    "finish" => "finish",
+                    "error" => "error",
+                    "end" => "end",
                     _ => continue,
                 };
                 self.gateway_trace(self.gateway_stage);
@@ -1021,11 +1029,13 @@ impl KuiOs {
                 if self.shell.stream_target.is_none() || self.gateway_stream {
                     self.gateway_stream = true;
                     self.gateway_stage = "request";
+                    self.gateway_saw_statement = false;
                     self.gateway_trace("request");
                     self.handle_ai_line(&line);
                 }
             } else if self.gateway_stream {
-                if line.starts_with("OUI:") && self.gateway_stage != "stream" {
+                if line.starts_with("OUI:") && !self.gateway_saw_statement {
+                    self.gateway_saw_statement = true;
                     self.gateway_stage = "stream";
                     self.gateway_trace("first statement");
                 } else if line.starts_with("KUI_ERR:") {
@@ -1043,6 +1053,13 @@ impl KuiOs {
             let stage = self.gateway_stage;
             if self.gateway_stream || !matches!(reason, gateway::Exit::Code(0)) {
                 self.gateway_trace(&format!("stopped at {stage}: {reason}"));
+                if let (gateway::Exit::Fault(vector), Some((rip, err, rsp, cr2))) =
+                    (&reason, fault_detail)
+                {
+                    self.gateway_trace(&format!(
+                        "fault vec={vector} rip={rip:#x} err={err:#x} rsp={rsp:#x} cr2={cr2:#x}"
+                    ));
+                }
             } else {
                 self.gateway_trace("client finished");
             }
@@ -1055,6 +1072,7 @@ impl KuiOs {
                 self.gateway_stream = false;
             }
             self.gateway_stage = "startup";
+            self.gateway_saw_statement = false;
         }
     }
 

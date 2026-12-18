@@ -190,7 +190,42 @@ def guest_pair():
             keys("meta_l", "ret")
             time.sleep(.5)
             type_line("make a network meter")
-            check_render("meter")
+            assert meter_partial.wait(20), "Missing mid-stream pause for network meter"
+            # Wait for the desktop tick to render the partial statement before chunk 2 arrives.
+            until = time.monotonic() + 5
+            while time.monotonic() < until:
+                if b"gateway: first statement [Intel 8260 bound]" in (temp/"first.log").read_bytes():
+                    break
+                time.sleep(.1)
+            else:
+                raise AssertionError("Missing partial first statement for network meter")
+            snap("meter-partial")
+            meter_resume.set()
+            until = time.monotonic() + 20
+            while time.monotonic() < until:
+                if b"[WIDGET] Installed network-meter" in (temp/"first.log").read_bytes():
+                    break
+                time.sleep(.2)
+            else:
+                raise AssertionError("network-meter widget did not apply after streamed reply")
+            snap("meter")
+            keys("meta_l", "ret")
+            time.sleep(.5)
+            type_line("show me what is running")
+            assert procs_partial.wait(20), "Missing mid-stream pause for Processes"
+            snap("procs-partial")
+            procs_resume.set()
+            until = time.monotonic() + 20
+            while time.monotonic() < until:
+                log_bytes = (temp/"first.log").read_bytes()
+                if log_bytes.count(b"gateway: client finished [Intel 8260 bound]") >= 3:
+                    break
+                time.sleep(.2)
+            else:
+                raise AssertionError("Processes streamed reply did not finish cleanly")
+            snap("procs")
+            trace = (temp/"first.log").read_bytes()
+            assert b"partial response" not in trace and b"[AI ERR]" not in trace
             keys("meta_l", "ret")
             time.sleep(.5)
             type_line("fixture stop")
@@ -203,13 +238,17 @@ def guest_pair():
             keys("f1")
             path = snap("stop-history")
             has_row = runpy.run_path("scripts/check-boot-console.py")["has_row"]
-            for line in ("paired", "connected, POST sent", "HTTP 200", "first statement", "end",
+            for line in ("connected, POST sent", "HTTP 200", "first statement",
+                         "closing", "wiping", "finish", "end",
                          "stopped at request: exit 42", "stopped at request: CPU fault 6"):
                 assert has_row(path, "gateway: " + line + " [Intel 8260 bound]"), line
+            assert has_row(path, "gateway: fault vec=6 rip=0x")
             trace = (temp/"first.log").read_bytes()
+            assert b"gateway: paired [Intel 8260 bound]" in trace
             assert b"gateway: stopped at request: exit 42 [Intel 8260 bound]" in trace
+            assert b"gateway: fault vec=6 rip=0x" in trace
             assert b"make a network meter" not in trace and fingerprint.encode() not in trace
-            print("Paired Run streamed before reboot. F1 distinguished exit 42 and CPU fault 6 from link loss.")
+            print("Paired Run streamed multi-chunk meter and Processes before reboot. F1 showed sub-stages and fault RIP.")
             keys("esc")
         keys("f3")
         time.sleep(.5)
@@ -680,7 +719,7 @@ def provision_tls():
         errors = [] if desktop_wifi else ["date", "dns", "tls", "skew", "publish", "cancel"]
         actions = errors + ["publish", "fetch", "fetch", "fetch"]
         if desktop_wifi:
-            actions.append("meter")
+            actions.extend(["meter", "processes"])
         actions += ["dns", "ask", "desktop"]
         for action in (["desktop"] if provider_keys else actions):
             query, address = udp.recvfrom(1024)
@@ -721,7 +760,7 @@ def provision_tls():
                     channel.sendall(b"HTTP/1.1 400 Bad Request\r\nDate: "+date+b"\r\nContent-Length: 0\r\n\r\n")
                     req.close()
                     continue
-                if action in ("ask", "desktop", "meter"):
+                if action in ("ask", "desktop", "meter", "processes"):
                     assert path == b"/v1/chat/completions"
                     if not secrets.compare_digest(headers[b"authorization"], b"Bearer " + secret):
                         raise AssertionError("incorrect bearer")
@@ -732,24 +771,55 @@ def provision_tls():
                     assert data["stream"] and "OpenUI Lang" in prompt
                     assert prompt == runpy.run_path("bridge/bridge.py")["SYSTEM_PROMPT"]
                     assert Path("bridge/examples/dashboard.oui").read_text(encoding="utf-8") in prompt
-                    question = "make a network meter" if action == "meter" else "test window"
+                    question = ("make a network meter" if action == "meter" else
+                                "show me what is running" if action == "processes" else "test window")
                     assert data["messages"][1]["content"].endswith("User request: " + question)
                     if first_chunk_delay:
                         print(f"Holding first reply for {first_chunk_delay}s", flush=True)
                         time.sleep(first_chunk_delay)
                     channel.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
-                    stream = b": comment\r\n\r\n"
-                    for chunk in ['root = Window("Sta', 'tus", 440, 280, [ok, warn])\n',
-                                  'ok = Callout("success", "Saved", "Stored on disk.")\n',
-                                  'warn = Callout("warning", "Low space", "Remove a saved tool.")']:
-                        if action != "ask":
-                            chunk = chunk.replace('"warning"', '"error"')
-                        delta = {"choices":[{"delta":{"content":chunk}}]}
-                        stream += b"data: "+json.dumps(delta).encode()+b"\r\n\r\n"
-                    stream += b"data: [DONE]\n\n"
-                    for offset in range(0,len(stream),13):
-                        chunk = stream[offset:offset+13]
-                        channel.sendall(b"%x\r\n"%len(chunk)+chunk+b"\r\n")
+                    def send_part(raw):
+                        for off in range(0, len(raw), 13):
+                            piece = raw[off:off+13]
+                            channel.sendall(b"%x\r\n" % len(piece) + piece + b"\r\n")
+                    def sse_chunk(text):
+                        return b"data: " + json.dumps({"choices": [{"index": 0, "delta": {"content": text}}]}).encode() + b"\r\n\r\n"
+                    if action == "meter":
+                        send_part(b": comment\r\n\r\n" + sse_chunk('root = TaskbarWidget("network-meter", 0, "Net", net.rx + " RX")\n'))
+                        time.sleep(.25)
+                        meter_partial.set()
+                        assert meter_resume.wait(20), "meter mid-stream pause timed out"
+                        tail = (sse_chunk('net = Query("sys.net", {}, {rx: 0, tx: 0})')
+                                + b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\r\n\r\n'
+                                + b'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":15,"total_tokens":25}}\r\n\r\n'
+                                + b"data: [DONE]\n\n")
+                        send_part(tail)
+                    elif action == "processes":
+                        head = (b": comment\r\n\r\n"
+                                + sse_chunk('root = Window("Processes", 540, 400, [summary, ')
+                                + sse_chunk('tbl, note])\n')
+                                + sse_chunk('summary = Stat("Running", procs.count)\n'))
+                        send_part(head)
+                        time.sleep(.25)
+                        procs_partial.set()
+                        assert procs_resume.wait(20), "processes mid-stream pause timed out"
+                        tail = (sse_chunk('tbl = Table(["PID", "Name"], procs.rows)\n')
+                                + sse_chunk('procs = Query("sys.procs", {}, {count: 0, rows: []})\n')
+                                + sse_chunk('note = Text("Snapshot complete")')
+                                + b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\r\n\r\n'
+                                + b'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":34,"total_tokens":46}}\r\n\r\n'
+                                + b"data: [DONE]\n\n")
+                        send_part(tail)
+                    else:
+                        stream = b": comment\r\n\r\n"
+                        for chunk in ['root = Window("Sta', 'tus", 440, 280, [ok, warn])\n',
+                                      'ok = Callout("success", "Saved", "Stored on disk.")\n',
+                                      'warn = Callout("warning", "Low space", "Remove a saved tool.")']:
+                            if action != "ask":
+                                chunk = chunk.replace('"warning"', '"error"')
+                            stream += sse_chunk(chunk)
+                        stream += b"data: [DONE]\n\n"
+                        send_part(stream)
                     channel.sendall(b"0\r\n\r\n")
                     req.close()
                     continue
@@ -801,6 +871,10 @@ polling = threading.Event()
 resume = threading.Event()
 sent = threading.Event()
 served = threading.Event()
+meter_partial = threading.Event()
+meter_resume = threading.Event()
+procs_partial = threading.Event()
+procs_resume = threading.Event()
 
 
 def check_render(cmd):

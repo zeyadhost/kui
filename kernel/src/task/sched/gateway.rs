@@ -25,6 +25,7 @@ struct Channel {
     pid: Option<u32>,
     queue: VecDeque<String>,
     exit: Option<Exit>,
+    fault_detail: Option<(u64, u64, u64, u64)>,
     pairing: bool,
     cancelled: bool,
 }
@@ -32,16 +33,21 @@ static CHANNEL: Mutex<Channel> = Mutex::new(Channel {
     pid: None,
     queue: VecDeque::new(),
     exit: None,
+    fault_detail: None,
     pairing: false,
     cancelled: false,
 });
 
 // Keep ownership through the final drain. An old pairing exit must never
 // terminate a Run submitted between process exit and the next desktop tick.
-pub fn take() -> (VecDeque<String>, Option<Exit>) {
+pub fn take() -> (VecDeque<String>, Option<Exit>, Option<(u64, u64, u64, u64)>) {
     gdt_idt::without_interrupts(|| {
         let mut ch = CHANNEL.lock();
-        (core::mem::take(&mut ch.queue), ch.exit.take())
+        (
+            core::mem::take(&mut ch.queue),
+            ch.exit.take(),
+            ch.fault_detail.take(),
+        )
     })
 }
 pub fn busy() -> bool {
@@ -73,6 +79,7 @@ pub(super) fn finish(task: &TaskSlot) {
             (_, _, Some(code)) => Exit::Code(code),
             _ => Exit::Killed,
         });
+        ch.fault_detail = task.fault_detail;
         ch.pid = None;
         ch.pairing = false;
         ch.cancelled = false;

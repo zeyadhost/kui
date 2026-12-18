@@ -176,11 +176,13 @@ static int post(const char *path, const char *json, const char *key) {
                                      : "Incomplete HTTPS reply. Retry the connection.";
     }
 end:
+    if (key) frame("STAGE:closing");
     if (fd >= 0)
         close(fd);
     if (radio && !err)
         wifi_close();
     fd = -1;
+    if (key) frame("STAGE:wiping");
     wipe(headers, sizeof headers);
     wipe(der, sizeof der);
     wipe(buffer, sizeof buffer);
@@ -414,6 +416,7 @@ static int ask(const char *prompt, const char *ctx, int n) {
                append("\"},{\"role\":\"user\",\"content\":\"Current kui kernel state: ") &&
                escape(ctx) && append("\\nUser request: ") && escape(prompt) && append("\"}]}")) {
         int status = post("/v1/chat/completions", request, (char *)plain);
+        frame("STAGE:finish");
         ok = status == 200 && finish_stream();
         if (!ok && !failure) {
             static char why[80];
@@ -423,6 +426,7 @@ static int ask(const char *prompt, const char *ctx, int n) {
         }
     }
     if (!ok) {
+        if (n > 0) frame("STAGE:error");
         if (failure)
             fprintf(stderr, "gateway: %s via %s\n", failure, route);
         char line[144];
@@ -430,6 +434,7 @@ static int ask(const char *prompt, const char *ctx, int n) {
                  failure ? failure : "Gateway request failed or incomplete");
         frame(line);
     }
+    if (n > 0) frame("STAGE:end");
     return frame("KUI_END") && ok;
 }
 int main(int argc, char **argv) {
