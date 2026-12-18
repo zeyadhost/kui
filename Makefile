@@ -86,6 +86,11 @@ check-kernel:
 	python3 scripts/check-kernel.py
 	python3 scripts/check-block.py
 
+.PHONY: check-wat
+check-wat: iso
+	python3 scripts/check-wat.py
+	python3 scripts/check-gateway.py --wat
+
 .PHONY: check-shell
 check-shell: iso
 	python3 scripts/check-shell.py

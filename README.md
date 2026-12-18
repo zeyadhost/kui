@@ -289,6 +289,23 @@ Pipelines support up to 16 stages. Use `>` for replacement and `>>` for append. 
 
 Type `login` to enter an interactive BusyBox ash login shell in the current local account. It inherits `PATH=/bin:/home/bin`, supports shell scripts, pipelines, redirection and job control, and returns to the native prompt on `exit`. Try `sleep 30 &`, `jobs`, `fg`, Ctrl+Z, `fg` and Ctrl+C. The ash login mode does not authenticate users.
 
+### Ask Wat about a failed command
+
+Press **F3** and try this in the native shell with a folder that doesn't exist yet.
+
+```sh
+cd /home/sketch
+wat
+```
+
+Wat opens a notebook over Terminal. Click **Review fix** to see the exact path and command. **Cancel** or **Esc** backs out. **Approve and run** creates the folder with mode `0700` and asks the same shell to run the original `cd` once. Click **Back to Terminal** and type `pwd` to check where you landed. Pressing Enter in the notebook never approves a repair.
+
+Wat can create one missing directory for a plain `cd` or `ls` under `/home` or `/tmp`, or retry that command if the directory already exists. It also recognizes a few misspelled built-ins. Try `pdw` followed by `wat`. Other failures get an explanation only. There is no general shell tool, file deletion, process control or Git integration. The **Field guide** counts successful fixes by kind in `/home/.wat-guide` and offers a tip next time. The counters survive a reboot with a persistent home.
+
+Typing `wat` uses a paired Gateway first, then a saved Nebius key if unpaired. A configured request can incur a provider charge. Without either, the window says **Sample / offline**. A failed or invalid reply also gets a labelled sample. **Request facts** shows the only failure details the model can receive — a command family, exit status, recognized diagnostic and permitted tool. Wat matches diagnostics against the last 512 bytes of foreground stderr. Raw output, arguments, paths, history and source stay local. The model can write a card and reference the permitted tool. Only kui supplies its arguments, rechecks the shell and target, and acts on a separate approval click.
+
+This native port adapts [ChloeVPin/Wat](https://github.com/ChloeVPin/Wat)'s guarded cards, field guide and paper palette ([MIT notice](assets/Wat-LICENSE)). The duck is drawn directly in kui's framebuffer. `make check-wat` exercises the shell, approval and reboot flow in QEMU and uses a local TLS fixture for streamed cards. Screenshots go to `build/wat/`.
+
 ### Local permissions
 
 The desktop runs programs as kui (UID 1000). Prefix a pipeline with `guest` to run it as UID 1001. Use `runas 1042 COMMAND` to select a numeric identity from 1001 through 65534. Use `give 1042 /tmp/file` to transfer a session-owned file. These commands assume a trusted local operator. There is no login service or authentication.

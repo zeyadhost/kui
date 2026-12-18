@@ -29,6 +29,7 @@ mod vm_tasks;
 #[cfg(feature = "lab-https")]
 pub(crate) mod wifi;
 mod terminal;
+pub(crate) mod wat;
 mod surface;
 
 use alloc::collections::BTreeMap;
@@ -160,6 +161,7 @@ pub struct KuiOs {
     desks: [desk::Desk; 3],
     boot_console: crate::gfx::boot_console::BootConsole,
     terminal: terminal::Terminal,
+    wat: Option<wat::Panel>,
     pub(crate) data: Result<&'static crate::drivers::data::Volume, &'static str>,
     file_request: u64,
     state: KernelState,
@@ -246,6 +248,7 @@ impl KuiOs {
             desks: desk::windows(),
             boot_console,
             terminal: terminal::Terminal::new(),
+            wat: None,
             data: crate::drivers::data::mount(&pci_devices),
             file_request: 0,
             state: KernelState::new(pci_devices, linux, linux_text, ps2_ports, serial_present),
@@ -299,6 +302,7 @@ impl KuiOs {
         gateway::cancel_setup();
         #[cfg(feature = "lab-https")]
         self.wifi.dismiss();
+        self.wat = None;
         self.shell = DesktopShell::new(ps2::mouse_state().left);
         self.generation += 1;
         self.bridge_sync_pending = true;
@@ -424,6 +428,7 @@ impl KuiOs {
                 self.shell.inspector = Inspector::default();
                 ("System", initial().0)
             }
+            WindowKind::Wat => ("Wat  /  Terminal", self.center_window(660, 420)),
             WindowKind::Terminal => { self.terminal.start(); ("Terminal", self.center_window(684, 420)) },
             WindowKind::Monitor => (
                 "OpenUI",
@@ -510,6 +515,11 @@ impl KuiOs {
     }
 
     fn close(&mut self, id: usize) {
+        if self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Wat)
+            && !self.wat.as_ref().is_some_and(|p| p.running)
+        {
+            self.wat = None;
+        }
         #[cfg(feature = "lab-https")]
         if self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Wifi) {
             self.wifi.dismiss();
@@ -529,6 +539,9 @@ impl KuiOs {
         }
         if self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Terminal) {
             self.terminal.shutdown();
+            if let Some(panel) = self.shell.windows.iter().find(|w| w.kind == WindowKind::Wat).map(|w| w.id) {
+                self.close(panel);
+            }
         }
         if self.chrome_style == ChromeStyle::Compact
             && self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Run)
@@ -959,6 +972,7 @@ impl KuiOs {
                 self.close(w.id);
             }
         }
+        self.poll_wat();
         self.sync_surfaces();
         self.state.poll_stopwatch_recovery();
         self.sync_offline_workspace();
@@ -1587,6 +1601,7 @@ impl KuiOs {
             if key == KeyEvent::Escape { self.close(id); return; }
             if self.reddit.key(key) { return; }
         }
+        if self.wat_key(key) { return; }
         if self.desk_key(key) { return; }
         if key == KeyEvent::F3 {
             self.open_shell(WindowKind::Terminal);
@@ -1762,6 +1777,7 @@ impl KuiOs {
                     #[cfg(feature = "lab-https")]
                     WindowKind::Wifi => wifi::WIDTH,
                     WindowKind::Desk(_) => 680,
+                    WindowKind::Wat => 660,
                     WindowKind::Reddit => 600,
                     WindowKind::Files => 536,
                     WindowKind::Viewer(_) => 480,
@@ -1777,6 +1793,7 @@ impl KuiOs {
                     #[cfg(feature = "lab-https")]
                     WindowKind::Wifi => wifi::HEIGHT,
                     WindowKind::Desk(_) => 510,
+                    WindowKind::Wat => 420,
                     WindowKind::Reddit => 380,
                     WindowKind::Files => 320,
                     WindowKind::Viewer(_) => 240,
@@ -1894,6 +1911,7 @@ impl KuiOs {
             HitKind::TabSelect { tab_group, value } => {
                 self.shell.active_tabs.insert(tab_group, value);
             }
+            HitKind::Wat(action) => self.wat_action(id, action),
             HitKind::Desk(action) => self.desk_action(id, action, x),
             HitKind::RedditInput(view) => self.reddit.click(view, x),
             HitKind::RedditSearch => self.reddit.submit(),
@@ -1995,7 +2013,7 @@ impl KuiOs {
                     window == id && target.rect.contains(x, y)
                 }),
                 HitKind::Pin if self.chrome_style == ChromeStyle::Classic => down,
-                HitKind::Desk(_) | HitKind::RedditSearch | HitKind::RedditPage(_) | HitKind::Pin | HitKind::Action(_) | HitKind::RunSubmit | HitKind::RunExample(_) | HitKind::Close
+                HitKind::Wat(_) | HitKind::Desk(_) | HitKind::RedditSearch | HitKind::RedditPage(_) | HitKind::Pin | HitKind::Action(_) | HitKind::RunSubmit | HitKind::RunExample(_) | HitKind::Close
                 | HitKind::ConfirmPower | HitKind::Gateway(_) | HitKind::PreviewChoice(_) | HitKind::Review(_) => {
                     up && self.shell.pressed.is_some_and(|(window, x, y)| {
                         window == id && target.rect.contains(x, y)

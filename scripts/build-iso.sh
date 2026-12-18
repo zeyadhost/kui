@@ -89,6 +89,7 @@ cp build/gpu/glmark.tar.gz userspace/{glmark2.c,kui3d.h} scripts/{glmark_mesh.py
 cp -r gpu "$ISO_ROOT/userspace-source/"
 cp build/tools/{busybox.tar.bz2,musl.tar.gz,tcc.tar.bz2} scripts/build-tools.sh scripts/pack-sdk.py userspace/{hello.c,paint.c,kui.h} "$ISO_ROOT/userspace-source/"
 cp build/tools/{bearssl.tar.gz,cacert-2026-12-03.pem} userspace/{fetch.c,https.h,esp_at.h,monid.c,monid.h,reddit.h,desk-tools.h,resolve.c,gateway.c,pair.h,gateway-json.h,gateway-stream.h} build/gateway-prompt.h "$ISO_ROOT/userspace-source/"
+cp assets/Wat-LICENSE "$ISO_ROOT/userspace-source/"
 cp build/tools/bearssl-0.6/LICENSE.txt "$ISO_ROOT/userspace-source/bearssl-LICENSE"
 if [[ ${KUI_WIFI_PROBE:-0} == 1 ]]; then cp assets/smoltcp-LICENSE "$ISO_ROOT/userspace-source/"; fi
 cp build/tools/musl-1.2.5/COPYRIGHT "$ISO_ROOT/userspace-source/musl-COPYRIGHT"
