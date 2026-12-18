@@ -27,6 +27,7 @@ static enum result post(enum operation op, const char *json, const char *provide
 #endif
     char header[1024];
     read_timeout = 10000;
+    read_timed_out = 0;
 #ifdef MONID_FIXTURE
     const char *error = connect_tls(host, MONID_FIXTURE, FIXTURE_DNS, NULL, radio);
 #else
@@ -73,7 +74,7 @@ static enum result post(enum operation op, const char *json, const char *provide
     clear_bytes(buffer, sizeof buffer);
     clear_bytes(&client, sizeof client);
     clear_bytes(&reply, sizeof reply);
-    return result;
+    return desktop >= WEATHER && read_timed_out ? TIMED_OUT : result;
 }
 
 static enum result run(const char *provider, const char *endpoint, const char *input,

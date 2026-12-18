@@ -40,7 +40,9 @@ impl Tool {
                     return false;
                 };
                 [owner, repo].iter().all(|part| {
-                    !matches!(*part, "" | "." | "..")
+                    part.as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_alphanumeric)
                         && part
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
@@ -83,6 +85,7 @@ pub enum Row {
     Ticket {
         number: u32,
         comments: u32,
+        is_pr: bool,
         state: String,
         title: String,
     },
@@ -156,13 +159,23 @@ fn parse_rows(tool: Tool, lines: &str) -> Option<Vec<Row>> {
                 accepted: bit(c)?,
                 body: text.into(),
             },
-            Tool::Issues if matches!(c, "open" | "closed") => Row::Ticket {
-                number: id(a)?,
-                comments: b.parse().ok()?,
-                state: c.into(),
-                title: text.into(),
-            },
-            Tool::Issues => return None,
+            Tool::Issues => {
+                let (kind, state) = c.split_once(':')?;
+                if !matches!(state, "open" | "closed") {
+                    return None;
+                }
+                Row::Ticket {
+                    number: id(a)?,
+                    comments: b.parse().ok()?,
+                    is_pr: match kind {
+                        "pr" => true,
+                        "issue" => false,
+                        _ => return None,
+                    },
+                    state: state.into(),
+                    title: text.into(),
+                }
+            }
         });
     }
     Some(rows)
@@ -198,7 +211,7 @@ pub fn sample(tool: Tool) -> Snapshot {
         Tool::Weather => "2026-12-18\t26\t10\tClear\n2026-12-19\t21\t70\tShowers\n2026-12-20\t23\t20\tCloudy\n",
         Tool::Search => "12\t18\t2\tWhy does C report an implicit function declaration?\n23\t6\t1\tWhere should a function prototype go?\n",
         Tool::Answers => "19\t14\t1\tDeclare the function before calling it. Include the header that declares it, then rebuild.\n21\t4\t0\tCheck the spelling of the function and the return type in its declaration.\n",
-        Tool::Issues => "11\t3\topen\tAlign the keyboard shortcuts in Help\n18\t1\topen\tKeep the selected row visible when paging\n24\t0\topen\tDocument the offline samples\n",
+        Tool::Issues => "11\t3\tissue:open\tAlign the keyboard shortcuts in Help\n18\t1\tpr:open\tKeep the selected row visible when paging\n24\t0\tissue:open\tDocument the offline samples\n",
     };
     Snapshot {
         rows: parse_rows(tool, lines).unwrap_or_default(),
@@ -222,13 +235,20 @@ pub fn worklist(repo: &str, rows: &[Row], selected: u8) -> Option<String> {
         if selected & (1 << i) == 0 {
             continue;
         }
-        let Row::Ticket { number, title, .. } = row else {
+        let Row::Ticket {
+            number,
+            title,
+            is_pr,
+            ..
+        } = row
+        else {
             return None;
         };
         if !printable(title, 320) {
             return None;
         }
-        md.push_str(&format!("- [ ] #{number} "));
+        let kind = if *is_pr { "PR" } else { "Issue" };
+        md.push_str(&format!("- [ ] {kind} #{number} "));
         for c in title.chars() {
             if c.is_ascii_punctuation() {
                 md.push('\\');
@@ -336,11 +356,11 @@ mod tests {
 
     #[test]
     fn reject_truncation_overflow_and_injected_columns() {
-        let rows = "1\t0\topen\tIssue\n".repeat(7);
+        let rows = "1\t0\tissue:open\tIssue\n".repeat(7);
         let full = format!("1 150 300\n{rows}");
         assert_eq!(parse(Tool::Issues, &full).unwrap().rows.len(), 7);
         assert!(parse(Tool::Issues, full.trim_end()).is_none());
-        assert!(parse(Tool::Issues, &format!("{full}8\t0\topen\tIssue\n")).is_none());
+        assert!(parse(Tool::Issues, &format!("{full}8\t0\tissue:open\tIssue\n")).is_none());
         for bad in [
             "",
             "extra\tfield",
@@ -348,7 +368,11 @@ mod tests {
             "\x1b[31m",
             &"x".repeat(321),
         ] {
-            assert!(parse(Tool::Issues, &format!("1 150 900\n1\t0\topen\t{bad}\n")).is_none());
+            assert!(parse(
+                Tool::Issues,
+                &format!("1 150 900\n1\t0\tissue:open\t{bad}\n")
+            )
+            .is_none());
         }
     }
 
@@ -356,13 +380,13 @@ mod tests {
     fn shortlist_is_bounded_literal_markdown() {
         let rows = parse(
             Tool::Issues,
-            "1 150 440\n2\t3\topen\tSkip\n4\t9\tclosed\t![x](y) <img>\n",
+            "1 150 440\n2\t3\tissue:open\tSkip\n4\t9\tpr:closed\t![x](y) <img>\n",
         )
         .unwrap()
         .rows;
         assert_eq!(
             worklist("o/r", &rows, 2).unwrap(),
-            "# Worklist for `o/r`\n\n- [ ] #4 \\!\\[x\\]\\(y\\) \\<img\\>\n"
+            "# Worklist for `o/r`\n\n- [ ] PR #4 \\!\\[x\\]\\(y\\) \\<img\\>\n"
         );
         for mask in [0, 4, 255] {
             assert!(worklist("o/r", &rows, mask).is_none());

@@ -13,7 +13,7 @@ static const struct desk_spec {
 };
 
 static int repo_part(const char *s) {
-    return *s && strcmp(s, ".") && strcmp(s, "..") &&
+    return isalnum((unsigned char)*s) &&
            !s[strspn(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.")];
 }
 
@@ -147,11 +147,15 @@ static int desk_row(enum desk_tool tool, int row, const char *secret, char *out,
             return 0;
         return snprintf(out, size, "%u\t%d\t%d\t%s\n", id, score, nodes[accepted].kind == 't', text);
     }
-    case ISSUES:
-        if (!number(row, "number", 1, &id) || !id || !number(row, "comments", 1, &count) ||
+    case ISSUES: {
+        int pr = field(row, "is_pull_request");
+        if (pr < 0 || (nodes[pr].kind != 't' && nodes[pr].kind != 'f') ||
+            !number(row, "number", 1, &id) || !id || !number(row, "comments", 1, &count) ||
             !(equal(row, "state", "open") || equal(row, "state", "closed")))
             return 0;
-        return snprintf(out, size, "%u\t%u\t%s\t%s\n", id, count, strfield(row, "state"), text);
+        return snprintf(out, size, "%u\t%u\t%s:%s\t%s\n", id, count,
+                        nodes[pr].kind == 't' ? "pr" : "issue", strfield(row, "state"), text);
+    }
     default:
         return 0;
     }

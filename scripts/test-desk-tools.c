@@ -81,10 +81,13 @@ int main(void) {
     check(ANSWERS, "{\"answer_id\":11,\"score\":4,\"is_accepted\":true,"
                    "\"body\":\"<code>x &lt; 3</code> &quot;ok&quot;\"}", "11\t4\t1\tx < 3 \"ok\"\n");
     check(ANSWERS, "{\"answer_id\":1,\"score\":4,\"is_accepted\":0,\"body\":\"hello\"}", NULL);
-    check(ISSUES, "{\"number\":7,\"comments\":3,\"state\":\"open\",\"title\":\"hello\"}",
-          "7\t3\topen\thello\n");
-    check(ISSUES, "{\"number\":7,\"comments\":3,\"state\":\"open\",\"title\":\"synthetic\"}", NULL);
-    check(ISSUES, "{\"number\":7,\"comments\":3,\"state\":\"draft\",\"title\":\"hello\"}", NULL);
+    check(ISSUES, "{\"number\":7,\"comments\":3,\"is_pull_request\":false,\"state\":\"open\",\"title\":\"hello\"}",
+          "7\t3\tissue:open\thello\n");
+    check(ISSUES, "{\"number\":7,\"comments\":3,\"is_pull_request\":false,\"state\":\"open\",\"title\":\"synthetic\"}", NULL);
+    check(ISSUES, "{\"number\":7,\"comments\":3,\"is_pull_request\":false,\"state\":\"draft\",\"title\":\"hello\"}", NULL);
+    check(ISSUES, "{\"number\":8,\"comments\":2,\"is_pull_request\":true,\"state\":\"open\",\"title\":\"PR\"}",
+          "8\t2\tpr:open\tPR\n");
+    check(ISSUES, "{\"number\":9,\"comments\":0,\"state\":\"open\",\"title\":\"Unknown\"}", NULL);
     for (unsigned i = WEATHER; i <= ISSUES; ++i) {
         check(i, "", "");
         check(i, "null", NULL);

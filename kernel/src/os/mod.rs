@@ -654,6 +654,7 @@ impl KuiOs {
             self.shell.prompt_input.clear();
             self.shell.prompt_edit.reset(0);
             self.shell.run_feedback = None;
+            self.desks[tool.slot()].answers_focused = false;
             self.open_shell(WindowKind::Desk(tool));
             return;
         }

@@ -197,16 +197,20 @@ def check(boot, temp, devices, iso, editor, disk, token, udp, tcp, context):
         launch("issues")
         submit(TERMS["issues"])
         exchange("issues", "inspect")
-        issues = [dict(number=321, title="<b>Fix cursor</b> &amp; wrap", comments=8, state="open"),
-                  dict(number=322, title="Improve startup", comments=2, state="open")]
+        issues = [dict(number=321, title="<b>Fix cursor</b> &amp; wrap", comments=8, state="open", is_pull_request=False),
+                  dict(number=322, title="Improve startup", comments=2, state="open", is_pull_request=True)]
         exchange("issues", "run", output=dict(issues=issues))
         see("issues", "Charged $0.000150", "Fix cursor & wrap")
-        keys("ret", "tab", "pgdn")
+        keys("ret", "down")
+        see("pull-request", "Pull request", "Improve startup")
+        keys("up", "tab", "pgdn")
         snap("review")
         keys("esc")
         quiet()
         keys("pgdn", "ret")
         see("saved", "Saved /home/worklist.md")
+        keys("pgdn", "ret")
+        see("exists", "already exists")
         keys("esc")
 
         launch("reddit")
@@ -222,7 +226,7 @@ def check(boot, temp, devices, iso, editor, disk, token, udp, tcp, context):
         quiet()
     records = editor["snapshots"](disk)
     worklist = records[max(records)]["/home/worklist.md"]
-    assert worklist == b"# Worklist for `zeyadhost/kui`\n\n- [ ] #321 Fix cursor \\& wrap\n"
+    assert worklist == b"# Worklist for `zeyadhost/kui`\n\n- [ ] Issue #321 Fix cursor \\& wrap\n"
     assert token not in worklist
     assert all(b"@Run(other)" not in (value or b"") for value in records[max(records)].values())
 
@@ -250,6 +254,6 @@ def check(boot, temp, devices, iso, editor, disk, token, udp, tcp, context):
         submit(TERMS["weather"])
         exchange("weather", "inspect")
         exchange("weather", "run", timeout=True)
-        see("timeout", "Sample")
+        see("timeout", "Sample", "Timed out")
         quiet()
     print("Desktop Monid local TLS, snapshots, worklist, price and budget refusals passed")

@@ -115,7 +115,7 @@ pub(super) struct Desk {
     job: Option<Job>,
     page: Page,
     questions: Option<Page>,
-    answers_focused: bool,
+    pub(super) answers_focused: bool,
     selected: u8,
     pub(super) notice: String,
 }
@@ -377,6 +377,12 @@ impl Desk {
         if rows.is_empty() {
             let msg = if self.job.is_some() {
                 "Waiting for Monid..."
+            } else if self.questions.is_some() {
+                if self.answers_focused {
+                    "No answers. Enter returns to questions."
+                } else {
+                    "No answers. Tab then Enter returns to questions."
+                }
             } else {
                 "No results. Edit the field to try another request."
             };

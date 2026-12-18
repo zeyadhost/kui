@@ -145,11 +145,16 @@ static int resolve(const char *host, char *server, struct in_addr *out) {
 
 // Blocking guest reads time out after four seconds. Allow extra thinking
 // time before the first token without busy-waiting or repeating a POST.
-static int read_timeout;
+static int read_timeout, read_timed_out;
 static int receive(void *ctx, unsigned char *data, size_t len) {
     struct pollfd wait = {*(int *)ctx, POLLIN, 0};
-    if (read_timeout && poll(&wait, 1, read_timeout) != 1)
-        return -1;
+    if (read_timeout) {
+        int ready = poll(&wait, 1, read_timeout);
+        if (ready != 1) {
+            read_timed_out = ready == 0;
+            return -1;
+        }
+    }
     int n = read(*(int *)ctx, data, len);
     return n > 0 ? n : -1;
 }

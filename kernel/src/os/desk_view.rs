@@ -127,8 +127,8 @@ impl KernelHost for View<'_> {
                 body,
                 "Read only",
             ),
-            Row::Ticket { title, .. } => (
-                "Issue or PR",
+            Row::Ticket { title, is_pr, .. } => (
+                if *is_pr { "Pull request" } else { "Issue" },
                 "Comments",
                 "Shortlist",
                 "GitHub",
@@ -164,7 +164,11 @@ impl KernelHost for View<'_> {
                     *id,
                     *score as i64,
                     format!("{count}"),
-                    format!("{count} answers"),
+                    if *count == 1 {
+                        "1 answer".into()
+                    } else {
+                        format!("{count} answers")
+                    },
                 ),
                 Row::Answer {
                     id,
@@ -178,6 +182,7 @@ impl KernelHost for View<'_> {
                 Row::Ticket {
                     number,
                     comments,
+                    is_pr,
                     state,
                     ..
                 } => (
@@ -185,7 +190,8 @@ impl KernelHost for View<'_> {
                     *comments as i64,
                     format!("{} selected", self.selected.count_ones()),
                     format!(
-                        "{state}{}",
+                        "{}  /  {state}{}",
+                        if *is_pr { "PR" } else { "Issue" },
                         if self.selected & (1 << i) != 0 {
                             "  /  selected"
                         } else {

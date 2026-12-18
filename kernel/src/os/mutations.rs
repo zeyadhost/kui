@@ -51,6 +51,13 @@ pub(super) struct Review {
 }
 
 impl Review {
+    pub(super) fn title(&self) -> &'static str {
+        match self.proposal {
+            Proposal::Worklist(_) => "Review worklist",
+            _ => "Review kernel changes",
+        }
+    }
+
     pub(super) fn worklist(id: PayloadId, text: String) -> Self {
         let effect = format!("Create /home/worklist.md ({} bytes). Never overwrite an existing file.", text.len());
         Self::from_effects(id, Proposal::Worklist(text), alloc::vec![effect])

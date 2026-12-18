@@ -163,7 +163,7 @@ impl NativeControls<'_> {
         let x = panel.x + pad;
         let w = panel.w - 2 * pad;
         dialog_icon(fb, x, panel.y + 8, IconKind::Computer, self.style);
-        fb.draw_text_clipped(x + 42, panel.y + 15, w - 216, "Review kernel changes", p.text, true);
+        fb.draw_text_clipped(x + 42, panel.y + 15, w - 216, review.title(), p.text, true);
         let row = Rect::new(x, panel.y + panel.h - compact::ACTION_HEIGHT - 8, w, compact::ACTION_HEIGHT);
         let [approve, discard] = dialog_actions(row);
         let count = format!("{}   {} / {}", review.reference(), review.page.saturating_add(1), review.pages.len());
