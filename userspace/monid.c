@@ -5,11 +5,13 @@
 #include "https.h"
 #include "monid.h"
 #include "reddit.h"
+#include "desk-tools.h"
 #include <signal.h>
 #include <sys/wait.h>
 
 static char key[513];
-static int radio, summary_only, desktop;
+static int radio, summary_only;
+static enum desk_tool desktop;
 static const char host[] = "api.monid.ai";
 
 static enum result post(enum operation op, const char *json, const char *provider,
@@ -53,10 +55,10 @@ static enum result post(enum operation op, const char *json, const char *provide
             else
                 result = decode(op, status, provider, endpoint, cost);
             if (desktop && result == DONE) {
-                if (op == INSPECT && cost->micros != SEARCH_MICROS)
+                if (op == INSPECT && cost->micros != tools[desktop].micros)
                     result = BLOCKED;
                 if (op == RUN)
-                    result = reddit_results(cost, key);
+                    result = desk_results(desktop, cost, key);
             }
         }
         if (radio)
@@ -76,7 +78,7 @@ static enum result post(enum operation op, const char *json, const char *provide
 
 static enum result run(const char *provider, const char *endpoint, const char *input,
                        struct charge *cost) {
-    if (!(desktop ? prepare_capped(provider, endpoint, input, SEARCH_MICROS)
+    if (!(desktop ? prepare_capped(provider, endpoint, input, tools[desktop].micros)
                   : prepare(provider, endpoint, input)))
         return INVALID_INPUT;
 #ifdef MONID_HOST
@@ -128,7 +130,9 @@ static int worker(int argc, char **argv) {
     if (desktop) {
         char query[97];
         ssize_t n = read(0, query, sizeof query);
-        if (!reddit_input(query, n, data, sizeof data))
+        provider = tools[desktop].provider;
+        endpoint = tools[desktop].endpoint;
+        if (!desk_input(desktop, query, n, data, sizeof data))
             return fail(INVALID_INPUT);
         input = data;
     } else if (argc == 3) {
@@ -168,9 +172,13 @@ int main(int argc, char **argv) {
 #else
     // The desktop owns and times out this captured task directly. No
     // descendant may outlive the job or bypass its private output buffer.
-    if (argc == 1 && !strcmp(*argv, "--reddit")) {
-        desktop = 1;
-        return worker(0, NULL);
+    if (argc == 1) {
+        for (unsigned i = REDDIT; i <= ISSUES; ++i) {
+            if (!strcmp(*argv, tools[i].flag)) {
+                desktop = i;
+                return worker(0, NULL);
+            }
+        }
     }
     if (argc && !strcmp(*argv, "-w")) {
         radio = 1;
