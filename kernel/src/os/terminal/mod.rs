@@ -20,7 +20,7 @@ use alloc::{
 type Disk = Result<&'static Volume, &'static str>;
 const BUILTINS: &[&str] = &[
     "login", "guest", "runas", "standby", "recover", "give", "mount", "umount", "sync", "help", "clear", "pwd", "cd", "ls", "ps", "jobs",
-    "fg", "bg", "kill", "status", "history", "exit",
+    "fg", "bg", "kill", "status", "history", "wat", "exit",
 ];
 const NORMAL: u32 = 0xe1e7ea;
 const PROMPT: u32 = 0x83c7ab;
@@ -45,6 +45,66 @@ impl Job {
     }
 }
 
+pub(super) struct Failure {
+    pub line: String,
+    pub cwd: String,
+    pub status: u8,
+    pub tail: String,
+}
+
+#[derive(Default)]
+struct Wat {
+    epoch: u64,
+    failure: Option<Failure>,
+    requested: bool,
+    replay: bool,
+    result: Option<u8>,
+    completed: Option<u8>,
+    interactive: bool,
+    tail: VecDeque<u8>,
+}
+
+impl Wat {
+    // Never scrape scrollback, stdout, interactive sessions or background jobs.
+    // Only a short stderr tail survives until the shell reports its status.
+    fn clear_tail(&mut self) {
+        use zeroize::Zeroize;
+        self.tail.make_contiguous().zeroize();
+        self.tail.clear();
+    }
+
+    fn diagnostic(&mut self, bytes: impl Iterator<Item = u8>) {
+        if !self.interactive {
+            for b in bytes {
+                if self.tail.len() == 512 {
+                    self.tail.pop_front();
+                }
+                self.tail.push_back(if b.is_ascii() { b } else { b' ' });
+            }
+        }
+    }
+
+    fn finish(&mut self, line: &str, cwd: &str, status: u8) {
+        use openui_core::wat::{correction, directory, Facts};
+        if core::mem::take(&mut self.replay) {
+            self.result = Some(status);
+        }
+        if status != 0 {
+            // Discard arbitrary operands and output before retaining a record.
+            let tail = core::str::from_utf8(self.tail.make_contiguous()).unwrap_or("");
+            let facts = Facts::new(line, status, tail);
+            let safe = correction(line).is_some() || directory(line, cwd).is_some();
+            self.failure = Some(Failure {
+                line: if safe { line } else { facts.verb }.into(),
+                cwd: if safe { cwd.into() } else { String::new() },
+                status,
+                tail: facts.diagnostic.into(),
+            });
+        }
+        self.clear_tail();
+    }
+}
+
 pub(super) struct Terminal {
     shell: Option<u32>,
     reader: Option<u32>,
@@ -65,6 +125,7 @@ pub(super) struct Terminal {
     screens: Vec<(u32, vt::Screen)>,
 
     status: u8,
+    wat: Wat,
 }
 
 impl Terminal {
@@ -89,8 +150,71 @@ impl Terminal {
             screens: Vec::new(),
 
             status: 0,
+            wat: Wat::default(),
         }
     }
+    pub fn wat_epoch(&self) -> u64 {
+        self.wat.epoch
+    }
+
+    pub fn wat_ready(&self, cwd: &str) -> bool {
+        self.shell.is_some()
+            && self.reader == self.shell
+            && self.foreground().is_none()
+            && self.cwd == cwd
+            && self.input.is_empty()
+            && self.pending.is_empty()
+            && !self.wat.replay
+    }
+
+    pub fn take_wat(&mut self) -> Option<Failure> {
+        if !self.wat.requested || !self.wat_ready(&self.cwd) {
+            return None;
+        }
+        self.wat.requested = false;
+        self.wat.failure.take()
+    }
+
+    pub fn wat_result(&mut self) -> Option<u8> {
+        self.wat.result.take()
+    }
+
+    // Only the host's reviewed actions reach this path. Limit replay to the
+    // boot shell's builtins even if a future caller passes arbitrary text.
+    pub fn wat_submit(&mut self, cwd: &str, line: &str) -> bool {
+        if !self.wat_ready(cwd)
+            || !(matches!(line, "ls" | "pwd" | "ps" | "help" | "jobs")
+                || openui_core::wat::directory(line, cwd).is_some())
+        {
+            return false;
+        }
+        let Some(shell) = self.shell else { return false };
+        if !tty::submit(shell, Some(format!("{line}\n").as_bytes())) {
+            return false;
+        }
+        self.reader = None;
+        self.shell_line(line);
+        self.wat.result = None;
+        self.wat.replay = true;
+        true
+    }
+
+    fn shell_line(&mut self, line: &str) {
+        self.wat.epoch = self.wat.epoch.wrapping_add(1);
+        self.wat.requested = false;
+        self.wat.interactive = false;
+        self.wat.clear_tail();
+        self.print(PROMPT, &format!("{}{}", self.prompt, line));
+        self.prompt.clear();
+        self.last_line = line.into();
+        if !line.trim().is_empty() && self.history.back().map(String::as_str) != Some(line) {
+            if self.history.len() == 64 {
+                self.history.pop_front();
+            }
+            self.history.push_back(line.into());
+        }
+    }
+
     pub fn start(&mut self) {
         if self.shell.is_some() {
             return;
@@ -118,6 +242,13 @@ impl Terminal {
         }
     }
     fn stream(&mut self, bytes: &[(bool, u8)], job: Option<usize>) {
+        if job.is_none_or(|i| !self.jobs[i].background) {
+            if job.is_some() && bytes.iter().any(|&(_, b)| b == 27) {
+                self.wat.interactive = true;
+                self.wat.clear_tail();
+            }
+            self.wat.diagnostic(bytes.iter().filter_map(|&(err, b)| err.then_some(b)));
+        }
         for &(err, b) in bytes {
             if let Some(i) = job {
                 let id = self.jobs[i].id();
@@ -192,6 +323,9 @@ impl Terminal {
         let mut bytes = core::mem::take(&mut self.scratch);
         bytes.clear();
         bytes.reserve(4096);
+        // Claim the request before draining, so its preceding writes are visible
+        // even when the shell runs on another CPU between these operations.
+        let request = tty::request(shell);
         self.reader = tty::drain(shell, self.size, &mut bytes).then_some(shell);
         self.stream(&bytes, None);
         if let Some(result) = task::take_job(shell) {
@@ -204,9 +338,10 @@ impl Terminal {
             self.stop_jobs();
             return false;
         }
-        if let Some((op, payload)) = tty::request(shell) {
+        if let Some((op, payload)) = request {
             self.status = 0;
             if let Err(e) = self.service(op, &payload, disk) {
+                self.wat.diagnostic(e.bytes());
                 self.print(ERROR, e);
                 self.status = 1;
             }
@@ -229,6 +364,8 @@ impl Terminal {
                             &format!("[{}] stopped  {}", self.jobs[i].id(), self.jobs[i].line),
                         );
                     } else {
+                        self.wat.interactive = true;
+                        self.wat.clear_tail();
                         self.reader = Some(reader)
                     }
                 }
@@ -255,6 +392,9 @@ impl Terminal {
                 if result.overflow {
                     self.print(ERROR, "Output limit exceeded");
                 }
+                if !job.background {
+                    self.wat.diagnostic(result.err.iter().copied());
+                }
                 self.print(ERROR, &String::from_utf8_lossy(&result.err));
             }
             if !job.partial.is_empty() {
@@ -277,6 +417,12 @@ impl Terminal {
         if self.foreground().is_some_and(|job| tty::stopped(&job.pids)) {
             self.suspend_job();
         }
+        // A child's final stderr can still be queued when waitpid returns.
+        if self.foreground().is_none() {
+            if let Some(status) = self.wat.completed.take() {
+                self.wat.finish(&self.last_line, &self.cwd, status);
+            }
+        }
         self.scratch = bytes;
         false
     }
@@ -292,6 +438,11 @@ impl Terminal {
         })
     }
     fn service(&mut self, op: u64, b: &[u8], disk: Disk) -> Result<(), &'static str> {
+        if op == COMMAND_END {
+            let [status] = b else { return Err("Invalid shell status") };
+            self.wat.completed = Some(*status);
+            return Ok(());
+        }
         if op == WATCH {
             let (background, pids) = job(b).ok_or("Invalid job")?;
             if !tty::children(self.shell.unwrap(), &pids) {
@@ -350,6 +501,14 @@ impl Terminal {
                 })
                 .map_err(|_| "Check /home disk, open files and mount state")?;
                 self.print(NORMAL, &label);
+            }
+            WAT => {
+                self.wat.result = None;
+                if self.wat.failure.is_some() {
+                    self.wat.requested = true;
+                } else {
+                    self.print(DIM, "Wat: no failed command in this terminal.");
+                }
             }
             CLEAR => self.lines.clear(),
             LIST | CD => {
@@ -529,15 +688,7 @@ impl Terminal {
                 self.edit.reset(0);
                 self.recall = None;
                 if self.shell == Some(pid) {
-                    self.print(PROMPT, &format!("{}{}", self.prompt, line));
-                    self.prompt.clear();
-                    self.last_line = line.clone();
-                    if !line.trim().is_empty() && self.history.back() != Some(&line) {
-                        if self.history.len() == 64 {
-                            self.history.pop_front();
-                        }
-                        self.history.push_back(line.clone());
-                    }
+                    self.shell_line(&line);
                 } else if (key == Enter || !line.is_empty())
                     && tty::settings(pid).is_some_and(|t| t.echo())
                 {
@@ -600,7 +751,10 @@ impl Terminal {
             task::kill_user(pid);
             task::take_job(pid);
         }
+        self.wat.clear_tail();
+        let epoch = self.wat.epoch.wrapping_add(1);
         *self = Self::new();
+        self.wat.epoch = epoch;
     }
 
     fn row(fb: &mut Framebuffer, x: i32, y: i32, text: &str, color: u32) {

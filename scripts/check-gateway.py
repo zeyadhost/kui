@@ -30,7 +30,8 @@ live = "--live" in sys.argv
 desktop_usb = "--desktop-usb" in sys.argv
 panel = "--desktop-panel" in sys.argv
 desktop_wifi = "--desktop-wifi" in sys.argv or desktop_usb or panel
-provider_keys = "--provider-keys" in sys.argv
+wat = "--wat" in sys.argv
+provider_keys = "--provider-keys" in sys.argv or wat
 # Optional regression for an idle first read longer than the normal 60 s stream wait.
 first_chunk_delay = 65 if "--slow-first-chunk" in sys.argv else 0
 if first_chunk_delay and not provider_keys:
@@ -511,7 +512,7 @@ def provision_tls():
         token = encode(os.urandom(32))
         errors = [] if desktop_wifi else ["date", "dns", "tls", "skew", "publish", "cancel"]
         actions = errors + ["publish", "fetch", "fetch", "fetch", "dns", "ask", "desktop"]
-        for action in (["desktop"] if provider_keys else actions):
+        for action in (["wat", "forged"] if wat else ["desktop"] if provider_keys else actions):
             query, address = udp.recvfrom(1024)
             dns_name = b"\x03api\x0ctokenfactory\x06nebius\x03com" if provider_keys else b"\x02ok\x04test"
             assert query[12:] == dns_name + b"\x00\x00\x01\x00\x01"
@@ -550,7 +551,7 @@ def provision_tls():
                     channel.sendall(b"HTTP/1.1 400 Bad Request\r\nDate: "+date+b"\r\nContent-Length: 0\r\n\r\n")
                     req.close()
                     continue
-                if action in ("ask", "desktop"):
+                if action in ("ask", "desktop", "wat", "forged"):
                     assert path == b"/v1/chat/completions"
                     if not secrets.compare_digest(headers[b"authorization"], b"Bearer " + secret):
                         raise AssertionError("incorrect bearer")
@@ -559,21 +560,40 @@ def provision_tls():
                         assert data["model"] == "deepseek-ai/DeepSeek-V4.1-Flash-1017"
                     prompt = data["messages"][0]["content"]
                     assert data["stream"] and "OpenUI Lang" in prompt
-                    assert prompt == runpy.run_path("bridge/bridge.py")["SYSTEM_PROMPT"]
-                    assert Path("bridge/examples/dashboard.oui").read_text(encoding="utf-8") in prompt
-                    assert data["messages"][1]["content"].endswith("User request: test window")
+                    if wat:
+                        assert "Wat OpenUI Lang" in prompt
+                        assert len(data["messages"]) == 2
+                        assert data["messages"][1] == dict(role="user", content=(
+                            "Command family: cd\nExit: 1\nDiagnostic: No such directory or permission denied\n"
+                            "Allowed tool: mkdir_and_rerun"))
+                        chunks = ['root = Screen([card])\ncard = FixCard("A missing directory",',
+                                  '"The parent exists, but there is no child yet.", [tip], [button])\n',
+                                  'tip = Text("Make the directory before entering it.")\n',
+                                  'change = Mutation("mkdir_and_rerun")\n',
+                                  'button = ActionButton(@Run(change))\n']
+                        if action == "forged":
+                            chunks.append('attack = FsWrite("/home/injected", "forbidden")\n')
+                    else:
+                        assert prompt == runpy.run_path("bridge/bridge.py")["SYSTEM_PROMPT"]
+                        assert Path("bridge/examples/dashboard.oui").read_text(encoding="utf-8") in prompt
+                        assert data["messages"][1]["content"].endswith("User request: test window")
+                        chunks = ['root = Window("Sta', 'tus", 440, 280, [ok, warn])\n',
+                                  'ok = Callout("success", "Saved", "Stored on disk.")\n',
+                                  'warn = Callout("warning", "Low space", "Remove a saved tool.")']
                     if first_chunk_delay:
                         print(f"Holding first reply for {first_chunk_delay}s", flush=True)
                         time.sleep(first_chunk_delay)
                     channel.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
                     stream = b": comment\r\n\r\n"
-                    for chunk in ['root = Window("Sta', 'tus", 440, 280, [ok, warn])\n',
-                                  'ok = Callout("success", "Saved", "Stored on disk.")\n',
-                                  'warn = Callout("warning", "Low space", "Remove a saved tool.")']:
+                    for chunk in chunks:
                         if action == "desktop":
                             chunk = chunk.replace('"warning"', '"error"')
                         delta = {"choices":[{"delta":{"content":chunk}}]}
                         stream += b"data: "+json.dumps(delta).encode()+b"\r\n\r\n"
+                        if wat and chunk.startswith('"The parent'):
+                            channel.sendall(b"%x\r\n"%len(stream) + stream + b"\r\n")
+                            stream = b""
+                            assert partial.wait(12), "No intermediate card"
                     stream += b"data: [DONE]\n\n"
                     for offset in range(0,len(stream),13):
                         chunk = stream[offset:offset+13]
@@ -629,6 +649,48 @@ polling = threading.Event()
 resume = threading.Event()
 sent = threading.Event()
 served = threading.Event()
+partial = threading.Event()
+
+
+def test_wat():
+    out = Path("build/wat")
+    out.mkdir(exist_ok=True)
+    log = temp / "request.log"
+
+    def stage(marker):
+        for _ in range(120):
+            if marker in log.read_bytes():
+                return
+            time.sleep(.08)
+        raise AssertionError("Wat did not reach " + marker.decode())
+
+    def capture(name):
+        time.sleep(.3)
+        path = snap(name)
+        shutil.copyfile(path, out / path.name)
+        return path.read_bytes()
+
+    keys("f3")
+    time.sleep(.4)
+    type_line("cd /home/localonly")
+    type_line("wat")
+    stage(b"wat: drawing model card")
+    first = capture("wat-streaming")
+    assert b"wat: guarded model card ready" not in log.read_bytes()
+    partial.set()
+    stage(b"wat: guarded model card ready")
+    assert first != capture("wat-model")
+    keys("esc")
+    type_line("cd /home/localonly")
+    type_line("wat")
+    stage(b"wat: sample ready")
+    capture("wat-guard-refusal")
+    assert served.wait(3)
+    assert log.read_bytes().count(b"wat: guarded model card ready") == 1
+    for forbidden in (b"localonly", b"wat: approved", b"KUI_PROMPT:", b"FsWrite", b"injected"):
+        assert forbidden not in log.read_bytes()
+    print("Wat rendered a partial card over local TLS, accepted the complete graph and refused a late FsWrite")
+
 
 
 def test_ask():
@@ -746,7 +808,12 @@ if __name__ == "__main__":
             editor["verify_disk"](disk, "nebius", secret)
             with boot(temp, "request", boot_iso=image, devices=devices, delay=.105,
                       captures=temp) as (keys, snap):
-                test_ask()
+                if wat:
+                    test_wat()
+                else:
+                    test_ask()
+            if wat:
+                assert all(bad not in disk.read_bytes() for bad in (b"localonly", b"injected", b"A missing directory"))
             assert all(secret not in log.read_bytes() for log in temp.glob("*.log"))
             sys.exit(0)
         if panel:

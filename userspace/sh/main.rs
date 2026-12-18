@@ -103,6 +103,7 @@ fn dispatch(
         "kill" => KILL,
         "clear" => CLEAR,
         "history" => HISTORY,
+        "wat" => WAT,
         "help" | "pwd" | "status" | "exit" => 0,
         _ => return launch::launch(cmd, core::str::from_utf8(&cwd[..*len]).unwrap()),
     };
@@ -124,6 +125,7 @@ fn dispatch(
             1,
             concat!(
                 "cd [dir]   pwd   ls [dir]   history   clear   status   exit\n",
+                "wat   explain the last failed command\n",
                 "ps   jobs   fg PID   bg PID   kill PID   sleep 5 &\n",
                 "cat /data/server.log | words    lines < /data/metrics.csv > /tmp/count\n",
                 "login   files [DIR]   mount   umount /home   sync   guest COMMAND\nmount --bind SOURCE TARGET   recover /home/FILE /tmp/FILE\nrunas UID COMMAND   give UID PATH\n",
@@ -176,6 +178,9 @@ pub extern "C" fn shell() -> ! {
                 write(2, b"\n");
                 1
             });
+            // Only this boot shell owns REQUEST. Child output cannot forge
+            // either the completion status or a request to open Wat.
+            request(COMMAND_END, &[status as u8]);
         }
     }
 }
