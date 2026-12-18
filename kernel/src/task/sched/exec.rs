@@ -80,11 +80,13 @@ impl Scheduler {
             return Err(-2);
         };
         let bytes = executable.as_ref();
-        let gateway = path == "/bin/gateway" && files.local && files.uid == 1000
+        let trusted = files.local && files.uid == 1000
             && files.granted().is_none() && matches!(executable, alloc::borrow::Cow::Borrowed(_));
         let browser = path == "/bin/files"
             && files.local
             && crate::boot_asset(b"files.elf").is_some_and(|b| b == bytes);
+        let gateway = trusted && path == "/bin/gateway";
+        let monid = trusted && path == "/bin/monid";
         let mut args = alloc::vec![[0; 256]; MAX_ARGS];
         let mut vars = alloc::vec![[0; 256]; MAX_ARGS];
         let mut argv = [""; MAX_ARGS];
@@ -148,6 +150,7 @@ impl Scheduler {
         let files = t.files.as_mut().unwrap();
         files.browser = browser;
         files.gateway = gateway;
+        files.provider = monid.then_some(crate::home::Provider::Monid);
         if imported {
             files.local = false;
             files.grant = None;

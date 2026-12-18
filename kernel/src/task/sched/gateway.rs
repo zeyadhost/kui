@@ -72,6 +72,9 @@ pub fn launch(cmd: &str, input: Vec<u8>) -> bool {
         let mut f = Files::new(None);
         f.local = true;
         f.gateway = true;
+        if cmd == "nebius" {
+            f.provider = Some(home::Provider::Nebius);
+        }
         t.files = Some(f);
         t.private_output = true;
         t.stdin = input;

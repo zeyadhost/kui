@@ -119,6 +119,12 @@ monid-smoke:
 check-monid: iso
 	python3 scripts/check-https.py --monid
 
+.PHONY: check-provider-keys
+check-provider-keys: iso
+	python3 scripts/check-provider-keys.py
+	python3 scripts/check-https.py --provider-keys
+	python3 scripts/check-gateway.py --provider-keys
+
 .PHONY: check-https check-hotplug
 check-https: iso
 	cc scripts/test-esp-at.c -o build/test-esp-at

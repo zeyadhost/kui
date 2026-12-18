@@ -404,7 +404,6 @@ pub fn with_boot_keys<T>(read: impl FnOnce() -> T) -> T {
 }
 
 // Clear consumed character storage as well as unread input at the lab prompt.
-#[cfg(feature = "wifi-probe")]
 pub fn clear_boot_keys() {
     without_interrupts(|| {
         let mut input = INPUT.lock();

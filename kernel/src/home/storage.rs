@@ -190,8 +190,8 @@ impl Node {
 }
 
 impl Tree {
-    fn encode(&mut self, start: u64, slot: usize) -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
+    fn encode(&mut self, start: u64, slot: usize) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        let mut bytes = zeroize::Zeroizing::new(Vec::new());
         let nodes = self.nodes.iter().filter(|n| n.path.starts_with("/home/"));
         let size: usize = nodes.clone().map(Node::record_len).sum();
         if size > self.limit() {
@@ -402,7 +402,8 @@ impl Tree {
         header[16..20].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
         let checksum = crc(&header[..20], &bytes);
         header[20..24].copy_from_slice(&checksum.to_le_bytes());
-        bytes.resize(bytes.len().next_multiple_of(512), 0);
+        let padded = bytes.len().next_multiple_of(512);
+        bytes.resize(padded, 0);
         if (!bytes.is_empty() && !block::write_many(start + 1, &bytes))
             || !block::flush()
             || !block::write(start, &header)
@@ -435,7 +436,7 @@ impl Tree {
             if g == 0 || g % 2 != slot || n > limit {
                 continue;
             }
-            let mut bytes = Vec::new();
+            let mut bytes = zeroize::Zeroizing::new(Vec::new());
             bytes
                 .try_reserve_exact(n.next_multiple_of(512))
                 .map_err(|_| -12i64)?;

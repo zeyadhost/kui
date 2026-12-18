@@ -10,6 +10,9 @@ mod storage;
 #[path = "home/vault.rs"]
 mod vault;
 pub use vault::MAX_RECORD;
+#[path = "home/provider.rs"]
+mod provider;
+pub use provider::Provider;
 use storage::{Page, PAGE};
 const RECORD: usize = 48;
 const SYMLINK: u32 = 0o120000;
@@ -550,7 +553,7 @@ impl Tree {
         self.traverse(p, uid)?;
         self.nodes[self.lookup(parent(p))?].check(uid, 3)?;
         let i = self.lookup(p)?;
-        if self.pinned(p) {
+        if self.pinned(p) || (p == provider::DIRECTORY && self.nodes[i].uid == 0 && uid != 0) {
             return Err(-16);
         }
         // The shared scratch directory has sticky-directory semantics.
@@ -600,7 +603,7 @@ impl Tree {
         self.nodes[self.lookup(parent(p))?].check(uid, 3)?;
         self.nodes[self.lookup(parent(to))?].check(uid, 3)?;
         let node = &self.nodes[self.lookup(p)?];
-        if parent(p) == "/tmp" && uid != 0 && node.uid != uid {
+        if (parent(p) == "/tmp" || p == provider::DIRECTORY) && uid != 0 && node.uid != uid {
             return Err(-1);
         }
         let dir = node.dir();

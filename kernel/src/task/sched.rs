@@ -811,6 +811,15 @@ fn linux_dispatch(sched: &mut Scheduler, frame_rsp: u64) -> u64 {
     }
     let task = &mut sched.tasks[current];
     frame.rax = match frame.rax {
+        // Only the immutable Monid client and the desktop's Nebius job
+        // carry a provider grant. exec resets it. No caller-selected path.
+        0x4b07 => abi(crate::home::with(|fs| {
+            let provider = task.files.as_ref().and_then(|f| f.provider).ok_or(-13i64)?;
+            let Some(key) = fs.provider_key(provider)? else { return Ok(0) };
+            if frame.rsi < key.len() as u64 { return Err(-22); }
+            task.image.as_ref().ok_or(-14i64)?.copy_to_user(frame.rdi, key).ok_or(-14i64)?;
+            Ok(key.len() as i64)
+        })),
         0x4b04 => abi(radio(task, frame)),
         0x4b05 => abi(play_pcm(task, frame)),
         318 => abi(random_bytes(task.image.as_ref().unwrap(), frame)),

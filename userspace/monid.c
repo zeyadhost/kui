@@ -31,6 +31,8 @@ static enum result post(enum operation op, const char *json, const char *provide
             result = TLS_FAILED;
         else {
             int status = response_body(collect, 1);
+            if (status > 0)
+                printf("Monid %s HTTP %d\n", op == RUN ? "run" : op == INSPECT ? "inspect" : "discovery", status);
             if (reply.error)
                 result = reply.error;
             else if (!status)
@@ -72,7 +74,14 @@ static enum result run(const char *provider, const char *endpoint, const char *i
     puts("Discovery OK");
     const char *dir = NULL;
 #else
-    if (!load_key(key, sizeof key, "/home/monid.env"))
+    // The kernel grants this only to the immutable client. Zero means
+    // there is no desktop credential. Never mask a damaged private record.
+    long n = syscall(0x4b07, key, sizeof key - 1);
+    if (n < 0 || n >= (long)sizeof key)
+        return NO_KEY;
+    if (n)
+        key[n] = 0;
+    else if (!load_key(key, sizeof key, "/home/monid.env"))
         return NO_KEY;
     const char *dir = "/tmp";
 #endif
