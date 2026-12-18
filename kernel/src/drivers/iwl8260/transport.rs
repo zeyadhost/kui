@@ -1201,6 +1201,9 @@ impl super::desktop::Device for Connected {
     }
     fn stop(&mut self) -> core::result::Result<(), StopError> {
         self.radio.log_chub(&mut super::desktop::record_chub);
+        if let Some((kind, reason)) = self.radio.events.disconnect {
+            crate::serial_println!("wifi: desktop {kind} reason={reason}");
+        }
         self.radio
             .stop(&mut |line| crate::serial_println!("{line}"))?;
         crate::mm::pmm::free_contiguous(self.radio.dma as u64, PAGES);

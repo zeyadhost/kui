@@ -438,6 +438,34 @@ fn dhcp_counts_filtered_frames_and_stops_on_disconnect_before_lease() {
 }
 
 #[test]
+fn disconnect_requires_this_ap_receiver_and_primary() {
+    for (kind, label) in [(0xa0, "disassoc"), (0xc0, "deauth")] {
+        let (_, _, mut events) = desktop_ack(Some([255, 255, 255, 0]));
+        events.data.as_mut().unwrap().start_desktop().unwrap();
+        let mut f = [0; 26];
+        f[0] = kind;
+        f[4..10].copy_from_slice(&LOCAL);
+        f[10..16].copy_from_slice(&AP);
+        f[16..22].copy_from_slice(&AP);
+        f[24..26].copy_from_slice(&8u16.to_le_bytes());
+        for at in [4, 10, 16] {
+            let mut other = f;
+            other[at + 5] ^= 0x10;
+            events.page(&over_air(&other, 40)).unwrap();
+        }
+        let mut other = over_air(&f, 40);
+        other[30] = 11;
+        events.page(&other).unwrap();
+        assert!(events.disconnect.is_none());
+        assert_eq!(
+            events.page(&over_air(&f, 40)),
+            Err("AP disconnected station")
+        );
+        assert_eq!(events.disconnect, Some((label, 8)));
+    }
+}
+
+#[test]
 fn silent_broadcast_retry_requests_unicast_and_survives_time_end() {
     let (ap, k, mut e) = setup();
     e.pending = Some((0x29, 29));

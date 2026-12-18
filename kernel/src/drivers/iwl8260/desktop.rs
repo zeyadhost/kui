@@ -53,10 +53,13 @@ pub(crate) fn link_up() -> bool {
 }
 
 fn retire(mut active: Active) {
-    retire_session();
+    // ACTIVE has already been taken. A successful stop zeros and frees
+    // the rings, then dropping Active erases the station keys. Only a
+    // quarantined arena forbids another manual association this boot.
     match active.device.stop() {
         Ok(()) => crate::serial_println!("wifi: desktop disconnected, DMA off"),
         Err(StopError::Contained(why)) => {
+            quarantine();
             crate::serial_println!("wifi: {why}, PCI master off, DMA arena retained")
         }
         Err(StopError::Unconfirmed(fault)) => halt(fault),
@@ -96,16 +99,16 @@ pub(crate) fn recv(frame: &mut [u8]) -> Option<usize> {
     with_device(|d| d.recv(frame)).filter(|n| *n != 0)
 }
 
-static ENDED: AtomicBool = AtomicBool::new(false);
+static QUARANTINED: AtomicBool = AtomicBool::new(false);
 static SCAN: Mutex<Vec<Row>> = Mutex::new(Vec::new());
 static ASSOCIATED: Mutex<Option<Row>> = Mutex::new(None);
 
-pub(super) fn retire_session() {
-    ENDED.store(true, Ordering::Release);
+pub(super) fn quarantine() {
+    QUARANTINED.store(true, Ordering::Release);
 }
 
-pub(crate) fn ended() -> bool {
-    ENDED.load(Ordering::Acquire)
+pub(crate) fn quarantined() -> bool {
+    QUARANTINED.load(Ordering::Acquire)
 }
 
 pub(super) fn scanned(rows: Vec<Row>) {
@@ -147,7 +150,7 @@ pub(crate) fn request(
     join: Option<(&Row, &mut [u8])>,
     log: &mut super::Log,
 ) -> Result<()> {
-    if !available() || ended() || link_up() {
+    if !available() || quarantined() || link_up() {
         return Err("Restart to begin a new Wi-Fi session");
     }
     if crate::home::with(|fs| Ok(fs.status() == "persistent")) != Ok(true) {

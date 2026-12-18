@@ -270,6 +270,18 @@ fn label(_: &Row) -> Zeroizing<String> { Zeroizing::new("[name hidden]".into()) 
     path.write_text(source + """
 fn execute(devices: &[PciDevice], operation: Operation, log: &mut super::Log) -> Result<()> {
     super::fixture::cycle(super::Timer::new()?, log)?;
+    use crate::net::socket;
+    static PREVIOUS: spin::Mutex<Option<[socket::Handle; 2]>> = spin::Mutex::new(None);
+    if let Some(old) = PREVIOUS.lock().take() {
+        for h in &old {
+            let mut s = h.lock();
+            assert_eq!(s.socket_error(), 100);
+            assert!(s.write(None, &[0]).is_err());
+        }
+        log("fixture: prior TCP and UDP handles retired");
+    }
+    let stats = crate::net::stats();
+    assert!(!stats.dhcp_bound && stats.ip == [0;4] && stats.dns == [0;4] && stats.arp_entries == 0);
     use super::{desktop, ipv4, Timer, survey::Survey};
     use crate::drivers::virtio_net as nic;
     use core::sync::atomic::AtomicUsize;
@@ -323,7 +335,13 @@ fn execute(devices: &[PciDevice], operation: Operation, log: &mut super::Log) ->
                 _ => Some(ipv4::DHCP_ACK),
             })
         })?;
-        let mac = nic::init(devices).ok_or("missing fixture NIC")?;
+        // The virtio adapter models the wire and lives for the VM lifetime.
+        static MAC: spin::Once<Option<[u8; 6]>> = spin::Once::new();
+        let mac = MAC.call_once(|| nic::init(devices)).ok_or("missing fixture NIC")?;
+        *PREVIOUS.lock() = Some([
+            socket::open(true, true).map_err(|_| "fixture TCP")?,
+            socket::open(false, true).map_err(|_| "fixture UDP")?,
+        ]);
         connected(rows[0].clone());
 """ + radio + """
     }
@@ -413,6 +431,27 @@ def join_panel(label):
         assert len(set(errors)) == 4 and all(min(row) < 100 for row in errors)
         for y in (302, 331):
             assert min(pixels("details", f"160x20+529+{y}")) < 100
+    if label in ("first", "disconnect"):
+        keys("d")
+        wait(b"desktop disconnected, DMA off")
+        keys("r")
+        wait(b"fixture: prior TCP and UDP handles retired")
+        keys("ret", "ret")
+        time.sleep(.4)
+        assert log.read_bytes().count(b"fixture: BAR pair restored") == 11
+        fresh = secrets.token_hex(5)
+        keys(*fresh, "ret")
+        wait(b"[net] Intel 8260 online, DHCP bound", 2)
+        assert fresh.encode() not in log.read_bytes() and fresh.encode() not in disk.read_bytes()
+        if label == "disconnect":
+            keys("d")
+            wait(b"fixture held, PCI master off, DMA arena retained")
+            keys("r", "ret")
+            time.sleep(.5)
+            assert log.read_bytes().count(b"fixture: BAR pair restored") == 12
+            print("Contained stop blocked further scans.")
+        else:
+            print("Manual rescan required fresh input and adopted a second lease.")
     print("Wi-Fi panel restored both BAR words across 10 operations, handled M3, OFFER/ACK timeouts and NAK, then adopted the lease")
 
 
@@ -481,6 +520,12 @@ def install_desktop_fixture(root):
                 desktop::attach(mac, lease, alloc::boxed::Box::new(TestRadio(Timer::new().unwrap())));
     """
     if panel:
+        # Fail the second stop with BME confirmed off but the arena held.
+        radio = radio.replace("Result<(), StopError> { Ok(()) }", """Result<(), StopError> {
+            if JOINS.load(Ordering::Relaxed) == 6 {
+                Err(StopError::Contained("fixture held"))
+            } else { Ok(()) }
+        }""")
         install_panel_fixture(kernel, radio)
     else:
         path.write_text(source.replace(marker, """
@@ -838,7 +883,6 @@ if __name__ == "__main__":
                       captures=temp, controls=True) as (keys, snap, rpc):
                 if panel:
                     join_panel("disconnect")
-                    keys("d")
                 else:
                     rpc("set_link", name="nic", up=False)
                 keys("f3")

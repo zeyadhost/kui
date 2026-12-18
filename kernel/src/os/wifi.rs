@@ -94,7 +94,7 @@ impl Panel {
     fn editable(&self) -> bool {
         self.details
             && self.current.is_none()
-            && !desktop::ended()
+            && !desktop::quarantined()
             && self
                 .rows
                 .get(self.selected)
@@ -102,7 +102,7 @@ impl Panel {
     }
 
     pub(super) fn open(&mut self) {
-        if self.current.is_none() && !desktop::ended() {
+        if self.current.is_none() && !desktop::quarantined() {
             self.action(Action::Scan);
         }
     }
@@ -127,7 +127,7 @@ impl Panel {
             return;
         }
         match action {
-            Action::Scan if !desktop::ended() && self.current.is_none() => {
+            Action::Scan if !desktop::quarantined() && self.current.is_none() => {
                 self.dismiss();
                 self.schedule(action, "Scanning 2.4 and 5 GHz...");
             }
@@ -139,8 +139,10 @@ impl Panel {
                     "Enter joins this access point. F2 shows or hides."
                 } else if self.current.is_some() && index == 0 {
                     "Connected. Signal is from the joining scan."
-                } else if self.current.is_some() || desktop::ended() {
-                    "Restart to join another network."
+                } else if desktop::quarantined() {
+                    "Radio stop failed. Restart before scanning."
+                } else if self.current.is_some() {
+                    "Disconnect before joining another network."
                 } else {
                     "Only compatible WPA2-PSK / CCMP networks can be joined."
                 };
@@ -215,12 +217,18 @@ impl Panel {
         true
     }
 
-    fn offline(&mut self) {
+    fn offline(&mut self, message: &'static str) {
         self.dismiss();
         self.current = None;
+        drop(desktop::take_scan());
+        self.rows.clear();
         self.selected = 0;
         net::forget_wifi_lease();
-        self.status = "Disconnected. Restart to connect again.";
+        self.status = if desktop::quarantined() {
+            "Radio stop failed. Restart before scanning."
+        } else {
+            message
+        };
     }
 
     pub(super) fn poll(
@@ -233,8 +241,7 @@ impl Panel {
             console.record(line);
         }
         if self.current.is_some() && !desktop::link_up() {
-            self.offline();
-            self.status = "Link lost or lease expired. Restart to reconnect.";
+            self.offline("Link lost or lease expired. Press R to scan again.");
         }
         if !active {
             if self.details {
@@ -257,7 +264,7 @@ impl Panel {
         let result = match job {
             Action::Disconnect => {
                 desktop::shutdown();
-                self.offline();
+                self.offline("Disconnected. Press R to scan again.");
                 return;
             }
             Action::Scan => desktop::request(devices, None, log),
@@ -274,6 +281,10 @@ impl Panel {
             _ => return,
         };
         if let Err(reason) = result {
+            if desktop::quarantined() {
+                self.offline("Radio stop failed. Restart before scanning.");
+                return;
+            }
             // Keep the last list on a scan error. A join always performs a
             // fresh scan and rechecks the SSID and security before any TX.
             if matches!(job, Action::Scan) && !self.rows.is_empty() {
@@ -461,7 +472,7 @@ impl Panel {
             },
             "wifi-action",
             ButtonRole::Normal,
-            (!busy && !desktop::ended()).then_some(HitKind::Wifi(action)),
+            (!busy && !desktop::quarantined()).then_some(HitKind::Wifi(action)),
         );
         let mut top = y + 39;
         for (index, row) in self.rows().enumerate() {
