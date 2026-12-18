@@ -124,7 +124,9 @@ pub fn cycle(timer: super::Timer, log: &mut super::Log) -> super::Result<()> {
 
 // Synthetic 8000 NVM, GET_CURRENT and a single permitted high primary.
 // Exercise the section offsets and policy used by the real panel.
-pub fn plan(log: &mut super::Log) -> super::Result<super::regulatory::ChannelPlan> {
+pub fn plan(
+    log: &mut super::Log,
+) -> super::Result<(super::regulatory::ChannelPlan, super::wire::Events)> {
     use alloc::vec;
     let mut rx = super::wire::Events::default();
     let mut reads = 0u8;
@@ -195,11 +197,17 @@ pub fn plan(log: &mut super::Log) -> super::Result<super::regulatory::ChannelPla
     rx.expect_reply(0xc8, reads + 1)?;
     rx.pending = Some((0xc8, reads + 1));
     reply[6] += 1;
+    // Reproduce the Latitude's trailing CHUB on the same RX page as
+    // the refresh reply. Preserve the log independently of authorization.
+    reply.resize(reply.len().next_multiple_of(64), 0);
+    notice[3] = 0xb8;
+    reply.extend_from_slice(&notice);
     rx.page(&reply)?;
-    let plan = board.plan(rx.reply.take().as_deref(), false)?;
+    let plan = rx.finish_join_refresh(&board, false)?;
+    rx.log_chub(log);
     assert!(!rx.needs_profile());
     let cfg = super::wire::config([0; 6], &plan);
     assert_eq!(&cfg[36..40], &[1, 11, 40, 0]);
     assert_eq!((cfg[4], cfg[8]), (1, 2));
-    Ok(plan)
+    Ok((plan, rx))
 }

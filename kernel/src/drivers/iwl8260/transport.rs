@@ -454,9 +454,12 @@ impl Radio {
         self.write(0x460, u32::from(self.tx));
         self.receive(1_000_000, "command timeout", |e| e.pending.is_none())
     }
-    fn command_reply(&mut self, id: u16, data: &[u8]) -> Result<Vec<u8>> {
+    fn capture_reply(&mut self, id: u16, data: &[u8]) -> Result<()> {
         self.events.expect_reply(id, self.tx)?;
-        self.command(id, data)?;
+        self.command(id, data)
+    }
+    fn command_reply(&mut self, id: u16, data: &[u8]) -> Result<Vec<u8>> {
+        self.capture_reply(id, data)?;
         self.events.reply.take().ok_or("missing command reply")
     }
 
@@ -660,7 +663,12 @@ impl Radio {
             self.stage = "pre-join MCC refresh";
             self.log_chub(log);
             log("wifi: refreshing MCC before join");
-            plan = self.channel_plan(board, log)?;
+            self.capture_reply(0xc8, &super::regulatory::mcc_request())?;
+            plan = self
+                .events
+                .finish_join_refresh(board, crate::boot_argument(b"wifi-indoor=confirmed"))?;
+            log(&format!("wifi: {}", plan.summary()));
+            self.log_chub(log);
         }
         self.events.arm_station(&mut ap, &plan)?;
         let channel = plan

@@ -319,7 +319,7 @@ fn execute(devices: &[PciDevice], operation: Operation, log: &mut super::Log) ->
     if matches!(operation, Operation::Scan) && JOINS.load(Ordering::Relaxed) == 1 {
         return Err("fixture scan failure");
     }
-    let plan = super::fixture::plan(log)?;
+    let (plan, mut rx) = super::fixture::plan(log)?;
     let mut survey = match &operation {
         Operation::Join(keys, selected) => Survey::for_network(&keys.ssid).select(Some(*selected)),
         _ => Survey::default(),
@@ -359,7 +359,9 @@ fn execute(devices: &[PciDevice], operation: Operation, log: &mut super::Log) ->
     scanned(rows.clone());
     if let Operation::Join(keys, selected) = operation {
         assert!(keys.ssid == rows[0].name && selected == rows[0].identity);
-        let ap = survey.result.ok_or("fixture station missing")?;
+        let mut ap = survey.result.ok_or("fixture station missing")?;
+        rx.arm_station(&mut ap, &plan)?;
+        rx.check_tx()?;
         assert_eq!(&ap.phy()[16..20], &[0, 40, 0, 0]);
         log("fixture: approved OFDM primary 40, width 20 MHz");
         let join = JOINS.fetch_add(1, Ordering::Relaxed);
@@ -407,6 +409,7 @@ def join_panel(label):
 
     wait(b"fixture: BAR pair restored")
     wait(b"wifi: CHUB id=01c9 flags=00000000 len=4 mcc=3030 source=7 n=2")
+    wait(b"wifi: CHUB id=01c9 flags=b8000000 len=4 mcc=3030 source=7 n=1")
     wait(b"wifi: NVM req id=1 off=0 len=2048 reply off=0 len=64 type=0 status=0 rx=72")
     wait(b"wifi: NVM req id=12 off=0 len=2048 reply off=0 len=8 type=0 status=0 rx=16")
     if label == "first":

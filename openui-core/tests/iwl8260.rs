@@ -1656,6 +1656,129 @@ fn chub_and_mcc_reply_share_a_page_in_either_order() {
     }
 }
 
+fn lar_board() -> regulatory::BoardProfile {
+    regulatory::BoardProfile::read(0x00330000, &mut |_| {}, |cmd| {
+        let offset = u16::from_le_bytes([cmd[4], cmd[5]]) as usize;
+        let section = match cmd[2] {
+            1 => 0xe39u32.to_le_bytes().to_vec(),
+            3 => {
+                let mut flags = vec![0; 2576];
+                flags[..102].copy_from_slice(&0x109u16.to_le_bytes().repeat(51));
+                flags[2574] = 1;
+                flags
+            }
+            12 => vec![0, 0, 0, 0, 7, 0, 0, 0],
+            _ => unreachable!(),
+        };
+        let payload = &section[offset..section.len().min(offset + 2048)];
+        let mut r = vec![0; 8];
+        r[..2].copy_from_slice(&cmd[4..6]);
+        r[2..4].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+        r.extend_from_slice(payload);
+        Ok(r)
+    })
+    .unwrap()
+}
+
+// Latitude trace: two source-5 hints, straddling GET_CURRENT. The
+// firmware's actual grant is the source-7 world profile, not the hint.
+#[test]
+fn chub_prejoin_refresh_obeys_channel_8_even_with_trailing_notices() {
+    let board = lar_board();
+    let mut frame = advertisement(AP);
+    *frame.last_mut().unwrap() = 8;
+    for order in 0..3 {
+        for allowed in [true, false] {
+            let mut rx = wire::Events::default();
+            let mut ap = beacon(&wrap(&frame), (8, -58)).unwrap();
+            ap.authorize(&ChannelPlan::fixture()).unwrap();
+            let mut notice = packet(0xc9, &[0x47, 0x45, 5, 0]);
+            notice[3] = 0xb8;
+            rx.page(&notice).unwrap();
+            let mut lines = Vec::new();
+            rx.log_chub(&mut |s| lines.push(s.to_owned()));
+            assert!(rx.needs_profile());
+            rx.expect_reply(0xc8, 7).unwrap();
+            rx.pending = Some((0xc8, 7));
+            let mut profile = vec![0; 16 + 51 * 4];
+            profile[7] = 7;
+            profile[12] = 51;
+            let slot = 16 + 7 * 4;
+            let rule = if allowed { 0x109u32 } else { 1 };
+            profile[slot..slot + 4].copy_from_slice(&rule.to_le_bytes());
+            let mut reply = packet(0xc8, &profile);
+            reply[6..8].copy_from_slice(&[7, 0]);
+            match order {
+                0 => rx.page(&[notice.clone(), reply].concat()).unwrap(),
+                1 => rx.page(&[reply, notice.clone()].concat()).unwrap(),
+                _ => rx.page(&reply).unwrap(),
+            }
+            let plan = rx.finish_join_refresh(&board, false).unwrap();
+            if order == 2 {
+                rx.page(&notice).unwrap();
+            }
+            rx.log_chub(&mut |s| lines.push(s.to_owned()));
+            assert_eq!(
+                lines,
+                ["wifi: CHUB id=00c9 flags=b8000000 len=4 mcc=4547 source=5 n=1"; 2]
+            );
+            let result = rx.arm_station(&mut ap, &plan);
+            if !allowed {
+                assert_eq!(result, Err("channel not permitted for association"));
+                assert!(rx.check_tx().is_err());
+                assert!(ap.tx(LOCAL, Step::Auth, 0x1000).is_err());
+                continue;
+            }
+            result.unwrap();
+            rx.page(&notice).unwrap(); // same hint on a PHY setup page
+            rx.check_policy().unwrap();
+            rx.begin_exchange(Exchange::new(Step::Auth, LOCAL, &ap));
+            rx.check_tx().unwrap();
+            ap.tx(LOCAL, Step::Auth, 0x1000).unwrap();
+            rx.page(&notice).unwrap(); // no permanent exemption once auth starts
+            assert!(rx.check_tx().is_err());
+        }
+    }
+}
+
+#[test]
+fn chub_bad_refresh_or_changed_hint_never_arms_the_cached_plan() {
+    let board = lar_board();
+    for replacement in [chub(1), packet(0xc9, &[])] {
+        let mut rx = wire::Events::default();
+        let mut ap = beacon(&wrap(&high_beacon(40)), (40, -45)).unwrap();
+        let cached = ChannelPlan::fixture();
+        let hint = packet(0xc9, &[0x47, 0x45, 5, 0]);
+        rx.page(&hint).unwrap();
+        rx.expect_reply(0xc8, 3).unwrap();
+        rx.pending = Some((0xc8, 3));
+        assert!(rx.finish_join_refresh(&board, false).is_err());
+        let mut profile = vec![0; 16 + 16 * 4];
+        profile[12] = 16;
+        profile[16 + 15 * 4..].copy_from_slice(&0x109u32.to_le_bytes());
+        for status in [2, 0] {
+            profile[0] = status;
+            let mut reply = packet(0xc8, &profile);
+            reply[6..8].copy_from_slice(&[3, 0]);
+            rx.page(&reply).unwrap();
+            let result = rx.finish_join_refresh(&board, false);
+            if status == 2 {
+                assert!(result.is_err());
+                assert!(rx.needs_profile());
+                assert!(rx.arm_station(&mut ap, &cached).is_err());
+                rx.expect_reply(0xc8, 3).unwrap();
+                rx.pending = Some((0xc8, 3));
+            } else {
+                rx.arm_station(&mut ap, &result.unwrap()).unwrap();
+                rx.page(&replacement).unwrap();
+                rx.page(&hint).unwrap(); // cannot clear an intervening change
+                assert!(rx.check_policy().is_err());
+                assert!(rx.check_tx().is_err());
+            }
+        }
+    }
+}
+
 #[test]
 fn chub_logs_only_bounded_metadata_and_never_grants_tx() {
     let mut rx = wire::Events::default();
@@ -1692,27 +1815,7 @@ fn chub_logs_only_bounded_metadata_and_never_grants_tx() {
     rx.expect_reply(0xc8, 1).unwrap();
     rx.pending = Some((0xc8, 1));
     assert!(rx.arm_station(&mut ap, &plan).is_err());
-    let board = regulatory::BoardProfile::read(0x00330000, &mut |_| {}, |cmd| {
-        let offset = u16::from_le_bytes([cmd[4], cmd[5]]) as usize;
-        let section = match cmd[2] {
-            1 => 0xe39u32.to_le_bytes().to_vec(),
-            3 => {
-                let mut flags = vec![0; 2576];
-                flags[..102].copy_from_slice(&0x109u16.to_le_bytes().repeat(51));
-                flags[2574] = 1;
-                flags
-            }
-            12 => vec![0, 0, 0, 0, 7, 0, 0, 0],
-            _ => unreachable!(),
-        };
-        let payload = &section[offset..section.len().min(offset + 2048)];
-        let mut r = vec![0; 8];
-        r[..2].copy_from_slice(&cmd[4..6]);
-        r[2..4].copy_from_slice(&(payload.len() as u16).to_le_bytes());
-        r.extend_from_slice(payload);
-        Ok(r)
-    })
-    .unwrap();
+    let board = lar_board();
     let mut profile = vec![0; 16 + 16 * 4];
     profile[4..6].copy_from_slice(b"00");
     profile[12] = 16;
@@ -1721,7 +1824,7 @@ fn chub_logs_only_bounded_metadata_and_never_grants_tx() {
     reply[6..8].copy_from_slice(&[1, 0]);
     rx.page(&reply).unwrap();
     assert!(rx.arm_station(&mut ap, &plan).is_err());
-    let restricted = board.plan(rx.reply.take().as_deref(), false).unwrap();
+    let restricted = rx.finish_join_refresh(&board, false).unwrap();
     assert!(!restricted.get(40).unwrap().may_join);
     assert!(rx.arm_station(&mut ap, &restricted).is_err());
     assert!(rx.check_tx().is_err());
