@@ -955,6 +955,14 @@ impl Radio {
                     (self.timer.now().wrapping_sub(start) / self.timer.0 / 1_000_000) as u16;
             }
             let tx = data.transmit(ap, &keys, slot, addr)?;
+            let reply_mode = if data.request_unicast {
+                "unicast"
+            } else {
+                "broadcast"
+            };
+            log(&format!(
+                "wifi: DHCP TX data ToDS CCMP pairwise keyid=0 UDP68->67 reply={reply_mode}"
+            ));
             self.submit(usize::from(slot), &tx)?;
             drop(tx);
             self.receive(400_000, "CCMP TX timeout", |e| {
@@ -984,6 +992,19 @@ impl Radio {
             log(&format!(
                 "wifi: DHCP +{elapsed} ms drops PHY={} decrypt={} MIC={} PN={} IPv4={} UDP={} DHCP={}",
                 rx.missing_phy, rx.decrypt, rx.integrity, rx.replay, rx.ip_drop, rx.udp_drop, rx.dhcp_drop
+            ));
+            log(&format!(
+                "wifi: RX last FC={:04x} keyid={:?} QoS={} A-MSDU={} bad-IV={} pair-PN-drop={}",
+                rx.last_fc, rx.last_key_id, rx.qos, rx.amsdu, rx.bad_iv, rx.replay_pairwise
+            ));
+            log(&format!(
+                "wifi: verified pair={} group={} ARP={} IPv6={} other-IP={} other-UDP={}",
+                rx.pairwise,
+                rx.verified.saturating_sub(rx.pairwise),
+                rx.arp,
+                rx.ipv6,
+                rx.other_ip,
+                rx.other_udp
             ));
             if result == Err("DHCP wait elapsed") {
                 return Ok(None);
