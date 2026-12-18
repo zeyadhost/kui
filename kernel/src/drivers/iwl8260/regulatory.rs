@@ -197,7 +197,9 @@ fn region(resp: &[u8]) -> Result<Region<'_>> {
 
 impl BoardProfile {
     pub fn read(phy: u32, mut exchange: impl FnMut(&[u8]) -> Result<Vec<u8>>) -> Result<Self> {
-        let version = half(&section(&mut exchange, 1, 2)?, 0)?;
+        // FreeBSD iwm_get_nvm_version uses the full extended 8000 field.
+        // Truncating to 16 bits can select the old LAR offset.
+        let version = word(&section(&mut exchange, 1, 4)?, 0)?;
         let lar_at = 2 * if version < 0x0e39 { 0x4c7 } else { 0x507 };
         let reg = section(&mut exchange, 3, lar_at + 2)?;
         let board = section(&mut exchange, 12, 8)?;
@@ -279,7 +281,7 @@ mod tests {
             let (id, at) = (half(req, 2)?, half(req, 4)? as usize);
             chunks.push((id, at));
             let payload = match id {
-                1 => [version as u8, (version >> 8) as u8, 255, 255].to_vec(),
+                1 => version.to_le_bytes().to_vec(),
                 3 => {
                     let mut reg = vec![0; 2576];
                     reg[..102].copy_from_slice(&ENABLE.to_le_bytes().repeat(51));
@@ -314,6 +316,7 @@ mod tests {
 
     #[test]
     fn extended_nvm_versions_lar_antenna_and_sku() {
+        assert!(read_board(0x10000, 0x507, 0, 7).unwrap().lar);
         assert!(antenna(8, 8).is_err());
         let board = read_board(0xe38, 0x4c7, 0x21000000, 7).unwrap();
         assert!(board.lar);
