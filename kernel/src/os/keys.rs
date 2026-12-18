@@ -159,7 +159,7 @@ impl Popup {
         let x = x + compact::DIALOG_PAD;
         let w = w - 2 * compact::DIALOG_PAD;
         let note = match self.provider {
-            Provider::Monid => "Used by monid in Terminal.",
+            Provider::Monid => "Used by Reddit search and monid in Terminal.",
             Provider::Nebius if paired => "Run uses the paired Gateway until you forget it.",
             Provider::Nebius => "Run sends prompts directly to Nebius over HTTPS.",
         };

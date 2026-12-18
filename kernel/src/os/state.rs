@@ -96,6 +96,7 @@ pub(super) enum WindowKind {
     About,
     #[cfg(feature = "lab-https")]
     Wifi,
+    Reddit,
     Gateway,
     Power(crate::drivers::power::Action),
 }

@@ -299,3 +299,40 @@ fn launch(
         Some(pids)
     })
 }
+
+/// Private desktop job. Grant the key only to the immutable bundled image,
+/// never to a supplied path, argv, replacement file or user program.
+pub fn reddit_search(query: &[u8]) -> Option<u32> {
+    if !LINUX_ABI.load(Ordering::Acquire) || !(1..=96).contains(&query.len()) {
+        return None;
+    }
+    let alloc::borrow::Cow::Borrowed(bytes) =
+        crate::home::with(|fs| fs.executable("/bin/monid", 1000)).ok()?
+    else {
+        return None;
+    };
+    let mut capture = JobOutput::default();
+    capture.out.try_reserve_exact(12 * 1024).ok()?;
+    capture.err.try_reserve_exact(512).ok()?;
+    let mut files = Files::new(None);
+    files.local = true;
+    files.uid = 1000;
+    files.provider = Some(crate::home::Provider::Monid);
+    let input = query.to_vec();
+    gdt_idt::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        let pid = sched.spawn(
+            "monid",
+            Program::Linux {
+                bytes,
+                argv: &["/bin/monid", "--reddit"],
+            },
+        )?;
+        let task = sched.tasks.iter_mut().find(|t| t.pid == pid)?;
+        task.files = Some(files);
+        task.private_output = true;
+        task.stdin = input;
+        task.capture = Some(capture);
+        Some(pid)
+    })
+}

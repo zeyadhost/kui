@@ -16,6 +16,7 @@ pub(crate) mod files;
 mod installed_apps;
 mod launcher;
 mod keys;
+mod reddit;
 mod messages;
 pub(crate) mod system_inspector;
 mod system_windows;
@@ -151,6 +152,7 @@ struct DesktopShell {
 
 pub struct KuiOs {
     keys: Option<keys::Popup>,
+    reddit: reddit::Search,
     boot_console: crate::gfx::boot_console::BootConsole,
     terminal: terminal::Terminal,
     pub(crate) data: Result<&'static crate::drivers::data::Volume, &'static str>,
@@ -235,6 +237,7 @@ impl KuiOs {
     ) -> Self {
         let mut os = Self {
             keys: None,
+            reddit: reddit::Search::default(),
             boot_console,
             terminal: terminal::Terminal::new(),
             data: crate::drivers::data::mount(&pci_devices),
@@ -426,6 +429,7 @@ impl KuiOs {
                 self.wifi.open();
                 ("Wi-Fi", self.center_window(wifi::WIDTH, wifi::HEIGHT))
             }
+            WindowKind::Reddit => ("Reddit search  -  Monid", self.center_window(720, 488)),
             WindowKind::Gateway => ("Gateway setup", self.center_window(544, 245)),
             WindowKind::Power(action) => (action.label(), self.center_window(416, 151)),
             _ => return,
@@ -633,6 +637,13 @@ impl KuiOs {
     // OpenUI ToAssistant actions enter send_prompt directly.
     fn submit_run(&mut self) {
         let prompt = self.shell.prompt_input.clone();
+        if prompt.trim() == "/reddit" {
+            self.shell.prompt_input.clear();
+            self.shell.prompt_edit.reset(0);
+            self.shell.run_feedback = None;
+            self.open_shell(WindowKind::Reddit);
+            return;
+        }
         if prompt.trim() == "/keys" {
             self.shell.prompt_input.clear();
             self.shell.prompt_edit.reset(0);
@@ -884,6 +895,7 @@ impl KuiOs {
     }
 
     pub fn tick(&mut self) {
+        self.reddit.poll();
         #[cfg(feature = "lab-https")]
         if crate::wifi_desktop() {
             let active = self.wifi_active() && self.shell.menu.is_none() && !self.boot_console.visible();
@@ -1542,6 +1554,11 @@ impl KuiOs {
                 return;
             }
         }
+        if let Some(id) = self.active_id().filter(|id| self.shell.windows.iter()
+            .any(|w| w.id == *id && w.kind == WindowKind::Reddit)) {
+            if key == KeyEvent::Escape { self.close(id); return; }
+            if self.reddit.key(key) { return; }
+        }
         if key == KeyEvent::F3 {
             self.open_shell(WindowKind::Terminal);
             return;
@@ -1715,6 +1732,7 @@ impl KuiOs {
                     _ if win.review.is_some() => mutations::MIN_WIDTH,
                     #[cfg(feature = "lab-https")]
                     WindowKind::Wifi => wifi::WIDTH,
+                    WindowKind::Reddit => 600,
                     WindowKind::Files => 536,
                     WindowKind::Viewer(_) => 480,
                     _ => 320,
@@ -1728,6 +1746,7 @@ impl KuiOs {
                     WindowKind::Gateway => GATEWAY_MIN_HEIGHT,
                     #[cfg(feature = "lab-https")]
                     WindowKind::Wifi => wifi::HEIGHT,
+                    WindowKind::Reddit => 380,
                     WindowKind::Files => 320,
                     WindowKind::Viewer(_) => 240,
                     WindowKind::System => system_inspector::MIN_HEIGHT,
@@ -1843,6 +1862,9 @@ impl KuiOs {
             HitKind::TabSelect { tab_group, value } => {
                 self.shell.active_tabs.insert(tab_group, value);
             }
+            HitKind::RedditInput(view) => self.reddit.click(view, x),
+            HitKind::RedditSearch => self.reddit.submit(),
+            HitKind::RedditPage(next) => self.reddit.page(next),
             HitKind::RunInput(view) => {
                 self.shell.prompt_focused = true;
                 self.shell.prompt_edit.click(&self.shell.prompt_input, view, x);
@@ -1940,7 +1962,7 @@ impl KuiOs {
                     window == id && target.rect.contains(x, y)
                 }),
                 HitKind::Pin if self.chrome_style == ChromeStyle::Classic => down,
-                HitKind::Pin | HitKind::Action(_) | HitKind::RunSubmit | HitKind::RunExample(_) | HitKind::Close
+                HitKind::RedditSearch | HitKind::RedditPage(_) | HitKind::Pin | HitKind::Action(_) | HitKind::RunSubmit | HitKind::RunExample(_) | HitKind::Close
                 | HitKind::ConfirmPower | HitKind::Gateway(_) | HitKind::PreviewChoice(_) | HitKind::Review(_) => {
                     up && self.shell.pressed.is_some_and(|(window, x, y)| {
                         window == id && target.rect.contains(x, y)
