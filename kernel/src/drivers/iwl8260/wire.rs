@@ -194,6 +194,7 @@ pub struct Events {
     pub data: Option<super::ccmp::Probe>,
     phy_gp2: u32,
     pub session_active: bool,
+    pub disconnect: Option<(&'static str, u16)>,
     session_uid: Option<u32>,
     // Preserve the two replies independently of later packets on the same page.
     add_reply: Option<[u32; 4]>,
@@ -266,8 +267,9 @@ impl Events {
             return Err("time event not executed");
         }
         // A successful END retires the temporary association protection.
-        // Once DHCP is complete the associated MAC owns the channel.
-        if action == 2 && self.data.as_ref().is_some_and(|p| p.online()) {
+        // The associated MAC owns the channel after M4 and key installation.
+        // DHCP can outlive the 2000 TU protection window.
+        if action == 2 && self.data.is_some() {
             self.session_uid = None;
             return Ok(());
         }
@@ -288,6 +290,9 @@ impl Events {
             ));
         }
         if let Some([gp2, session, uid, mac, action, status]) = self.notification.take() {
+            if action & 2 != 0 {
+                log("wifi: association TIME END");
+            }
             log(&format!("wifi: TE notify gp2={gp2} session={session} uid={uid} mac_ctx={mac} action={action:#x} status={status}"));
         }
     }
@@ -334,10 +339,14 @@ impl Events {
             self.exchange_frames = self.exchange_frames.saturating_add(1);
         }
         let Some((channel, dbm)) = self.phy.take() else {
+            if let Some(probe) = &mut self.data {
+                probe.rx.missing_phy = probe.rx.missing_phy.saturating_add(1);
+            }
             return Ok(());
         };
         if let Some(probe) = &mut self.data {
-            if probe.disconnected(data, channel) {
+            if let Some(reason) = probe.disconnect_reason(data, channel) {
+                self.disconnect = Some(reason);
                 return Err("AP disconnected station");
             }
             probe.receive(data, channel);

@@ -926,7 +926,7 @@ impl KuiOs {
         #[cfg(feature = "lab-https")]
         if crate::wifi_desktop() {
             let active = self.wifi_active() && self.shell.menu.is_none() && !self.boot_console.visible();
-            self.wifi.poll(self.state.pci_devices(), active);
+            self.wifi.poll(self.state.pci_devices(), active, &mut self.boot_console);
         }
         let now = pic_pit::ticks();
         let hz = u64::from(pic_pit::timer_hz().max(1));

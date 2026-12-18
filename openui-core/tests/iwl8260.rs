@@ -638,7 +638,7 @@ fn recovered_disable_allows_regular_then_final_stop() {
         .unwrap();
         assert!(did_reset && reads.next().is_none());
     }
-    let result = stop.stop(|| (Ok(()), 0x300), || OFF, || Err("TSC stalled"));
+    let result = stop.stop(|| (Ok(()), 0x300), || OFF, || Err("TSC stalled".into()));
     assert_eq!(result, Err(StopError::Contained("TSC stalled")));
 }
 
@@ -1454,17 +1454,33 @@ fn desktop_survey_distinguishes_open_locked_and_compatible_beacons() {
 }
 
 #[test]
-fn desktop_join_requires_a_fresh_match_on_the_selected_channel() {
+fn desktop_join_prefers_selected_channel_on_a_fresh_tie() {
     let frame = lab_beacon(AP, &[1, 2, 3]);
     let mut other = frame.clone();
     let ds = other.windows(3).position(|ie| ie == [3, 1, 6]).unwrap();
     other[ds + 2] = 11;
-    let mut scan = survey::Survey::for_network(&[1, 2, 3]).on_channel(Some(6));
-    scan.observe(&wrap(&other), 11, -20, 2);
-    assert!(scan.result.is_none());
+    let mut scan = survey::Survey::for_network(&[1, 2, 3]).prefer_channel(Some(6));
+    scan.observe(&wrap(&other), 11, -65, 2);
+    assert_eq!(scan.result.as_ref().unwrap().channel, 11);
     scan.observe(&wrap(&frame), 6, -65, 3);
     let ap = scan.result.unwrap();
     let joined = survey::Row::associated(ap.name(), ap.channel, ap.dbm);
     assert_eq!(joined.name.as_slice(), &[1, 2, 3]);
     assert_eq!((joined.channel, joined.dbm, ap.gp2), (6, -65, 3));
+}
+
+#[test]
+fn desktop_join_rechecks_both_bands_for_a_stronger_eligible_ap() {
+    let mut scan = survey::Survey::for_network(b"test").prefer_channel(Some(6));
+    scan.observe(&wrap(&lab_beacon(LOCAL, b"test")), 6, -70, 1);
+    scan.observe(&wrap(&high_beacon(40)), 40, -51, 2);
+    assert_eq!(scan.result.unwrap().channel, 40);
+}
+
+#[test]
+fn flr_delay_accepts_a_late_wakeup_but_rejects_a_stalled_counter() {
+    let mut reads = [0, 0, 99_999, 101_500].into_iter();
+    assert_eq!(timing::delay(100_000, 1, || reads.next().unwrap()), Ok(()));
+    assert!(reads.next().is_none());
+    assert_eq!(timing::delay(1, 1, || 0), Err("TSC stalled"));
 }

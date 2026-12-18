@@ -41,7 +41,7 @@ impl Row {
 #[derive(Default)]
 pub struct Survey {
     target: Option<Zeroizing<Vec<u8>>>,
-    channel: Option<u16>,
+    preferred: Option<u16>,
     rows: Vec<Row>,
     truncated: bool,
     nearest: Option<i16>,
@@ -56,8 +56,8 @@ impl Survey {
         }
     }
 
-    pub fn on_channel(mut self, channel: Option<u16>) -> Self {
-        self.channel = channel;
+    pub fn prefer_channel(mut self, channel: Option<u16>) -> Self {
+        self.preferred = channel;
         self
     }
 
@@ -96,10 +96,15 @@ impl Survey {
             target.as_slice() == ad.ssid
         });
         self.record(ad, channel, dbm, requested);
-        if (self.target.is_some() && !requested) || self.channel.is_some_and(|c| c != channel) {
+        if self.target.is_some() && !requested {
             return;
         }
-        if self.result.as_ref().is_some_and(|old| old.dbm >= dbm) {
+        // A panel row is a prior observation. Rank fresh eligible beacons
+        // across both bands and use the selected channel only to break ties.
+        if self.result.as_ref().is_some_and(|old| {
+            old.dbm > dbm
+                || (old.dbm == dbm && (self.preferred != Some(channel) || old.channel == channel))
+        }) {
             return;
         }
         let Some(mut ap) = ad.eligible(dbm) else {

@@ -101,26 +101,27 @@ def observe(monitor, trace):
 
 
 observe.live = False
-with tempfile.TemporaryDirectory() as folder:
-    temp = Path(folder)
-    home = temp / "home"
-    lab["prepare"](home, 4*1024**2)
-    esp = temp / "internal.img"
-    root = lab["synthetic"](temp, fixture)
-    lab["builder"]["create"](root, esp, timeout=0, default_entry=2)
-    log = lab["boot"](temp, None, home, internal=esp, observe=observe)
-    assert observe.live and log.count("wifi: console test row ") == 560
-    print("Live console and 512-row desktop history verified in", out)
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as folder:
+        temp = Path(folder)
+        home = temp / "home"
+        lab["prepare"](home, 4*1024**2)
+        esp = temp / "internal.img"
+        root = lab["synthetic"](temp, fixture)
+        lab["builder"]["create"](root, esp, timeout=0, default_entry=2)
+        log = lab["boot"](temp, None, home, internal=esp, observe=observe)
+        assert observe.live and log.count("wifi: console test row ") == 560
+        print("Live console and 512-row desktop history verified in", out)
 
-    assert "private-canary" not in log and "hint-canary" not in log
-    config = root / "boot/limine/limine.conf"
-    config.write_text(config.read_text().replace("intel-wifi=probe", "intel-wifi=probe wifi-ssid=show"))
-    stick = temp / "show.img"
-    lab["builder"]["create"](root, stick, timeout=0, default_entry=2)
-    log = lab["boot"](temp, stick, home, observe=private_view)
-    assert "KUIBOOT.LOG appended" in log
-    data = subprocess.check_output(["mtype", "-i", f"{stick}@@{lab['OFFSET']}", "::/KUIBOOT.LOG"])
-    for stream in (log.encode(), data):
-        assert b"wifi: console test scan complete" in stream
-        assert b"private-canary" not in stream and b"hint-canary" not in stream
-    print("Local scan details opt-in verified, serial and USB clean")
+        assert "private-canary" not in log and "hint-canary" not in log
+        config = root / "boot/limine/limine.conf"
+        config.write_text(config.read_text().replace("intel-wifi=probe", "intel-wifi=probe wifi-ssid=show"))
+        stick = temp / "show.img"
+        lab["builder"]["create"](root, stick, timeout=0, default_entry=2)
+        log = lab["boot"](temp, stick, home, observe=private_view)
+        assert "KUIBOOT.LOG appended" in log
+        data = subprocess.check_output(["mtype", "-i", f"{stick}@@{lab['OFFSET']}", "::/KUIBOOT.LOG"])
+        for stream in (log.encode(), data):
+            assert b"wifi: console test scan complete" in stream
+            assert b"private-canary" not in stream and b"hint-canary" not in stream
+        print("Local scan details opt-in verified, serial and USB clean")
