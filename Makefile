@@ -4,6 +4,8 @@ check: test build check-libretro
 	mkdir -p build
 	cc -std=gnu11 -Wall -Wextra -Werror scripts/test-monid.c -o build/test-monid
 	./build/test-monid
+	cc -std=gnu11 -Wall -Wextra -Werror scripts/test-desk-tools.c -o build/test-desk-tools
+	./build/test-desk-tools
 	cc -std=gnu11 -ffreestanding -Wall -Wextra -Werror kernel/src/monid/decode.c scripts/test-monid-lab.c -o build/test-monid-lab
 	./build/test-monid-lab
 	python3 bridge/test_viewer.py
@@ -119,6 +121,10 @@ check-gateway-live: iso
 .PHONY: monid-smoke check-monid
 monid-smoke:
 	python3 scripts/monid-smoke.py
+
+.PHONY: check-monid-tools
+check-monid-tools: iso
+	python3 scripts/check-https.py --monid-tools
 
 check-monid: iso
 	python3 scripts/check-https.py --reddit

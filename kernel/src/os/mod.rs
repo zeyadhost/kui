@@ -17,6 +17,9 @@ mod installed_apps;
 mod launcher;
 mod keys;
 mod reddit;
+pub(crate) mod desk;
+mod desk_snapshot;
+mod desk_view;
 mod messages;
 pub(crate) mod system_inspector;
 mod system_windows;
@@ -154,6 +157,7 @@ struct DesktopShell {
 pub struct KuiOs {
     keys: Option<keys::Popup>,
     reddit: reddit::Search,
+    desks: [desk::Desk; 3],
     boot_console: crate::gfx::boot_console::BootConsole,
     terminal: terminal::Terminal,
     pub(crate) data: Result<&'static crate::drivers::data::Volume, &'static str>,
@@ -239,6 +243,7 @@ impl KuiOs {
         let mut os = Self {
             keys: None,
             reddit: reddit::Search::default(),
+            desks: desk::windows(),
             boot_console,
             terminal: terminal::Terminal::new(),
             data: crate::drivers::data::mount(&pci_devices),
@@ -430,12 +435,19 @@ impl KuiOs {
                 self.wifi.open();
                 ("Wi-Fi", self.center_window(wifi::WIDTH, wifi::HEIGHT))
             }
+            WindowKind::Desk(tool) => (tool.title(), self.center_window(720, 510)),
             WindowKind::Reddit => ("Reddit search  -  Monid", self.center_window(720, 488)),
             WindowKind::Gateway => ("Gateway setup", self.center_window(544, 245)),
             WindowKind::Power(action) => (action.label(), self.center_window(416, 151)),
             _ => return,
         };
-        let window = self.create_window(kind, title, rect);
+        let mut window = self.create_window(kind, title, rect);
+        if let WindowKind::Desk(tool) = kind {
+            window.runtime = openui_core::Runtime::sampled();
+            if let Err(error) = window.parser.push_chunk(desk_view::program(tool)).and_then(|_| window.parser.finish()) {
+                return self.openui_error(error);
+            }
+        }
         self.shell.windows.push(window);
         self.shell.prompt_focused = kind == WindowKind::Run;
     }
@@ -638,6 +650,14 @@ impl KuiOs {
     // OpenUI ToAssistant actions enter send_prompt directly.
     fn submit_run(&mut self) {
         let prompt = self.shell.prompt_input.clone();
+        if let Some(tool) = desk::command(prompt.trim()) {
+            self.shell.prompt_input.clear();
+            self.shell.prompt_edit.reset(0);
+            self.shell.run_feedback = None;
+            self.desks[tool.slot()].answers_focused = false;
+            self.open_shell(WindowKind::Desk(tool));
+            return;
+        }
         if prompt.trim() == "/reddit" {
             self.shell.prompt_input.clear();
             self.shell.prompt_edit.reset(0);
@@ -902,6 +922,7 @@ impl KuiOs {
 
     pub fn tick(&mut self) {
         self.reddit.poll();
+        for desk in &mut self.desks { desk.poll(); }
         #[cfg(feature = "lab-https")]
         if crate::wifi_desktop() {
             let active = self.wifi_active() && self.shell.menu.is_none() && !self.boot_console.visible();
@@ -1566,6 +1587,7 @@ impl KuiOs {
             if key == KeyEvent::Escape { self.close(id); return; }
             if self.reddit.key(key) { return; }
         }
+        if self.desk_key(key) { return; }
         if key == KeyEvent::F3 {
             self.open_shell(WindowKind::Terminal);
             return;
@@ -1739,6 +1761,7 @@ impl KuiOs {
                     _ if win.review.is_some() => mutations::MIN_WIDTH,
                     #[cfg(feature = "lab-https")]
                     WindowKind::Wifi => wifi::WIDTH,
+                    WindowKind::Desk(_) => 680,
                     WindowKind::Reddit => 600,
                     WindowKind::Files => 536,
                     WindowKind::Viewer(_) => 480,
@@ -1753,6 +1776,7 @@ impl KuiOs {
                     WindowKind::Gateway => GATEWAY_MIN_HEIGHT,
                     #[cfg(feature = "lab-https")]
                     WindowKind::Wifi => wifi::HEIGHT,
+                    WindowKind::Desk(_) => 510,
                     WindowKind::Reddit => 380,
                     WindowKind::Files => 320,
                     WindowKind::Viewer(_) => 240,
@@ -1870,6 +1894,7 @@ impl KuiOs {
             HitKind::TabSelect { tab_group, value } => {
                 self.shell.active_tabs.insert(tab_group, value);
             }
+            HitKind::Desk(action) => self.desk_action(id, action, x),
             HitKind::RedditInput(view) => self.reddit.click(view, x),
             HitKind::RedditSearch => self.reddit.submit(),
             HitKind::RedditPage(next) => self.reddit.page(next),
@@ -1970,7 +1995,7 @@ impl KuiOs {
                     window == id && target.rect.contains(x, y)
                 }),
                 HitKind::Pin if self.chrome_style == ChromeStyle::Classic => down,
-                HitKind::RedditSearch | HitKind::RedditPage(_) | HitKind::Pin | HitKind::Action(_) | HitKind::RunSubmit | HitKind::RunExample(_) | HitKind::Close
+                HitKind::Desk(_) | HitKind::RedditSearch | HitKind::RedditPage(_) | HitKind::Pin | HitKind::Action(_) | HitKind::RunSubmit | HitKind::RunExample(_) | HitKind::Close
                 | HitKind::ConfirmPower | HitKind::Gateway(_) | HitKind::PreviewChoice(_) | HitKind::Review(_) => {
                     up && self.shell.pressed.is_some_and(|(window, x, y)| {
                         window == id && target.rect.contains(x, y)

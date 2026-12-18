@@ -302,7 +302,10 @@ fn launch(
 
 /// Private desktop job. Grant the key only to the immutable bundled image,
 /// never to a supplied path, argv, replacement file or user program.
-pub fn reddit_search(query: &[u8]) -> Option<u32> {
+pub fn monid_job(flag: &'static str, query: &[u8]) -> Option<u32> {
+    if !matches!(flag, "--reddit" | "--weather" | "--help-search" | "--answers" | "--issues") {
+        return None;
+    }
     if !LINUX_ABI.load(Ordering::Acquire) || !(1..=96).contains(&query.len()) {
         return None;
     }
@@ -325,7 +328,7 @@ pub fn reddit_search(query: &[u8]) -> Option<u32> {
             "monid",
             Program::Linux {
                 bytes,
-                argv: &["/bin/monid", "--reddit"],
+                argv: &["/bin/monid", flag],
             },
         )?;
         let task = sched.tasks.iter_mut().find(|t| t.pid == pid)?;

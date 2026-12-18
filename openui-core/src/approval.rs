@@ -201,12 +201,17 @@ impl Approvals {
     /// Interactive reviews are single-use. Bind the painted hit to the
     /// request and a fresh instance even if a user clicks the same button.
     pub fn action_id(&mut self, call: &crate::tools::ReviewCall) -> PayloadId {
+        self.interaction_id(&call.tool, &call.args)
+    }
+
+    /// Bind a native proposal such as a worklist to its frozen contents.
+    pub fn interaction_id(&mut self, tool: &str, args: &Value) -> PayloadId {
         self.serial += 1;
         let mut hash = Sha256::new();
         hash.update(b"kui-interactive-v1");
         hash.update(self.serial.to_le_bytes());
-        field(&mut hash, &call.tool);
-        value(&mut hash, &call.args);
+        field(&mut hash, tool);
+        value(&mut hash, args);
         hash.finalize().into()
     }
 

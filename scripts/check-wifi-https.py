@@ -124,7 +124,7 @@ def certs(tmp):
 def image(tmp, port, build, record, monid=False):
     kernel = tmp/"kernel"
     shutil.copytree("kernel", kernel, ignore=shutil.ignore_patterns("target"))
-    for name in ("assets", "openui-core", "userspace"):
+    for name in ("assets", "openui-core", "userspace", "bridge"):
         (tmp/name).symlink_to(Path(name).resolve())
     tls = tmp/"build/lab-tls"
     tls.mkdir(parents=True)

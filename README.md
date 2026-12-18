@@ -179,6 +179,24 @@ Resuming skips the original kernel declarations and fetches named queries again.
 
 A named `Mutation` runs only through `@Run`. Its `status`, `data` and `error` are available to the window. Success refreshes the window’s named queries in dependency order. Failure stops the rest of that action list. The desktop polls local tools in Ring 0. A slow host call can still delay a frame.
 
+## Plan a day, look up a compiler error or triage a repository
+
+Type one of these commands in **Start → Run**. Each window opens on a labelled **Sample**. You can explore it offline. For a paid request, save a Monid key with `/keys`, enter up to 96 printable ASCII characters in the window and press **Enter** or click the priced button.
+
+| Run | What to try | Listed price per request |
+| --- | --- | --- |
+| `/weather` | Enter a place. Adjust the high temperature limit with Up/Down and the rain limit with PgUp/PgDn. The planner picks the driest day within both limits across the seven-day forecast. Use Previous/Next to page through the table. | $0.000950 for Crawl4AI `/open-meteo/forecast` |
+| `/help` | Type a diagnostic such as `implicit declaration`. Browse Stack Overflow questions with Up/Down. **Tab**, then **Enter** buys the selected question’s answers if available. The same keys return to the questions for free. | $0.000150 for LiteScrape `/stackoverflow/search`, plus $0.000150 if you request `/stackoverflow/answers` |
+| `/issues` | Enter a public `owner/repo`. Browse open issues and pull requests with Up/Down. Tab toggles a shortlist entry. PgDn opens the save review. Enter approves, Esc discards. | $0.000150 for LiteScrape `/github/issues` |
+
+The compiler assistant sends only the diagnostic you type and, separately, the selected question ID. Keep private details out of the field. It never reads the editor or command history and never runs retrieved code. The issue desk uses public data only. Approval creates `/home/worklist.md` with the selected numbers, types and escaped titles. It refuses to overwrite an existing file or save sample rows. Use a persistent home to keep the file across reboots.
+
+Each window reads up to seven results from memory through a private OpenUI query. The Ring-3 client strips HTML tags, decodes common entities and limits display text to 320 ASCII characters per row. Provider strings stay out of model prompts and executable OpenUI. Filtering, browsing, reopening and `/resume` cannot buy a result. Edit the field before submitting the same search again.
+
+The client checks the fixed USD price before each purchase and sets `maxCost` to that exact amount. A price change or metered quote stops at inspection. A missing saved key or exhausted boot budget stops before network access. The window separates the verified price from the reported charge and labels missing billing. Failures show **Sample** and a reason. Closing a window leaves its job running up to the 45-second deadline. There are no automatic retries. Check Monid runs after a timeout.
+
+`make check-monid-tools` uses a local TLS fixture in QEMU and saves frames under `build/monid-tools/`. These four endpoints still need a live check through Monid.
+
 ## Search Reddit with Monid
 
 Save your Monid key in Run with `/keys`, then open **Start → Apps → Reddit search** or type `/reddit` in Run. Enter a topic such as `linux kernel` and press **Enter** or click **Search**. The price on the button is for one search. The window shows up to 25 posts by relevance with each title, score, community and author. **PgUp** and **PgDn** browse those results for free. Edit the query to search again.
@@ -195,7 +213,7 @@ Run `make monid-smoke` to try the [cookbook’s Reddit search](https://github.co
 
 For the Terminal command only, if no Monid key is saved in kui, provide `MONID_API_KEY` through a trusted launcher or provision `/home/monid.env` with the same format and permissions. The host key stays on the host. This file is plaintext and a persistent home disk can retain older copies. Run `monid` in Terminal for the same search, or `monid provider /endpoint /home/input.json` for a specific tool. Add `-w` immediately after `monid` to use a connected ESP-AT station. The input is a JSON object up to 4096 bytes with optional `queryParams`, `pathParams` and `body` objects. The client prints no provider data and runs independently of OpenUI.
 
-The desktop app and guest CLI share one budget. Each attempt with a key reserves **$0.002** before contacting Monid. The [catalog](https://api.monid.ai/public/v1/endpoints?provider=scrapecreators&q=reddit) listed the example at $0.00188. The client accepts only fixed USD prices within the cap and always sends `maxCost`. [Monid applies that field to estimates](https://monid.ai/openapi.json), so the client refuses metered pricing. Five attempts use the **$0.01 per-boot budget**. Failures and timeouts retain their slots. Check Monid runs before retrying. Processes share exclusive reservation files in RAM under `/tmp`. This assumes a trusted operator who leaves those files intact. Set workspace controls separately to cover other clients or price changes.
+All four Monid desktop apps and the guest CLI share one budget. Each attempt with a key reserves **$0.002** before contacting Monid. The [catalog](https://api.monid.ai/public/v1/endpoints?provider=scrapecreators&q=reddit) listed the example at $0.00188. The client accepts only fixed USD prices within the cap and always sends `maxCost`. [Monid applies that field to estimates](https://monid.ai/openapi.json), so the client refuses metered pricing. Five attempts use the **$0.01 per-boot budget**. Failures and timeouts retain their slots. Check Monid runs before retrying. Processes share exclusive reservation files in RAM under `/tmp`. This assumes a trusted operator who leaves those files intact. Set workspace controls separately to cover other clients or price changes.
 
 The [command-line client](userspace/monid.c) allows 45 seconds total and buffers up to 64 KiB per response. Its [JSON reader](userspace/gateway-json.h) accepts up to 4096 tokens and 20 levels below the root. It checks the status, provider HTTP errors, `output.success` and billing. It skips tool-specific interpretation and never retries or polls. Run `make check` for offline fixtures and `make check-monid` for QEMU tests of the desktop app over local TLS and the Terminal command over an emulated ESP-AT module. Both tests use synthetic credentials.
 
