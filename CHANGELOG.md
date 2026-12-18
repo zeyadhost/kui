@@ -4,6 +4,11 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 ## [Unreleased]
 
+### Added
+
+- In Run, `/weather` compares a seven-day forecast against your rain and temperature limits. `/help` looks up a compiler diagnostic on Stack Overflow and lets you request answers separately. `/issues` shortlists public GitHub issues and pull requests for a Markdown worklist in `/home` after approval.
+- The three windows share the Reddit and Terminal Monid budget. Each purchase checks the fixed price first. Browsing cached results is free. Offline samples are labelled. QEMU covers these tools with a local TLS fixture. Live provider responses remain unverified.
+
 ## [0.3.0] - 2026-12-17
 
 On 16 December, a Dell Latitude 5450 running `63b2a5c` sent its own boot log over Wi-Fi. Its Intel 8260 found the requested network on 5 GHz channel 40. Both firmware images reported ALIVE, the time event reached START and the access point replied with `assoc RX status=0 AID=1`. kui verified the M3 MIC during the WPA2 four-way handshake, sent M4 and installed the pairwise and group CCMP keys. DHCP assigned `10.28.182.96`.
