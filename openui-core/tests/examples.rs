@@ -1,15 +1,18 @@
-//! Stream the programs embedded in both offline hosts, including real-sized query payloads.
+//! Stream the shared prompt and demo examples with real-sized query payloads.
 use openui_core::{KernelHost, KernelMutation, Runtime, StreamingParser, UiNode, Value};
 
 #[derive(Default)]
 struct Machine {
     pcm: bool,
     played: Vec<i64>,
+    reads: Vec<String>,
+    workers: Vec<String>,
 }
 
 impl KernelHost for Machine {
     fn query(&mut self, name: &str, _: &Value) -> Option<Value> {
         use Value::{Array, Bool, Num, Str};
+        self.reads.push(name.to_owned());
         let column = || Array(vec![Str("Device".into()); 32]);
         Some(Value::object_from(match name {
             "sys.mem" => vec![
@@ -54,6 +57,11 @@ impl KernelHost for Machine {
     }
 
     fn syscall(&mut self, name: &str, args: &Value) -> Value {
+        if name == "proc.spawn" {
+            self.workers
+                .push(args.get_field("name").to_display_string());
+            return Value::Num(42.);
+        }
         assert_eq!(name, "audio.play");
         self.played.push(args.get_field("hz").as_i64());
         Value::Bool(true)
@@ -74,6 +82,9 @@ fn stream(source: &str, machine: &mut Machine) -> (StreamingParser, Runtime, UiN
     runtime.set_streaming(false);
     let p = &parser.program;
     let mut frame = runtime.evaluate(p, machine).unwrap();
+    if source.starts_with("root = Window(") {
+        assert!(frame.new_mutations.is_empty());
+    }
     if source.contains("KernelModule") {
         assert!(matches!(
             frame.new_mutations.as_slice(),
@@ -161,4 +172,35 @@ fn plasma_pause_and_reset_change_the_canvas_parameter() {
             .unwrap();
         assert_eq!(frame.children_arg(3)[0].num_arg(3), Some(speed));
     }
+}
+
+#[test]
+fn dashboard_refreshes_both_queries_and_only_spawns_on_run() {
+    let mut host = Machine::default();
+    let source = include_str!("../../bridge/examples/dashboard.oui");
+    assert!(source.starts_with("root = Window("));
+    let (parser, mut runtime, win) = stream(source, &mut host);
+    let p = &parser.program;
+    assert!(host.workers.is_empty());
+    // The first fetch finishes at 250 ms. Each new fetch takes two polls.
+    for name in ["sys.mem", "sys.info"] {
+        assert_eq!(host.reads.iter().filter(|q| *q == name).count(), 3);
+    }
+    let items = win.children_arg(3);
+    assert_eq!(items[4].display_arg(2), "idle");
+    runtime.set_var(
+        items[2].var_name_arg(1).unwrap(),
+        Value::Str("sampler".into()),
+    );
+    runtime
+        .run_actions(items[3].action_arg(1).unwrap(), p, &mut host)
+        .unwrap();
+    assert!(host.workers.is_empty());
+    runtime.poll_tools(p, &mut host, 4000).unwrap();
+    assert_eq!(host.workers, ["sampler"]);
+    let frame = runtime.evaluate(p, &mut host).unwrap();
+    assert_eq!(
+        frame.root.unwrap().children_arg(3)[4].display_arg(2),
+        "success"
+    );
 }
