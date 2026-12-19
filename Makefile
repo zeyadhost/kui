@@ -104,6 +104,10 @@ check-python: iso
 check-doom: iso
 	python3 scripts/check-doom.py
 
+.PHONY: check-ssh
+check-ssh: iso
+	python3 scripts/check-ssh.py
+
 .PHONY: check-hardware
 check-hardware: iso
 	python3 scripts/check-hardware.py

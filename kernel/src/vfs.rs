@@ -161,11 +161,11 @@ impl Files {
         let handle = home::with(|fs| fs.open(path, flags, mode & !self.mask, self.uid))?;
         self.allocate(Descriptor::Local(handle), flags)
     }
-    pub fn open_ai(&mut self) -> Result<i64,i64> {
+    pub fn open_ai(&mut self) -> Result<i64, i64> {
         self.allocate(Descriptor::Ai, 0x80000)
     }
-    pub fn ai(&self, fd:u64) -> bool {
-        self.gateway && matches!(self.slots.get(fd as usize),Some(Some(Descriptor::Ai)))
+    pub fn ai(&self, fd: u64) -> bool {
+        self.gateway && matches!(self.slots.get(fd as usize), Some(Some(Descriptor::Ai)))
     }
     pub fn granted(&self) -> Option<File> {
         self.grant
@@ -204,6 +204,18 @@ impl Files {
         } else {
             None
         }
+    }
+    // PTYs are private to processes holding an endpoint. A guessed PTY
+    // number alone must never grant access to another login.
+    pub fn ptys(&self) -> impl Iterator<Item = &pty::Handle> {
+        self.slots.iter().filter_map(|slot| match slot {
+            Some(Descriptor::Pty(h)) if h.owner() == self.uid => Some(h),
+            _ => None,
+        })
+    }
+    pub fn pts(&self, path: &str) -> Option<&pty::Handle> {
+        let number = path.strip_prefix("/dev/pts/")?.parse::<u32>().ok()?;
+        self.ptys().find(|p| p.number() == number)
     }
     #[cfg(target_os = "none")]
     pub fn attach_inet(&mut self, h: crate::net::socket::Handle, flags: u64) -> Result<i64, i64> {
@@ -255,6 +267,38 @@ impl Files {
             r
         }
     }
+    pub fn poll(&self, fd: u64, events: i16, pipes: &pipe::Pipes, stdin_ready: bool) -> Result<i16, i64> {
+        let desc = self
+            .slots
+            .get(fd as usize)
+            .and_then(Option::as_ref)
+            .ok_or(EBADF)?;
+        Ok(match desc {
+            Descriptor::Stdin => {
+                if stdin_ready {
+                    events & 1
+                } else {
+                    0
+                }
+            }
+            Descriptor::Ai | Descriptor::Output(_) => events & 4,
+            Descriptor::Regular { .. } | Descriptor::Local(_) => events & 5,
+            Descriptor::Pipe(end) => pipes.poll(*end, events),
+            // Linux sockets, unlike pipes, report EOF as readable: the read
+            // returns 0 at once. kui sockets are pipe pairs, so the EOF bit
+            // is added here where the descriptor kind is known.
+            Descriptor::Socket(r, w) => {
+                let mut status = pipes.poll(*r, events & 1) | pipes.poll(*w, events & 4);
+                if !pipes.writer_open(*r) {
+                    status |= events & 1;
+                }
+                status
+            }
+            Descriptor::Pty(h) => h.poll(events),
+            #[cfg(target_os = "none")]
+            Descriptor::Inet(h) => h.lock().poll(events),
+        })
+    }
     pub fn socket(&mut self, fd: usize, r: End, w: End) {
         self.slots[fd] = Some(Descriptor::Socket(r, w));
     }
@@ -284,7 +328,7 @@ impl Files {
 
     pub fn open(&mut self, path: &[u8], flags: u64) -> Result<i64, i64> {
         if path == b"/dev/ptmx" {
-            return self.attach_pty(pty::Handle::new(flags), flags);
+            return self.attach_pty(pty::Handle::new(flags, self.uid), flags);
         }
         // Accept O_RDONLY, O_NONBLOCK, O_LARGEFILE and O_CLOEXEC.
         if flags & (3 | 0x40 | 0x200 | 0x400) != 0 {

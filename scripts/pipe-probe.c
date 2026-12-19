@@ -94,6 +94,7 @@ int program(long argc, char **argv) {
     CHECK(fds[0] == 3 && fds[1] == 4);
     CHECK(call(32, 3, 0, 0) == 5 && CLOSE(3) == 0);
     CHECK(call(33, 5, 5, 0) == 5 && call(292, 5, 5, 0) == -22);
+    CHECK(call(292, 5, 3, 1) == -22);
     CHECK(call(292, 5, 3, 0x80000) == 3);
     CHECK(call(33, 15, 3, 0) == -9);
     CHECK(WRITE(3) == sizeof(buf) && READ(4) == sizeof(buf));

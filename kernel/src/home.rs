@@ -181,6 +181,9 @@ impl Tree {
             ("/bin", 0o555, 0),
             ("/dev", 0o555, 0),
             ("/dev/pts", 0o555, 0),
+            ("/proc", 0o555, 0),
+            ("/proc/self", 0o555, 0),
+            ("/proc/self/fd", 0o555, 0),
             ("/data", 0o555, 0),
         ] {
             fs.insert(p, DIR | mode, uid);
@@ -823,6 +826,7 @@ pub fn init() {
                 as &[u8],
         ),
         ("/etc/group", b"kui:x:1000:\nguest:x:1001:\n"),
+        ("/etc/shells", b"/bin/ash\n/bin/sh\n"),
     ] {
         let _ = tree.publish(path, Some(bytes), FILE | 0o444);
     }
