@@ -321,6 +321,25 @@ Pipelines support up to 16 stages. Use `>` for replacement and `>>` for append. 
 
 Type `login` to enter an interactive BusyBox ash login shell in the current local account. It inherits `PATH=/bin:/home/bin`, supports shell scripts, pipelines, redirection and job control, and returns to the native prompt on `exit`. Try `sleep 30 &`, `jobs`, `fg`, Ctrl+Z, `fg` and Ctrl+C. The ash login mode does not authenticate users.
 
+### Unix command set
+
+In addition to the original shell, file and text tools, `/bin` includes the BusyBox applets `base64`, `cksum`, `dd`, `du`, `expand`, `fold`, `hostname`, `md5sum`, `mktemp`, `more`, `nl`, `od`, `realpath`, `seq`, `sha1sum`, `strings`, `unexpand` and `which`. They use the normal pipeline, redirection, file permission and exit-status rules. `COMMAND --help` prints the exact BusyBox options. Unsupported options and unsupported kernel operations exit nonzero with a usage or error message.
+
+`more FILE` is the interactive pager. Space shows the next page, Enter one line, `r` the rest and `q` quits. When output is not a terminal it copies input like `cat`. The pager reads keys through `/dev/tty`. In a desktop terminal window that device is a control descriptor routed to the window's input; in an SSH or PTY login session it opens the session's controlling terminal. Either form supports termios and window-size requests and intentionally rejects nonblocking opens. Programs without a terminal session cannot open it. `less` is not included because its poll-driven input loop does not match the terminal's blocked-reader input routing.
+
+`realpath` resolves `.`, `..` and symbolic links in the kui VFS. `which` searches `PATH` for executable entries. `hostname` prints the fixed node name `localhost`; setting a host name is unsupported. `mktemp` creates the file or directory it prints, normally below writable `/tmp`. `timeout SEC COMMAND` sends SIGTERM when the time expires and itself returns 124. Use `-s SIGNAL` for another signal and `-k SECS` to follow with SIGKILL. Decimal durations accept `s`, `m`, `h` and `d` suffixes.
+
+`df`, `free`, `timeout` and `uptime` are kui programs rather than BusyBox applets. `df`, `free` and `uptime` need kernel-backed counters, while `timeout` uses kui's direct-parent signal rules:
+
+| Command | Exact behavior and limits |
+| --- | --- |
+| `df [-hkmb] [PATH...]` | With no path, reports `/home` and `/tmp`. Sizes come from the kernel's byte-granular capacity accounting: up to 2 MiB scratch in RAM, and the active home slot size for persistent or RAM home. Only those writable namespaces have free-space accounting; other paths print `no free-space accounting` and set a nonzero status. `-k` (default), `-m`, `-b` and `-h` select units. Human units are rounded to integers. There is no filesystem type selection or inode listing. |
+| `free [-hkmb]` | Prints total, currently allocated and unallocated bytes in usable physical RAM, plus a zero swap row. kui has no swap and does not report Linux-style cache or shared-memory columns. Human units are rounded to integers. |
+| `uptime` | Prints time since boot and the number of live Linux tasks. It does not print load averages because the kernel does not calculate them. |
+| `timeout [-s SIGNAL] [-k SECS] SECS COMMAND...` | Runs the command and returns its status. If time expires, sends the signal (TERM by default; numeric and standard signal names are accepted), reaps the command and returns 124. `-k` follows with SIGKILL after another duration. Decimal durations accept `s`, `m`, `h` and `d` suffixes. Signals target the exec'd command process, not detached grandchildren. There is no `--preserve-status` or long-option form besides `--help`. |
+
+Useful validated forms include `printf abc | base64`, `printf abc | sha1sum`, `du -b FILE`, `seq 40 > /tmp/long`, `printf abc | dd bs=1 count=2`, `strings /bin/busybox`, and `printf '\ta\n' | expand | unexpand | od -An -tx1`. Scratch files count against `/tmp`; persistent files count against `/home`. `make check-unix` exercises the new commands in the real QEMU terminal, including pager input and an unsupported-option error.
+
 ### Ask Wat about a failed command
 
 Press **F3** and try this in the native shell with a folder that doesn't exist yet.
@@ -722,7 +741,7 @@ The dynamic ABI supports freestanding programs. Static executables can use musl.
 
 Run `make check` for the repository checks. See the [Contributor instructions](AGENTS.md) and [Teal workbench](DESIGN.md) for Compact controls and colour roles. Use `make icons` with librsvg and ImageMagick to regenerate icons. For the Compact font source and tool versions see [source.json](assets/fonts/compact-ui/source.json) and [pack-ui-font.py](scripts/pack-ui-font.py).
 
-`make check-shell` tests the Terminal in QEMU with ImageMagick 7. `make check-desktop` exercises Start, generated windows, Files and file viewers in QEMU. `make check-doom` proves interactive shareware DOOM gameplay, clean process exit and HD Audio PCM output in QEMU.
+`make check-shell` tests the Terminal in QEMU with ImageMagick 7. `make check-unix` exercises the expanded Unix command set, terminal pager input, capacity reporting and unsupported-option errors in the same environment. `make check-desktop` exercises Start, generated windows, Files and file viewers in QEMU. `make check-doom` proves interactive shareware DOOM gameplay, clean process exit and HD Audio PCM output in QEMU.
 
 `make check-ssh` needs OpenSSH `ssh`, `ssh-keygen` and `scp -O` on the host.
 It boots twice with temporary disks and keys, checks public-key rejection,
