@@ -49,13 +49,14 @@ typedef struct {
     int ui_count;
     O3Label labels[MAX_LABELS];
     int label_count;
-    double time, fps;
+    double time, fps, headroom;
     int paused, frame;
     float yaw,pitch,distance,target[3];
     int user_orbit,user_zoom;
     int mouse_down, drag, down_x,down_y,last_x,last_y;
     int active_slider,ui_focus;
     char title[96];
+    char window_title[96];
     char status[96];
     int teal;
 } O3App;
@@ -64,6 +65,23 @@ static double o3now(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC,&t);
     return t.tv_sec+t.tv_nsec*1e-9;
+}
+static uint64_t o3cycles(void) {
+    unsigned lo,hi;
+    __asm__ volatile("rdtsc":"=a"(lo),"=d"(hi));
+    return ((uint64_t)hi<<32)|lo;
+}
+static void pace_frame(double start,int frame) {
+    double target=start+frame/60.0;
+    for(;;) {
+        double remain=target-o3now();
+        if(remain<=0)break;
+        if(remain>.006) {
+            double sleepfor=remain-.004;
+            struct timespec ts={(time_t)(sleepfor),(long)((sleepfor-(time_t)sleepfor)*1e9)};
+            nanosleep(&ts,0);
+        } else __asm__ volatile("pause");
+    }
 }
 static uint32_t o3hex(const char *s, uint32_t fallback) {
     const char *p=strchr(s,'#');
@@ -451,7 +469,7 @@ static void add_label(O3App *app,const O3Expr *target,const char *target_name,co
     l->target=target;
     if(target_name)snprintf(l->target_name,sizeof l->target_name,"%s",target_name);
     l->text=text;
-    if(at)memcpy(l->at,at,sizeof l->at);
+    if(at)for(int i=0;i<3;i++)l->at[i]=(float)at[i];
     l->has_at=has_at;l->badge=badge;l->color=color;l->side=side;
 }
 static uint32_t tone_color(const char *tone) {
@@ -607,7 +625,7 @@ static void layout_ui(O3App *app) {
     int x=322,y=28,w=150;
     for(int i=0;i<app->ui_count;i++) {
         O3Ui *u=&app->ui[i];
-        int h=u->kind==1?17:u->kind==3?18:u->kind==4?27:u->kind==6?22:20;
+        int h=u->kind==1?17:u->kind==3?30:u->kind==4?27:u->kind==6?22:20;
         if(y+h>O3H-10)break;
         u->x=x;u->y=y;u->w=w;u->h=h;
         y+=h+4;
@@ -629,13 +647,26 @@ static void rect(O3App *app,int x,int y,int w,int h,uint32_t c,float alpha) {
     if(y+h>O3H)h=O3H-y;
     for(int j=y;j<y+h;j++)for(int i=x;i<x+w;i++)o3blend_pixel(&app->rr,i,j,c,(float)alpha);
 }
-static void text(O3App *app,int x,int y,const char *s,uint32_t color) {
+static void text_step(O3App *app,int x,int y,const char *s,uint32_t color,int step) {
     if(!glyphs_loaded)return;
-    for(;*s&&x<O3W-8;s++,x+=8) {
+    for(;*s&&x<O3W;s++,x+=step) {
         unsigned char ch=(unsigned char)*s;
         const unsigned char *g=glyphs[(ch>=32&&ch<=126?ch:'?')-32];
-        for(int j=0;j<16&&y+j<O3H;j++)for(int i=0;i<8;i++)if(g[j]&(128>>i))app->rr.pixels[(y+j)*O3W+x+i]=color;
+        for(int j=0;j<16;j++) {
+            int yy=y+j;
+            if(yy<0||yy>=O3H)continue;
+            for(int i=0;i<8;i++) {
+                int xx=x+i;
+                if(xx>=0&&xx<O3W&&(g[j]&(128>>i)))app->rr.pixels[yy*O3W+xx]=color;
+            }
+        }
     }
+}
+static void text(O3App *app,int x,int y,const char *s,uint32_t color) {
+    text_step(app,x,y,s,color,8);
+}
+static void text_tight(O3App *app,int x,int y,const char *s,uint32_t color) {
+    text_step(app,x,y,s,color,7);
 }
 static void text_clip(O3App *app,int x,int y,const char *s,uint32_t color,int maxchars) {
     char buf[96];
@@ -662,8 +693,10 @@ static void draw_ui(O3App *app) {
             rect(app,u->x+3,u->y+2,8*(int)strlen(u->label)+10,16,u->color,.45f);
             text(app,u->x+8,u->y+2,u->label,0xeef8ff);
         } else if(u->kind==3) {
-            text_clip(app,u->x+4,u->y+1,u->label,0x9eb5c2,10);
-            text_clip(app,u->x+88,u->y+1,u->value?u->value:"",0xffffff,7);
+            char metric_value[21];
+            snprintf(metric_value,sizeof metric_value,"%s",u->value?u->value:"");
+            text_clip(app,u->x+4,u->y+1,u->label,0x9eb5c2,18);
+            text_tight(app,u->x+4,u->y+15,metric_value,0xffffff);
         } else if(u->kind==4) {
             text_clip(app,u->x+4,u->y,u->label,0xc8d8e1,18);
             rect(app,u->x+5,u->y+15,u->w-12,5,0x263946,1);
@@ -701,7 +734,7 @@ static int project_world(O3App *app,float x,float y,float z,int *sx,int *sy,floa
     O3Vec right,up,forward;memcpy(&right,c->right,sizeof right);memcpy(&up,c->up,sizeof up);memcpy(&forward,c->forward,sizeof forward);
     float cx=o3dot(rel,right),cy=o3dot(rel,up),cz=o3dot(rel,forward);
     if(cz<.06)return 0;
-    *sx=(int)(O3W*.5f+cx/cz*c->focal);
+    *sx=(int)(O3SCENE_X+cx/cz*c->focal);
     *sy=(int)(O3H*.5f-cy/cz*c->focal);
     if(depth)*depth=cz;
     return 1;
@@ -715,6 +748,8 @@ static int find_object(O3App *app,const O3Expr *target,const char *target_name) 
     return 0;
 }
 static void draw_labels(O3App *app) {
+    int right=app->ui_count?310:O3W-2;
+    int boxes[MAX_LABELS][4],box_count=0;
     for(int i=0;i<app->label_count;i++) {
         O3Label *l=&app->labels[i];
         float p[3]={l->at[0],l->at[1],l->at[2]};
@@ -726,19 +761,59 @@ static void draw_labels(O3App *app) {
         int x,y;float depth;
         if(!project_world(app,p[0],p[1],p[2],&x,&y,&depth))continue;
         if(l->badge) {
-            rect(app,x-8,y-8,17,17,l->color,.95f);
-            text(app,x-4,y-7,l->text,0x10202b);
+            int bx=x-8,by=y-8;
+            if(bx<2)bx=2;
+            if(bx+17>right)bx=right-17;
+            if(by<26)by=26;
+            if(by+17>O3H-38)by=O3H-55;
+            rect(app,bx,by,17,17,l->color,.95f);
+            text(app,bx+4,by+1,l->text,0x10202b);
         } else {
-            int off=l->side&&!strcmp(l->side,"above")?-30:12;
-            int tx=x+12,ty=y+off;
-            if(tx>O3W-110)tx=x-102;
-            rect(app,tx-4,ty-2,(int)strlen(l->text)*8+9,18,0x111b23,.82f);
+            int chars=(int)strlen(l->text);
+            int maxchars=(right-13)/8;
+            if(chars>maxchars)chars=maxchars;
+            if(chars<1)continue;
+            int width=chars*8+9;
+            int tx,ty;
+            if(l->side&&!strcmp(l->side,"above")) {
+                tx=x-width/2;
+                ty=y-30;
+            } else if(l->side&&!strcmp(l->side,"left")) {
+                tx=x-width-12;
+                ty=y+10;
+            } else {
+                tx=x+12;
+                ty=y+12;
+            }
+            if(tx+width>right)tx=x-width-12;
+            if(tx<2)tx=x+12;
+            if(tx<2)tx=2;
+            if(tx+width>right)tx=right-width;
+            if(ty<26)ty=26;
+            if(ty+18>O3H-38)ty=O3H-56;
+            int base_ty=ty;
+            for(int pass=0;pass<10&&box_count;pass++) {
+                int step=(pass+1)/2*18;
+                int candidate=base_ty+(pass%2?step:-step);
+                if(candidate<26||candidate+18>O3H-38)continue;
+                int hit=0;
+                for(int b=0;b<box_count;b++) {
+                    if(tx<boxes[b][0]+boxes[b][2]&&tx+width>boxes[b][0]&&
+                       candidate<boxes[b][1]+boxes[b][3]&&candidate+18>boxes[b][1]){hit=1;break;}
+                }
+                if(!hit){ty=candidate;break;}
+            }
+            if(box_count<MAX_LABELS) {
+                boxes[box_count][0]=tx;boxes[box_count][1]=ty;boxes[box_count][2]=width;boxes[box_count][3]=18;
+                box_count++;
+            }
+            rect(app,tx-4,ty-2,width,18,0x111b23,.82f);
             rect(app,x,y,1,1,l->color,1);
             for(int k=0;k<10;k++) {
                 int xx=x+(tx-x)*k/10,yy=y+(ty+7-y)*k/10;
-                if(xx>=0&&xx<O3W&&yy>=0&&yy<O3H)app->rr.pixels[yy*O3W+xx]=l->color;
+                if(xx>=0&&xx<right&&yy>=24&&yy<O3H-18)app->rr.pixels[yy*O3W+xx]=l->color;
             }
-            text(app,tx,ty,l->text,l->color);
+            text_clip(app,tx,ty,l->text,l->color,chars);
         }
     }
 }
@@ -782,6 +857,13 @@ static void select_scene(O3App *app,int index) {
     app->target[0]=0;app->target[1]=.42f;app->target[2]=0;
     app->user_orbit=0;app->user_zoom=0;app->ui_focus=-1;
     snprintf(app->status,sizeof app->status,"%.63s  (%d/%d)",app->scenes[index].name,index+1,app->scene_count);
+}
+
+static void sync_window_title(O3App *app) {
+    char wanted[96];
+    snprintf(wanted,sizeof wanted,"OpenUI 3D — %.60s",app->scenes[app->scene].name);
+    if(!strcmp(wanted,app->window_title))return;
+    if(!kui_window_title(0,wanted))snprintf(app->window_title,sizeof app->window_title,"%s",wanted);
 }
 
 static void build_frame(O3App *app) {
@@ -928,8 +1010,8 @@ static void draw_hud(O3App *app) {
     char buf[160];
     rect(app,0,0,O3W,24,0x081018,.76f);
     text_clip(app,8,4,app->title[0]?app->title:"OpenUI 3D",0xf0f7fb,20);
-    snprintf(buf,sizeof buf,"%.0f FPS %dT",app->fps,app->rr.tri_count);
-    text_clip(app,176,4,buf,0x9fc3d5,13);
+    snprintf(buf,sizeof buf,"%.0f/%.0f FPS %dT",app->fps,app->headroom,app->rr.tri_count);
+    text_clip(app,176,4,buf,0x9fc3d5,17);
     rect(app,0,O3H-18,O3W,18,0x081018,.7f);
     text_clip(app,7,O3H-16,"drag orbit  +/- zoom  tab focus/enter  space pause  W wire  N scene  Esc quit",0x89a8b8,59);
 }
@@ -1040,6 +1122,7 @@ int main(int argc,char **argv) {
     }
     select_scene(&app,0);
     double start=o3now(),last=start,window_start=start;
+    uint64_t window_cycles=o3cycles(),render_cycles=0;
     int frames_total=0,window_frames=0;
     int quit=0;
     while(!quit) {
@@ -1048,8 +1131,11 @@ int main(int argc,char **argv) {
         if(!app.paused)app.time+=dt;
         last=now;
         app.frame=frames_total;
+        uint64_t render_start=o3cycles();
         render_once(&app);
+        render_cycles+=o3cycles()-render_start;
         if(kui_window(0,app.rr.pixels,O3W,O3H))break;
+        sync_window_title(&app);
         kui_window_input input={0};
         if(kui_poll_window(0,&input))break;
         app.teal=input.flags&KUI_TEAL;
@@ -1057,15 +1143,24 @@ int main(int argc,char **argv) {
         else handle_input(&app,&input);
         frames_total++;
         window_frames++;
-        double window_elapsed=o3now()-window_start;
+        double window_now=o3now();
+        double window_elapsed=window_now-window_start;
         if(window_elapsed>=.5) {
+            uint64_t cycle_now=o3cycles();
+            double cycles_per_second=(double)(cycle_now-window_cycles)/window_elapsed;
+            double average_render=window_frames?(double)render_cycles/window_frames:0;
             app.fps=window_frames/window_elapsed;
+            app.headroom=average_render>0?cycles_per_second/average_render:app.fps;
             window_frames=0;
-            window_start=o3now();
+            render_cycles=0;
+            window_cycles=cycle_now;
+            window_start=window_now;
         }
+        pace_frame(start,frames_total);
     }
     double total=o3now()-start;
-    printf("openui3d CPU / %d frames %.1f FPS / %d triangles\n",frames_total,frames_total/fmaxf(total,.001f),app.rr.tri_count);
+    printf("openui3d CPU / %d frames %.1f FPS cap %.1f render headroom / %d triangles\n",
+           frames_total,frames_total/fmaxf(total,.001f),app.headroom,app.rr.tri_count);
     kui_close(0);
     return 0;
 }

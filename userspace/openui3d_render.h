@@ -10,6 +10,7 @@
 
 #define O3W 480
 #define O3H 270
+#define O3SCENE_X (O3W*.5f-38.f)
 #define O3MAX_TRIS 24576
 #define O3MAX_OBJECTS 640
 
@@ -264,7 +265,7 @@ typedef struct {
 static O3PVert o3project(O3CVert v, const O3Camera *c) {
     float iz = 1.f/fmaxf(v.z,.0001f);
     return (O3PVert){
-        O3W*.5f - 38.f + v.x*iz*c->focal,
+        O3SCENE_X + v.x*iz*c->focal,
         O3H*.5f - v.y*iz*c->focal,
         iz,
         v.shade*iz,
@@ -421,10 +422,11 @@ static void o3render_draw(O3Render *r, const O3Camera *camera) {
             }
         }
         if (pc<3) continue;
-        /* Backface culling. Camera space looks down +z; front normals point toward -z. */
+        /* The camera basis is left-handed (forward is +z), so front-facing
+           triangles have positive z cross products in this coordinate space. */
         O3Vec ab=o3v(poly[1].x-poly[0].x,poly[1].y-poly[0].y,poly[1].z-poly[0].z);
         O3Vec ac=o3v(poly[2].x-poly[0].x,poly[2].y-poly[0].y,poly[2].z-poly[0].z);
-        if (!tri->double_sided && o3cross(ab,ac).z >= 0) continue;
+        if (!tri->double_sided && o3cross(ab,ac).z <= 0) continue;
         uint32_t base=tri->color;
         float metal=tri->metal;
         float emissive=tri->emissive;

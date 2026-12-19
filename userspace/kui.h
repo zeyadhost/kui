@@ -42,4 +42,8 @@ static inline int kui_close(unsigned id) {
 static inline int kui_viewport(unsigned id, int32_t size[2]) {
     return syscall(KUI_SURFACE, 5, size, id);
 }
+/* Set a short UTF-8 desktop/taskbar title for an existing surface. */
+static inline int kui_window_title(unsigned id, const char *title) {
+    return syscall(KUI_SURFACE, 7, title, id);
+}
 #endif

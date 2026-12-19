@@ -2,6 +2,7 @@
 """Host-side deterministic checks for the native OpenUI 3D parser and rasterizer."""
 from pathlib import Path
 import hashlib
+import os
 import struct
 import subprocess
 import sys
@@ -16,6 +17,15 @@ compile_cmd = [
     str(root / "userspace/openui3d.c"), "-lm", "-o", str(binpath),
 ]
 subprocess.run(compile_cmd, check=True, cwd=root)
+unitpath = build / "openui3d-unit-asan"
+subprocess.run([
+    "cc", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+    "-fsanitize=address,undefined", str(root / "scripts/test-openui3d-unit.c"),
+    "-lm", "-o", str(unitpath),
+], check=True, cwd=root)
+unitenv = dict(os.environ)
+unitenv["ASAN_OPTIONS"] = "detect_leaks=0"
+subprocess.run([str(unitpath)], check=True, cwd=root, env=unitenv)
 
 
 def run(*args, expect=0):

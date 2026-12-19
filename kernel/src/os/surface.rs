@@ -12,16 +12,23 @@ impl KuiOs {
         {
             self.close(window.id)
         }
-        for (pid, name) in live {
+        for (pid, name, custom_title) in live {
             let kind = WindowKind::Surface(pid);
-            if self.shell.windows.iter().any(|w| w.kind == kind) {
+            let title = if custom_title {
+                name
+            } else {
+                format!(
+                    "{}  [{}]",
+                    name.rsplit('/').next().unwrap_or("Application"),
+                    pid.0
+                )
+            };
+            if let Some(window) = self.shell.windows.iter_mut().find(|w| w.kind == kind) {
+                if window.title != title {
+                    window.title = title;
+                }
                 continue;
             }
-            let title = format!(
-                "{}  [{}]",
-                name.rsplit('/').next().unwrap_or("Application"),
-                pid.0
-            );
             let win = self.create_window(kind, &title, self.center_window(528, 332));
             self.shell.windows.push(win);
             self.shell.prompt_focused = false;
