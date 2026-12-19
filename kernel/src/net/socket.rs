@@ -223,6 +223,9 @@ impl Socket {
             return Err(-101);
         }
         if !self.stream {
+            if let Some(error) = self.error {
+                return Err(error);
+            }
             self.peer = Some(addr);
             return Ok(0);
         }
@@ -310,7 +313,7 @@ impl Socket {
         let readable = !self.datagrams.is_empty() || !self.recv.is_empty()
             || self.pending.iter().any(|child| child.phase == Phase::Open)
             || self.phase == Phase::Done;
-        let writable = !self.stream || (self.phase == Phase::Open && self.send.is_none());
+        let writable = (!self.stream && !self.shutdown) || (self.phase == Phase::Open && self.send.is_none());
         (if readable {events & 1} else {0}) | (if writable {events & 4} else {0})
             | (if self.error.is_some() {8} else {0}) | (if self.phase == Phase::Done {16} else {0})
     }
@@ -321,6 +324,9 @@ impl Socket {
         copy: impl FnOnce(Address, &[u8]) -> Result<(), i64>,
     ) -> Result<i64, i64> {
         if !self.stream {
+            if let Some(error) = self.error {
+                return Err(error);
+            }
             let (src, bytes) = self.datagrams.front().ok_or(-11i64)?;
             let len = n.min(bytes.len());
             copy(*src, &bytes[..len])?;
@@ -372,6 +378,9 @@ impl Socket {
         }) as i32
     }
     fn service(&mut self) {
+        if self.phase == Phase::Done {
+            return;
+        }
         if !self.stream {
             let mut net = NET.lock();
             net.udp_inbox.retain_mut(|d| {
@@ -395,9 +404,6 @@ impl Socket {
             return;
         }
         let Some(peer) = self.peer else { return };
-        if self.phase == Phase::Done {
-            return;
-        }
         while let Some((hdr, data)) = pop_tcp_segment(peer.ip, peer.port, self.port) {
             if hdr.flags & TCP_RST != 0 {
                 self.error = Some(if self.phase == Phase::Connecting {
@@ -468,6 +474,26 @@ impl Drop for Socket {
         }
     }
 }
+// A queued TCP retransmit or an old UDP socket must never follow the
+// next association, even when the new lease has the same address. Leave
+// descriptors visible to their owners so poll/read can report ENETDOWN.
+#[cfg(feature = "lab-https")]
+pub(super) fn retire_wifi_sockets() {
+    for handle in SOCKETS.lock().iter().filter_map(Weak::upgrade) {
+        let mut socket = handle.lock();
+        socket.shutdown = true;
+        socket.error = Some(-100);
+        socket.phase = Phase::Done;
+        socket.send = None;
+        socket.recv.clear();
+        socket.datagrams.clear();
+        for child in &mut socket.pending {
+            child.shutdown = true;
+        }
+        socket.pending.clear();
+    }
+}
+
 pub fn service() {
     let mut list = SOCKETS.lock();
     list.retain(|w| {

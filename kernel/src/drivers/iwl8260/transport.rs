@@ -11,7 +11,7 @@ use super::{
     Log, Outcome, Output, Timer,
 };
 use crate::{drivers::pci::PciDevice, mm::phys_to_virt};
-use alloc::{format, vec::Vec};
+use alloc::{format, vec, vec::Vec};
 use core::{
     ptr,
     sync::atomic::{fence, Ordering},
@@ -414,7 +414,7 @@ impl Radio {
         }
         if self.rx != closed as u8 {
             fence(Ordering::Acquire);
-            let mut data = Zeroizing::new([0; PAGE]);
+            let mut data = Zeroizing::new(vec![0u8; PAGE]);
             let page = self.mem(usize::from(self.rx) * PAGE);
             unsafe {
                 ptr::copy_nonoverlapping(page, data.as_mut_ptr(), PAGE);
@@ -454,9 +454,12 @@ impl Radio {
         self.write(0x460, u32::from(self.tx));
         self.receive(1_000_000, "command timeout", |e| e.pending.is_none())
     }
-    fn command_reply(&mut self, id: u16, data: &[u8]) -> Result<Vec<u8>> {
+    fn capture_reply(&mut self, id: u16, data: &[u8]) -> Result<()> {
         self.events.expect_reply(id, self.tx)?;
-        self.command(id, data)?;
+        self.command(id, data)
+    }
+    fn command_reply(&mut self, id: u16, data: &[u8]) -> Result<Vec<u8>> {
+        self.capture_reply(id, data)?;
         self.events.reply.take().ok_or("missing command reply")
     }
 
@@ -648,6 +651,7 @@ impl Radio {
             super::desktop::scanned(self.events.survey.snapshot());
         }
         if scan_only {
+            self.events.survey.report(output);
             return Ok(Outcome::Complete);
         }
         self.stage = "network selection";
@@ -659,7 +663,12 @@ impl Radio {
             self.stage = "pre-join MCC refresh";
             self.log_chub(log);
             log("wifi: refreshing MCC before join");
-            plan = self.channel_plan(board, log)?;
+            self.capture_reply(0xc8, &super::regulatory::mcc_request())?;
+            plan = self
+                .events
+                .finish_join_refresh(board, crate::boot_argument(b"wifi-indoor=confirmed"))?;
+            log(&format!("wifi: {}", plan.summary()));
+            self.log_chub(log);
         }
         self.events.arm_station(&mut ap, &plan)?;
         let channel = plan
@@ -1201,6 +1210,9 @@ impl super::desktop::Device for Connected {
     }
     fn stop(&mut self) -> core::result::Result<(), StopError> {
         self.radio.log_chub(&mut super::desktop::record_chub);
+        if let Some((kind, reason)) = self.radio.events.disconnect {
+            crate::serial_println!("wifi: desktop {kind} reason={reason}");
+        }
         self.radio
             .stop(&mut |line| crate::serial_println!("{line}"))?;
         crate::mm::pmm::free_contiguous(self.radio.dma as u64, PAGES);

@@ -185,6 +185,71 @@ def guest_pair():
         assert sent.wait(35), "Start did not pair"
         time.sleep(1)
         snap("setup-paired")
+        if desktop_wifi:
+            # First request on the original lease, before Terminal or reboot.
+            keys("meta_l", "ret")
+            time.sleep(.5)
+            type_line("make a network meter")
+            assert meter_partial.wait(20), "Missing mid-stream pause for network meter"
+            # Wait for the desktop tick to render the partial statement before chunk 2 arrives.
+            until = time.monotonic() + 5
+            while time.monotonic() < until:
+                if b"gateway: first statement [Intel 8260 bound]" in (temp/"first.log").read_bytes():
+                    break
+                time.sleep(.1)
+            else:
+                raise AssertionError("Missing partial first statement for network meter")
+            snap("meter-partial")
+            meter_resume.set()
+            until = time.monotonic() + 20
+            while time.monotonic() < until:
+                if b"[WIDGET] Installed network-meter" in (temp/"first.log").read_bytes():
+                    break
+                time.sleep(.2)
+            else:
+                raise AssertionError("network-meter widget did not apply after streamed reply")
+            snap("meter")
+            keys("meta_l", "ret")
+            time.sleep(.5)
+            type_line("show me what is running")
+            assert procs_partial.wait(20), "Missing mid-stream pause for Processes"
+            snap("procs-partial")
+            procs_resume.set()
+            until = time.monotonic() + 20
+            while time.monotonic() < until:
+                log_bytes = (temp/"first.log").read_bytes()
+                if log_bytes.count(b"gateway: client finished [Intel 8260 bound]") >= 3:
+                    break
+                time.sleep(.2)
+            else:
+                raise AssertionError("Processes streamed reply did not finish cleanly")
+            snap("procs")
+            trace = (temp/"first.log").read_bytes()
+            assert b"partial response" not in trace and b"[AI ERR]" not in trace
+            keys("meta_l", "ret")
+            time.sleep(.5)
+            type_line("fixture stop")
+            time.sleep(.8)
+            snap("stop")
+            keys("meta_l", "ret")
+            time.sleep(.5)
+            type_line("fixture fault")
+            time.sleep(.8)
+            keys("f1")
+            path = snap("stop-history")
+            has_row = runpy.run_path("scripts/check-boot-console.py")["has_row"]
+            for line in ("connected, POST sent", "HTTP 200", "first statement",
+                         "closing", "wiping", "finish", "end",
+                         "stopped at request: exit 42", "stopped at request: CPU fault 6"):
+                assert has_row(path, "gateway: " + line + " [Intel 8260 bound]"), line
+            assert has_row(path, "gateway: fault vec=6 rip=0x")
+            trace = (temp/"first.log").read_bytes()
+            assert b"gateway: paired [Intel 8260 bound]" in trace
+            assert b"gateway: stopped at request: exit 42 [Intel 8260 bound]" in trace
+            assert b"gateway: fault vec=6 rip=0x" in trace
+            assert b"make a network meter" not in trace and fingerprint.encode() not in trace
+            print("Paired Run streamed multi-chunk meter and Processes before reboot. F1 showed sub-stages and fault RIP.")
+            keys("esc")
         keys("f3")
         time.sleep(.5)
         type_line("gateway status")
@@ -270,6 +335,18 @@ fn label(_: &Row) -> Zeroizing<String> { Zeroizing::new("[name hidden]".into()) 
     path.write_text(source + """
 fn execute(devices: &[PciDevice], operation: Operation, log: &mut super::Log) -> Result<()> {
     super::fixture::cycle(super::Timer::new()?, log)?;
+    use crate::net::socket;
+    static PREVIOUS: spin::Mutex<Option<[socket::Handle; 2]>> = spin::Mutex::new(None);
+    if let Some(old) = PREVIOUS.lock().take() {
+        for h in &old {
+            let mut s = h.lock();
+            assert_eq!(s.socket_error(), 100);
+            assert!(s.write(None, &[0]).is_err());
+        }
+        log("fixture: prior TCP and UDP handles retired");
+    }
+    let stats = crate::net::stats();
+    assert!(!stats.dhcp_bound && stats.ip == [0;4] && stats.dns == [0;4] && stats.arp_entries == 0);
     use super::{desktop, ipv4, Timer, survey::Survey};
     use crate::drivers::virtio_net as nic;
     use core::sync::atomic::AtomicUsize;
@@ -281,17 +358,19 @@ fn execute(devices: &[PciDevice], operation: Operation, log: &mut super::Log) ->
     if matches!(operation, Operation::Scan) && JOINS.load(Ordering::Relaxed) == 1 {
         return Err("fixture scan failure");
     }
-    let plan = super::fixture::plan(log)?;
+    let (plan, mut rx) = super::fixture::plan(log)?;
     let mut survey = match &operation {
         Operation::Join(keys, selected) => Survey::for_network(&keys.ssid).select(Some(*selected)),
         _ => Survey::default(),
     };
-    for (i, ch) in [40u8, 1, 11].into_iter().enumerate() {
+    for (i, ch) in [40u8, 1, 11, 1, 11, 1, 11, 1, 11, 1].into_iter().enumerate() {
         let mut f = alloc::vec![0u8; 36];
         f[0] = 0x80;
         f[4..10].fill(255);
         f[10] = 2;
         f[16] = 2;
+        f[15] = i as u8;
+        f[21] = i as u8;
         f[32] = 100;
         f[34] = if i == 1 { 1 } else { 17 };
         f.extend([0, 1, 65 + ch]);
@@ -299,17 +378,29 @@ fn execute(devices: &[PciDevice], operation: Operation, log: &mut super::Log) ->
         else { f.extend([1, 4, 0x82, 0x84, 11, 22]); }
         f.extend([3, 1, ch, 5, 4, 1, 2, 0, 0]);
         if i == 0 { f.extend(super::wpa::RSNE); }
+        if i == 9 {
+            let mut sae = super::wpa::RSNE.to_vec();
+            sae[19] = 8;
+            sae[20] = 0xc0;
+            f.extend(sae);
+        }
         let mut data = (f.len() as u32).to_le_bytes().to_vec();
         data.extend(f);
         data.extend(3u32.to_le_bytes());
-        survey.observe(&data, ch.into(), -42 - 17 * i as i16, 1, &plan);
+        survey.observe(&data, ch.into(), -42 - 5 * i as i16, 1, &plan);
     }
     let rows = survey.snapshot();
-    assert!(rows.len() == 3 && rows[0].security == Security::Wpa2);
+    assert!(rows.len() == 10 && rows[0].security == Security::Wpa2);
+    assert!(rows[9].security == Security::Sae);
+    if matches!(operation, Operation::Scan) {
+        survey.report(&mut |line, _| log(line));
+    }
     scanned(rows.clone());
     if let Operation::Join(keys, selected) = operation {
         assert!(keys.ssid == rows[0].name && selected == rows[0].identity);
-        let ap = survey.result.ok_or("fixture station missing")?;
+        let mut ap = survey.result.ok_or("fixture station missing")?;
+        rx.arm_station(&mut ap, &plan)?;
+        rx.check_tx()?;
         assert_eq!(&ap.phy()[16..20], &[0, 40, 0, 0]);
         log("fixture: approved OFDM primary 40, width 20 MHz");
         let join = JOINS.fetch_add(1, Ordering::Relaxed);
@@ -323,7 +414,13 @@ fn execute(devices: &[PciDevice], operation: Operation, log: &mut super::Log) ->
                 _ => Some(ipv4::DHCP_ACK),
             })
         })?;
-        let mac = nic::init(devices).ok_or("missing fixture NIC")?;
+        // The virtio adapter models the wire and lives for the VM lifetime.
+        static MAC: spin::Once<Option<[u8; 6]>> = spin::Once::new();
+        let mac = MAC.call_once(|| nic::init(devices)).ok_or("missing fixture NIC")?;
+        *PREVIOUS.lock() = Some([
+            socket::open(true, true).map_err(|_| "fixture TCP")?,
+            socket::open(false, true).map_err(|_| "fixture UDP")?,
+        ]);
         connected(rows[0].clone());
 """ + radio + """
     }
@@ -351,11 +448,19 @@ def join_panel(label):
 
     wait(b"fixture: BAR pair restored")
     wait(b"wifi: CHUB id=01c9 flags=00000000 len=4 mcc=3030 source=7 n=2")
+    wait(b"wifi: CHUB id=01c9 flags=b8000000 len=4 mcc=3030 source=7 n=1")
     wait(b"wifi: NVM req id=1 off=0 len=2048 reply off=0 len=64 type=0 status=0 rx=72")
     wait(b"wifi: NVM req id=12 off=0 len=2048 reply off=0 len=8 type=0 status=0 rx=16")
     if label == "first":
+        wait(b"unique BSS=10 saturated=no")
+        wait(b"SAE=1 transition=0 MFPR=1 MFPC=1")
         capture("available")
-        keys("down", "ret", "esc", "up")
+        keys("pgdn", "end")
+        capture("crowded")
+        keys("ret", "ret")
+        capture("sae")
+        assert log.read_bytes().count(b"fixture: BAR pair restored") == 1, "SAE attempted a join"
+        keys("esc", "home", "down", "ret", "esc", "up")
     keys("ret")
     if label == "first":
         capture("passphrase")
@@ -407,12 +512,45 @@ def join_panel(label):
         def pixels(name, crop):
             return subprocess.check_output([shutil.which("magick") or "convert",
                 temp/(name + ".png"), "-crop", crop, "-depth", "8", "gray:-"])
+        # Compact tray, 1280x720. Compare the actual 16x16 glyph, not the clock.
+        icon = "16x16+1133+694"
+        down = pixels("available", icon)
+        up = pixels("connected", icon)
+        assert down == pixels("dhcp-offer", icon) and down != up
+        assert len(set(down)) > 1 and len(set(up)) > 1
         # Verify distinct error messages and the IPv4/DNS rows appear at 1280x720.
         status = "480x18+379+528"
         errors = [pixels(name, status) for name in ("handshake-error", "dhcp-offer", "dhcp-ack", "dhcp-nak")]
         assert len(set(errors)) == 4 and all(min(row) < 100 for row in errors)
         for y in (302, 331):
             assert min(pixels("details", f"160x20+529+{y}")) < 100
+    if label in ("first", "disconnect"):
+        keys("d")
+        wait(b"desktop disconnected, DMA off")
+        if label == "first":
+            capture("disconnected")
+            assert pixels("disconnected", icon) == down
+        keys("r")
+        wait(b"fixture: prior TCP and UDP handles retired")
+        keys("ret", "ret")
+        time.sleep(.4)
+        assert log.read_bytes().count(b"fixture: BAR pair restored") == 11
+        fresh = secrets.token_hex(5)
+        keys(*fresh, "ret")
+        wait(b"[net] Intel 8260 online, DHCP bound", 2)
+        assert fresh.encode() not in log.read_bytes() and fresh.encode() not in disk.read_bytes()
+        if label == "disconnect":
+            keys("d")
+            wait(b"fixture held, PCI master off, DMA arena retained")
+            keys("r", "ret")
+            time.sleep(.5)
+            assert log.read_bytes().count(b"fixture: BAR pair restored") == 12
+            print("Contained stop blocked further scans.")
+        else:
+            capture("reconnected")
+            assert pixels("reconnected", icon) == up
+            print("Tray followed DHCP, disconnect and rejoin.")
+            print("Manual rescan required fresh input and adopted a second lease.")
     print("Wi-Fi panel restored both BAR words across 10 operations, handled M3, OFFER/ACK timeouts and NAK, then adopted the lease")
 
 
@@ -447,30 +585,120 @@ def panel_input():
 
 
 def install_desktop_fixture(root):
-    # Stand in only for the physical device and its already verified ACK.
-    # Use the production handoff, NIC registration, guest stack and vault.
+    # Stand in only for the physical DMA ring and its already verified ACK.
+    # Exercise the real Connected -> Station::send -> Probe::protect ->
+    # Beacon::descriptor path on the unmodified 16 KiB task kernel stack.
     kernel = temp/"kernel"
     shutil.copytree("kernel", kernel, ignore=shutil.ignore_patterns("target"))
     for name in ("assets", "openui-core", "userspace", "build", "bridge"):
         (temp/name).symlink_to(Path(name).resolve())
     with (kernel/"Cargo.toml").open("a") as f:
         f.write("\n[workspace]\n")
+
+    def patch_file(rel, old, new):
+        p = kernel/"src"/rel
+        s = p.read_text()
+        assert s.count(old) == 1, f"expected unique marker in {rel}"
+        p.write_text(s.replace(old, new, 1))
+
+    def append_file(rel, code):
+        with (kernel/"src"/rel).open("a") as f:
+            f.write(code)
+
+    append_file("main.rs", """
+pub(crate) static FIXTURE_DESC_SP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub(crate) static FIXTURE_READ_MAX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub(crate) static FIXTURE_WRITE_MAX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+""")
+    patch_file("drivers/iwl8260/association.rs",
+               "        addr.checked_add(59 + frame.len() as u32)",
+               """        let here: usize;
+        unsafe { core::arch::asm!("mov {}, rsp", out(reg) here, options(nostack, nomem, preserves_flags)) };
+        crate::FIXTURE_DESC_SP.store(here, core::sync::atomic::Ordering::Relaxed);
+        addr.checked_add(59 + frame.len() as u32)""")
+    append_file("drivers/iwl8260/association.rs", """
+pub(super) fn fixture_ap() -> Beacon {
+    Beacon {
+        bssid: [2; 6], channel: 8, band: Band::Low, tx_mask: 1, rx_mask: 1, dbm: -50,
+        ssid: Vec::new(), rates: Vec::new(), ht: false, caps: 0, basic: 1, rate_index: 0,
+        rsne: Vec::new(), gp2: 0, interval: 100, tsf: 0, dtim: None, secured: true,
+    }
+}
+""")
+    append_file("drivers/iwl8260/ccmp.rs", """
+impl Probe {
+    pub(super) fn fixture_online(&mut self, lease: DhcpMessage) {
+        self.status = Some(1);
+        self.offer = Some(lease);
+        self.reply = Some(lease);
+        self.start_desktop().unwrap();
+    }
+}
+""")
+    patch_file("drivers/iwl8260/transport.rs",
+               "        r.submit(slot, &tx)?;\n        drop(tx);\n        let (wait, reason)",
+               """        if r.dma == 0 {
+            core::hint::black_box(&tx);
+            r.events.data.as_mut().unwrap().status = Some(1);
+            return r.timer.poll(100_000, "fixture TX timeout", || Ok(crate::drivers::virtio_net::send_frame(frame)));
+        }
+        r.submit(slot, &tx)?;
+        drop(tx);
+        let (wait, reason)""")
+    patch_file("drivers/iwl8260/transport.rs",
+               "        let mut station = self.station()?;",
+               """        if self.radio.dma == 0 {
+            use crate::drivers::virtio_net as nic;
+            if !nic::link_up() { return Err("fixture disconnected"); }
+            return Ok(nic::recv_frame(frame).unwrap_or(0));
+        }
+        let mut station = self.station()?;""")
+    patch_file("drivers/iwl8260/transport.rs",
+               "        self.radio.log_chub(&mut super::desktop::record_chub);",
+               """        if self.radio.dma == 0 { return Ok(()); }
+        self.radio.log_chub(&mut super::desktop::record_chub);""")
+    append_file("drivers/iwl8260/transport.rs", """
+pub(super) fn fixture(dev: &PciDevice, mac: [u8; 6], lease: super::ipv4::DhcpMessage) -> Connected {
+    let timer = Timer::new().unwrap();
+    let mut radio = Radio::new(dev, timer, 0, 0);
+    let ap = association::fixture_ap();
+    let keys = DataKeys { pair: Zeroizing::new([0; 16]), group: Zeroizing::new([0; 16]), id: 1, rsc: 0 };
+    let mut data = super::ccmp::Probe::new(&ap, mac, 1, &keys);
+    data.fixture_online(lease);
+    radio.events.data = Some(data);
+    Connected { radio, link: Handoff { mac, lease, ap, keys, start: timer.now() } }
+}
+""")
+    patch_file("task/sched/inet.rs",
+               "        let result = transfer(task.image.as_ref()?, task.files.as_mut()?, &h, f, false);",
+               """        let top = rsp as usize + core::mem::size_of::<TrapFrame>();
+        let watch = matches!(f.rax, 0 | 1) && h.lock().is_stream();
+        if watch {
+            assert_eq!(task.kernel_stack_top as usize, top);
+            crate::FIXTURE_DESC_SP.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
+        let result = transfer(task.image.as_ref()?, task.files.as_mut()?, &h, f, false);
+        if watch && matches!(result, Ok(n) if n > 0) {
+            let sp = crate::FIXTURE_DESC_SP.load(core::sync::atomic::Ordering::Relaxed);
+            if sp != 0 {
+                let used = top - sp;
+                let slot = if f.rax == 0 { &crate::FIXTURE_READ_MAX } else { &crate::FIXTURE_WRITE_MAX };
+                if used > slot.load(core::sync::atomic::Ordering::Relaxed) {
+                    slot.store(used, core::sync::atomic::Ordering::Relaxed);
+                    crate::serial_println!("fixture: 8260-tx-stack syscall={} used={} limit=16384", f.rax, used);
+                }
+            }
+        }""")
+
     path = kernel/"src/drivers/iwl8260/mod.rs"
     marker = 'output("wifi: 8086:24f3 absent, skipped", None);'
     source = path.read_text()
     assert source.count(marker) == 1
     radio = """
-                struct TestRadio(Timer);
-                impl desktop::Device for TestRadio {
-                    fn send(&mut self, f: &[u8]) -> Result<()> {
-                        // The physical radio waits for completion. The fixture's
-                        // virtio ring can temporarily run out of free descriptors.
-                        self.0.poll(100_000, "fixture TX timeout", || Ok(nic::send_frame(f)))
-                    }
-                    fn recv(&mut self, f: &mut [u8]) -> Result<usize> {
-                        if !nic::link_up() { return Err("fixture disconnected"); }
-                        Ok(nic::recv_frame(f).unwrap_or(0))
-                    }
+                struct FixtureRadio(crate::iwl8260::transport::Connected);
+                impl desktop::Device for FixtureRadio {
+                    fn send(&mut self, f: &[u8]) -> Result<()> { self.0.send(f) }
+                    fn recv(&mut self, f: &mut [u8]) -> Result<usize> { self.0.recv(f) }
                     fn stop(&mut self) -> core::result::Result<(), StopError> { Ok(()) }
                 }
                 let lease = ipv4::DhcpMessage {
@@ -478,9 +706,16 @@ def install_desktop_fixture(root):
                     subnet_mask: [255,255,255,0], server_id: [10,0,2,2],
                     router: [10,0,2,2], dns: [10,0,2,2],
                 };
-                desktop::attach(mac, lease, alloc::boxed::Box::new(TestRadio(Timer::new().unwrap())));
+                desktop::attach(mac, lease, alloc::boxed::Box::new(FixtureRadio(
+                    crate::iwl8260::transport::fixture(&devices[0], mac, lease))));
     """
     if panel:
+        # Fail the second stop with BME confirmed off but the arena held.
+        radio = radio.replace("Result<(), StopError> { Ok(()) }", """Result<(), StopError> {
+            if JOINS.load(Ordering::Relaxed) == 6 {
+                Err(StopError::Contained("fixture held"))
+            } else { Ok(()) }
+        }""")
         install_panel_fixture(kernel, radio)
     else:
         path.write_text(source.replace(marker, """
@@ -543,10 +778,21 @@ def provision_tls():
     shutil.copytree("build/wifi-root" if desktop_usb else "build/iso_root", root)
     if desktop_wifi:
         install_desktop_fixture(root)
-    subprocess.run(["build/tools/sdk/bin/musl-gcc", "-Os", "-march=x86-64", "-mno-avx", "-static",
+    # Abort just the test client after BEGIN, before any network access.
+    client = Path("userspace/gateway.c")
+    if desktop_wifi:
+        src = client.read_text()
+        marker = '    int ok = 0;\n    if (!n) {'
+        assert src.count(marker) == 1
+        client = temp/"gateway.c"
+        client.write_text(src.replace(marker, """
+    if (!strcmp(prompt, "fixture stop")) _exit(42);
+    if (!strcmp(prompt, "fixture fault")) __builtin_trap();
+""" + marker))
+    subprocess.run(["build/tools/sdk/bin/musl-gcc", "-Iuserspace", "-Os", "-march=x86-64", "-mno-avx", "-static",
                     "-fno-pie", "-no-pie", "-Wl,-z,separate-code", "-Ibuild/tools/bearssl-0.6/inc", "-Ibuild",
                     f"-DGATEWAY_FIXTURE={tcp.getsockname()[1]}", f'-DFIXTURE_DNS="10.0.2.2:{udp.getsockname()[1]}"',
-                    "-o", root/"boot/gateway.elf", "userspace/gateway.c",
+                    "-o", root/"boot/gateway.elf", client,
                     "build/tools/bearssl-0.6/build/libbearssl.a"], check=True)
     subprocess.run([sys.executable, "scripts/pack-bin.py", root/"boot"], check=True)
     if desktop_usb:
@@ -562,7 +808,10 @@ def provision_tls():
     def serve():
         token = encode(os.urandom(32))
         errors = [] if desktop_wifi else ["date", "dns", "tls", "skew", "publish", "cancel"]
-        actions = errors + ["publish", "fetch", "fetch", "fetch", "dns", "ask", "desktop"]
+        actions = errors + ["publish", "fetch", "fetch", "fetch"]
+        if desktop_wifi:
+            actions.extend(["meter", "processes"])
+        actions += ["dns", "ask", "desktop"]
         for action in (["desktop"] if provider_keys else actions):
             query, address = udp.recvfrom(1024)
             dns_name = b"\x03api\x0ctokenfactory\x06nebius\x03com" if provider_keys else b"\x02ok\x04test"
@@ -602,7 +851,7 @@ def provision_tls():
                     channel.sendall(b"HTTP/1.1 400 Bad Request\r\nDate: "+date+b"\r\nContent-Length: 0\r\n\r\n")
                     req.close()
                     continue
-                if action in ("ask", "desktop"):
+                if action in ("ask", "desktop", "meter", "processes"):
                     assert path == b"/v1/chat/completions"
                     if not secrets.compare_digest(headers[b"authorization"], b"Bearer " + secret):
                         raise AssertionError("incorrect bearer")
@@ -613,23 +862,55 @@ def provision_tls():
                     assert data["stream"] and "OpenUI Lang" in prompt
                     assert prompt == runpy.run_path("bridge/bridge.py")["SYSTEM_PROMPT"]
                     assert Path("bridge/examples/dashboard.oui").read_text(encoding="utf-8") in prompt
-                    assert data["messages"][1]["content"].endswith("User request: test window")
+                    question = ("make a network meter" if action == "meter" else
+                                "show me what is running" if action == "processes" else "test window")
+                    assert data["messages"][1]["content"].endswith("User request: " + question)
                     if first_chunk_delay:
                         print(f"Holding first reply for {first_chunk_delay}s", flush=True)
                         time.sleep(first_chunk_delay)
                     channel.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
-                    stream = b": comment\r\n\r\n"
-                    for chunk in ['root = Window("Sta', 'tus", 440, 280, [ok, warn])\n',
-                                  'ok = Callout("success", "Saved", "Stored on disk.")\n',
-                                  'warn = Callout("warning", "Low space", "Remove a saved tool.")']:
-                        if action == "desktop":
-                            chunk = chunk.replace('"warning"', '"error"')
-                        delta = {"choices":[{"delta":{"content":chunk}}]}
-                        stream += b"data: "+json.dumps(delta).encode()+b"\r\n\r\n"
-                    stream += b"data: [DONE]\n\n"
-                    for offset in range(0,len(stream),13):
-                        chunk = stream[offset:offset+13]
-                        channel.sendall(b"%x\r\n"%len(chunk)+chunk+b"\r\n")
+                    def send_part(raw):
+                        for off in range(0, len(raw), 13):
+                            piece = raw[off:off+13]
+                            channel.sendall(b"%x\r\n" % len(piece) + piece + b"\r\n")
+                    def sse_chunk(text):
+                        return b"data: " + json.dumps({"choices": [{"index": 0, "delta": {"content": text}}]}).encode() + b"\r\n\r\n"
+                    if action == "meter":
+                        send_part(b": comment\r\n\r\n" + sse_chunk('root = TaskbarWidget("network-meter", 0, "Net", net.rx + " RX")\n'))
+                        time.sleep(.25)
+                        meter_partial.set()
+                        assert meter_resume.wait(20), "meter mid-stream pause timed out"
+                        tail = (sse_chunk('net = Query("sys.net", {}, {rx: 0, tx: 0})')
+                                + b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\r\n\r\n'
+                                + b'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":15,"total_tokens":25}}\r\n\r\n'
+                                + b"data: [DONE]\n\n")
+                        send_part(tail)
+                    elif action == "processes":
+                        head = (b": comment\r\n\r\n"
+                                + sse_chunk('root = Window("Processes", 540, 400, [summary, ')
+                                + sse_chunk('tbl, note])\n')
+                                + sse_chunk('summary = Stat("Running", procs.count)\n'))
+                        send_part(head)
+                        time.sleep(.25)
+                        procs_partial.set()
+                        assert procs_resume.wait(20), "processes mid-stream pause timed out"
+                        tail = (sse_chunk('tbl = Table(["PID", "Name"], procs.rows)\n')
+                                + sse_chunk('procs = Query("sys.procs", {}, {count: 0, rows: []})\n')
+                                + sse_chunk('note = Text("Snapshot complete")')
+                                + b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\r\n\r\n'
+                                + b'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":34,"total_tokens":46}}\r\n\r\n'
+                                + b"data: [DONE]\n\n")
+                        send_part(tail)
+                    else:
+                        stream = b": comment\r\n\r\n"
+                        for chunk in ['root = Window("Sta', 'tus", 440, 280, [ok, warn])\n',
+                                      'ok = Callout("success", "Saved", "Stored on disk.")\n',
+                                      'warn = Callout("warning", "Low space", "Remove a saved tool.")']:
+                            if action != "ask":
+                                chunk = chunk.replace('"warning"', '"error"')
+                            stream += sse_chunk(chunk)
+                        stream += b"data: [DONE]\n\n"
+                        send_part(stream)
                     channel.sendall(b"0\r\n\r\n")
                     req.close()
                     continue
@@ -681,6 +962,28 @@ polling = threading.Event()
 resume = threading.Event()
 sent = threading.Event()
 served = threading.Event()
+meter_partial = threading.Event()
+meter_resume = threading.Event()
+procs_partial = threading.Event()
+procs_resume = threading.Event()
+
+
+def check_render(cmd):
+    until = time.monotonic() + first_chunk_delay + 24
+    while time.monotonic() < until:
+        path = snap(cmd)
+        pixels = subprocess.check_output([shutil.which("magick") or "convert", str(path), "-depth", "8", "rgb:-"])
+        # Same rendered semantic bars as check-generated.py. Auto-placement
+        # changes the origin between terminal and native Run submissions.
+        def bars(colour):
+            rgb = bytes.fromhex(colour)*3
+            return sum(pixels[i:i+9] == rgb and pixels[i+3840*32:i+3840*32+9] == rgb
+                       for i in (m.start() for m in re.finditer(re.escape(rgb), pixels)))
+        if bars("236542") and bars("875100" if cmd == "terminal" else "A03535"):
+            break
+        time.sleep(.5)
+    else:
+        raise AssertionError("Missing rendered callouts in " + cmd)
 
 
 def test_ask():
@@ -694,21 +997,7 @@ def test_ask():
             keys("meta_l","ret")
             time.sleep(.5)
             type_line("test window")
-        until = time.monotonic() + first_chunk_delay + 24
-        while time.monotonic() < until:
-            path = snap(cmd)
-            pixels = subprocess.check_output([shutil.which("magick") or "convert", str(path), "-depth", "8", "rgb:-"])
-            # Same rendered semantic bars as check-generated.py. Auto-placement
-            # changes the origin between terminal and native Run submissions.
-            def bars(colour):
-                rgb = bytes.fromhex(colour)*3
-                return sum(pixels[i:i+9] == rgb and pixels[i+3840*32:i+3840*32+9] == rgb
-                           for i in (m.start() for m in re.finditer(re.escape(rgb), pixels)))
-            if bars("236542") and bars("875100" if cmd == "terminal" else "A03535"):
-                break
-            time.sleep(.5)
-        else:
-            raise AssertionError("Missing rendered callouts in " + cmd)
+        check_render(cmd)
     assert served.wait(3)
     print("Nebius fixture authenticated and rendered in Run after reboot" if provider_keys else
           "Authenticated TLS 1.2 POST and evaluated SSE from Terminal and Run")
@@ -825,7 +1114,17 @@ if __name__ == "__main__":
                     join_panel(label)
                 test()
             if desktop_wifi:
-                assert b"[net] Intel 8260 online, DHCP bound" in (temp/(label+".log")).read_bytes()
+                log_text = (temp/(label+".log")).read_text(errors="replace")
+                assert "[net] Intel 8260 online, DHCP bound" in log_text
+                peaks = {}
+                for call, used, limit in re.findall(
+                        r"fixture: 8260-tx-stack syscall=(\d+) used=(\d+) limit=(\d+)", log_text):
+                    call_i, used_i, limit_i = int(call), int(used), int(limit)
+                    assert limit_i == 16384 and used_i <= limit_i // 2, (
+                        f"8260 TX stack peak too high on syscall {call_i}: {used_i}/{limit_i}")
+                    peaks[call_i] = max(peaks.get(call_i, 0), used_i)
+                assert 0 in peaks and 1 in peaks, f"Missing 8260 TX stack samples: {peaks}"
+                print(f"Intel 8260 TX stack peak ({label}): read-ACK={peaks[0]} B, write={peaks[1]} B / 16384 B")
             storage = (image if desktop_usb else disk).read_bytes()
             if desktop_usb:
                 assert storage[:offset+512] == before[:offset+512], "boot media or marker modified"
@@ -838,7 +1137,6 @@ if __name__ == "__main__":
                       captures=temp, controls=True) as (keys, snap, rpc):
                 if panel:
                     join_panel("disconnect")
-                    keys("d")
                 else:
                     rpc("set_link", name="nic", up=False)
                 keys("f3")
@@ -847,6 +1145,9 @@ if __name__ == "__main__":
                 history = (temp/"disconnect.log").read_text()
                 if not panel:
                     assert "Intel 8260 offline: fixture disconnected" in history
+                    keys("f1")
+                    has_row = runpy.run_path("scripts/check-boot-console.py")["has_row"]
+                    assert has_row(snap("loss-history"), "wifi: Intel 8260 offline: fixture disconnected")
                 assert history.count("desktop disconnected, DMA off") == 1
                 print("Simulated disconnect retired the interface once.")
         if panel:

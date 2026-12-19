@@ -339,7 +339,12 @@ fn run_dhcp_discovery(mac: [u8; 6], timeout_ms: u32) -> Option<DhcpMessage> {
 
 #[cfg(feature = "lab-https")]
 pub(crate) fn forget_wifi_lease() {
-    without_interrupts(|| *NET.lock() = NetState::new());
+    // The desktop tick runs outside the radio, socket and NET locks.
+    // Invalidate the old route and queued traffic before another join.
+    without_interrupts(|| {
+        *NET.lock() = NetState::new();
+        socket::retire_wifi_sockets();
+    });
     crate::home::clear_resolver();
 }
 
@@ -785,7 +790,7 @@ pub fn stats() -> NetStats {
             ip: st.ip,
             gateway: st.gateway,
             dns: st.dns,
-            // This session cannot regain a lease after the radio retires.
+            // The panel clears the lease on its next tick after link loss.
             dhcp_bound: st.dhcp_bound && (link || adapter_name() != "Intel 8260"),
             rx_packets: st.rx_packets,
             tx_packets: st.tx_packets,
