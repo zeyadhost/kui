@@ -6,6 +6,7 @@ use crate::arch::port::{inb, outb};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyEvent {
     Char(char),
+    Control(u8),
     Backspace,
     Enter,
     Escape,
@@ -384,13 +385,10 @@ fn keyboard_byte(scancode: u8) {
     }
 
     let ev = match scancode {
-        0x2c if st.ctrl != 0 => Some(KeyEvent::Char('\x1a')),
-        0x1f if st.ctrl != 0 => Some(KeyEvent::Char('\x13')),
-        0x10 if st.ctrl != 0 => Some(KeyEvent::Char('\x11')),
-        0x12 if st.ctrl != 0 => Some(KeyEvent::Char('\x05')),
         0x20 if st.ctrl != 0 => Some(KeyEvent::Eof),
         0x2E if st.ctrl != 0 => Some(KeyEvent::Interrupt),
         0x1E if st.ctrl != 0 => Some(KeyEvent::SelectAll),
+        0x39 if st.ctrl != 0 => Some(KeyEvent::Control(0)),
         0x01 => Some(KeyEvent::Escape),
         0x0E => Some(KeyEvent::Backspace),
         0x0F => Some(KeyEvent::Tab),
@@ -399,6 +397,10 @@ fn keyboard_byte(scancode: u8) {
         0x3C => Some(KeyEvent::F2),
         0x3D => Some(KeyEvent::F3),
         0x3F => Some(KeyEvent::F5),
+        sc if st.ctrl != 0 => match scancode_to_char(sc, false) {
+            Some(c) if c.is_ascii_lowercase() => Some(KeyEvent::Control(c as u8 & 0x1f)),
+            _ => None,
+        },
         _ => scancode_to_char(scancode, st.shift != 0).map(KeyEvent::Char),
     };
     if let Some(e) = ev {
@@ -588,13 +590,11 @@ pub(super) fn usb_key(usage: u8, modifiers: u8) {
     let key = match usage {
         0x4B => PageUp,
         0x4E => PageDown,
-        0x1d if modifiers & 0x11 != 0 => Char('\x1a'),
-        0x16 if modifiers & 0x11 != 0 => Char('\x13'),
-        0x14 if modifiers & 0x11 != 0 => Char('\x11'),
-        0x08 if modifiers & 0x11 != 0 => Char('\x05'),
         0x07 if modifiers & 0x11 != 0 => Eof,
         0x06 if modifiers & 0x11 != 0 => Interrupt,
         0x04 if modifiers & 0x11 != 0 => SelectAll,
+        0x2C if modifiers & 0x11 != 0 => Control(0),
+        0x04..=0x1D if modifiers & 0x11 != 0 => Control((b'a' + usage - 4) & 0x1f),
         0x04..=0x1D => Char(char::from(if shift { b'A' } else { b'a' } + usage - 4)),
         0x1E..=0x27 => Char(scancode_to_char(usage - 0x1C, shift).unwrap()),
         0x28 | 0x58 => Enter,

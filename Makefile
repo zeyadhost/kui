@@ -108,6 +108,10 @@ check-ssh: iso
 check-unix: iso
 	python3 scripts/check-unix.py
 
+.PHONY: check-emacs
+check-emacs: iso
+	python3 scripts/check-emacs.py
+
 .PHONY: check-hardware
 check-hardware: iso
 	python3 scripts/check-hardware.py

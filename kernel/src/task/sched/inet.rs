@@ -58,9 +58,39 @@ fn put_addr(img: &UserImage, ptr: u64, len: u64, addr: Address) -> Result<(), i6
     put(img, ptr, len, &bytes)?;
     img.copy_to_user(len, &16u32.to_le_bytes()).ok_or(EFAULT)
 }
+fn task_terminal_stdin(task: &TaskSlot) -> Option<usize> {
+    task.tty
+        .as_ref()
+        .filter(|tty| tty.binding.input)
+        .map(|_| task.stdin.len() - task.stdin_offset)
+}
+
+// Terminal stdin is a blocking interactive input, while a background Linux
+// program's finite stdin behaves like a byte stream that reaches EOF. Keep
+// interactive input not-ready until bytes are queued and preserve EOF polling
+// for non-terminal input, including descriptors duplicated away from fd zero.
+fn poll_fd(
+    files: &Files,
+    fd: u64,
+    events: i16,
+    pipes: &Pipes,
+    terminal_stdin: Option<usize>,
+) -> Result<i16, i64> {
+    if files.stdio(fd) == Some(0) {
+        return Ok(if terminal_stdin == Some(0) { 0 } else { events & 1 });
+    }
+    files.poll(fd, events, pipes)
+}
+
 // Linux pollfd is eight bytes. Negative descriptors are ignored, as in
-// musl's parallel DNS query loop. Sleep via the normal network pump.
-fn poll_fds(img: &UserImage, files: &Files, pipes: &Pipes, f: &TrapFrame) -> Result<i64, i64> {
+// musl's parallel DNS query loop. Sleep and recheck through the normal pump.
+fn poll_fds(
+    img: &UserImage,
+    files: &Files,
+    pipes: &Pipes,
+    terminal_stdin: Option<usize>,
+    f: &TrapFrame,
+) -> Result<i64, i64> {
     if f.rsi > 256 {
         return Err(EINVAL);
     }
@@ -76,7 +106,7 @@ fn poll_fds(img: &UserImage, files: &Files, pipes: &Pipes, f: &TrapFrame) -> Res
         let status = if fd < 0 {
             0
         } else {
-            files.poll(fd as u64, events, pipes).unwrap_or(32)
+            poll_fd(files, fd as u64, events, pipes, terminal_stdin).unwrap_or(32)
         };
         img.copy_to_user(p + 6, &status.to_le_bytes())
             .ok_or(EFAULT)?;
@@ -127,6 +157,7 @@ fn select_fds(
     img: &UserImage,
     files: &Files,
     pipes: &Pipes,
+    terminal_stdin: Option<usize>,
     f: &TrapFrame,
     expired: bool,
 ) -> Result<i64, i64> {
@@ -149,7 +180,7 @@ fn select_fds(
             continue;
         }
         let events = i16::from(want_read) | i16::from(want_write) << 2 | i16::from(want_error) << 1;
-        let status = files.poll(fd, events, pipes)?;
+        let status = poll_fd(files, fd, events, pipes, terminal_stdin)?;
         let hangup = status & (8 | 16) != 0;
         if want_read && (status & 1 != 0 || hangup) {
             set_bit(&mut read_out, fd);
@@ -314,7 +345,13 @@ impl Scheduler {
         if f.rax == 7 {
             let result = {
                 let task = &self.tasks[self.current];
-                poll_fds(task.image.as_ref()?, task.files.as_ref()?, &self.pipes, f)
+                poll_fds(
+                    task.image.as_ref()?,
+                    task.files.as_ref()?,
+                    &self.pipes,
+                    task_terminal_stdin(task),
+                    f,
+                )
             };
             let timeout = f.rdx as i32;
             if result == Ok(0) && timeout != 0 {
@@ -339,6 +376,7 @@ impl Scheduler {
                 img,
                 task.files.as_ref()?,
                 &self.pipes,
+                task_terminal_stdin(task),
                 f,
                 timeout == Some(0),
             );
@@ -384,10 +422,11 @@ pub fn poll_inet() {
             if matches!(f.rax, 7 | 23) {
                 let img = task.image.as_ref().unwrap();
                 let files = task.files.as_ref().unwrap();
+                let terminal_stdin = task_terminal_stdin(task);
                 let result = if f.rax == 7 {
-                    poll_fds(img, files, &sched.pipes, f)
+                    poll_fds(img, files, &sched.pipes, terminal_stdin, f)
                 } else {
-                    select_fds(img, files, &sched.pipes, f, now >= deadline)
+                    select_fds(img, files, &sched.pipes, terminal_stdin, f, now >= deadline)
                 };
                 if result == Ok(0) && now < deadline {
                     continue;
