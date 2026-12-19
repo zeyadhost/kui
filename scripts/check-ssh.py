@@ -4,10 +4,8 @@ real OpenSSH client through QEMU user-mode hostfwd. Hermetic: no network
 beyond loopback. Verifies public-key login, command execution, sequential
 sessions, interactive PTY (including Ctrl-C and Ctrl-D), scp file transfer,
 host-key persistence across reboot, and rejection of an unauthorized key."""
-from contextlib import chdir
 import hashlib
 import os
-from pathlib import Path
 import pty
 import runpy
 import select
@@ -15,6 +13,8 @@ import socket
 import subprocess
 import tempfile
 import time
+from contextlib import chdir
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 prepare = runpy.run_path("scripts/make-home.py")["prepare"]
@@ -47,12 +47,12 @@ def options(port, key, *, first=False):
 
 def ssh_cmd(port, key, *args, timeout=20, first=False):
     cmd = ["ssh", *options(port, key, first=first), DEST, *args]
-    return subprocess.run(cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    return subprocess.run(cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL, check=False)
 
 
 def scp(port, key, src, dst, timeout=30):
     cmd = ["scp", "-O", *options(port, key), str(src), str(dst)]
-    return subprocess.run(cmd, capture_output=True, timeout=timeout)
+    return subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
 
 
 def wait_banner(port, seconds):
