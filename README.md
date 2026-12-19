@@ -445,6 +445,8 @@ Both diagnostics are off by default. For a one-time check, edit the Limine kerne
 
 If you see `RESTORE-FAIL`, reboot into your usual OS and report the result before trying the probe again.
 
+This branch adds an opt-in execution path behind `intel-guc=exec`, selectable from the boot menu without editing files. The driver then boots the GuC: it enables bus mastering, manages forcewake, programs PAT and MOCS, scans the GGTT for free holes without touching occupied entries, uploads the firmware over DMA and establishes CT communication. It registers copy- and render-engine kernel contexts and submits patterned memory-write batches whose results the CPU reads back byte-exact. A blitter fill of the real scanout provides visible evidence, and persistent composition acceleration routes desktop scanout copies through the copy engine with a permanent CPU fallback on any failure. Evidence lines land in `/home/intel-gpu-proof.txt`. **Nothing in this path is hardware-verified yet**; the boot menu entries, expected log lines and failure decodes are documented in the pull request. Default boot remains unchanged.
+
 `make check-hardware` includes an xHCI absolute USB tablet and a test that wakes the display with pointer motion. Boot diagnostics report constant battery, AC adapter and I²C HID IDs found in ACPI tables. Method-based discovery and generic device initialization remain incomplete. Only the matching Latitude 5450 profile enables its embedded controller battery reader and clickpad driver.
 
 ## Audio and networking
