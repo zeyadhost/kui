@@ -161,19 +161,55 @@ pub const XY_FAST_COPY_BLT_SRC_TILE4: u32 = 1 << 31;
 pub const XY_FAST_COPY_BLT_DST_TILE4: u32 = 1 << 30;
 
 /// Dense linear copy of `bytes` (must be a multiple of 4) from src to dst,
-/// both GGTT byte addresses. Modeled as a single row of pitch == bytes.
+/// both GGTT byte addresses. xe keeps pitch/4 and rows inside signed 16
+/// bits, so large copies decompose: page-pitched multi-row commands for the
+/// bulk (exactly how xe_migrate emits them) plus a final one-row command
+/// for the tail, where pitch == remaining length is a pure linear copy.
+/// May emit several commands; returns the total dword count written.
 pub fn xy_fast_copy_blt(out: &mut [u32], src_ggtt: u32, dst_ggtt: u32, bytes: u32) -> usize {
-    debug_assert!(out.len() >= XY_FAST_COPY_BLT_DW);
     debug_assert!(bytes & 3 == 0 && bytes > 0);
     let tile4 = XY_FAST_COPY_BLT_SRC_TILE4 | XY_FAST_COPY_BLT_DST_TILE4;
+    let mut n = 0usize;
+    let mut remaining = bytes;
+    let mut src = src_ggtt;
+    let mut dst = dst_ggtt;
+    while remaining > 0 {
+        if remaining / 4 <= 32767 {
+            // One row of pitch == length: degenerates to a pure linear copy.
+            n += emit_copy_chunk(&mut out[n..], src, dst, remaining, 1, tile4);
+            break;
+        }
+        let rows = (remaining / 4096).min(32767);
+        if rows == 0 {
+            // Unreachable given the branch above, but never loop forever.
+            break;
+        }
+        let chunk = rows * 4096;
+        n += emit_copy_chunk(&mut out[n..], src, dst, 4096, rows, tile4);
+        src = src.wrapping_add(chunk);
+        dst = dst.wrapping_add(chunk);
+        remaining -= chunk;
+    }
+    n
+}
+
+fn emit_copy_chunk(
+    out: &mut [u32],
+    src_ggtt: u32,
+    dst_ggtt: u32,
+    pitch: u32,
+    rows: u32,
+    tile4: u32,
+) -> usize {
+    debug_assert!(out.len() >= XY_FAST_COPY_BLT_DW);
     out[0] = XY_FAST_COPY_BLT_CMD | (XY_FAST_COPY_BLT_DW as u32 - 2);
-    out[1] = XY_FAST_COPY_BLT_DEPTH_32 | bytes | tile4;
+    out[1] = XY_FAST_COPY_BLT_DEPTH_32 | pitch | tile4;
     out[2] = 0;
-    out[3] = (1 << 16) | (bytes / 4);
+    out[3] = (rows << 16) | (pitch / 4);
     out[4] = dst_ggtt;
     out[5] = 0;
     out[6] = 0;
-    out[7] = bytes;
+    out[7] = pitch;
     out[8] = src_ggtt;
     out[9] = 0;
     XY_FAST_COPY_BLT_DW

@@ -589,3 +589,34 @@ fn xy_fast_copy_blt_dense_layout() {
     assert_eq!(out[7], 2048); // src pitch
     assert_eq!(out[8], 0x40_0000); // src address
 }
+
+#[test]
+fn xy_fast_copy_blt_full_frame_decomposition() {
+    // 1280x720 dense frame: 900 pages exactly, one page-pitched command.
+    let bytes = 720 * 1280 * 4u32;
+    let mut out = [0u32; 40];
+    let len = mi::xy_fast_copy_blt(&mut out, 0x40_0000, 0x80_0000, bytes);
+    assert_eq!(len, 10);
+    assert_eq!(out[1] & 0xffff, 4096); // page pitch
+    assert_eq!(out[3] >> 16, 900); // rows
+    assert_eq!(out[3] & 0xffff, 1024); // pitch in dwords
+    assert_eq!(out[7], 4096); // src pitch
+}
+
+#[test]
+fn xy_fast_copy_blt_oversize_plus_tail() {
+    // Larger than one signed-16-bit pitch allows, with a sub-page tail:
+    // bulk goes out page-pitched, the tail as a one-row linear copy.
+    let bytes = 200_004u32;
+    let mut out = [0u32; 40];
+    let len = mi::xy_fast_copy_blt(&mut out, 0x40_0000, 0x80_0000, bytes);
+    assert_eq!(len, 20); // two commands
+    assert_eq!(out[1] & 0xffff, 4096);
+    assert_eq!(out[3] >> 16, 48); // 48 pages = 196608 bytes
+    // second command starts at dword 10, advanced by the chunk
+    assert_eq!(out[10] & 0x3f, 8); // copy opcode length again
+    assert_eq!(out[11] & 0xffff, 200_004 - 48 * 4096); // tail pitch = length
+    assert_eq!(out[13] >> 16, 1); // one row
+    assert_eq!(out[14], 0x80_0000 + 48 * 4096); // advanced dst
+    assert_eq!(out[18], 0x40_0000 + 48 * 4096); // advanced src
+}

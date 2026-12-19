@@ -1233,15 +1233,25 @@ impl Ct {
     /// then notify the GuC.
     fn write_h2g(&mut self, mmio: &Mmio, action: &[u32], fence_id: u16, want_response: bool) -> Result<(), Fail> {
         let full_len = action.len() as u32 + hxg::CTB_HDR_LEN;
-        let desc = self.h2g_desc();
-        if desc.status != 0 {
-            return Err(Fail::CtBroken(desc.status));
-        }
-        if self.h2g.space(desc.head) < full_len + 1 {
-            return Err(Fail::CtSpace);
-        }
-        if !self.h2g.fits(full_len) {
+        // xe ordering: the circular space check always runs against the
+        // current tail, and a wrap re-checks afterwards. Checking once
+        // before the wrap would count the slack region as free when it is
+        // about to be occupied by NOPs, and a message written at zero could
+        // overwrite unconsumed dwords near the head.
+        loop {
+            let desc = self.h2g_desc();
+            if desc.status != 0 {
+                return Err(Fail::CtBroken(desc.status));
+            }
+            if self.h2g.space(desc.head) < full_len + 1 {
+                return Err(Fail::CtSpace);
+            }
+            if self.h2g.fits(full_len) {
+                break;
+            }
             // Zero the slack, publish tail 0 and notify before rewriting.
+            // The space check above passing implies head <= tail here, so
+            // the slack really is unconsumed.
             let slack_dwords = (hxg::CTB_H2G_BUFFER_DWORDS - self.h2g.tail) as usize;
             self.h2g_mem.zero_range(
                 hxg::CTB_H2G_BUFFER_OFFSET + self.h2g.tail as usize * 4,
@@ -1434,12 +1444,43 @@ impl Accel {
         // Asynchronous events (reset notifications, mode completions) must
         // not accumulate in the g2h ring over uptime.
         self.ct.drain_g2h();
+        // Dense merging: when the scanout stride equals the back stride in
+        // bytes, adjacent full-width rows are contiguous memory on both
+        // sides and merge into a single copy command. A full-frame redraw
+        // collapses from hundreds of commands and several fence round-trips
+        // into one. Partial-width spans never merge - their row starts are
+        // not contiguous in the scanout.
+        let dense = self.scanout.pitch == self.back_width * 4;
+        let mut merged: Vec<(u32, u32, u32)> = Vec::with_capacity(spans.len());
+        let mut run: Option<(u32, u32)> = None; // (start_row, rows) full-width
+        let width = self.back_width;
+        let flush = |run: &mut Option<(u32, u32)>, merged: &mut Vec<(u32, u32, u32)>| {
+            if let Some((start, rows)) = run.take() {
+                merged.push((start, rows, u32::MAX));
+            }
+        };
+        for &(row, x0, x1) in spans {
+            if dense && x0 == 0 && x1 == width {
+                match run {
+                    Some((start, rows)) if start + rows == row => run = Some((start, rows + 1)),
+                    _ => {
+                        flush(&mut run, &mut merged);
+                        run = Some((row, 1));
+                    }
+                }
+            } else {
+                flush(&mut run, &mut merged);
+                merged.push((row, x0, x1));
+            }
+        }
+        flush(&mut run, &mut merged);
+
         // A full-frame redraw is hundreds of spans; one ring batch holds at
         // most a fraction of the 4096-dword ring. Chunk into independent
         // synchronous submissions - completion of each before the next is
         // written is what makes ring reuse safe without head tracking.
         const CHUNK: usize = 256;
-        for chunk in spans.chunks(CHUNK) {
+        for chunk in merged.chunks(CHUNK) {
             if !self.submit_chunk(chunk) {
                 return false;
             }
@@ -1450,21 +1491,34 @@ impl Accel {
     fn submit_chunk(&mut self, spans: &[(u32, u32, u32)]) -> bool {
         self.frames = self.frames.wrapping_add(1);
         let fence_value = 0xf0a0_0000 | (self.frames & 0xffff);
-        let mut batch = Vec::with_capacity(spans.len() * mi::XY_FAST_COPY_BLT_DW + 8);
-        let mut tmp = [0u32; mi::XY_FAST_COPY_BLT_DW];
+        let mut batch = Vec::with_capacity(spans.len() * mi::XY_FAST_COPY_BLT_DW * 2 + 8);
+        let mut tmp = [0u32; mi::XY_FAST_COPY_BLT_DW * 4];
         let pitch = self.scanout.pitch;
         let mut valid = 0usize;
         for &(row, x0, x1) in spans {
-            if x1 <= x0 || row >= self.scanout.height {
-                continue;
-            }
-            let src = self.back_ggtt + (row * self.back_width + x0) * 4;
-            let dst = self.scanout_ggtt + (row * pitch / 4 + x0) * 4;
-            let bytes = (x1 - x0) * 4;
-            // Span copies must stay inside both buffers.
-            if bytes == 0 || bytes > pitch {
-                continue;
-            }
+            let (src, dst, bytes) = if x1 == u32::MAX {
+                // Dense multi-row run: contiguous on both sides because the
+                // strides are equal and the rows full-width.
+                let rows = x0;
+                if rows == 0 || row + rows > self.scanout.height {
+                    continue;
+                }
+                let src = self.back_ggtt + row * self.back_width * 4;
+                let dst = self.scanout_ggtt + row * pitch;
+                let bytes = rows * self.back_width * 4;
+                (src, dst, bytes)
+            } else {
+                if x1 <= x0 || row >= self.scanout.height {
+                    continue;
+                }
+                let src = self.back_ggtt + (row * self.back_width + x0) * 4;
+                let dst = self.scanout_ggtt + (row * pitch / 4 + x0) * 4;
+                let bytes = (x1 - x0) * 4;
+                if bytes == 0 || bytes > pitch {
+                    continue;
+                }
+                (src, dst, bytes)
+            };
             let len = mi::xy_fast_copy_blt(&mut tmp, src, dst, bytes);
             batch.extend_from_slice(&tmp[..len]);
             valid += 1;
