@@ -1,20 +1,20 @@
 """Guest DNS, TCP and TLS, using a disposable loopback server and CA."""
-from pathlib import Path
-from hashlib import sha256
 import json
-import select
-import secrets
-import shutil
-import sys
 import runpy
+import secrets
+import select
+import shutil
 import socket
 import ssl
-import subprocess
-import tempfile
 import struct
-import zlib
+import subprocess
+import sys
+import tempfile
 import threading
 import time
+import zlib
+from hashlib import sha256
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 rows = runpy.run_path("scripts/terminal-cells.py")["rows"]
@@ -135,23 +135,22 @@ def reddit_test():
         udp.sendto(query[:2]+bytes.fromhex("81800001000100000000")+query[12:] +
                    bytes.fromhex("c00c000100010000003c00040a000202"), sender)
         sock, _ = tcp.accept()
-        with sock, context.wrap_socket(sock, server_side=True) as channel:
-            with channel.makefile("rb") as source:
-                assert source.readline() == f"POST /v1/{op} HTTP/1.1\r\n".encode()
-                h = dict(line.rstrip().split(b": ", 1) for line in iter(source.readline, b"\r\n"))
-                assert h[b"Authorization"] == b"Bearer " + token
-                request = json.loads(source.read(int(h[b"Content-Length"])))
-                target = dict(provider="scrapecreators", endpoint="/reddit/search")
-                result = dict(target, price=dict(type=pricing, amount=dict(currency="USD", value=value)))
-                if op == "run":
-                    params = dict(query=term, sort="relevance", filter="posts", trim=True)
-                    target.update(maxCost=.00188, input=dict(queryParams=params))
-                    result.update(status="COMPLETED", providerResponse=dict(httpStatus=200),
-                                  output=dict(posts=posts), billing={"reportedCost": dict(
-                                      currency="USD", unit="MICRO_DOLLAR", value=1880)})
-                assert request == target
-                raw = json.dumps(result).encode()
-                channel.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(raw) + raw)
+        with sock, context.wrap_socket(sock, server_side=True) as channel, channel.makefile("rb") as source:
+            assert source.readline() == f"POST /v1/{op} HTTP/1.1\r\n".encode()
+            h = dict(line.rstrip().split(b": ", 1) for line in iter(source.readline, b"\r\n"))
+            assert h[b"Authorization"] == b"Bearer " + token
+            request = json.loads(source.read(int(h[b"Content-Length"])))
+            target = {"provider": "scrapecreators", "endpoint": "/reddit/search"}
+            result = dict(target, price={"type": pricing, "amount": {"currency": "USD", "value": value}})
+            if op == "run":
+                params = {"query": term, "sort": "relevance", "filter": "posts", "trim": True}
+                target.update(maxCost=.00188, input={"queryParams": params})
+                result.update(status="COMPLETED", providerResponse={"httpStatus": 200},
+                              output={"posts": posts}, billing={"reportedCost": {
+                                  "currency": "USD", "unit": "MICRO_DOLLAR", "value": 1880}})
+            assert request == target
+            raw = json.dumps(result).encode()
+            channel.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(raw) + raw)
 
     def search(term):
         keys("ctrl+a", *term, "ret", "ret")
@@ -180,7 +179,7 @@ def reddit_test():
         search("kernel")
         screen("pending", "dfcabaf5d03efcb7aacc")
         respond("inspect", "kernel")
-        posts = [dict(title=f"Scheduler design {i}", author="guest", subreddit="osdev", score=70+i)
+        posts = [{"title": f"Scheduler design {i}", "author": "guest", "subreddit": "osdev", "score": 70+i}
                  for i in range(12)]
         respond("run", "kernel", posts=posts)
         quiet()
@@ -347,12 +346,12 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket() as tcp, socket.socket
                     assert request["provider"] == "scrapecreators"
                     if op == "run":
                         assert request["maxCost"] == .002 and request["input"]["queryParams"]
-                    result = dict(provider=request["provider"], endpoint=request["endpoint"],
-                                  price=dict(type="PER_CALL", amount=dict(currency="USD", value=.00188)))
+                    result = {"provider": request["provider"], "endpoint": request["endpoint"],
+                                  "price": {"type": "PER_CALL", "amount": {"currency": "USD", "value": .00188}}}
                     if op == "run":
-                        result.update(status="COMPLETED", providerResponse=dict(httpStatus=200),
-                                      outputSizeBytes=103164, billing={"reportedCost": dict(
-                                          currency="USD", unit="MICRO_DOLLAR", value=1880)})
+                        result.update(status="COMPLETED", providerResponse={"httpStatus": 200},
+                                      outputSizeBytes=103164, billing={"reportedCost": {
+                                          "currency": "USD", "unit": "MICRO_DOLLAR", "value": 1880}})
                     raw = json.dumps(result).encode()
                     print(f"{op} JSON request {len(body)} B, response {len(raw)} B", flush=True)
                     channel.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"

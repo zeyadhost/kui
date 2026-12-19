@@ -1,10 +1,10 @@
 """Open the shipped examples in KVM with no credentials or serial bridge."""
-from pathlib import Path
 import runpy
 import shutil
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 out = Path("build/examples").resolve()

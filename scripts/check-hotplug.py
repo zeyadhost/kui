@@ -1,8 +1,8 @@
 """Mount tagged USB media after boot, detach cleanly and attach a second drive."""
-from pathlib import Path
 import runpy
 import tempfile
 import time
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 rows = runpy.run_path("scripts/terminal-cells.py")["rows"]

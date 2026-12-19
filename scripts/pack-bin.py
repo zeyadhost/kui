@@ -1,9 +1,9 @@
 """Assemble a read-only /bin USTAR volume from the actual guest build."""
-from pathlib import Path
 import os
 import re
 import sys
 import tarfile
+from pathlib import Path
 
 boot = Path(sys.argv[1])
 programs = {name: boot / (name + ".elf") for name in ("busybox", "audio", "files", "pkg", "paint", "glmark2", "tcc", "fetch", "monid", "gateway", "resolve", "print")}
@@ -15,7 +15,7 @@ programs["words"] = boot / "linux-text.elf"
 aliases = {name: "words" for name in ("lines", "uppercase", "reverse")}
 aliases["horse"] = "glmark2"
 tables = Path("build/tools/busybox-1.36.1/include/applet_tables.h").read_text()
-for name in re.findall(r'^"([a-z0-9_-]+)" "\\0"$', tables, re.M):
+for name in re.findall(r'^"([a-z0-9_-]+)" "\\0"$', tables, re.MULTILINE):
     if name not in programs:
         aliases[name] = "busybox"
 if not {"sh", "ash", "grep"} <= aliases.keys():

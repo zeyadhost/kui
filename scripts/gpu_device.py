@@ -1,6 +1,4 @@
 """A private QEMU ivshmem region and one renderer per running VM."""
-from pathlib import Path
-from contextlib import contextmanager
 import mmap
 import os
 import signal
@@ -9,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
+from pathlib import Path
 
 
 @contextmanager
