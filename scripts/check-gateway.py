@@ -585,30 +585,120 @@ def panel_input():
 
 
 def install_desktop_fixture(root):
-    # Stand in only for the physical device and its already verified ACK.
-    # Use the production handoff, NIC registration, guest stack and vault.
+    # Stand in only for the physical DMA ring and its already verified ACK.
+    # Exercise the real Connected -> Station::send -> Probe::protect ->
+    # Beacon::descriptor path on the unmodified 16 KiB task kernel stack.
     kernel = temp/"kernel"
     shutil.copytree("kernel", kernel, ignore=shutil.ignore_patterns("target"))
     for name in ("assets", "openui-core", "userspace", "build", "bridge"):
         (temp/name).symlink_to(Path(name).resolve())
     with (kernel/"Cargo.toml").open("a") as f:
         f.write("\n[workspace]\n")
+
+    def patch_file(rel, old, new):
+        p = kernel/"src"/rel
+        s = p.read_text()
+        assert s.count(old) == 1, f"expected unique marker in {rel}"
+        p.write_text(s.replace(old, new, 1))
+
+    def append_file(rel, code):
+        with (kernel/"src"/rel).open("a") as f:
+            f.write(code)
+
+    append_file("main.rs", """
+pub(crate) static FIXTURE_DESC_SP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub(crate) static FIXTURE_READ_MAX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub(crate) static FIXTURE_WRITE_MAX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+""")
+    patch_file("drivers/iwl8260/association.rs",
+               "        addr.checked_add(59 + frame.len() as u32)",
+               """        let here: usize;
+        unsafe { core::arch::asm!("mov {}, rsp", out(reg) here, options(nostack, nomem, preserves_flags)) };
+        crate::FIXTURE_DESC_SP.store(here, core::sync::atomic::Ordering::Relaxed);
+        addr.checked_add(59 + frame.len() as u32)""")
+    append_file("drivers/iwl8260/association.rs", """
+pub(super) fn fixture_ap() -> Beacon {
+    Beacon {
+        bssid: [2; 6], channel: 8, band: Band::Low, tx_mask: 1, rx_mask: 1, dbm: -50,
+        ssid: Vec::new(), rates: Vec::new(), ht: false, caps: 0, basic: 1, rate_index: 0,
+        rsne: Vec::new(), gp2: 0, interval: 100, tsf: 0, dtim: None, secured: true,
+    }
+}
+""")
+    append_file("drivers/iwl8260/ccmp.rs", """
+impl Probe {
+    pub(super) fn fixture_online(&mut self, lease: DhcpMessage) {
+        self.status = Some(1);
+        self.offer = Some(lease);
+        self.reply = Some(lease);
+        self.start_desktop().unwrap();
+    }
+}
+""")
+    patch_file("drivers/iwl8260/transport.rs",
+               "        r.submit(slot, &tx)?;\n        drop(tx);\n        let (wait, reason)",
+               """        if r.dma == 0 {
+            core::hint::black_box(&tx);
+            r.events.data.as_mut().unwrap().status = Some(1);
+            return r.timer.poll(100_000, "fixture TX timeout", || Ok(crate::drivers::virtio_net::send_frame(frame)));
+        }
+        r.submit(slot, &tx)?;
+        drop(tx);
+        let (wait, reason)""")
+    patch_file("drivers/iwl8260/transport.rs",
+               "        let mut station = self.station()?;",
+               """        if self.radio.dma == 0 {
+            use crate::drivers::virtio_net as nic;
+            if !nic::link_up() { return Err("fixture disconnected"); }
+            return Ok(nic::recv_frame(frame).unwrap_or(0));
+        }
+        let mut station = self.station()?;""")
+    patch_file("drivers/iwl8260/transport.rs",
+               "        self.radio.log_chub(&mut super::desktop::record_chub);",
+               """        if self.radio.dma == 0 { return Ok(()); }
+        self.radio.log_chub(&mut super::desktop::record_chub);""")
+    append_file("drivers/iwl8260/transport.rs", """
+pub(super) fn fixture(dev: &PciDevice, mac: [u8; 6], lease: super::ipv4::DhcpMessage) -> Connected {
+    let timer = Timer::new().unwrap();
+    let mut radio = Radio::new(dev, timer, 0, 0);
+    let ap = association::fixture_ap();
+    let keys = DataKeys { pair: Zeroizing::new([0; 16]), group: Zeroizing::new([0; 16]), id: 1, rsc: 0 };
+    let mut data = super::ccmp::Probe::new(&ap, mac, 1, &keys);
+    data.fixture_online(lease);
+    radio.events.data = Some(data);
+    Connected { radio, link: Handoff { mac, lease, ap, keys, start: timer.now() } }
+}
+""")
+    patch_file("task/sched/inet.rs",
+               "        let result = transfer(task.image.as_ref()?, task.files.as_mut()?, &h, f, false);",
+               """        let top = rsp as usize + core::mem::size_of::<TrapFrame>();
+        let watch = matches!(f.rax, 0 | 1) && h.lock().is_stream();
+        if watch {
+            assert_eq!(task.kernel_stack_top as usize, top);
+            crate::FIXTURE_DESC_SP.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
+        let result = transfer(task.image.as_ref()?, task.files.as_mut()?, &h, f, false);
+        if watch && matches!(result, Ok(n) if n > 0) {
+            let sp = crate::FIXTURE_DESC_SP.load(core::sync::atomic::Ordering::Relaxed);
+            if sp != 0 {
+                let used = top - sp;
+                let slot = if f.rax == 0 { &crate::FIXTURE_READ_MAX } else { &crate::FIXTURE_WRITE_MAX };
+                if used > slot.load(core::sync::atomic::Ordering::Relaxed) {
+                    slot.store(used, core::sync::atomic::Ordering::Relaxed);
+                    crate::serial_println!("fixture: 8260-tx-stack syscall={} used={} limit=16384", f.rax, used);
+                }
+            }
+        }""")
+
     path = kernel/"src/drivers/iwl8260/mod.rs"
     marker = 'output("wifi: 8086:24f3 absent, skipped", None);'
     source = path.read_text()
     assert source.count(marker) == 1
     radio = """
-                struct TestRadio(Timer);
-                impl desktop::Device for TestRadio {
-                    fn send(&mut self, f: &[u8]) -> Result<()> {
-                        // The physical radio waits for completion. The fixture's
-                        // virtio ring can temporarily run out of free descriptors.
-                        self.0.poll(100_000, "fixture TX timeout", || Ok(nic::send_frame(f)))
-                    }
-                    fn recv(&mut self, f: &mut [u8]) -> Result<usize> {
-                        if !nic::link_up() { return Err("fixture disconnected"); }
-                        Ok(nic::recv_frame(f).unwrap_or(0))
-                    }
+                struct FixtureRadio(crate::iwl8260::transport::Connected);
+                impl desktop::Device for FixtureRadio {
+                    fn send(&mut self, f: &[u8]) -> Result<()> { self.0.send(f) }
+                    fn recv(&mut self, f: &mut [u8]) -> Result<usize> { self.0.recv(f) }
                     fn stop(&mut self) -> core::result::Result<(), StopError> { Ok(()) }
                 }
                 let lease = ipv4::DhcpMessage {
@@ -616,7 +706,8 @@ def install_desktop_fixture(root):
                     subnet_mask: [255,255,255,0], server_id: [10,0,2,2],
                     router: [10,0,2,2], dns: [10,0,2,2],
                 };
-                desktop::attach(mac, lease, alloc::boxed::Box::new(TestRadio(Timer::new().unwrap())));
+                desktop::attach(mac, lease, alloc::boxed::Box::new(FixtureRadio(
+                    crate::iwl8260::transport::fixture(&devices[0], mac, lease))));
     """
     if panel:
         # Fail the second stop with BME confirmed off but the arena held.
@@ -1023,7 +1114,17 @@ if __name__ == "__main__":
                     join_panel(label)
                 test()
             if desktop_wifi:
-                assert b"[net] Intel 8260 online, DHCP bound" in (temp/(label+".log")).read_bytes()
+                log_text = (temp/(label+".log")).read_text(errors="replace")
+                assert "[net] Intel 8260 online, DHCP bound" in log_text
+                peaks = {}
+                for call, used, limit in re.findall(
+                        r"fixture: 8260-tx-stack syscall=(\d+) used=(\d+) limit=(\d+)", log_text):
+                    call_i, used_i, limit_i = int(call), int(used), int(limit)
+                    assert limit_i == 16384 and used_i <= limit_i // 2, (
+                        f"8260 TX stack peak too high on syscall {call_i}: {used_i}/{limit_i}")
+                    peaks[call_i] = max(peaks.get(call_i, 0), used_i)
+                assert 0 in peaks and 1 in peaks, f"Missing 8260 TX stack samples: {peaks}"
+                print(f"Intel 8260 TX stack peak ({label}): read-ACK={peaks[0]} B, write={peaks[1]} B / 16384 B")
             storage = (image if desktop_usb else disk).read_bytes()
             if desktop_usb:
                 assert storage[:offset+512] == before[:offset+512], "boot media or marker modified"

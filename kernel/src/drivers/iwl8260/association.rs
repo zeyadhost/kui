@@ -5,7 +5,7 @@
 use super::firmware::{word, Result};
 use super::regulatory::ChannelPlan;
 use super::wpa;
-use alloc::{format, vec::Vec};
+use alloc::{boxed::Box, format, vec, vec::Vec};
 use zeroize::Zeroizing;
 
 // Local channel subset. Membership alone never grants transmit permission.
@@ -465,7 +465,7 @@ impl Beacon {
         }
         addr.checked_add(59 + frame.len() as u32)
             .ok_or("TX beyond DMA32")?;
-        let mut cmd = [0; SLOT_BYTES];
+        let mut cmd = vec![0; SLOT_BYTES].into_boxed_slice();
         cmd[..4].copy_from_slice(&[0x1c, 0, slot, QUEUE]);
         cmd[4..6].copy_from_slice(&(frame.len() as u16).to_le_bytes());
         put(&mut cmd, 8, 0x3008); // ACK, BT disable, firmware sequence
@@ -500,12 +500,12 @@ impl Beacon {
 
 impl Drop for Tx {
     fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.cmd);
+        zeroize::Zeroize::zeroize(&mut self.cmd[..]);
     }
 }
 pub const SLOT_BYTES: usize = 2048;
 pub struct Tx {
-    pub cmd: [u8; SLOT_BYTES],
+    pub cmd: Box<[u8]>,
     pub tfd: [u8; 128],
     pub count: [u8; 2],
 }

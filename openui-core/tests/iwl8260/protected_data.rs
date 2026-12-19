@@ -575,3 +575,21 @@ fn busy_group_traffic_does_not_establish_ap_authorization_or_hide_unicast() {
         (1, 0x4288, Some(0))
     );
 }
+
+#[test]
+fn tx_descriptor_stays_compact_on_stack() {
+    assert!(core::mem::size_of::<association::Tx>() <= 256);
+    assert!(core::mem::size_of::<Result<association::Tx, &'static str>>() <= 256);
+    let (ap, k, mut e) = desktop_ack(Some([255, 255, 255, 0]));
+    let p = e.data.as_mut().unwrap();
+    p.start_desktop().unwrap();
+    let mut frame = vec![0u8; 60];
+    frame[..6].copy_from_slice(&AP);
+    frame[6..12].copy_from_slice(&LOCAL);
+    frame[12..14].copy_from_slice(&[8, 0]);
+    let tx = p.ethernet(&ap, &k, 0x4000, &frame).unwrap();
+    assert_eq!(tx.cmd.len(), association::SLOT_BYTES);
+    assert_eq!(tx.cmd[21], 2);
+    assert_eq!(&tx.cmd[24..40], &*k.pair);
+    drop(tx);
+}

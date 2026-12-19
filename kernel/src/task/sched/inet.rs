@@ -131,15 +131,16 @@ fn transfer(
             } else {
                 None
             };
-            let mut data = [0; 1472];
-            if !sock.is_stream() && f.rdx > data.len() as u64 {
+            const MAX_SEND: usize = 1472;
+            if !sock.is_stream() && f.rdx > MAX_SEND as u64 {
                 return Err(-90);
             }
-            let n = (f.rdx as usize).min(data.len());
-            if n != 0 && !img.copy_from_user(f.rsi, &mut data[..n]) {
+            let n = (f.rdx as usize).min(MAX_SEND);
+            let mut data = alloc::vec![0u8; n];
+            if n != 0 && !img.copy_from_user(f.rsi, &mut data) {
                 return Err(EFAULT);
             }
-            sock.write(to, &data[..n])
+            sock.write(to, &data)
         }
         0 | 45 => {
             if f.rax == 45 && f.r10 & !DONTWAIT != 0 {

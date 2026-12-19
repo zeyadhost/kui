@@ -11,7 +11,7 @@ use super::{
     Log, Outcome, Output, Timer,
 };
 use crate::{drivers::pci::PciDevice, mm::phys_to_virt};
-use alloc::{format, vec::Vec};
+use alloc::{format, vec, vec::Vec};
 use core::{
     ptr,
     sync::atomic::{fence, Ordering},
@@ -414,7 +414,7 @@ impl Radio {
         }
         if self.rx != closed as u8 {
             fence(Ordering::Acquire);
-            let mut data = Zeroizing::new([0; PAGE]);
+            let mut data = Zeroizing::new(vec![0u8; PAGE]);
             let page = self.mem(usize::from(self.rx) * PAGE);
             unsafe {
                 ptr::copy_nonoverlapping(page, data.as_mut_ptr(), PAGE);
