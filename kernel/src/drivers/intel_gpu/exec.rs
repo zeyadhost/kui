@@ -251,6 +251,7 @@ pub fn run(
     layout: ggtt::Layout,
     scanout: Option<Scanout>,
     back: Option<BackBuffer>,
+    execute: bool,
 ) -> Result<ProofOutcome, Fail> {
     let info = guc.info();
     log("exec: mapping BAR0 (16 MiB) persistently");
@@ -270,7 +271,17 @@ pub fn run(
     if mmio.read(regs::GMD_ID) == u32::MAX {
         return Err(Fail::MmioDead);
     }
-    log("exec: forcewake GT acknowledged");
+    // BCS0 and RCS0 live in the render forcewake domain, not the GT domain.
+    // xe holds every applicable domain while it touches engines, and the
+    // diagnostic ring-register reads need the domain awake to return real
+    // values at all.
+    mmio.write(regs::FORCEWAKE_RENDER, 0x0001_0001);
+    fence(Ordering::SeqCst);
+    if !poll_ms(50, || mmio.read(regs::FORCEWAKE_ACK_RENDER_MTL) & 1 == 1) {
+        log("exec: render forcewake timeout; continuing (GuC manages engine power)");
+    } else {
+        log("exec: forcewake GT+render acknowledged");
+    }
 
     // WOPCM must be firmware-locked (it is on the Latitude); kui does not
     // program it itself. The DMA destination lives inside the locked region.
@@ -538,10 +549,13 @@ pub fn run(
     fence(Ordering::SeqCst);
     const DMA_FLAGS: u32 = regs::UOS_MOVE | regs::START_DMA;
     mmio.write(regs::DMA_CTRL, (DMA_FLAGS << 16) | DMA_FLAGS);
-    if !poll_ms(200, || mmio.read(regs::DMA_CTRL) & regs::START_DMA == 0) {
+    let dma_done = poll_ms(200, || mmio.read(regs::DMA_CTRL) & regs::START_DMA == 0);
+    // xe clears UOS_MOVE with masked-write semantics even when the wait
+    // times out: a DMA in progress does not prove it will ever finish.
+    mmio.write(regs::DMA_CTRL, regs::UOS_MOVE << 16);
+    if !dma_done {
         return Err(Fail::DmaTimeout);
     }
-    mmio.write(regs::DMA_CTRL, regs::UOS_MOVE << 16);
     log("exec: firmware DMA complete, waiting for ukernel");
 
     // ---- wait for ukernel ready, terminal states decoded ----
@@ -585,6 +599,16 @@ pub fn run(
         }
         Ok(other) => logf!("exec: hwconfig size query returned {:#x}", other),
         Err(fail) => logf!("exec: hwconfig query failed: {:?}", fail),
+    }
+
+    if !execute {
+        log("exec: boot-only mode — CT live, skipping submission as requested");
+        return Ok(ProofOutcome {
+            passed: false,
+            detail: alloc::string::String::from(
+                "GuC boot + CT established; submission skipped (intel-guc=boot)",
+            ),
+        });
     }
 
     // ---- copy-engine kernel context ----
@@ -968,12 +992,15 @@ fn render_proof(
 
     let fence_ggtt = proof_obj.ggtt + 0x180;
     let mut batch = [0u32; 64];
-    let batch_len = mi::ProofBatch::emit(
+    // Render engines signal completion through PIPE_CONTROL post-sync
+    // writes; MI_FLUSH_DW is the copy-engine form.
+    let batch_len = mi::ProofBatch::emit_styled(
         &mut batch,
         proof_obj.ggtt + 0x140,
         &RCS_PATTERN,
         fence_ggtt,
         RCS_FENCE,
+        true,
     )
     .ok_or(alloc::format!("rcs batch layout overflow"))?;
 

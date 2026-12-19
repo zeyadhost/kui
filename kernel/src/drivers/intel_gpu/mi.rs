@@ -68,6 +68,29 @@ pub fn emit_flush_imm_ggtt(out: &mut [u32], ggtt_addr: u32, value: u32, flags: u
     4
 }
 
+/// Emit the render-engine completion xe uses on gen12: PIPE_CONTROL with
+/// CS stall, global-GTT QWORD post-sync immediate write and flush enable.
+/// MI_FLUSH_DW post-sync is the copy-engine form; render pipes expect this.
+/// Returns count (6).
+pub const PIPE_CONTROL_CMD: u32 = (0x3 << 29) | (0x3 << 27) | (0x2 << 24);
+pub const PIPE_CONTROL_GLOBAL_GTT: u32 = 1 << 24;
+pub const PIPE_CONTROL_CS_STALL: u32 = 1 << 20;
+pub const PIPE_CONTROL_QW_WRITE: u32 = 1 << 14;
+pub const PIPE_CONTROL_FLUSH_ENABLE: u32 = 1 << 7;
+
+pub fn emit_pipe_control_imm_ggtt(out: &mut [u32], ggtt_addr: u32, value: u32) -> usize {
+    out[0] = PIPE_CONTROL_CMD | (6 - 2);
+    out[1] = PIPE_CONTROL_GLOBAL_GTT
+        | PIPE_CONTROL_QW_WRITE
+        | PIPE_CONTROL_CS_STALL
+        | PIPE_CONTROL_FLUSH_ENABLE;
+    out[2] = ggtt_addr;
+    out[3] = 0;
+    out[4] = value;
+    out[5] = 0;
+    6
+}
+
 /// Batch outcome for the first hardware proof: fill `dwords` of a target
 /// buffer with a caller-supplied pattern, then publish a completion fence.
 /// Everything is GGTT-addressed so no PPGTT is needed.
@@ -87,6 +110,19 @@ impl ProofBatch {
         fence_ggtt: u32,
         fence_value: u32,
     ) -> Option<usize> {
+        Self::emit_styled(out, target_ggtt, pattern, fence_ggtt, fence_value, false)
+    }
+
+    /// `pipe_fence` selects the render-engine PIPE_CONTROL completion; the
+    /// copy-engine form is MI_FLUSH_DW.
+    pub fn emit_styled(
+        out: &mut [u32],
+        target_ggtt: u32,
+        pattern: &[u32],
+        fence_ggtt: u32,
+        fence_value: u32,
+        pipe_fence: bool,
+    ) -> Option<usize> {
         if pattern.is_empty() || pattern.len() > 32 {
             return None;
         }
@@ -99,7 +135,11 @@ impl ProofBatch {
             let addr = target_ggtt.checked_add((i * 4) as u32)?;
             n += emit_store_imm_ggtt(&mut out[n..], addr, value);
         }
-        n += emit_flush_imm_ggtt(&mut out[n..], fence_ggtt, fence_value, 0);
+        if pipe_fence {
+            n += emit_pipe_control_imm_ggtt(&mut out[n..], fence_ggtt, fence_value);
+        } else {
+            n += emit_flush_imm_ggtt(&mut out[n..], fence_ggtt, fence_value, 0);
+        }
         out[n] = MI_ARB_ON_OFF | MI_ARB_ENABLE;
         n += 1;
         n += emit_user_interrupt(&mut out[n..]);

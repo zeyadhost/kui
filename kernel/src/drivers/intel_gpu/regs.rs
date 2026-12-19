@@ -9,6 +9,8 @@ pub const PCI_CMD_BUS_MASTER: u16 = 1 << 2;
 pub const GMD_ID: u64 = 0xd8c;
 pub const FORCEWAKE_GT: u64 = 0xa188;
 pub const FORCEWAKE_ACK_GT_MTL: u64 = 0xdfc;
+pub const FORCEWAKE_RENDER: u64 = 0xa278;
+pub const FORCEWAKE_ACK_RENDER_MTL: u64 = 0xd84;
 pub const FORCEWAKE_KERNEL_BIT: u32 = 1;
 
 // PAT indices 0..4 live at 0x4800 + index * 4 on Xe-LPG graphics GTs.

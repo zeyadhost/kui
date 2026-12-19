@@ -482,6 +482,7 @@ fn attempt_guc_exec(
         layout,
         if options.guc_exec { options.scanout } else { None },
         if options.guc_exec { options.back } else { None },
+        options.guc_exec,
     ) {
         Ok(outcome) if outcome.passed && options.guc_exec => {
             alloc::format!("PROOF PASS {}", outcome.detail)

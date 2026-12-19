@@ -620,3 +620,19 @@ fn xy_fast_copy_blt_oversize_plus_tail() {
     assert_eq!(out[14], 0x80_0000 + 48 * 4096); // advanced dst
     assert_eq!(out[18], 0x40_0000 + 48 * 4096); // advanced src
 }
+
+#[test]
+fn pipe_control_completion_matches_xe_render_packet() {
+    // xe emit_pipe_imm_ggtt for a single queue: CS stall, global GTT,
+    // QWORD post-sync immediate write, flush enable - exactly the six
+    // dwords upstream emits at the end of every render/compute job.
+    let mut out = [0u32; 6];
+    let len = mi::emit_pipe_control_imm_ggtt(&mut out, 0x40_0180, 0xec5f_000d);
+    assert_eq!(len, 6);
+    assert_eq!(out[0], 0x7a00_0004);
+    assert_eq!(out[1], 0x0110_4080);
+    assert_eq!(out[2], 0x40_0180);
+    assert_eq!(out[3], 0);
+    assert_eq!(out[4], 0xec5f_000d);
+    assert_eq!(out[5], 0);
+}
