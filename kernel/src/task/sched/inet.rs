@@ -80,7 +80,7 @@ fn descriptor_status(
         return Ok(status);
     }
     if let Some(h) = files.pty(fd) {
-        return Ok((if h.available() != 0 { events & 1 } else { 0 }) | (events & 4));
+        return Ok(h.poll(events));
     }
     if files.stdio(fd) == Some(0) {
         return Ok(if stdin_ready { events & 1 } else { 0 });
@@ -198,20 +198,18 @@ fn select_fds(
             return Err(vfs::EBADF);
         }
         let failed = status & (8 | 16) != 0;
-        let mut any = false;
+        // Linux counts every bit set across all three returned sets, so one
+        // descriptor can contribute up to three to the total.
         if want_read && (failed || status & 1 != 0) {
             set_bit(&mut result.read, fd);
-            any = true;
+            result.ready += 1;
         }
         if want_write && (failed || status & 4 != 0) {
             set_bit(&mut result.write, fd);
-            any = true;
+            result.ready += 1;
         }
         if want_except && status & 2 != 0 {
             set_bit(&mut result.except, fd);
-            any = true;
-        }
-        if any {
             result.ready += 1;
         }
     }

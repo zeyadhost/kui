@@ -13,6 +13,52 @@ static long socketpair(long type, long address) {
     return ret;
 }
 
+// select(nfds, readfds, writefds, exceptfds, timeout) takes five arguments.
+static long select5(long nfds, long readfds, long writefds, long timeout) {
+    register long arg4 __asm__("r10") = 0;
+    register long arg5 __asm__("r8") = timeout;
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(23L), "D"(nfds), "S"(readfds), "d"(writefds),
+                     "r"(arg4), "r"(arg5)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+
+// Linux select counts every bit set across all returned descriptor sets,
+// so one socket end with both input and output capacity must count twice.
+static int select_count_checks(void) {
+    char byte = 'z';
+    int fds[2];
+    long tv[] = {0, 0};
+    if (socketpair(1, (long)fds))
+        return 1;
+    long a = fds[0], b = fds[1];
+    if (call(1, a, (long)&byte, 1) != 1)
+        return 2;
+    long rfds = 0, wfds = 0;
+    rfds |= 1L << b;
+    wfds |= 1L << b;
+    if (select5(b + 1, (long)&rfds, (long)&wfds, (long)tv) != 2)
+        return 3;
+    if (!(rfds & (1L << b)) || !(wfds & (1L << b)))
+        return 4;
+    rfds = 1L << b;
+    if (select5(b + 1, (long)&rfds, 0, (long)tv) != 1 || !(rfds & (1L << b)))
+        return 5;
+    wfds = 1L << b;
+    if (select5(b + 1, 0, (long)&wfds, (long)tv) != 1 || !(wfds & (1L << b)))
+        return 6;
+    // The idle end is only writable: even in both sets it counts once.
+    rfds = wfds = 1L << a;
+    if (select5(a + 1, (long)&rfds, (long)&wfds, (long)tv) != 1)
+        return 7;
+    if ((rfds & (1L << a)) || !(wfds & (1L << a)))
+        return 8;
+    CLOSE(a);
+    CLOSE(b);
+    return 0;
+}
+
 int program(long argc, char **argv) {
     char buf[256] = {0};
     int fds[2];
@@ -77,5 +123,8 @@ int program(long argc, char **argv) {
     CHECK(READ(3) == 0 && CLOSE(3) == 0);
     CHECK(call(22, (long)fds, 0, 0) == 0);
     CHECK(CLOSE(fds[0]) == 0 && WRITE(fds[1]) == -32);
+    int err = select_count_checks();
+    if (err)
+        return 200 + err;
     return 0;
 }

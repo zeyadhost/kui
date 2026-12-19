@@ -192,6 +192,39 @@ impl Handle {
             p.input.len()
         }
     }
+    // Linux poll readiness for this endpoint. Input/output bits follow the
+    // requested mask; error and hangup bits are unconditional, as in Linux.
+    // Writes never block in the states Linux reports as writable, including
+    // the ones that fail immediately, so the output bit only needs the mask.
+    pub fn poll(&self, events: i16) -> i16 {
+        let p = self.0.pair.lock();
+        let mut status = events & 4;
+        if self.is_master() {
+            if !p.output.is_empty() {
+                status |= events & 1;
+            }
+            if p.had_peer && p.slaves == 0 {
+                // Reads fail with EIO at once; Linux reports the hangup alone.
+                status |= 16;
+            }
+        } else {
+            let eof = !p.master_open;
+            let ready = if p.settings.canonical() {
+                // Any cooked line boundary counts, including a zero-byte EOF
+                // record, because the read consumes it without blocking.
+                !p.lines.is_empty()
+            } else {
+                !p.input.is_empty()
+            };
+            if ready || eof {
+                status |= events & 1;
+            }
+            if eof {
+                status |= 8 | 16;
+            }
+        }
+        status
+    }
     pub fn read(
         &self,
         n: usize,
@@ -379,5 +412,52 @@ mod tests {
         drop(m);
         assert_eq!(s.read(CAP, false, |b| b[CAP - 1] == 0), Ok(CAP as i64));
         assert_eq!(s.read(1, false, |_| true), Ok(0));
+    }
+    #[test]
+    fn poll_readiness_matches_read_states() {
+        let m = Handle::new(0);
+        m.set_locked(false);
+        let s = m.peer(2).unwrap();
+        // No committed input anywhere yet: only the write bit.
+        assert_eq!(s.poll(5), 4);
+        assert_eq!(m.poll(5), 4);
+        // Canonical editing is not readable until the line is committed.
+        assert_eq!(m.write(b"x"), Ok(1));
+        assert_eq!(s.poll(5), 4);
+        assert_eq!(m.write(b"\n"), Ok(1));
+        assert_eq!(s.poll(5), 5);
+        assert_eq!(s.read(4, false, |_| true), Ok(2));
+        assert_eq!(s.poll(5), 4);
+        // A zero-byte canonical EOF record leaves no bytes in the queue, but
+        // the read consumes the record at once, so the slave must be readable.
+        assert_eq!(m.write(b"\x04"), Ok(1));
+        assert_eq!(s.available(), 0);
+        assert_eq!(s.poll(5), 5);
+        assert_eq!(s.read(4, false, |_| true), Ok(0));
+        assert_eq!(s.poll(5), 4);
+        // Drain the echoed input before measuring slave output alone.
+        assert_eq!(m.read(8, false, |b| b == b"x\r\n"), Ok(3));
+        assert_eq!(m.poll(5), 4);
+        // Slave output makes the master readable.
+        assert_eq!(s.write(b"ok"), Ok(2));
+        assert_eq!(m.poll(5), 5);
+        assert_eq!(m.read(4, false, |_| true), Ok(2));
+        assert_eq!(m.poll(5), 4);
+        // Closing every slave hangs the master up without a readable bit.
+        let other = s.clone();
+        drop(s);
+        assert_eq!(m.poll(5), 4);
+        drop(other);
+        assert_eq!(m.poll(5), 4 | 16);
+        assert_eq!(m.poll(1), 16);
+        // Closing the master reports input, error and hangup on the slave.
+        let m = Handle::new(0);
+        m.set_locked(false);
+        let s = m.peer(2).unwrap();
+        drop(m);
+        assert_eq!(s.poll(5), 1 | 4 | 8 | 16);
+        // Error and hangup bits ignore the requested mask, input does not.
+        assert_eq!(s.poll(0), 8 | 16);
+        assert_eq!(s.poll(4), 4 | 8 | 16);
     }
 }

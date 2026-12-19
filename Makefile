@@ -8,6 +8,7 @@ check: test build check-libretro
 	./build/test-desk-tools
 	cc -std=gnu11 -ffreestanding -Wall -Wextra -Werror kernel/src/monid/decode.c scripts/test-monid-lab.c -o build/test-monid-lab
 	./build/test-monid-lab
+	bash scripts/test-pty.sh
 	python3 bridge/test_viewer.py
 	python3 scripts/test_recover_home.py
 	python3 scripts/test_release_assets.py
