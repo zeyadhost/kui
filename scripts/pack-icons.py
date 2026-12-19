@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Rasterize the desktop icon sources and build the optional Limine theme module."""
 from pathlib import Path
+import shutil
 import subprocess
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -30,7 +31,7 @@ def main():
                 ["rsvg-convert", "-w", str(size), "-h", str(size), *css, "-o", str(png), str(source)],
                 check=True,
             )
-            pixels = subprocess.check_output(["magick", str(png), "-depth", "8", "rgba:-"])
+            pixels = subprocess.check_output([shutil.which("magick") or "convert", str(png), "-depth", "8", "rgba:-"])
             if len(pixels) != size * size * 4 or not any(pixels[3::4]):
                 raise ValueError(f"Invalid {size}px sprite for {name}")
             rgba.extend(pixels)

@@ -1,6 +1,7 @@
 """Verify SVGA II drawing, xHCI absolute input, blanking and wake in a guest."""
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import tempfile
 import time
@@ -13,7 +14,7 @@ devices = ("-vga", "vmware", "-device", "qemu-xhci,id=xhci",
 
 
 def pixels(name):
-    return subprocess.check_output(["magick", str(snap(name)), "-depth", "8", "rgb:-"])
+    return subprocess.check_output([shutil.which("magick") or "convert", str(snap(name)), "-depth", "8", "rgb:-"])
 
 
 with tempfile.TemporaryDirectory() as folder:
