@@ -98,6 +98,15 @@ impl TaskSlot {
                 }
                 Ok(0)
             }
+            // TIOCSCTTY: sessions are scoped by pgid/sid already; the login
+            // shell only needs this not to fail.
+            0x540e => {
+                if pty.is_some_and(|p| !p.is_master()) || pty.is_none() {
+                    Ok(0)
+                } else {
+                    Err(-25)
+                }
+            }
             0x80045430 | 0x40045431 | 0x80045439 | 0x5441 => {
                 let p = pty.filter(|p| p.is_master()).ok_or(-25i64)?;
                 match f.rsi {

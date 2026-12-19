@@ -91,7 +91,9 @@ pub fn bind(handle: &Handle, addr: Address) -> Result<i64, i64> {
     if addr.port == 0 {
         return Ok(0);
     }
-    if addr.port < 1024 || (49152..61000).contains(&addr.port) {
+    // Low ports are fair game for shell jobs: kui is single-user, and the
+    // SSH service listens on 22. Keep the ephemeral range collision-free.
+    if (49152..61000).contains(&addr.port) {
         return Err(-13);
     }
     if !available(&list, addr.port, sock.stream, Some(handle)) {

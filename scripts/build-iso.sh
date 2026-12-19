@@ -83,6 +83,9 @@ build/tools/sdk/bin/musl-gcc -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie
   -Ibuild/tools/bearssl-0.6/inc -Ibuild -o "$ISO_ROOT/boot/gateway.elf" userspace/gateway.c build/tools/bearssl-0.6/build/libbearssl.a
 cp build/tools/busybox "$ISO_ROOT/boot/busybox.elf"
 cp build/tools/tcc "$ISO_ROOT/boot/tcc.elf"
+cp build/tools/dropbear "$ISO_ROOT/boot/dropbear.elf"
+cp build/tools/dropbearkey "$ISO_ROOT/boot/dropbearkey.elf"
+cp build/tools/scp "$ISO_ROOT/boot/scp.elf"
 python3 scripts/pack-sdk.py "$ISO_ROOT/boot/sdk.bin"
 mkdir -p "$ISO_ROOT/userspace-source"
 cp build/gpu/glmark.tar.gz userspace/{glmark2.c,kui3d.h} scripts/{glmark_mesh.py,gpu-assets.sh,build-gpu.sh} "$ISO_ROOT/userspace-source/"
@@ -95,6 +98,8 @@ if [[ ${KUI_WIFI_PROBE:-0} == 1 ]]; then cp assets/smoltcp-LICENSE "$ISO_ROOT/us
 cp build/tools/musl-1.2.5/COPYRIGHT "$ISO_ROOT/userspace-source/musl-COPYRIGHT"
 cp build/tools/busybox-1.36.1/{LICENSE,.config} "$ISO_ROOT/userspace-source/"
 cp build/tools/tcc-0.9.27/COPYING "$ISO_ROOT/userspace-source/tcc-COPYING"
+cp build/tools/dropbear.tar.bz2 userspace/dropbear-localoptions.h "$ISO_ROOT/userspace-source/"
+cp build/tools/dropbear-2026.95/LICENSE "$ISO_ROOT/userspace-source/dropbear-LICENSE"
 build_program linux-text
 build_program compositor
 build_program linux-cat

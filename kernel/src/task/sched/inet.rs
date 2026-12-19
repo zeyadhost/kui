@@ -60,7 +60,7 @@ fn put_addr(img: &UserImage, ptr: u64, len: u64, addr: Address) -> Result<(), i6
 }
 // Linux pollfd is eight bytes. Negative descriptors are ignored, as in
 // musl's parallel DNS query loop. Sleep via the normal network pump.
-fn poll_fds(img: &UserImage, files: &Files, f: &TrapFrame) -> Result<i64, i64> {
+fn poll_fds(img: &UserImage, files: &Files, pipes: &Pipes, f: &TrapFrame) -> Result<i64, i64> {
     if f.rsi > 256 {
         return Err(EINVAL);
     }
@@ -75,19 +75,105 @@ fn poll_fds(img: &UserImage, files: &Files, f: &TrapFrame) -> Result<i64, i64> {
         let events = i16::from_le_bytes([b[4], b[5]]);
         let status = if fd < 0 {
             0
-        } else if let Some(h) = files.inet(fd as u64) {
-            h.lock().poll(events)
-        } else if files.local_handle(fd as u64).is_some() {
-            events & 5
-        } else if !files.valid(fd as u64) {
-            32
         } else {
-            return Err(-95);
+            files.poll(fd as u64, events, pipes).unwrap_or(32)
         };
         img.copy_to_user(p + 6, &status.to_le_bytes())
             .ok_or(EFAULT)?;
         if status != 0 {
             ready += 1;
+        }
+    }
+    Ok(ready)
+}
+
+type FdBits = [u8; 128];
+fn fd_bits(img: &UserImage, ptr: u64) -> Result<FdBits, i64> {
+    let mut bits = [0; 128];
+    if ptr != 0 && !img.copy_from_user(ptr, &mut bits) {
+        return Err(EFAULT);
+    }
+    Ok(bits)
+}
+fn bit(bits: &FdBits, fd: u64) -> bool {
+    bits[(fd / 8) as usize] & (1 << (fd % 8)) != 0
+}
+fn set_bit(bits: &mut FdBits, fd: u64) {
+    bits[(fd / 8) as usize] |= 1 << (fd % 8);
+}
+fn select_timeout(img: &UserImage, f: &TrapFrame) -> Result<Option<u64>, i64> {
+    if f.r8 == 0 {
+        return Ok(None);
+    }
+    let mut b = [0; 16];
+    if !img.copy_from_user(f.r8, &mut b) {
+        return Err(EFAULT);
+    }
+    let secs = i64::from_le_bytes(b[..8].try_into().unwrap());
+    let usecs = i64::from_le_bytes(b[8..].try_into().unwrap());
+    if secs < 0 || !(0..1_000_000).contains(&usecs) {
+        return Err(EINVAL);
+    }
+    Ok(Some(
+        (secs as u64)
+            .saturating_mul(1000)
+            .saturating_add((usecs as u64).saturating_add(999) / 1000),
+    ))
+}
+// x86-64 select bitmaps use the same little-endian bit order as Linux.
+// Input sets are only overwritten when the syscall is about to return;
+// a descheduled waiter can therefore re-read them unchanged.
+fn select_fds(
+    img: &UserImage,
+    files: &Files,
+    pipes: &Pipes,
+    f: &TrapFrame,
+    publish: bool,
+) -> Result<i64, i64> {
+    if f.rdi > 1024 {
+        return Err(EINVAL);
+    }
+    let read_in = fd_bits(img, f.rsi)?;
+    let write_in = fd_bits(img, f.rdx)?;
+    let error_in = fd_bits(img, f.r10)?;
+    let mut read_out = [0; 128];
+    let mut write_out = [0; 128];
+    let mut error_out = [0; 128];
+    let mut ready = 0;
+    for fd in 0..f.rdi {
+        let want_read = bit(&read_in, fd);
+        let want_write = bit(&write_in, fd);
+        let want_error = bit(&error_in, fd);
+        if !want_read && !want_write && !want_error {
+            continue;
+        }
+        let events = i16::from(want_read) | i16::from(want_write) << 2 | i16::from(want_error) << 1;
+        let status = files.poll(fd, events, pipes)?;
+        let hangup = status & (8 | 16) != 0;
+        let mut found = false;
+        if want_read && (status & 1 != 0 || hangup) {
+            set_bit(&mut read_out, fd);
+            found = true;
+        }
+        if want_write && (status & 4 != 0 || hangup) {
+            set_bit(&mut write_out, fd);
+            found = true;
+        }
+        if want_error && status & 2 != 0 {
+            set_bit(&mut error_out, fd);
+            found = true;
+        }
+        ready += i64::from(found);
+    }
+    if publish {
+        if f.rsi != 0 {
+            img.copy_to_user(f.rsi, &read_out).ok_or(EFAULT)?;
+        }
+        if f.rdx != 0 {
+            img.copy_to_user(f.rdx, &write_out).ok_or(EFAULT)?;
+        }
+        if f.r10 != 0 {
+            img.copy_to_user(f.r10, &error_out).ok_or(EFAULT)?;
         }
     }
     Ok(ready)
@@ -152,6 +238,20 @@ fn transfer(
                 img.copy_to_user(f.rsi, data).ok_or(EFAULT)
             })
         }
+        54 => {
+            // setsockopt: kui sockets have no send buffers to tune, no Nagle
+            // and no reuse-address state. Accepting and ignoring keeps POSIX
+            // servers (Dropbear sets SO_REUSEADDR/TCP_NODELAY) portable
+            // without weakening the bind-time collision checks.
+            if f.rsi != 1 && f.rsi != 6 {
+                return Err(-92);
+            }
+            let mut buf = [0; 16];
+            if f.r8 > buf.len() as u64 || !img.copy_from_user(f.r10, &mut buf[..f.r8 as usize]) {
+                return Err(EFAULT);
+            }
+            Ok(0)
+        }
         47 => {
             // One scatter element and an optional sockaddr_in.
             let mut msg = [0; 56];
@@ -210,9 +310,11 @@ fn transfer(
 impl Scheduler {
     pub(super) fn inet_call(&mut self, f: &mut TrapFrame) -> Option<u64> {
         let rsp = f as *mut _ as u64;
-        let task = &mut self.tasks[self.current];
         if f.rax == 7 {
-            let result = poll_fds(task.image.as_ref()?, task.files.as_ref()?, f);
+            let result = {
+                let task = &self.tasks[self.current];
+                poll_fds(task.image.as_ref()?, task.files.as_ref()?, &self.pipes, f)
+            };
             let timeout = f.rdx as i32;
             if result == Ok(0) && timeout != 0 {
                 let until = if timeout < 0 {
@@ -225,6 +327,52 @@ impl Scheduler {
             f.rax = abi(result);
             return Some(rsp);
         }
+        if f.rax == 23 {
+            let result = {
+                let task = &self.tasks[self.current];
+                select_fds(
+                    task.image.as_ref()?,
+                    task.files.as_ref()?,
+                    &self.pipes,
+                    f,
+                    false,
+                )
+            };
+            if result == Ok(0) {
+                let timeout = {
+                    let task = &self.tasks[self.current];
+                    select_timeout(task.image.as_ref()?, f)
+                };
+                let timeout = match timeout {
+                    Ok(value) => value,
+                    Err(error) => {
+                        f.rax = abi(Err(error));
+                        return Some(rsp);
+                    }
+                };
+                if timeout != Some(0) {
+                    let until = timeout.map_or(u64::MAX, |ms| {
+                        pic_pit::uptime_ms().saturating_add(ms)
+                    });
+                    return Some(self.switch(rsp, TaskState::Inet(until)));
+                }
+            }
+            if result.is_ok() {
+                let task = &self.tasks[self.current];
+                let published = select_fds(
+                    task.image.as_ref()?,
+                    task.files.as_ref()?,
+                    &self.pipes,
+                    f,
+                    true,
+                );
+                f.rax = abi(published);
+            } else {
+                f.rax = abi(result);
+            }
+            return Some(rsp);
+        }
+        let task = &mut self.tasks[self.current];
         if f.rax == 41 {
             f.rax = abi(open(task.files.as_mut()?, f));
             return Some(rsp);
@@ -250,6 +398,7 @@ pub fn poll_inet() {
         socket::service();
         let now = pic_pit::uptime_ms();
         let mut sched = SCHED.lock();
+        let sched = &mut *sched;
         for task in &mut sched.tasks {
             let TaskState::Inet(deadline) = task.state else {
                 continue;
@@ -259,11 +408,38 @@ pub fn poll_inet() {
                 let result = poll_fds(
                     task.image.as_ref().unwrap(),
                     task.files.as_ref().unwrap(),
+                    &sched.pipes,
                     f,
                 );
                 if result == Ok(0) && now < deadline {
                     continue;
                 }
+                f.rax = abi(result);
+                task.state = TaskState::Ready;
+                continue;
+            }
+            if f.rax == 23 {
+                let result = select_fds(
+                    task.image.as_ref().unwrap(),
+                    task.files.as_ref().unwrap(),
+                    &sched.pipes,
+                    f,
+                    false,
+                );
+                if result == Ok(0) && now < deadline {
+                    continue;
+                }
+                let result = if result.is_ok() {
+                    select_fds(
+                        task.image.as_ref().unwrap(),
+                        task.files.as_ref().unwrap(),
+                        &sched.pipes,
+                        f,
+                        true,
+                    )
+                } else {
+                    result
+                };
                 f.rax = abi(result);
                 task.state = TaskState::Ready;
                 continue;

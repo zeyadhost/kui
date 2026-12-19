@@ -804,6 +804,7 @@ pub fn init() {
                 as &[u8],
         ),
         ("/etc/group", b"kui:x:1000:\nguest:x:1001:\n"),
+        ("/etc/shells", b"/bin/ash\n/bin/sh\n"),
     ] {
         let _ = tree.publish(path, Some(bytes), FILE | 0o444);
     }

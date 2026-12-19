@@ -528,6 +528,23 @@ impl Scheduler {
                     put(img, b, &uid.to_le_bytes())?;
                     Ok(1)
                 }
+                // kui is single-user: identity transitions are meaningful only
+                // as the shell-mediated downgrade in the setuid arm above or
+                // as same-uid no-ops for portable daemons (Dropbear's privdrop
+                // targets the authenticated user's own uid, which is the uid
+                // it already runs as). Everything else fails closed.
+                106 | 116 => Ok(0),
+                117 | 119 => {
+                    let wanted = [a, b, c];
+                    if wanted
+                        .iter()
+                        .all(|&id| id as i64 == -1 || id == uid as u64)
+                    {
+                        Ok(0)
+                    } else {
+                        Err(-1)
+                    }
+                }
                 96 | 201 | 228 if nr != 228 || matches!(a, 0 | 5) => {
                     let secs = crate::drivers::rtc::unix_seconds().ok_or(-5i64)?;
                     let pair = [secs.to_le_bytes(), 0u64.to_le_bytes()];

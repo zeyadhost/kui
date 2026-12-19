@@ -222,8 +222,12 @@ impl Scheduler {
                 u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap())
             });
             // Simple handlers use the Linux SA_RESTORER calling convention.
+            // musl's signal() always passes SA_RESTART; blocked kui syscalls
+            // still return EINTR, which POSIX permits for most operations and
+            // portable daemons already handle. SA_NOCLDSTOP/SA_NOCLDWAIT only
+            // affect wait result details kui reports coarsely.
             if a[0] >= USER_END
-                || a[1] & !0xc4000000 != 0
+                || a[1] & !0xd4000003 != 0
                 || (a[0] > 1 && (a[2] == 0 || a[2] >= USER_END))
             {
                 return Err(EINVAL);
@@ -302,6 +306,19 @@ impl Scheduler {
                         || t.process.parent == sender.process.group)
             })
             .ok_or(-3i64)?;
+        self.signal_one(f, i, sig)
+    }
+    // Deliver sig to one thread-group leader, index already validated. Used by
+    // kill(2) after its permission check and by terminal-generated signals,
+    // which are authority in themselves (the foreground process owns the tty).
+    pub(super) fn signal_one(
+        &mut self,
+        f: &mut TrapFrame,
+        i: usize,
+        sig: u64,
+    ) -> Result<u64, i64> {
+        let rsp = f as *mut _ as u64;
+        let me = self.current;
         let t = &mut self.tasks[i];
         let action = t
             .process
@@ -386,6 +403,87 @@ impl Scheduler {
         dst.rsp = sp;
         dst.rdi = sig;
         Ok(rsp)
+    }
+    // Inject a signal frame into another live task with a custom handler.
+    // SIGCHLD is the primary user: a daemon blocked in select() must observe
+    // child exits even when it is not inside wait4. Masked signals become
+    // pending; default-action SIGCHLD is ignored, as on Linux.
+    pub(super) fn inject_other(&mut self, i: usize, sig: u64) {
+        if !(1..=64).contains(&sig) || matches!(sig, 9 | 19) {
+            return;
+        }
+        let t = &mut self.tasks[i];
+        if t.state == TaskState::Exited {
+            return;
+        }
+        let action = t
+            .process
+            .handlers
+            .lock()
+            .iter()
+            .find(|x| x.0 == sig)
+            .map_or([0; 4], |x| x.1);
+        if action[0] <= 1 {
+            return;
+        }
+        if t.process.mask & (1 << (sig - 1)) != 0 {
+            t.process.pending |= 1 << (sig - 1);
+            return;
+        }
+        if t.process.interrupted.len() >= 8 {
+            return;
+        }
+        let dst = unsafe { &mut *(t.saved_rsp as *mut TrapFrame) };
+        let Some(sp) = (dst.rsp & !15)
+            .checked_sub(128)
+            .and_then(|sp| sp.checked_sub(8))
+        else {
+            return;
+        };
+        if t
+            .image
+            .as_ref()
+            .and_then(|img| img.copy_to_user(sp, &action[2].to_le_bytes()))
+            .is_none()
+        {
+            return;
+        }
+        if t.state != TaskState::Ready {
+            dst.rax = (-4i64) as u64;
+            t.state = TaskState::Ready;
+        }
+        let mask = t.process.mask;
+        t.process
+            .interrupted
+            .push((*dst, t.process.fp.clone(), mask));
+        t.process.mask |= action[3] & !((1 << 8) | (1 << 18));
+        if action[1] & 0x40000000 == 0 {
+            t.process.mask |= 1 << (sig - 1);
+        }
+        if action[1] & 0x80000000 != 0 {
+            t.process.handlers.lock().retain(|x| x.0 != sig);
+        }
+        dst.rip = action[0];
+        dst.rsp = sp;
+        dst.rdi = sig;
+    }
+    // Line discipline signal (VINTR/VQUIT/VSUSP). The recipient set is the
+    // foreground process group recorded on the pty; delivery bypasses kill(2)
+    // permission checks exactly like a real terminal driver. One signal per
+    // thread group, targeting its leader.
+    pub(super) fn terminal_signal(&mut self, f: &mut TrapFrame, pgid: u32, sig: u8) {
+        let me = self.current;
+        let mut slot = 1;
+        while slot < self.tasks.len() {
+            let target = self.tasks[slot].process.group == self.tasks[slot].pid
+                && self.tasks[slot].linux
+                && self.tasks[slot].state != TaskState::Exited
+                && self.tasks[slot].process.pgid == pgid;
+            if target && slot != me {
+                let _ = self.signal_one(f, slot, sig as u64);
+            }
+            slot += 1;
+        }
     }
     // A mask change or handler return can unblock another signal. Preserve
     // the interrupted syscall result even if delivery installs a new frame.

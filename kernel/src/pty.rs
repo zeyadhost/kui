@@ -62,6 +62,7 @@ struct Pair {
     input: VecDeque<u8>,
     output: VecDeque<u8>,
     pending: Vec<u8>,
+    signal: Option<(u32, u8)>,
     // Each cooked line has an independent boundary, including zero-byte EOF.
     lines: VecDeque<usize>,
 }
@@ -96,6 +97,7 @@ impl Handle {
             input: VecDeque::new(),
             output: VecDeque::new(),
             pending: Vec::new(),
+            signal: None,
             lines: VecDeque::new(),
         };
         Self(Arc::new(End {
@@ -191,6 +193,37 @@ impl Handle {
         } else {
             p.input.len()
         }
+    }
+    pub fn poll(&self, events: i16) -> i16 {
+        let p = self.0.pair.lock();
+        let master_gone = !p.master_open;
+        let slaves_gone = p.had_peer && p.slaves == 0;
+        let readable = if self.is_master() {
+            !p.output.is_empty() || slaves_gone
+        } else if master_gone {
+            true
+        } else if p.settings.canonical() {
+            !p.lines.is_empty()
+        } else {
+            !p.input.is_empty()
+        };
+        let writable = if master_gone {
+            false
+        } else if self.is_master() {
+            p.input.len() + p.pending.len() < CAP
+        } else {
+            p.output.len() < CAP
+        };
+        (if readable { events & 1 } else { 0 })
+            | (if writable { events & 4 } else { 0 })
+            | (if (self.is_master() && slaves_gone) || (!self.is_master() && master_gone) {
+                16
+            } else {
+                0
+            })
+    }
+    pub fn take_signal(&self) -> Option<(u32, u8)> {
+        self.0.pair.lock().signal.take()
     }
     pub fn read(
         &self,
@@ -289,6 +322,30 @@ impl Pair {
         if echo && self.output.len() + 3 > CAP {
             return false;
         }
+        let cc = &term.0[17..];
+        if term.isig() && b != 0 {
+            let signal = if b == cc[0] {
+                Some(2)
+            } else if b == cc[1] {
+                Some(3)
+            } else if b == cc[10] {
+                Some(20)
+            } else {
+                None
+            };
+            if let Some(number) = signal {
+                self.pending.clear();
+                self.input.clear();
+                self.lines.clear();
+                if echo {
+                    self.emit(b'\n');
+                }
+                if self.pgid != 0 && self.signal.is_none() {
+                    self.signal = Some((self.pgid, number));
+                }
+                return true;
+            }
+        }
         if !term.canonical() {
             if self.input.len() >= CAP {
                 return false;
@@ -299,7 +356,6 @@ impl Pair {
             }
             return true;
         }
-        let cc = &term.0[17..];
         if b != 0 && b == cc[2] {
             if self.pending.pop().is_some() && echo {
                 self.output.extend(b"\x08 \x08")

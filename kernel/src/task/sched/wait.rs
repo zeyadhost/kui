@@ -116,11 +116,23 @@ impl Scheduler {
         if self.group_alive(group) {
             return;
         }
+        let parent = self
+            .tasks
+            .iter()
+            .find(|t| t.process.group == group)
+            .map(|t| t.process.parent);
         // No init process in kui. Orphans are detached and reaped on exit.
         for t in &mut self.tasks {
             if t.process.parent == group {
                 t.process.parent = 0;
             }
+        }
+        if let Some(i) = parent.and_then(|group| {
+            self.tasks.iter().position(|t| {
+                t.linux && t.state != TaskState::Exited && t.pid == group && t.process.group == group
+            })
+        }) {
+            self.inject_other(i, 17);
         }
         self.notify_parent(group);
     }

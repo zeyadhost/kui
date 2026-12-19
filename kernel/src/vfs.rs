@@ -161,11 +161,11 @@ impl Files {
         let handle = home::with(|fs| fs.open(path, flags, mode & !self.mask, self.uid))?;
         self.allocate(Descriptor::Local(handle), flags)
     }
-    pub fn open_ai(&mut self) -> Result<i64,i64> {
+    pub fn open_ai(&mut self) -> Result<i64, i64> {
         self.allocate(Descriptor::Ai, 0x80000)
     }
-    pub fn ai(&self, fd:u64) -> bool {
-        self.gateway && matches!(self.slots.get(fd as usize),Some(Some(Descriptor::Ai)))
+    pub fn ai(&self, fd: u64) -> bool {
+        self.gateway && matches!(self.slots.get(fd as usize), Some(Some(Descriptor::Ai)))
     }
     pub fn granted(&self) -> Option<File> {
         self.grant
@@ -254,6 +254,23 @@ impl Files {
         } else {
             r
         }
+    }
+    pub fn poll(&self, fd: u64, events: i16, pipes: &pipe::Pipes) -> Result<i16, i64> {
+        let desc = self
+            .slots
+            .get(fd as usize)
+            .and_then(Option::as_ref)
+            .ok_or(EBADF)?;
+        Ok(match desc {
+            Descriptor::Stdin => 0,
+            Descriptor::Ai | Descriptor::Output(_) => events & 4,
+            Descriptor::Regular { .. } | Descriptor::Local(_) => events & 5,
+            Descriptor::Pipe(end) => pipes.poll(*end, events),
+            Descriptor::Socket(r, w) => pipes.poll(*r, events & 1) | pipes.poll(*w, events & 4),
+            Descriptor::Pty(h) => h.poll(events),
+            #[cfg(target_os = "none")]
+            Descriptor::Inet(h) => h.lock().poll(events),
+        })
     }
     pub fn socket(&mut self, fd: usize, r: End, w: End) {
         self.slots[fd] = Some(Descriptor::Socket(r, w));
