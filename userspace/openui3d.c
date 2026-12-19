@@ -1165,7 +1165,7 @@ int main(int argc,char **argv) {
         pace_frame(start,frames_total);
     }
     double total=o3now()-start;
-    printf("openui3d CPU / %d frames %.1f FPS cap %.1f render headroom / %d triangles\n",
+    printf("openui3d CPU / %d frames %.1f/60 FPS %.1f render headroom / %d triangles\n",
            frames_total,frames_total/fmaxf(total,.001f),app.headroom,app.rr.tri_count);
     kui_close(0);
     return 0;
