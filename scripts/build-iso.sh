@@ -84,10 +84,12 @@ build/tools/sdk/bin/musl-gcc -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie
 cp build/tools/busybox "$ISO_ROOT/boot/busybox.elf"
 cp build/tools/tcc "$ISO_ROOT/boot/tcc.elf"
 python3 scripts/pack-sdk.py "$ISO_ROOT/boot/sdk.bin"
-bash scripts/build-emacs-gui.sh
-cp build/x11/xdemo "$ISO_ROOT/boot/xdemo.elf"
-if [[ -f build/emacs/emacs && -f build/emacs/emacs.pdmp ]]; then
-  python3 scripts/pack-emacs.py build/emacs/emacs build/emacs/emacs.pdmp build/emacs-src "$ISO_ROOT/boot/emacs.bin"
+if [[ ${KUI_SELFTEST:-0} == 0 ]]; then
+  bash scripts/build-emacs-gui.sh
+  cp build/x11/xdemo "$ISO_ROOT/boot/xdemo.elf"
+  if [[ -f build/emacs/emacs && -f build/emacs/emacs.pdmp ]]; then
+    python3 scripts/pack-emacs.py build/emacs/emacs build/emacs/emacs.pdmp build/emacs-src "$ISO_ROOT/boot/emacs.bin"
+  fi
 fi
 mkdir -p "$ISO_ROOT/userspace-source"
 cp build/gpu/glmark.tar.gz userspace/{glmark2.c,kui3d.h} scripts/{glmark_mesh.py,gpu-assets.sh,build-gpu.sh} "$ISO_ROOT/userspace-source/"
