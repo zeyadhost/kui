@@ -455,6 +455,66 @@ Use `audio test` to play a stereo test signal on Intel HD Audio. `audio FILE` ac
 
 The experimental [I219-LM driver](kernel/src/drivers/i219/mod.rs) targets only Intel `8086:550a`. Physical link negotiation, DHCP and HTTPS on the Latitude 5450 still need a hardware test. Connect wired Ethernet before boot. Watch for `i219:` and `[net]` on the boot screen, then open System → Network and try **Ping Gateway**. Press F3 and run `resolve example.org` and `fetch https://example.org/`. If DHCP times out, the adapter stays unconfigured. Reboot with the cable connected to retry.
 
+### SSH into kui
+
+Dropbear 2026.95 is off at boot. Start it from Terminal (F3) to give a trusted
+public key a shell as `kui` (UID 1000). The [build](userspace/dropbear-localoptions.h)
+disables passwords, PAM, SFTP, agent, X11 and port forwarding. The guest needs
+RDRAND and a persistent home volume to keep its identity across boots.
+
+For a local QEMU session, use a fresh home disk and an Ed25519 client key.
+The example assumes the public half is `~/.ssh/client_key.pub`. Only that
+public file goes on the data image. Run the following commands on the host.
+
+```sh
+make iso
+python3 scripts/make-home.py build/ssh-home.img --mib 8
+python3 scripts/make-data.py build/ssh-data.iso --include "$HOME/.ssh/client_key.pub"
+qemu-system-x86_64 -cpu max -smp 2 -m 512M \
+  -drive file=build/kui.iso,if=none,id=boot,format=raw,media=cdrom,readonly=on \
+  -device ide-cd,drive=boot,bus=ide.1,unit=0,bootindex=1 \
+  -drive file=build/ssh-data.iso,if=none,id=data,format=raw,media=cdrom,readonly=on \
+  -device ide-cd,drive=data,bus=ide.0,unit=0,serial=kui-data \
+  -drive file=build/ssh-home.img,if=none,id=home,format=raw \
+  -device virtio-blk-pci,drive=home \
+  -netdev user,id=nic,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22 \
+  -device virtio-net-pci,netdev=nic,disable-legacy=on
+```
+
+On a fresh disk, run the following once in kui Terminal. Record the fingerprint
+printed by `dropbearkey`. The redirection creates the authorized key list and
+will overwrite an existing list.
+
+```sh
+mkdir /home/.ssh
+chmod 700 /home/.ssh
+cat /data/client_key.pub > /home/.ssh/authorized_keys
+chmod 600 /home/.ssh/authorized_keys
+dropbearkey -t ed25519 -f /home/.ssh/dropbear_ed25519_host_key
+sync
+```
+
+Start the daemon in kui after each boot. Use the guest's actual IPv4 address
+if it differs from the QEMU default. Add `-F` for foreground logging.
+
+```sh
+dropbear -p 10.0.2.15:22 -r /home/.ssh/dropbear_ed25519_host_key
+```
+
+On the host, compare the first connection's fingerprint with the one from
+Terminal before accepting it. Use legacy SCP mode for file transfers.
+
+```sh
+ssh -i ~/.ssh/client_key -p 2222 kui@127.0.0.1
+scp -O -i ~/.ssh/client_key -P 2222 notes.txt kui@127.0.0.1:/home/notes.txt
+```
+
+Keep the forward on loopback. Each login has the same access as local
+`kui` programs, including access to the mode-0600 host key and the authorized
+key list. Protect the home image and its backups. This is a single-user
+development system with no privilege separation between logins. The build
+uses classical key exchange and current OpenSSH clients may warn about it.
+
 ### HTTPS and Wi-Fi
 
 Use `resolve example.org` to look up an IPv4 address or `fetch https://example.org/` to write a verified HTTP 200 response body to stdout. The client uses musl IPv4 lookup with the DHCP nameserver in `/etc/resolv.conf`. Supply `-r IPv4:port` for a direct DNS A query to a private resolver.
@@ -629,6 +689,11 @@ The dynamic ABI supports freestanding programs. Static executables can use musl.
 Run `make check` for the repository checks. See the [Contributor instructions](AGENTS.md) and [Teal workbench](DESIGN.md) for Compact controls and colour roles. Use `make icons` with librsvg and ImageMagick to regenerate icons. For the Compact font source and tool versions see [source.json](assets/fonts/compact-ui/source.json) and [pack-ui-font.py](scripts/pack-ui-font.py).
 
 `make check-shell` tests the Terminal in QEMU with ImageMagick 7. `make check-desktop` exercises Start, generated windows, Files and file viewers in QEMU.
+
+`make check-ssh` needs OpenSSH `ssh`, `ssh-keygen` and `scp -O` on the host.
+It boots twice with temporary disks and keys, checks public-key rejection,
+command and interactive sessions, Ctrl-C and Ctrl-D, a binary SCP round trip,
+and the host key's mode and identity after reboot.
 
 Run `make check-boot` with OVMF installed to present the production ISO as a read-only USB drive to BIOS and UEFI guests. The test requires the desktop, all four CPUs, a USB keyboard and the tablet. It uses a temporary copy of the firmware variables. The ISO build installs both the optical and removable-media boot paths.
 
