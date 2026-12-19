@@ -6,7 +6,7 @@ mkdir -p build/tools
 cd build/tools
 exec 9>.build-lock
 flock 9
-trap 'echo "Userspace build failed" >&2; for f in musl.log bb.log tcc.log; do if [[ -f $f ]]; then tail -12 "$f" >&2; fi; done' ERR
+trap 'echo "Userspace build failed" >&2; for f in musl.log bb.log tcc.log dropbear.log; do if [[ -f $f ]]; then tail -12 "$f" >&2; fi; done' ERR
 fetch(){
     local name=$1 sum=$2; shift 2
     if ! test -f "$name" || ! echo "$sum  $name" | sha256sum -c --status; then
@@ -80,11 +80,17 @@ if ! test -x tcc || ! test -f tcc-0.9.27/.static-got-v2; then
 fi
 
 fetch dropbear.tar.bz2 931b8ed5e8f5493951af656bf0e52164e7cc49a073f8942fabb580472680ad36 https://matt.ucc.asn.au/dropbear/releases/dropbear-2026.95.tar.bz2 https://mirror.dropbear.nl/mirror/releases/dropbear-2026.95.tar.bz2
-if ! test -x dropbear || ! test -f dropbear-build/.kui-musl-v1; then
+if [[ ! -x dropbear || ! -x dropbearkey || ! -x scp || ! -f dropbear-build/.kui-musl-v2 ]] ||
+   ! cmp -s ../../userspace/dropbear-localoptions.h dropbear-build/localoptions.h; then
     rm -rf dropbear-build
     mkdir -p dropbear-build
     cp ../../userspace/dropbear-localoptions.h dropbear-build/localoptions.h
     tar xf dropbear.tar.bz2
+    # Upstream keeps stderr open without syslog. Terminal stops draining the
+    # job after the parent exits, so detach all three streams in daemon mode.
+    # Foreground (-F) still logs to the launching terminal.
+    sed -i '/int closefds = 0;/,/^#endif$/d; s/daemon(0, closefds)/daemon(0, 0)/' dropbear-2026.95/src/svr-main.c
+    grep -qF 'if (daemon(0, 0) < 0)' dropbear-2026.95/src/svr-main.c
     (cd dropbear-build
      ../dropbear-2026.95/configure CC="$cc" \
         CFLAGS="-Os $isa -fno-pie -fno-pic -fno-strict-aliasing -std=gnu11" \
@@ -97,5 +103,5 @@ if ! test -x dropbear || ! test -f dropbear-build/.kui-musl-v1; then
      strip -o ../dropbear dropbear
      strip -o ../dropbearkey dropbearkey
      strip -o ../scp scp
-     touch .kui-musl-v1) >dropbear.log 2>&1
+     touch .kui-musl-v2) >dropbear.log 2>&1
 fi
