@@ -121,11 +121,13 @@ The [Lua host](openui-lua/run.lua) runs complete local OpenUI programs without R
 ```sh
 lua5.4 openui-lua/run.lua openui-lua/samples/practice.oui
 lua5.4 openui-lua/run.lua openui-lua/samples/reading.oui --ascii
+lua5.4 openui-lua/run.lua openui-lua/samples/pomodoro.oui
+lua5.4 openui-lua/run.lua openui-lua/samples/ledger.oui --ascii
 lua5.4 openui-lua/run.lua openui-lua/samples/practice.oui --surface > /tmp/practice.xrgb
 lua5.4 openui-lua/test.lua
 ```
 
-For **Ten flashcards**, use ten cards from your own deck. Mark each **Got it** or **Again** and set the misses aside. **Retry pile** counts just those cards in the next round. **Reading plan** calculates today's target from the page count, days left including today, and last page read. **Log today** advances to that target and subtracts one day. Both samples keep state only for the session.
+For **Ten flashcards**, use ten cards from your own deck. Mark each **Got it** or **Again** and set the misses aside. **Retry pile** counts just those cards in the next round. **Reading plan** calculates today's target from the page count, days left including today, and last page read. **Log today** advances to that target and subtracts one day. **Pomodoro** runs a 25-minute focus block: **Tick 5 min** advances the clock five minutes at a press, **Start** and **Pause** flip the status, **Lap** records the clock in the Block field and counts laps, and **Restart** clears the block. **Time ledger** adds 25-minute blocks, charges them at 20 or 60 per hour, and only moves **Running** minutes into **Settled** when you press **Keep**; **Discard** drops the running blocks. Every sample keeps state only for the session.
 
 For keyboard input in a POSIX terminal at least 49 columns by 16 rows, use this subshell to restore the terminal on exit. **Tab / Shift+Tab** or **Down / Up** moves focus. Type into a field, use **Backspace** to erase, **Enter** to activate, **Page Up / Page Down** to scroll and **Ctrl-Q** to quit.
 
