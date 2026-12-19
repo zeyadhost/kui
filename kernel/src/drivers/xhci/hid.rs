@@ -175,6 +175,7 @@ struct InputEndpoint {
     pending: u64,
     buttons: u8,
     keys: [u8; 6],
+    modifiers: u8,
     super_held: bool,
     super_tap: bool,
 }
@@ -230,18 +231,40 @@ impl InputEndpoint {
                     ps2::super_tap();
                 }
                 self.super_held = super_held;
-                if !keys.iter().any(|&key| (1..=3).contains(&key)) {
-                    for (index, &key) in keys.iter().enumerate() {
-                        if !super_held
-                            && key != 0
-                            && !self.keys.contains(&key)
-                            && !keys[..index].contains(&key)
-                        {
+
+                for bit in 0..8 {
+                    let mask = 1 << bit;
+                    if modifiers & mask != self.modifiers & mask {
+                        ps2::usb_raw_modifier(bit, modifiers & mask != 0);
+                    }
+                }
+                self.modifiers = modifiers;
+
+                // HID reports the whole pressed set rather than transition
+                // events. Phantom rollover reports are treated as a release of
+                // every key so a game cannot keep moving after missed input.
+                let current = if keys.iter().any(|&key| (1..=3).contains(&key)) {
+                    [0; 6]
+                } else {
+                    keys
+                };
+                for &key in self.keys.iter().filter(|&&key| key != 0) {
+                    if !current.contains(&key) {
+                        ps2::usb_raw_key(key, false);
+                    }
+                }
+                for (index, &key) in current.iter().enumerate() {
+                    if key != 0
+                        && !self.keys.contains(&key)
+                        && !current[..index].contains(&key)
+                    {
+                        ps2::usb_raw_key(key, true);
+                        if !super_held {
                             ps2::usb_key(key, modifiers);
                         }
                     }
-                    self.keys = keys;
                 }
+                self.keys = current;
             }
             _ => {}
         }
@@ -503,6 +526,7 @@ impl XhciState {
                 pending: 0,
                 buttons: 0,
                 keys: [0; 6],
+                modifiers: 0,
                 super_held: false,
                 super_tap: false,
             });

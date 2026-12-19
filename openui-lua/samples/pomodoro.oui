@@ -1,0 +1,27 @@
+$elapsed = 0
+$running = false
+$finished = false
+$laps = 0
+$label = ""
+step = 300
+target = 1500
+seconds = $finished ? target : $elapsed
+minutes = seconds / 60
+clock = minutes + ":" + "00"
+left = target - seconds
+leftMinutes = left / 60
+remain = leftMinutes + ":00"
+status = $finished ? "Complete" : $running ? "Focusing" : "Ready"
+tick = $finished ? target : $elapsed + step
+root = Window("Pomodoro", 48, 14, [
+  TextField("Block", $label),
+  Row([Stat("Elapsed", clock), Stat("Remaining", remain)]),
+  Progress(status, seconds, target),
+  controls,
+  Buttons([
+    Button("Lap", Action([@Set($laps, $laps + 1), @Set($label, clock + " marked")])),
+    Button("Restart", Action([@Reset($elapsed, $running, $finished, $laps, $label)]))
+  ]),
+  Text(status + ": " + $laps + " laps logged. Tick advances the block 5 minutes at a time.", "muted")
+])
+controls = $finished ? Buttons([Button("Reset block", Action([@Reset($elapsed, $running, $finished, $laps, $label)]))]) : Buttons([Button("Tick 5 min", Action([@Set($elapsed, tick), @Set($finished, tick >= target)])), $running ? Button("Pause", Action([@Set($running, false)]), "primary") : Button("Start", Action([@Set($running, true)]), "primary")])

@@ -1,0 +1,33 @@
+$spin = 0.55
+$explode = 0.05
+$wire = false
+$quality = 1.18
+root = Stack([
+  Figure("Primitive stress scene", [floor, shapes, rings, annotations], {tilt: 4, outline: true}),
+  Card("Stress controls", [
+    Slider("spin", 0, 3, 0.05, $spin, "Turntable"),
+    Slider("explode", 0, 0.45, 0.01, $explode, "Spread"),
+    Slider("quality", 0.4, 1.4, 0.05, $quality, "Scale"),
+    Toggle("wire", "Wireframe", $wire),
+    Metric("Renderer", "CPU rasterizer"),
+    Button("Reset stress", @Reset($spin, $explode, $wire, $quality), "secondary")
+  ])
+])
+floor = Plane([1.45, 1.45], [0, -0.42, 0], "paint:#283d4d", {name: "reference floor", opacity: 0.92})
+shapes = Group([sphereRow, cylRow, boxRow, coneRow, tubeDemo, latheDemo], [0, 0, 0], {spin: $spin * 0.18, explode: $explode, scale: $quality})
+sphereRow = Repeat(oneSphere, 7, {line: {spacing: 0.19}}, [-0.57, 0.2, -0.25], {})
+oneSphere = Sphere(0.09, [0, 0, 0], "chrome", {name: "chrome sphere", segments: 12, pulse: 0.15}, @Set($selected, "chrome sphere"))
+cylRow = Repeat(oneCyl, 6, {line: {spacing: 0.2}}, [-0.5, -0.42, 0.12], {})
+oneCyl = Cyl(0.075, 0.28, [0, 0, 0], "copper", {name: "faceted cylinder", segments: 9}, @Set($selected, "faceted cylinder"))
+boxRow = Repeat(oneBox, 6, {line: {spacing: 0.2}}, [-0.5, -0.3, 0.43], {})
+oneBox = Box([0.16, 0.16, 0.16], [0, 0, 0], $wire ? "wire:#8ed7ff" : "paint:#5f91c9", {rotate: [12, 28, 0], name: "painted box"}, @Set($selected, "painted box"))
+coneRow = Repeat(oneCone, 5, {line: {spacing: 0.22}}, [-0.44, -0.42, -0.58], {})
+oneCone = Cone(0.09, 0.32, [0, 0, 0], "gold", {name: "cone", segments: 11}, @Set($selected, "cone"))
+tubeDemo = Tube([[-0.55, 0.34, 0.35], [-0.28, 0.48, 0.42], [0.02, 0.36, 0.37], [0.31, 0.5, 0.43], [0.56, 0.35, 0.37]], 0.025, [0, 0, 0], "glow:#8bd3ff", {name: "polyline tube"}, @Set($selected, "polyline tube"))
+latheDemo = Lathe([[0.02, 0], [0.12, 0.02], [0.15, 0.11], [0.07, 0.2], [0.1, 0.29], [0.03, 0.34]], [0.62, -0.42, -0.15], "glass", {name: "lathed glass vessel", segments: 18}, @Set($selected, "lathed glass vessel"))
+rings = Repeat(oneTorus, 5, {ring: {radius: 0.56, axis: "y"}}, [0, 0.03, 0], {spin: $spin, spinAxis: "y", explode: $explode})
+oneTorus = Torus(0.075, 0.018, [0, 0, 0], "steel", {rotate: [90, 0, 0], name: "orbiting torus", segments: 16}, @Set($selected, "orbiting torus"))
+annotations = Group([n1, n2, arrow], [0, 0, 0], {})
+n1 = Note("mixed materials", [-0.65, 0.55, 0.1], "mint")
+n2 = Badge(1, [0.62, 0.03, -0.15])
+arrow = Arrow3D([[-0.54, 0.38, -0.42], [-0.1, 0.58, -0.2], [0.42, 0.42, 0.1]], "glow:#f0c96a", {r: 0.016, opacity: 0.8})

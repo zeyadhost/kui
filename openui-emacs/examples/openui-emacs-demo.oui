@@ -1,0 +1,31 @@
+// OpenUI Emacs demo. Validate with C-c C-c in openui-mode.
+# Hash comments are part of the language too.
+$name = "Emacs"
+$count = 3
+$enabled = true
+
+increment = Action([
+  @Set($count, $count + 1)
+])
+reset = @Reset($count, $enabled)
+title = "OpenUI " + $name
+subtitle = "Count " + $count + " / rounded " + @Round(2.5)
+
+root = Window("OpenUI Emacs demo", 480, 320, [
+  Column([
+    Header(title, "openui-mode"),
+    Text(subtitle, "accent"),
+    Progress("Progress", $count, 10),
+    Row([
+      Stat("Count", $count, "local state"),
+      Stat("Enabled", $enabled ? "yes" : "no", "toggle below")
+    ]),
+    Buttons([
+      Button("Increment", increment, "primary"),
+      Button("Reset", reset)
+    ]),
+    Toggle("Enabled", $enabled),
+    Divider(),
+    Text("Edit this file, then use C-c C-c, C-c C-r, or C-c C-p.", "muted")
+  ], "Demo")
+])

@@ -52,6 +52,8 @@ impl Termios {
 }
 struct Pair {
     number: u32,
+    owner: u32,
+    session: Option<u32>,
     locked: bool,
     master_open: bool,
     slaves: usize,
@@ -62,6 +64,7 @@ struct Pair {
     input: VecDeque<u8>,
     output: VecDeque<u8>,
     pending: Vec<u8>,
+    signal: Option<(u32, u32, u8)>,
     // Each cooked line has an independent boundary, including zero-byte EOF.
     lines: VecDeque<usize>,
 }
@@ -83,9 +86,11 @@ impl Drop for End {
 #[derive(Clone)]
 pub struct Handle(Arc<End>);
 impl Handle {
-    pub fn new(flags: u64) -> Self {
+    pub fn new(flags: u64, owner: u32) -> Self {
         let pair = Pair {
             number: NEXT.fetch_add(1, Ordering::Relaxed),
+            owner,
+            session: None,
             locked: true,
             master_open: true,
             slaves: 0,
@@ -96,6 +101,7 @@ impl Handle {
             input: VecDeque::new(),
             output: VecDeque::new(),
             pending: Vec::new(),
+            signal: None,
             lines: VecDeque::new(),
         };
         Self(Arc::new(End {
@@ -116,15 +122,30 @@ impl Handle {
     pub fn number(&self) -> u32 {
         self.0.pair.lock().number
     }
+    pub fn owner(&self) -> u32 {
+        self.0.pair.lock().owner
+    }
+    pub fn session(&self) -> Option<u32> {
+        self.0.pair.lock().session
+    }
+    pub fn claim(&self, sid: u32, pgid: u32) -> Result<(), i64> {
+        let mut p = self.0.pair.lock();
+        if self.is_master() || p.session.is_some_and(|owner| owner != sid) {
+            return Err(-1);
+        }
+        p.session = Some(sid);
+        p.pgid = pgid;
+        Ok(())
+    }
     pub fn locked(&self) -> bool {
         self.0.pair.lock().locked
     }
     pub fn set_locked(&self, value: bool) {
         self.0.pair.lock().locked = value
     }
-    pub fn peer(&self, flags: u64) -> Result<Self, i64> {
+    pub fn open_slave(&self, flags: u64) -> Result<Self, i64> {
         let mut p = self.0.pair.lock();
-        if !self.is_master() || p.locked {
+        if !p.master_open || p.locked {
             return Err(EIO);
         }
         if flags & !(0x80000 | 0x800 | 0x100 | 0x8000 | 3) != 0 {
@@ -191,6 +212,45 @@ impl Handle {
         } else {
             p.input.len()
         }
+    }
+    // Linux poll readiness for this endpoint. Input/output bits follow the
+    // requested mask; error and hangup bits are unconditional, as in Linux.
+    // Linux reports the write bit even when the write would fail at once,
+    // but never while the buffer cannot take more: kui writes are partial
+    // rather than blocking, so writers rely on the bit for backpressure.
+    pub fn poll(&self, events: i16) -> i16 {
+        let p = self.0.pair.lock();
+        let master_gone = !p.master_open;
+        let slaves_gone = p.had_peer && p.slaves == 0;
+        let readable = if self.is_master() {
+            // Reads fail with EIO once every slave is gone; Linux reports
+            // the hangup alone, so only queued output counts here.
+            !p.output.is_empty()
+        } else if master_gone {
+            true
+        } else if p.settings.canonical() {
+            // Any cooked line boundary counts, including a zero-byte EOF
+            // record, because the read consumes it without blocking.
+            !p.lines.is_empty()
+        } else {
+            !p.input.is_empty()
+        };
+        let writable = if self.is_master() {
+            // accept() turns input away when the line discipline is full,
+            // and when there is no room to echo it: both directions of the
+            // backpressure decide the bit, since a writer would EAGAIN.
+            let echo_room = !p.settings.echo() || p.output.len() + 3 <= CAP;
+            p.input.len() + p.pending.len() < CAP && echo_room
+        } else {
+            p.output.len() < CAP
+        };
+        (if readable { events & 1 } else { 0 })
+            | (if writable { events & 4 } else { 0 })
+            | (if master_gone && !self.is_master() { 8 | 16 } else { 0 })
+            | (if slaves_gone && self.is_master() { 16 } else { 0 })
+    }
+    pub fn take_signal(&self) -> Option<(u32, u32, u8)> {
+        self.0.pair.lock().signal.take()
     }
     pub fn read(
         &self,
@@ -289,6 +349,30 @@ impl Pair {
         if echo && self.output.len() + 3 > CAP {
             return false;
         }
+        let cc = &term.0[17..];
+        if term.isig() && b != 0 {
+            let signal = if b == cc[0] {
+                Some(2)
+            } else if b == cc[1] {
+                Some(3)
+            } else if b == cc[10] {
+                Some(20)
+            } else {
+                None
+            };
+            if let Some(number) = signal {
+                self.pending.clear();
+                self.input.clear();
+                self.lines.clear();
+                if echo {
+                    self.emit(b'\n');
+                }
+                if let Some(sid) = self.session {
+                    self.signal.get_or_insert((sid, self.pgid, number));
+                }
+                return true;
+            }
+        }
         if !term.canonical() {
             if self.input.len() >= CAP {
                 return false;
@@ -299,7 +383,6 @@ impl Pair {
             }
             return true;
         }
-        let cc = &term.0[17..];
         if b != 0 && b == cc[2] {
             if self.pending.pop().is_some() && echo {
                 self.output.extend(b"\x08 \x08")
@@ -339,11 +422,26 @@ impl Pair {
 mod tests {
     use super::*;
     #[test]
-    fn canonical_echo_eof_and_hangup() {
-        let master = Handle::new(0);
-        assert!(master.peer(2).is_err());
+    fn interrupts_target_only_the_controlling_session() {
+        let master = Handle::new(0, 1000);
         master.set_locked(false);
-        let slave = master.peer(2).unwrap();
+        let slave = master.open_slave(2).unwrap();
+        assert_eq!(master.claim(4, 4), Err(-1));
+        slave.claim(4, 4).unwrap();
+        assert_eq!(slave.claim(5, 5), Err(-1));
+        slave.set_pgid(8);
+        assert_eq!(master.write(b"unfinished\x03"), Ok(11));
+        assert_eq!(master.take_signal(), Some((4, 8, 2)));
+        assert_eq!(master.take_signal(), None);
+        master.write(b"done\n").unwrap();
+        assert_eq!(slave.read(16, false, |data| data == b"done\n"), Ok(5));
+    }
+    #[test]
+    fn canonical_echo_eof_and_hangup() {
+        let master = Handle::new(0, 1000);
+        assert!(master.open_slave(2).is_err());
+        master.set_locked(false);
+        let slave = master.open_slave(2).unwrap();
         master.write(b"ab\x7fc").unwrap();
         assert_eq!(slave.read(4, false, |_| false), Err(EAGAIN));
         master.write(b"\rX\n\x04").unwrap();
@@ -363,9 +461,9 @@ mod tests {
     }
     #[test]
     fn raw_flow_control_and_partial_reads() {
-        let m = Handle::new(0);
+        let m = Handle::new(0, 1000);
         m.set_locked(false);
-        let s = m.peer(2).unwrap();
+        let s = m.open_slave(2).unwrap();
         let mut settings = Termios([0; 36]);
         settings.0[23] = 4;
         s.configure(settings);
@@ -379,5 +477,74 @@ mod tests {
         drop(m);
         assert_eq!(s.read(CAP, false, |b| b[CAP - 1] == 0), Ok(CAP as i64));
         assert_eq!(s.read(1, false, |_| true), Ok(0));
+    }
+    #[test]
+    fn poll_readiness_matches_read_states() {
+        let m = Handle::new(0, 1000);
+        m.set_locked(false);
+        let s = m.open_slave(2).unwrap();
+        // No committed input anywhere yet: only the write bit.
+        assert_eq!(s.poll(5), 4);
+        assert_eq!(m.poll(5), 4);
+        // Canonical editing is not readable until the line is committed.
+        assert_eq!(m.write(b"x"), Ok(1));
+        assert_eq!(s.poll(5), 4);
+        assert_eq!(m.write(b"\n"), Ok(1));
+        assert_eq!(s.poll(5), 5);
+        assert_eq!(s.read(4, false, |_| true), Ok(2));
+        assert_eq!(s.poll(5), 4);
+        // A zero-byte canonical EOF record leaves no bytes in the queue, but
+        // the read consumes the record at once, so the slave must be readable.
+        assert_eq!(m.write(b"\x04"), Ok(1));
+        assert_eq!(s.available(), 0);
+        assert_eq!(s.poll(5), 5);
+        assert_eq!(s.read(4, false, |_| true), Ok(0));
+        assert_eq!(s.poll(5), 4);
+        // Drain the echoed input before measuring slave output alone.
+        assert_eq!(m.read(8, false, |b| b == b"x\r\n"), Ok(3));
+        assert_eq!(m.poll(5), 4);
+        // Slave output makes the master readable.
+        assert_eq!(s.write(b"ok"), Ok(2));
+        assert_eq!(m.poll(5), 5);
+        assert_eq!(m.read(4, false, |_| true), Ok(2));
+        assert_eq!(m.poll(5), 4);
+        // Closing every slave hangs the master up without a readable bit.
+        let other = s.clone();
+        drop(s);
+        assert_eq!(m.poll(5), 4);
+        drop(other);
+        assert_eq!(m.poll(5), 4 | 16);
+        assert_eq!(m.poll(1), 16);
+        // Closing the master reports input, error and hangup on the slave.
+        let m = Handle::new(0, 1000);
+        m.set_locked(false);
+        let s = m.open_slave(2).unwrap();
+        drop(m);
+        assert_eq!(s.poll(5), 1 | 4 | 8 | 16);
+        // Error and hangup bits ignore the requested mask, input does not.
+        assert_eq!(s.poll(0), 8 | 16);
+        assert_eq!(s.poll(4), 4 | 8 | 16);
+    }
+    #[test]
+    fn poll_write_bit_yields_to_backpressure() {
+        let m = Handle::new(0, 1000);
+        m.set_locked(false);
+        let s = m.open_slave(2).unwrap();
+        // Fill the slave-to-master output byte by byte: the slave loses its
+        // write bit at capacity while the master stays readable.
+        while s.write(&[42]) == Ok(1) {}
+        assert_eq!(s.write(&[42]), Err(EAGAIN));
+        assert_eq!(s.poll(4), 0);
+        assert_eq!(m.poll(1), 1);
+        // Draining one byte reopens the write bit.
+        assert_eq!(m.read(1, false, |_| true), Ok(1));
+        assert_eq!(s.poll(4), 4);
+        // The same applies to the master-to-slave direction on a fresh pair.
+        let m = Handle::new(0, 1000);
+        m.set_locked(false);
+        let _s = m.open_slave(2).unwrap();
+        while m.write(&[42]) == Ok(1) {}
+        assert_eq!(m.write(&[42]), Err(EAGAIN));
+        assert_eq!(m.poll(4), 0);
     }
 }

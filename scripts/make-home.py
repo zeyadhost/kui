@@ -2,8 +2,8 @@
 """Create a separate kui home volume. Never resize or replace an existing file."""
 import argparse
 import os
-from pathlib import Path
 import tempfile
+from pathlib import Path
 
 MAGIC = b"kui-home-volume-v1\n"
 

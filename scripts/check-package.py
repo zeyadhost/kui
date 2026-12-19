@@ -1,12 +1,12 @@
 """Exercise a signed local repository in a guest on an isolated test server."""
 import hashlib
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
 import runpy
 import subprocess
 import tempfile
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 rows = runpy.run_path("scripts/terminal-cells.py")["rows"]

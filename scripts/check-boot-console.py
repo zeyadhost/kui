@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Run after make wifi-probe. Exercise real scanout and keyboard input in KVM."""
-from pathlib import Path
 import re
 import runpy
 import shutil
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 lab = runpy.run_path("scripts/check-lab-log.py")
 out = Path("build/boot-console")

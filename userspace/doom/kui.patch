@@ -1,0 +1,103 @@
+--- a/doomgeneric/doomgeneric.h
++++ b/doomgeneric/doomgeneric.h
+@@ -0,0 +1 @@
++/* Modified by kui contributors on 2026-12-19 to declare the mouse input callback. */
+@@ -42,0 +44 @@
++int DG_GetMouse(int* buttons, int* xrel, int* yrel);
+--- a/doomgeneric/i_input.c
++++ b/doomgeneric/i_input.c
+@@ -0,0 +1 @@
++/* Modified by kui contributors on 2026-12-19 to process queued key transitions and mouse events. */
+@@ -49,0 +51,3 @@
++extern float mouse_acceleration;
++extern int mouse_threshold;
++
+@@ -278,0 +283,13 @@
++static int AccelerateMouse(int value)
++{
++    int negative = value < 0;
++    int magnitude = negative ? -value : value;
++
++    if (magnitude > mouse_threshold)
++    {
++        magnitude = (int) (magnitude * mouse_acceleration);
++    }
++
++    return negative ? -magnitude : magnitude;
++}
++
+@@ -286 +303,2 @@
+-	while (DG_GetKey(&pressed, &key))
++    // Leave space for the mouse in the engine's 64-entry event ring.
++    for (int n = 0; n < 32 && DG_GetKey(&pressed, &key); ++n)
+@@ -322 +339,0 @@
+-            break;
+@@ -327,9 +344,15 @@
+-                /*
+-            case SDL_MOUSEMOTION:
+-                event.type = ev_mouse;
+-                event.data1 = mouse_button_state;
+-                event.data2 = AccelerateMouse(sdlevent.motion.xrel);
+-                event.data3 = -AccelerateMouse(sdlevent.motion.yrel);
+-                D_PostEvent(&event);
+-                break;
+-                */
++    {
++        int buttons;
++        int xrel;
++        int yrel;
++
++        while (DG_GetMouse(&buttons, &xrel, &yrel))
++        {
++            event.type = ev_mouse;
++            event.data1 = buttons;
++            event.data2 = AccelerateMouse(xrel);
++            event.data3 = -AccelerateMouse(yrel);
++            event.data4 = 0;
++            D_PostEvent(&event);
++        }
++    }
+--- a/doomgeneric/i_sound.c
++++ b/doomgeneric/i_sound.c
+@@ -0,0 +1 @@
++/* Modified by kui contributors on 2026-12-19 to use PCM sound effects without SDL mixer or music. */
+@@ -21,4 +21,0 @@
+-#if defined(FEATURE_SOUND) && !defined(__DJGPP__)
+-#include <SDL_mixer.h>
+-#endif
+-
+@@ -133,3 +130,2 @@
+-#ifdef FEATURE_SOUND
+-    music_module = &DG_music_module;
+-#endif /* FEATURE_SOUND */
++    // kui has a PCM effects backend only.
++    music_module = NULL;
+--- a/doomgeneric/i_system.c
++++ b/doomgeneric/i_system.c
+@@ -0,0 +1 @@
++/* Modified by kui contributors on 2026-12-19 to exit after running shutdown callbacks. */
+@@ -262,2 +262,0 @@
+-
+-    exit(0);
+@@ -264,0 +264 @@
++    exit(0);
+--- a/doomgeneric/m_config.c
++++ b/doomgeneric/m_config.c
+@@ -0,0 +1 @@
++/* Modified by kui contributors on 2026-12-19 to store settings under /home/doom/. */
+@@ -2045,5 +2046 @@
+-    char *result = (char *)malloc(2);
+-    result[0] = '.';
+-    result[1] = '\0';
+-
+-    return result;
++    return strdup("/home/doom/");
+--- a/doomgeneric/p_maputl.c
++++ b/doomgeneric/p_maputl.c
+@@ -0,0 +1 @@
++/* Modified by kui contributors on 2026-12-19 to handle the 64-bit pointer conversion explicitly. */
+@@ -25,0 +27 @@
++#include <stdint.h>
+@@ -849 +851 @@
+-    InterceptsMemoryOverrun(location + 8, (int) intercept->d.thing);
++    InterceptsMemoryOverrun(location + 8, (int) (uintptr_t) intercept->d.thing);

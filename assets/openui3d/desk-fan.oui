@@ -1,0 +1,43 @@
+$speed = 1.25
+$explode = 0
+$tilt = 0
+$wire = false
+$selected = "none"
+$finish = "chrome"
+root = Stack([
+  Figure("Desk fan / OpenUI 3D", [fan, cage, airflow, lBlade, lMotor, lCage], {tilt: $tilt, outline: true}),
+  Card("Fan controls", [
+    Slider("speed", 0, 4, 0.05, $speed, "Rotor speed"),
+    Slider("explode", 0, 0.55, 0.01, $explode, "Explode assembly"),
+    Slider("tilt", -32, 32, 1, $tilt, "Figure tilt"),
+    Toggle("wire", "Wireframe", $wire),
+    Select("finish", ["chrome", "copper", "black"], $finish),
+    Metric("Clicked part", $selected),
+    reset,
+    flip
+  ])
+])
+reset = Button("Reset motion", @Reset($speed, $explode, $tilt, $wire), "secondary")
+flip = Button("Flip tilt", @Set($tilt, -$tilt), "primary")
+fan = Group([base, pole, motor, rotor, hub], [0, 0, 0], {explode: $explode})
+base = Box([0.72, 0.075, 0.46], [0, -0.58, 0], "black", {name: "weighted base", bevel: true}, @Set($selected, "weighted base"))
+pole = Cyl(0.04, 0.64, [0, -0.56, 0], "chrome", {name: "tilting stem", segments: 18}, @Set($selected, "tilting stem"))
+motor = Group([motorBody, rearCap], [0, 0.12, 0], {explode: $explode * 0.45})
+motorBody = Cyl(0.145, 0.25, [0, 0, -0.1], $finish, {axis: "z", name: "motor housing", segments: 24}, @Set($selected, "motor housing"))
+rearCap = Sphere(0.13, [0, 0, -0.14], "black", {name: "rear cap", segments: 14}, @Set($selected, "rear cap"))
+rotor = Repeat(blade, 5, {ring: {radius: 0.105, axis: "z"}}, [0, 0.12, 0.13], {spin: $speed, spinAxis: "z", explode: $explode})
+blade = Extrude([[0.0, -0.042], [0.16, -0.095], [0.25, -0.067], [0.285, 0.008], [0.14, 0.058], [0.0, 0.043]], 0.038, [0, 0, 0], $wire ? "wire:#83d6ff" : "paint:#5eb2d9", {rotate: [0, 0, 13], name: "rotor blade", pulse: 0.25}, @Set($selected, "rotor blade"))
+hub = Group([hubBody, hubRing], [0, 0.12, 0.14], {explode: $explode * 0.3})
+hubBody = Cyl(0.085, 0.085, [0, 0, -0.04], "gold", {axis: "z", name: "brass hub", segments: 24}, @Set($selected, "brass hub"))
+hubRing = Torus(0.078, 0.012, [0, 0, 0.012], "copper", {rotate: [90, 0, 0], name: "hub trim", segments: 24}, @Set($selected, "hub trim"))
+cage = Group([outerRing, middleRing, innerRing, spokes, cageGrid], [0, 0.12, 0.18], {explode: $explode * 0.7})
+outerRing = Torus(0.385, 0.016, [0, 0, 0], "chrome", {rotate: [90, 0, 0], name: "outer safety cage", segments: 22, opacity: 0.82}, @Set($selected, "outer safety cage"))
+middleRing = Torus(0.285, 0.009, [0, 0, 0.004], "steel", {rotate: [90, 0, 0], name: "cage ring", segments: 20, opacity: 0.72}, @Set($selected, "cage ring"))
+innerRing = Torus(0.17, 0.008, [0, 0, 0.008], "steel", {rotate: [90, 0, 0], name: "inner cage ring", segments: 18, opacity: 0.72}, @Set($selected, "inner cage ring"))
+spokes = Repeat(spoke, 4, {ring: {radius: 0, axis: "z"}}, [0, 0, 0.012], {})
+spoke = Box([0.72, 0.013, 0.013], [0, 0, 0], "steel", {name: "cage spoke"}, @Set($selected, "cage spoke"))
+cageGrid = Torus(0.08, 0.005, [0, 0, 0.016], "steel", {rotate: [90, 0, 0], name: "center cage", segments: 14}, @Set($selected, "center cage"))
+airflow = Flow([[0.02, 0.12, 0.24], [0.14, 0.18, 0.46], [0.02, 0.13, 0.78], [-0.08, 0.11, 1.03]], "glow:#79cfff", {speed: 0.42, count: 9, size: 0.018, r: 0.01})
+lBlade = Label(blade, "blades", {tone: "sky", side: "above"})
+lMotor = Label(motorBody, "motor", {tone: "peach", side: "right"})
+lCage = Label(outerRing, "safety cage", {tone: "mint", side: "right"})

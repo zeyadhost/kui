@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Drive the stock guest via F3. Only QEMU's host loopback alias is used."""
-from pathlib import Path
 import re
 import runpy
 import select
@@ -8,6 +7,7 @@ import socket
 import struct
 import tempfile
 import time
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 rows = runpy.run_path("scripts/terminal-cells.py")["rows"]

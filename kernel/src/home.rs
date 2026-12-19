@@ -159,7 +159,7 @@ fn parent(s: &str) -> &str {
 pub fn writable(p: &str) -> bool {
     p.starts_with("/home/") || p.starts_with("/tmp/")
 }
-fn home(p: &str) -> bool {
+pub(crate) fn home(p: &str) -> bool {
     p == "/home" || p.starts_with("/home/")
 }
 impl Tree {
@@ -181,11 +181,15 @@ impl Tree {
             ("/bin", 0o555, 0),
             ("/dev", 0o555, 0),
             ("/dev/pts", 0o555, 0),
+            ("/proc", 0o555, 0),
+            ("/proc/self", 0o555, 0),
+            ("/proc/self/fd", 0o555, 0),
             ("/data", 0o555, 0),
         ] {
             fs.insert(p, DIR | mode, uid);
         }
         fs.insert("/dev/ai0", 0o20200, 0);
+        fs.insert("/dev/tty", 0o20666, 0);
         for device in ["/dev/null", "/dev/zero"] {
             fs.insert(device, 0o20666, 0);
         }
@@ -377,6 +381,35 @@ impl Tree {
     pub fn metadata(&self, h: &Handle) -> Result<Metadata> {
         let n = &self.nodes[self.index(h)?];
         Ok(n.metadata())
+    }
+    // Capacity accounting follows the same writable-node rules as create().
+    // Inodes are one shared fixed pool even though byte capacity is split.
+    fn usage_at(&self, p: &str) -> Result<(u64, u64, u64, u64)> {
+        if !home(p) && p != "/tmp" && !p.starts_with("/tmp/") {
+            return Err(-19);
+        }
+        let persistent = home(p);
+        let limit = if persistent { self.limit() } else { RAM_LIMIT };
+        let used: usize = self
+            .nodes
+            .iter()
+            .filter(|n| (writable(&n.path) || n.path.is_empty()) && home(&n.path) == persistent)
+            .map(Node::record_len)
+            .sum();
+        let entries = self.entry_count().min(MAX_NODES) as u64;
+        Ok((
+            limit as u64,
+            limit.saturating_sub(used) as u64,
+            MAX_NODES as u64,
+            (MAX_NODES as u64).saturating_sub(entries),
+        ))
+    }
+    pub fn usage(&mut self, p: &str, uid: u32) -> Result<(u64, u64, u64, u64)> {
+        self.stat(p, uid)?;
+        self.usage_at(p)
+    }
+    pub fn usage_open(&self, p: &str) -> Result<(u64, u64, u64, u64)> {
+        self.usage_at(p)
     }
     pub fn stat(&self, p: &str, uid: u32) -> Result<Metadata> {
         self.traverse(p, uid)?;
@@ -797,6 +830,25 @@ pub fn init() {
     } else {
         crate::serial_println!("[vfs] missing or invalid /bin archive");
     }
+    if let Some(zip) = crate::boot_asset(b"python311.zip") {
+        if zip.starts_with(b"PK\x03\x04") {
+            tree.publish("/lib/python311.zip", Some(zip), FILE | 0o444)
+                .expect("validated Python standard-library archive");
+            if let Some(os) = crate::boot_asset(b"python-os.py") {
+                tree.publish("/lib/python3.11/os.py", Some(os), FILE | 0o444)
+                    .expect("Python os.py landmark");
+            }
+            tree.publish(
+                "/lib/python3.11/lib-dynload/README",
+                Some(b"Static CPython has no extension modules.\n"),
+                FILE | 0o444,
+            )
+            .expect("Python extension directory placeholder");
+            crate::serial_println!("[vfs] Python stdlib mounted at /lib/python311.zip");
+        } else {
+            crate::serial_println!("[vfs] invalid Python standard-library archive");
+        }
+    }
     for &(path, bytes) in &[
         (
             "/etc/passwd",
@@ -804,6 +856,7 @@ pub fn init() {
                 as &[u8],
         ),
         ("/etc/group", b"kui:x:1000:\nguest:x:1001:\n"),
+        ("/etc/shells", b"/bin/ash\n/bin/sh\n"),
     ] {
         let _ = tree.publish(path, Some(bytes), FILE | 0o444);
     }
@@ -948,6 +1001,24 @@ mod tests {
                 .4,
             size
         );
+    }
+    #[test]
+    fn usage_reports_namespace_capacity_and_shared_inode_pool() {
+        let mut fs = Tree::new(0);
+        let before = fs.usage("/tmp", 1000).unwrap();
+        let h = fs.open("/tmp/item", 65, 0o600, 1000).unwrap();
+        fs.write(&h, b"abc").unwrap();
+        let after = fs.usage("/tmp", 1000).unwrap();
+        assert_eq!(before.0, after.0);
+        assert!(after.1 < before.1);
+        assert_eq!(after.2, MAX_NODES as u64);
+        assert!(after.3 < before.3);
+        let home_usage = fs.usage("/home", 1000).unwrap();
+        assert_eq!(home_usage.0, after.0);
+        assert!(home_usage.1 > after.1);
+        assert_eq!(home_usage.2, after.2);
+        assert_eq!(home_usage.3, after.3);
+        assert_eq!(fs.usage("/bin", 1000), Err(-19));
     }
     #[test]
     fn open_handle_survives_rename_and_unlink() {

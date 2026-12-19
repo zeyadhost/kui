@@ -1,11 +1,11 @@
 """Exercise NVMe home binding on disposable GPT images only."""
-from pathlib import Path
 import runpy
 import struct
 import subprocess
 import tempfile
 import time
 import zlib
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 rows = runpy.run_path("scripts/terminal-cells.py")["rows"]
