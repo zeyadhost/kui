@@ -244,13 +244,19 @@ pub extern "C" fn _start() -> ! {
     let intel_options = crate::drivers::intel_gpu::ProbeOptions {
         wopcm: intel_ggtt_probe || boot_argument(b"intel-wopcm=read"),
         ggtt: intel_ggtt_probe,
+        guc_boot: boot_argument(b"intel-guc=boot") || boot_argument(b"intel-guc=exec"),
+        guc_exec: boot_argument(b"intel-guc=exec"),
     };
     if let Some(intel) = crate::drivers::intel_gpu::init(
         &pci_devs,
         boot_asset(b"mtl_guc_70.bin"),
         intel_options,
     ) {
-        if intel.wopcm_requested {
+        if let Some(proof) = intel.guc_proof.as_deref() {
+            // Truncate for the boot console; the full evidence is on serial.
+            let short: alloc::string::String = proof.chars().take(72).collect();
+            boot_log(&mut fb, &mut console, &format!("intel-gpu: {short}"));
+        } else if intel.wopcm_requested {
             let message = format!("intel-gpu: {}", intel.probe_summary());
             boot_log(&mut fb, &mut console, &message);
         } else {
@@ -266,6 +272,7 @@ pub extern "C" fn _start() -> ! {
     let usb = xhci::init(&pci_devs);
     crate::drivers::block::init();
     crate::home::init();
+    crate::drivers::intel_gpu::flush_evidence();
     boot_log(
         &mut fb,
         &mut console,

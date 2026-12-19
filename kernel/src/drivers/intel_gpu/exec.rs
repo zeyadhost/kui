@@ -1,0 +1,908 @@
+//! Meteor Lake GuC boot and first-submission execution path. Everything here
+//! is opt-in through kernel command-line flags; none of it runs by default.
+//!
+//! The sequence mirrors upstream xe behavior for Xe-LPG, reduced to the
+//! smallest honest path: forcewake, PAT, GGTT hole allocation with readback
+//! verification, firmware DMA load, CT channel setup, one kernel context on
+//! the copy engine, and a batch whose stores are verified byte-exact by the
+//! CPU afterwards.
+use super::{ads, bootseq, firmware, ggtt, hxg, lrc, mi, regs, wopcm::Wopcm};
+use crate::{arch::pic_pit, mm::paging, mm::pmm, serial_println};
+use alloc::vec::Vec;
+use core::sync::atomic::{fence, Ordering};
+
+const PAGE: usize = 4096;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Fail {
+    ForcewakeTimeout,
+    MmioDead,
+    ScanShort,
+    NoHole(&'static str),
+    NoMemory(&'static str),
+    GgttWriteback(&'static str),
+    ResetTimeout,
+    ResetState,
+    DmaTimeout,
+    LoadFailed(u32),
+    LoadTimeout(u32),
+    MmioReplyTimeout,
+    MmioReplyFailure(u32),
+    MmioReplyProtocol(u32),
+    CtBroken(u32),
+    CtSpace,
+    CtNoResponse(u16),
+    CtFailure(u16, u32),
+    ModeSetTimeout,
+    ProofTimeout,
+    ProofMismatch,
+    Layout,
+}
+
+struct Mmio {
+    base: u64,
+}
+
+impl Mmio {
+    fn read(&self, offset: u64) -> u32 {
+        unsafe { core::ptr::read_volatile((self.base + offset) as *const u32) }
+    }
+
+    fn write(&self, offset: u64, value: u32) {
+        unsafe { core::ptr::write_volatile((self.base + offset) as *mut u32, value) }
+    }
+
+    fn read64(&self, offset: u64) -> u64 {
+        unsafe { core::ptr::read_volatile((self.base + offset) as *const u64) }
+    }
+
+    fn write64(&self, offset: u64, value: u64) {
+        unsafe { core::ptr::write_volatile((self.base + offset) as *mut u64, value) }
+    }
+
+    fn ggtt_read(&self, index: u32) -> u64 {
+        self.read64(ggtt::TABLE_OFFSET + u64::from(index) * 8)
+    }
+
+    fn ggtt_write(&self, index: u32, value: u64) {
+        self.write64(ggtt::TABLE_OFFSET + u64::from(index) * 8, value)
+    }
+}
+
+struct MmioTable<'a> {
+    mmio: &'a Mmio,
+}
+
+impl<'a> ggtt::EntryTable for MmioTable<'a> {
+    fn read(&mut self, index: u32) -> Option<u64> {
+        Some(self.mmio.ggtt_read(index))
+    }
+
+    fn write(&mut self, index: u32, value: u64) -> bool {
+        self.mmio.ggtt_write(index, value);
+        true
+    }
+}
+
+/// One GGTT-mapped object: scattered zeroed physical pages behind a
+/// contiguous GGTT window. Nothing here is ever freed; bring-up allocations
+/// last for the whole boot.
+#[derive(Clone)]
+struct Object {
+    pages: Vec<u64>,
+    ggtt: u32,
+}
+
+impl Object {
+    /// Copy bytes into the object across page boundaries.
+    fn write_bytes(&self, offset: usize, data: &[u8]) {
+        let mut written = 0usize;
+        while written < data.len() {
+            let at = offset + written;
+            let page = at / PAGE;
+            let within = at % PAGE;
+            let chunk = (PAGE - within).min(data.len() - written);
+            unsafe {
+                let dst = crate::mm::phys_to_virt(self.pages[page]).add(within);
+                core::ptr::copy_nonoverlapping(data.as_ptr().add(written), dst, chunk);
+            }
+            written += chunk;
+        }
+    }
+
+    fn read_bytes(&self, offset: usize, out: &mut [u8]) {
+        let mut done = 0usize;
+        while done < out.len() {
+            let at = offset + done;
+            let page = at / PAGE;
+            let within = at % PAGE;
+            let chunk = (PAGE - within).min(out.len() - done);
+            unsafe {
+                let src = crate::mm::phys_to_virt(self.pages[page]).add(within) as *const u8;
+                core::ptr::copy_nonoverlapping(src, out.as_mut_ptr().add(done), chunk);
+            }
+            done += chunk;
+        }
+    }
+
+    fn write32(&self, byte_offset: usize, value: u32) {
+        let page = byte_offset / PAGE;
+        let within = byte_offset % PAGE;
+        unsafe {
+            core::ptr::write_volatile(
+                crate::mm::phys_to_virt(self.pages[page]).add(within) as *mut u32,
+                value,
+            );
+        }
+    }
+
+    fn read32(&self, byte_offset: usize) -> u32 {
+        let page = byte_offset / PAGE;
+        let within = byte_offset % PAGE;
+        unsafe {
+            core::ptr::read_volatile(
+                crate::mm::phys_to_virt(self.pages[page]).add(within) as *const u32
+            )
+        }
+    }
+
+    fn zero_range(&self, offset: usize, bytes: usize) {
+        let mut done = 0usize;
+        while done < bytes {
+            let at = offset + done;
+            let page = at / PAGE;
+            let within = at % PAGE;
+            let chunk = (PAGE - within).min(bytes - done);
+            unsafe {
+                let dst = crate::mm::phys_to_virt(self.pages[page]).add(within);
+                core::ptr::write_bytes(dst, 0, chunk);
+            }
+            done += chunk;
+        }
+    }
+}
+
+fn log(msg: &str) {
+    serial_println!("[intel-gpu] {}", msg);
+    super::evidence_push(alloc::string::String::from(msg));
+}
+
+macro_rules! logf {
+    ($($arg:tt)*) => {{
+        let line = alloc::format!($($arg)*);
+        serial_println!("[intel-gpu] {}", line);
+        super::evidence_push(line);
+    }};
+}
+
+pub struct ProofOutcome {
+    pub passed: bool,
+    pub detail: alloc::string::String,
+}
+
+struct Objects {
+    list: Vec<Object>,
+}
+
+impl Objects {
+    /// Allocate `pages` zeroed frames and insert them into the GGTT window
+    /// the hole allocator hands out. Every entry is verified by readback.
+    fn create(
+        &mut self,
+        alloc: &mut ggtt::HoleAllocator,
+        mmio: &Mmio,
+        pages: usize,
+        name: &'static str,
+    ) -> Result<Object, Fail> {
+        let region = alloc.allocate(pages).ok_or(Fail::NoHole(name))?;
+        let mut frames = Vec::with_capacity(pages);
+        for _ in 0..pages {
+            let Some(frame) = pmm::alloc_frame() else {
+                return Err(Fail::NoMemory(name));
+            };
+            frames.push(frame);
+        }
+        let object = Object {
+            pages: frames,
+            ggtt: region.start as u32,
+        };
+        let base_index = (region.start / ggtt::PAGE_BYTES) as u32;
+        for (i, &phys) in object.pages.iter().enumerate() {
+            let Some(pte) = ggtt::encode_pte(phys, ggtt::WB_PAT) else {
+                return Err(Fail::GgttWriteback(name));
+            };
+            let index = base_index + i as u32;
+            mmio.ggtt_write(index, pte);
+            if mmio.ggtt_read(index) != pte {
+                return Err(Fail::GgttWriteback(name));
+            }
+        }
+        self.list.push(object.clone());
+        Ok(object)
+    }
+}
+
+/// Full execution bring-up, step by step with serial evidence per stage.
+pub fn run(
+    mmio_phys: u64,
+    devid: u16,
+    revid: u8,
+    guc: &firmware::GuC,
+    layout: ggtt::Layout,
+) -> Result<ProofOutcome, Fail> {
+    let info = guc.info();
+    log("exec: mapping BAR0 (16 MiB) persistently");
+    let mmio = Mmio {
+        base: paging::map_mmio(mmio_phys, 16 << 20),
+    };
+
+    // ---- forcewake, held for the rest of the boot ----
+    if mmio.read(regs::FORCEWAKE_ACK_GT_MTL) == u32::MAX {
+        return Err(Fail::MmioDead);
+    }
+    mmio.write(regs::FORCEWAKE_GT, 0x0001_0001);
+    fence(Ordering::SeqCst);
+    if !poll_ms(50, || mmio.read(regs::FORCEWAKE_ACK_GT_MTL) & 1 == 1) {
+        return Err(Fail::ForcewakeTimeout);
+    }
+    if mmio.read(regs::GMD_ID) == u32::MAX {
+        return Err(Fail::MmioDead);
+    }
+    log("exec: forcewake GT acknowledged");
+
+    // WOPCM must be firmware-locked (it is on the Latitude); kui does not
+    // program it itself. The DMA destination lives inside the locked region.
+    match Wopcm::parse(
+        mmio.read(regs::GUC_WOPCM_SIZE),
+        mmio.read(regs::DMA_GUC_WOPCM_OFFSET),
+        mmio.read(regs::GUC_SHIM_CONTROL2),
+    ) {
+        Ok(locked) => logf!(
+            "exec: WOPCM locked, GuC {} KiB at {:#x}",
+            locked.guc_bytes >> 10,
+            locked.guc_base
+        ),
+        Err(error) => {
+            logf!("exec: WOPCM not usable: {:?}", error);
+            return Err(Fail::ResetState);
+        }
+    }
+
+    // ---- PAT indices 0..4, xelpg table ----
+    const PATS: [u32; 5] = [0x0, 0x4, 0xc, 0x2, 0x3];
+    for (i, &pat) in PATS.iter().enumerate() {
+        mmio.write(regs::PAT_INDEX_BASE + (i as u64) * 4, pat);
+    }
+    log("exec: PAT programmed (WB coherent = idx3)");
+
+    // ---- GGTT scan; never past the table the hardware actually has ----
+    let first_entry = (regs::ALLOC_START / ggtt::PAGE_BYTES) as u32;
+    let table_end = (layout.address_bytes / ggtt::PAGE_BYTES) as u32;
+    let last_entry = ((ggtt::GUC_TOP / ggtt::PAGE_BYTES) as u32).min(table_end);
+    let entry_count = last_entry - first_entry;
+    let mut bits = alloc::vec![0u8; (entry_count as usize + 7) / 8];
+    let (mut holes, stats) = {
+        let mut table = MmioTable { mmio: &mmio };
+        ggtt::HoleAllocator::scan(&mut table, first_entry, last_entry, &mut bits)
+            .ok_or(Fail::ScanShort)?
+    };
+    logf!(
+        "exec: GGTT scan {} entries: {} free, {} occupied, longest free run {} pages",
+        stats.scanned,
+        stats.free,
+        stats.occupied,
+        stats.longest_free
+    );
+
+    // ---- objects, largest first so the ADS finds its long hole ----
+    let mut objects = Objects { list: Vec::new() };
+    let engines = [
+        engine_info(lrc::EngineClass::Render, regs::RENDER_RING_BASE),
+        engine_info(lrc::EngineClass::Copy, regs::BLT_RING_BASE),
+    ];
+    let ads_layout = ads::AdsLayout::new(&engines, info.private_bytes).ok_or(Fail::Layout)?;
+    let ads_obj = objects.create(&mut holes, &mmio, ads_layout.total_bytes / PAGE, "ads")?;
+    logf!(
+        "exec: ADS {} pages at GGTT {:#x}",
+        ads_obj.pages.len(),
+        ads_obj.ggtt
+    );
+
+    let log_pages = 1 + 16 + 1; // crash + event + capture in 4 KiB units
+    let log_obj = objects.create(&mut holes, &mmio, log_pages, "log")?;
+
+    let fw_pages = (info.upload_bytes + info.rsa_bytes + PAGE - 1) / PAGE;
+    let fw_obj = objects.create(&mut holes, &mmio, fw_pages, "firmware")?;
+    fw_obj.write_bytes(0, guc.upload());
+    fw_obj.write_bytes(info.upload_bytes, guc.rsa());
+    logf!(
+        "exec: firmware {} pages at GGTT {:#x}, RSA at {:#x}",
+        fw_pages,
+        fw_obj.ggtt,
+        fw_obj.ggtt + info.upload_bytes as u32
+    );
+
+    let h2g_obj = objects.create(&mut holes, &mmio, hxg::H2G_BYTES / PAGE, "ct-h2g")?;
+    let g2h_obj = objects.create(&mut holes, &mmio, hxg::G2H_BYTES / PAGE, "ct-g2h")?;
+
+    // Every GGTT insertion happens before the single pre-boot invalidate;
+    // post-boot the register belongs to the GuC.
+    let class = lrc::EngineClass::Copy;
+    let lrc_layout = lrc::Layout::new(class);
+    let lrc_obj = objects.create(&mut holes, &mmio, lrc_layout.pages(), "lrc")?;
+    let proof_obj = objects.create(&mut holes, &mmio, 1, "proof")?;
+
+    fence(Ordering::SeqCst);
+    mmio.write(regs::GUC_TLB_INV_CR, regs::GUC_TLB_INV_CR_INVALIDATE);
+    log("exec: GGTT entries written+verified, TLB invalidate issued");
+
+    // ---- GuC reset ----
+    mmio.write(regs::GDRST, regs::GRDOM_GUC);
+    fence(Ordering::SeqCst);
+    if !poll_ms(50, || mmio.read(regs::GDRST) & regs::GRDOM_GUC == 0) {
+        return Err(Fail::ResetTimeout);
+    }
+    if mmio.read(regs::GUC_STATUS) & regs::GS_MIA_IN_RESET == 0 {
+        return Err(Fail::ResetState);
+    }
+    log("exec: GuC reset complete, MIA in reset");
+
+    // ---- parameter block ----
+    mmio.write(regs::SOFT_SCRATCH_BASE, 0);
+    let params = bootseq::params(log_obj.ggtt, ads_obj.ggtt, devid, revid);
+    for (i, &param) in params.iter().enumerate() {
+        mmio.write(regs::SOFT_SCRATCH_BASE + ((i + 1) as u64) * 4, param);
+    }
+    logf!(
+        "exec: params ads={:#x} log={:#x} feature={:#x} devid={:#x}",
+        params[bootseq::CTL_ADS],
+        params[bootseq::CTL_LOG_PARAMS],
+        params[bootseq::CTL_FEATURE],
+        params[bootseq::CTL_DEVID]
+    );
+
+    // ADS header content: only the static region plus regset is non-zero.
+    // Golden contexts, the null capture page and private data are zeros.
+    // DIST_DBS_POPULATED bits 23:16 count doorbells per SQIDI minus one.
+    let dist_dbs = mmio.read(regs::DIST_DBS_POPULATED);
+    let doorbells_per_sqidi = ((dist_dbs >> 16) & 0xff) + 1;
+    let header_bytes = ads_layout.golden_lrc_offset;
+    let mut blob = alloc::vec![0u8; header_bytes];
+    if ads::build(&mut blob, &ads_layout, &engines, ads_obj.ggtt, doorbells_per_sqidi).is_none() {
+        return Err(Fail::Layout);
+    }
+    ads_obj.write_bytes(0, &blob);
+    logf!(
+        "exec: ADS header {} bytes populated, {} private-data bytes zeroed",
+        header_bytes,
+        info.private_bytes
+    );
+
+    // ---- xfer prepare ----
+    mmio.write(regs::GUC_SHIM_CONTROL, bootseq::shim_flags());
+    mmio.write(regs::GT_PM_CONFIG, regs::GT_DOORBELL_ENABLE);
+    let pm = mmio.read(regs::PMINTRMSK);
+    mmio.write(regs::PMINTRMSK, pm & !regs::ARAT_EXPIRED_INTRMSK);
+    mmio.write(
+        regs::UOS_RSA_SCRATCH_BASE,
+        fw_obj.ggtt + info.upload_bytes as u32,
+    );
+
+    // ---- DMA upload: css header + ucode to WOPCM + 0x2000 ----
+    mmio.write(regs::DMA_ADDR_0_LOW, fw_obj.ggtt);
+    mmio.write(regs::DMA_ADDR_0_HIGH, regs::DMA_ADDRESS_SPACE_GGTT);
+    mmio.write(regs::DMA_ADDR_1_LOW, 0x2000);
+    mmio.write(regs::DMA_ADDR_1_HIGH, regs::DMA_ADDRESS_SPACE_WOPCM);
+    mmio.write(regs::DMA_COPY_SIZE, info.upload_bytes as u32);
+    fence(Ordering::SeqCst);
+    const DMA_FLAGS: u32 = regs::UOS_MOVE | regs::START_DMA;
+    mmio.write(regs::DMA_CTRL, (DMA_FLAGS << 16) | DMA_FLAGS);
+    if !poll_ms(200, || mmio.read(regs::DMA_CTRL) & regs::START_DMA == 0) {
+        return Err(Fail::DmaTimeout);
+    }
+    mmio.write(regs::DMA_CTRL, regs::UOS_MOVE << 16);
+    log("exec: firmware DMA complete, waiting for ukernel");
+
+    // ---- wait for ukernel ready, terminal states decoded ----
+    let deadline = pic_pit::uptime_ms() + 3000;
+    loop {
+        let status = mmio.read(regs::GUC_STATUS);
+        match bootseq::load_done(status) {
+            bootseq::LoadState::Ready => break,
+            bootseq::LoadState::Failed(raw) => {
+                logf!("exec: GuC load failed, GUC_STATUS {:#010x}", raw);
+                dump_guc_log(&log_obj);
+                return Err(Fail::LoadFailed(raw));
+            }
+            bootseq::LoadState::Progress => {
+                if pic_pit::uptime_ms() > deadline {
+                    logf!("exec: GuC load timeout, GUC_STATUS {:#010x}", status);
+                    dump_guc_log(&log_obj);
+                    return Err(Fail::LoadTimeout(status));
+                }
+                core::hint::spin_loop();
+            }
+        }
+    }
+    logf!(
+        "exec: GuC READY (GUC_STATUS {:#010x})",
+        mmio.read(regs::GUC_STATUS)
+    );
+
+    // ---- CT channels over MMIO self-config ----
+    let mut ct = Ct::new(h2g_obj.clone(), g2h_obj.clone());
+    if let Err(fail) = ct.init_mmio(&mmio) {
+        dump_guc_log(&log_obj);
+        return Err(fail);
+    }
+    log("exec: CT channels enabled");
+
+    // ---- hwconfig size probe (diagnostic only) ----
+    match ct.mmio_xfer(&mmio, &hxg::get_hwconfig(0, 0)) {
+        Ok(size) if size != 0 && size <= 4096 => {
+            logf!("exec: hwconfig table {} bytes", size);
+        }
+        Ok(other) => logf!("exec: hwconfig size query returned {:#x}", other),
+        Err(fail) => logf!("exec: hwconfig query failed: {:?}", fail),
+    }
+
+    // ---- copy-engine kernel context ----
+    let mut staging = alloc::vec![0u8; lrc_layout.total_bytes];
+    let init_tail = lrc::init_image(
+        &mut staging,
+        &lrc_layout,
+        class,
+        lrc_obj.ggtt,
+        regs::BLT_RING_BASE,
+    );
+    lrc_obj.write_bytes(0, &staging);
+
+    let guc_id: u32 = 0;
+    let descriptor = lrc::descriptor(lrc_obj.ggtt);
+    // Registration is a fast request: no fenced response exists for it.
+    // Failure evidence surfaces as a missing MODE_DONE event later.
+    let action = hxg::register_context_action(guc_id, class.guc_class(), 1, descriptor);
+    if let Err(fail) = ct.send_fast(&mmio, &action) {
+        dump_guc_log(&log_obj);
+        return Err(fail);
+    }
+    logf!(
+        "exec: BCS context registered (guc_id {}, lrca {:#x})",
+        guc_id,
+        descriptor
+    );
+
+    let mut policy = [0u32; 12];
+    let policy_len = hxg::update_policies_action(
+        guc_id,
+        hxg::CLIENT_PRIORITY_KMD_NORMAL,
+        1000,
+        500_000,
+        &mut policy,
+    );
+    if let Err(fail) = ct.send_fast(&mmio, &policy[..policy_len]) {
+        dump_guc_log(&log_obj);
+        return Err(fail);
+    }
+    log("exec: context policies accepted");
+
+    // ---- proof batch: 8 patterned stores, then a fence dword, then IRQ ----
+    const PATTERN: [u32; 8] = [
+        0x1337_c0de, 0x5eed_5eed, 0xdead_beef, 0xcafe_f00d,
+        0xa5a5_5a5a, 0x0bad_f00d, 0xfeed_face, 0x1b1e_2024,
+    ];
+    const FENCE_VALUE: u32 = 0x600d_f00d;
+    let fence_ggtt = proof_obj.ggtt + 0x100;
+    let mut batch = [0u32; 64];
+    let batch_len = mi::ProofBatch::emit(
+        &mut batch,
+        proof_obj.ggtt,
+        &PATTERN,
+        fence_ggtt,
+        FENCE_VALUE,
+    )
+    .ok_or(Fail::Layout)?;
+
+    // Append after the initial arbitration pair and publish the tail in the
+    // context image. The write barrier matters before the GuC reads memory.
+    let mut image = alloc::vec![0u8; lrc_layout.total_bytes];
+    lrc_obj.read_bytes(0, &mut image);
+    let tail = lrc::write_ring(
+        &mut image[..lrc_layout.ring_bytes],
+        lrc_layout.ring_bytes,
+        init_tail,
+        &batch[..batch_len],
+    );
+    lrc::set_ring_tail(&mut image, &lrc_layout, tail);
+    lrc_obj.write_bytes(0, &image);
+    fence(Ordering::SeqCst);
+
+    if let Err(fail) = ct.send_expect_event(
+        &mmio,
+        &hxg::sched_context_mode_set_action(guc_id, true),
+        hxg::ACTION_SCHED_CONTEXT_MODE_DONE,
+        guc_id,
+    ) {
+        dump_guc_log(&log_obj);
+        return Err(fail);
+    }
+    logf!("exec: context enabled; batch live on BCS (tail {} bytes)", tail);
+
+    // ---- verify byte-exact ----
+    let deadline = pic_pit::uptime_ms() + 2000;
+    let mut data_seen = false;
+    let mut fence_seen = false;
+    while pic_pit::uptime_ms() < deadline {
+        if proof_obj.read32(0) == PATTERN[0] {
+            data_seen = true;
+        }
+        if proof_obj.read32(0x100) == FENCE_VALUE {
+            fence_seen = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let mut readback = [0u32; 8];
+    for (i, slot) in readback.iter_mut().enumerate() {
+        *slot = proof_obj.read32(i * 4);
+    }
+    let fence_value = proof_obj.read32(0x100);
+    let detail = alloc::format!(
+        "data[{}] fence {:#010x} data_seen={} fence_seen={}",
+        readback
+            .iter()
+            .map(|v| alloc::format!("{v:08x}"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        fence_value,
+        data_seen,
+        fence_seen
+    );
+    if !fence_seen {
+        logf!("exec: proof TIMEOUT — {}", detail);
+        dump_guc_log(&log_obj);
+        return Err(Fail::ProofTimeout);
+    }
+    if readback != PATTERN || fence_value != FENCE_VALUE {
+        logf!("exec: proof MISMATCH — {}", detail);
+        return Err(Fail::ProofMismatch);
+    }
+    logf!("exec: PROOF PASS — {}", detail);
+    Ok(ProofOutcome {
+        passed: true,
+        detail,
+    })
+}
+
+fn engine_info(class: lrc::EngineClass, mmio_base: u32) -> ads::EngineInfo {
+    let hang_replay = match class {
+        lrc::EngineClass::Render => 13 * PAGE,
+        _ => PAGE,
+    };
+    let reg_bytes = 96 * 4; // Xe-LPG register area is 96 dwords
+    ads::EngineInfo {
+        guc_class: class.guc_class() as usize,
+        instance: 0,
+        lrc_bytes: hang_replay + PAGE,
+        engine_state_bytes: (hang_replay - reg_bytes) as u32,
+        regset: [
+            ads::RegsetEntry {
+                offset: mmio_base + 0x80, // RING_HWS_PGA
+                flags: 0,
+            },
+            ads::RegsetEntry {
+                offset: mmio_base + 0xa8, // RING_IMR
+                flags: 0,
+            },
+        ],
+    }
+}
+
+fn poll_ms(ms: u64, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = pic_pit::uptime_ms() + ms;
+    loop {
+        if condition() {
+            return true;
+        }
+        if pic_pit::uptime_ms() >= deadline {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// ASCII dump of the GuC event-log region: first-class failure evidence.
+/// Buffer sections in order: crash dump (4 KiB), then event data (64 KiB).
+fn dump_guc_log(logbuf: &Object) {
+    let mut row = [0u8; 64];
+    let mut any = false;
+    for line in 0..32usize {
+        logbuf.read_bytes(PAGE + line * 64, &mut row);
+        if row.iter().all(|&b| b == 0) {
+            break;
+        }
+        any = true;
+        let text: alloc::string::String = row
+            .iter()
+            .map(|&b| {
+                if (0x20..0x7f).contains(&b) {
+                    b as char
+                } else if b == 0 {
+                    ' '
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        logf!("guc-log[{:03x}]: {}", line * 64, text.trim_end());
+    }
+    if !any {
+        log("guc-log: event buffer empty");
+    }
+}
+
+/// CT channel driver state. Reads and writes go straight to object memory;
+/// the GuC is polled, never interrupt-driven.
+struct Ct {
+    h2g_mem: Object,
+    g2h_mem: Object,
+    h2g: hxg::H2g,
+    g2h: hxg::G2h,
+    fence: u16,
+    pending: Vec<(u16, Vec<u32>)>,
+}
+
+impl Ct {
+    fn new(h2g_mem: Object, g2h_mem: Object) -> Self {
+        Self {
+            h2g_mem,
+            g2h_mem,
+            h2g: hxg::H2g::new(),
+            g2h: hxg::G2h::new(),
+            fence: 0,
+            pending: Vec::new(),
+        }
+    }
+
+    fn init_mmio(&mut self, mmio: &Mmio) -> Result<(), Fail> {
+        let h2g_ggtt = u64::from(self.h2g_mem.ggtt);
+        let g2h_ggtt = u64::from(self.g2h_mem.ggtt);
+        let cfgs = [
+            hxg::self_cfg64(hxg::KLV_H2G_CTB_ADDR, h2g_ggtt + hxg::CTB_H2G_BUFFER_OFFSET as u64),
+            hxg::self_cfg64(hxg::KLV_H2G_CTB_DESCRIPTOR_ADDR, h2g_ggtt),
+            hxg::self_cfg32(hxg::KLV_H2G_CTB_SIZE, hxg::CTB_H2G_BUFFER_SIZE as u32),
+            hxg::self_cfg64(hxg::KLV_G2H_CTB_ADDR, g2h_ggtt + hxg::CTB_G2H_BUFFER_OFFSET as u64),
+            hxg::self_cfg64(hxg::KLV_G2H_CTB_DESCRIPTOR_ADDR, g2h_ggtt + hxg::CTB_DESC_SIZE as u64),
+            hxg::self_cfg32(hxg::KLV_G2H_CTB_SIZE, hxg::CTB_G2H_BUFFER_SIZE as u32),
+        ];
+        for cfg in cfgs {
+            self.mmio_xfer(mmio, &cfg)?;
+        }
+        self.mmio_xfer(mmio, &hxg::control_ctb(true))?;
+        let h2g_desc = self.h2g_desc();
+        let g2h_desc = self.g2h_desc();
+        if h2g_desc.status != 0 || g2h_desc.status != 0 {
+            return Err(Fail::CtBroken((h2g_desc.status << 16) | g2h_desc.status));
+        }
+        Ok(())
+    }
+
+    fn h2g_desc(&self) -> hxg::Desc {
+        hxg::Desc {
+            head: self.h2g_mem.read32(0),
+            tail: self.h2g_mem.read32(4),
+            status: self.h2g_mem.read32(8),
+        }
+    }
+
+    fn g2h_desc(&self) -> hxg::Desc {
+        hxg::Desc {
+            head: self.g2h_mem.read32(hxg::CTB_DESC_SIZE),
+            tail: self.g2h_mem.read32(hxg::CTB_DESC_SIZE + 4),
+            status: self.g2h_mem.read32(hxg::CTB_DESC_SIZE + 8),
+        }
+    }
+
+    /// MMIO transport exchange used before the CT rings are live.
+    fn mmio_xfer(&mut self, mmio: &Mmio, request: &[u32; 4]) -> Result<u32, Fail> {
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            for (i, &dword) in request.iter().enumerate() {
+                mmio.write(regs::VF_SW_FLAG_BASE + (i as u64) * 4, dword);
+            }
+            mmio.read(regs::VF_SW_FLAG_BASE + 3 * 4);
+            mmio.write(regs::GUC_HOST_INTERRUPT, 0);
+            let deadline = pic_pit::uptime_ms() + 500;
+            let mut header;
+            loop {
+                header = mmio.read(regs::VF_SW_FLAG_BASE);
+                if hxg::origin_of(header) == hxg::ORIGIN_GUC {
+                    break;
+                }
+                if pic_pit::uptime_ms() > deadline {
+                    return Err(Fail::MmioReplyTimeout);
+                }
+                core::hint::spin_loop();
+            }
+            match hxg::type_of(header) {
+                hxg::TYPE_RESPONSE_SUCCESS => return Ok(hxg::response_data0(header)),
+                hxg::TYPE_NO_RESPONSE_RETRY => {
+                    if attempt > 8 {
+                        return Err(Fail::MmioReplyTimeout);
+                    }
+                    continue;
+                }
+                hxg::TYPE_NO_RESPONSE_BUSY => {
+                    let deadline = pic_pit::uptime_ms() + 2000;
+                    loop {
+                        header = mmio.read(regs::VF_SW_FLAG_BASE);
+                        let t = hxg::type_of(header);
+                        if hxg::origin_of(header) == hxg::ORIGIN_GUC
+                            && (t == hxg::TYPE_RESPONSE_SUCCESS || t == hxg::TYPE_RESPONSE_FAILURE)
+                        {
+                            break;
+                        }
+                        if pic_pit::uptime_ms() > deadline {
+                            return Err(Fail::MmioReplyTimeout);
+                        }
+                        core::hint::spin_loop();
+                    }
+                    if hxg::type_of(header) == hxg::TYPE_RESPONSE_SUCCESS {
+                        return Ok(hxg::response_data0(header));
+                    }
+                    return Err(Fail::MmioReplyFailure(header));
+                }
+                hxg::TYPE_RESPONSE_FAILURE => return Err(Fail::MmioReplyFailure(header)),
+                _ => return Err(Fail::MmioReplyProtocol(header)),
+            }
+        }
+    }
+
+    /// Append one action to the H2G ring with surgical writes: encode into a
+    /// small buffer, copy at the tail position, publish the descriptor tail,
+    /// then notify the GuC.
+    fn write_h2g(&mut self, mmio: &Mmio, action: &[u32], fence_id: u16, want_response: bool) -> Result<(), Fail> {
+        let full_len = action.len() as u32 + hxg::CTB_HDR_LEN;
+        let desc = self.h2g_desc();
+        if desc.status != 0 {
+            return Err(Fail::CtBroken(desc.status));
+        }
+        if self.h2g.space(desc.head) < full_len + 1 {
+            return Err(Fail::CtSpace);
+        }
+        if !self.h2g.fits(full_len) {
+            // Zero the slack, publish tail 0 and notify before rewriting.
+            let slack_dwords = (hxg::CTB_H2G_BUFFER_DWORDS - self.h2g.tail) as usize;
+            self.h2g_mem.zero_range(
+                hxg::CTB_H2G_BUFFER_OFFSET + self.h2g.tail as usize * 4,
+                slack_dwords * 4,
+            );
+            fence(Ordering::SeqCst);
+            self.h2g_mem.write32(4, 0);
+            fence(Ordering::SeqCst);
+            mmio.write(regs::GUC_HOST_INTERRUPT, 0);
+            self.h2g.wrap_reset();
+        }
+        let mut encoded = [0u32; 260];
+        let written = self.h2g.encode(&mut encoded, action, fence_id, want_response);
+        let mut bytes = alloc::vec![0u8; written as usize * 4];
+        for (i, &dword) in encoded[..written as usize].iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&dword.to_le_bytes());
+        }
+        self.h2g_mem.write_bytes(
+            hxg::CTB_H2G_BUFFER_OFFSET + self.h2g.tail as usize * 4,
+            &bytes,
+        );
+        let new_tail = self.h2g.advance(full_len);
+        fence(Ordering::SeqCst);
+        self.h2g_mem.write32(4, new_tail);
+        fence(Ordering::SeqCst);
+        mmio.write(regs::GUC_HOST_INTERRUPT, 0);
+        Ok(())
+    }
+
+    /// Fire-and-forget fast request: the scheduler-path actions xe uses
+    /// carry no fenced response at all.
+    fn send_fast(&mut self, mmio: &Mmio, action: &[u32]) -> Result<(), Fail> {
+        // xe increments the sequence number for fast requests too; the GuC
+        // uses it when reporting asynchronous failures.
+        self.fence = self.fence.wrapping_add(1).max(1);
+        let fence_id = self.fence;
+        self.write_h2g(mmio, action, fence_id, false)
+    }
+
+    /// Send an action and wait for its fenced response.
+    #[allow(dead_code)]
+    fn send(&mut self, mmio: &Mmio, action: &[u32]) -> Result<u32, Fail> {
+        self.fence = self.fence.wrapping_add(1).max(1);
+        let fence_id = self.fence;
+        self.write_h2g(mmio, action, fence_id, true)?;
+        self.wait_response(fence_id)
+    }
+
+    fn wait_response(&mut self, fence_id: u16) -> Result<u32, Fail> {
+        let deadline = pic_pit::uptime_ms() + 1000;
+        loop {
+            self.drain_g2h();
+            let mut hit = None;
+            for (i, (fence, _)) in self.pending.iter().enumerate() {
+                if *fence == fence_id {
+                    hit = Some(i);
+                    break;
+                }
+            }
+            if let Some(i) = hit {
+                let (_, payload) = self.pending.remove(i);
+                return match hxg::type_of(payload[0]) {
+                    hxg::TYPE_RESPONSE_SUCCESS => Ok(hxg::response_data0(payload[0])),
+                    _ => Err(Fail::CtFailure(fence_id, payload[0])),
+                };
+            }
+            if pic_pit::uptime_ms() > deadline {
+                return Err(Fail::CtNoResponse(fence_id));
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Drain every available G2H message into the pending list, publishing
+    /// the consumed head after each pop.
+    fn drain_g2h(&mut self) {
+        loop {
+            let desc = self.g2h_desc();
+            if desc.tail == self.g2h.head {
+                return;
+            }
+            let tail = desc.tail;
+            // Pop a single message using a window of the command ring.
+            let mut cmds = alloc::vec![0u32; hxg::CTB_G2H_BUFFER_DWORDS as usize];
+            let mut raw = alloc::vec![0u8; cmds.len() * 4];
+            self.g2h_mem.read_bytes(hxg::CTB_G2H_BUFFER_OFFSET, &mut raw);
+            for (i, chunk) in raw.chunks_exact(4).enumerate() {
+                cmds[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+            let mut out = [0u32; 260];
+            let Some((msg, new_head)) = self.g2h.read(&cmds, tail, &mut out) else {
+                return;
+            };
+            self.g2h_mem.write32(hxg::CTB_DESC_SIZE + 4, new_head);
+            let payload = out[..msg.len_dwords as usize].to_vec();
+            self.pending.push((msg.fence, payload));
+        }
+    }
+
+    /// Send SCHED_CONTEXT_MODE_SET and wait for the fenced response plus the
+    /// asynchronous MODE_DONE event carrying this context id.
+    fn send_expect_event(
+        &mut self,
+        mmio: &Mmio,
+        action: &[u32],
+        event_action: u32,
+        guc_id: u32,
+    ) -> Result<(), Fail> {
+        self.send_fast(mmio, action)?;
+        let deadline = pic_pit::uptime_ms() + 1000;
+        loop {
+            self.drain_g2h();
+            let mut hit = None;
+            for (i, (_, payload)) in self.pending.iter().enumerate() {
+                if payload.len() >= 3
+                    && payload[0] & hxg::ACTION_MASK == event_action
+                    && payload[1] == guc_id
+                {
+                    hit = Some(i);
+                    break;
+                }
+            }
+            if let Some(i) = hit {
+                self.pending.remove(i);
+                return Ok(());
+            }
+            if pic_pit::uptime_ms() > deadline {
+                return Err(Fail::ModeSetTimeout);
+            }
+            core::hint::spin_loop();
+        }
+    }
+}

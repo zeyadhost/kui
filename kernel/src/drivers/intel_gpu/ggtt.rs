@@ -10,6 +10,9 @@ pub const FIRMWARE_RESERVE_BYTES: u64 = (1u64 << 32) - GUC_TOP;
 // Only the root GuC slice of the reserved window, never HuC or the media GT.
 const GUC_SLOT_BYTES: usize = 2 << 20;
 pub const UNCACHED_PAT: u8 = 2;
+/// Xe-LPG write-back one-way-coherent PAT index: what xe uses for every
+/// system-memory object, including firmware, ADS, CT buffers and rings.
+pub const WB_PAT: u8 = 3;
 const ADDRESS_MASK: u64 = ((1u64 << 46) - 1) & !0xfff;
 const MAX_PAT: u8 = 3;
 
@@ -320,4 +323,105 @@ fn page_align(bytes: usize) -> Option<usize> {
     bytes
         .checked_add(PAGE_BYTES as usize - 1)
         .map(|n| n & !(PAGE_BYTES as usize - 1))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScanStats {
+    pub scanned: u32,
+    pub free: u32,
+    pub occupied: u32,
+    pub longest_free: u32,
+}
+
+/// First-fit hole allocator over a scan bitmap. Any non-zero PTE — present
+/// or not, scratch-prefilled or firmware-owned — counts as occupied and is
+/// never overwritten. Bits outside the scanned window read as occupied.
+pub struct HoleAllocator<'a> {
+    bits: &'a mut [u8],
+    base_entry: u32,
+    entry_count: u32,
+}
+
+impl<'a> HoleAllocator<'a> {
+    /// Scan GGTT entries `[start_entry, end_entry)` into `bits`, one bit per
+    /// entry (set = free). Returns the allocator plus occupancy statistics.
+    pub fn scan<T: EntryTable>(
+        table: &mut T,
+        start_entry: u32,
+        end_entry: u32,
+        bits: &'a mut [u8],
+    ) -> Option<(Self, ScanStats)> {
+        let count = end_entry.checked_sub(start_entry)?;
+        if count == 0 || (bits.len() * 8) < count as usize {
+            return None;
+        }
+        for byte in bits.iter_mut() {
+            *byte = 0;
+        }
+        let mut stats = ScanStats {
+            scanned: 0,
+            free: 0,
+            occupied: 0,
+            longest_free: 0,
+        };
+        let mut run = 0u32;
+        for i in 0..count {
+            let value = table.read(start_entry + i)?;
+            stats.scanned += 1;
+            if value == 0 {
+                bits[(i / 8) as usize] |= 1 << (i % 8);
+                stats.free += 1;
+                run += 1;
+                stats.longest_free = stats.longest_free.max(run);
+            } else {
+                stats.occupied += 1;
+                run = 0;
+            }
+        }
+        Some((
+            Self {
+                bits,
+                base_entry: start_entry,
+                entry_count: count,
+            },
+            stats,
+        ))
+    }
+
+    fn bit_free(&self, bit: u32) -> bool {
+        if bit >= self.entry_count {
+            return false;
+        }
+        self.bits[(bit / 8) as usize] & (1 << (bit % 8)) != 0
+    }
+
+    /// Allocate `pages` contiguous free entries. Consumed bits are cleared so
+    /// the same hole is never handed out twice. There is no free(): bring-up
+    /// allocations live for the whole boot.
+    pub fn allocate(&mut self, pages: usize) -> Option<Region> {
+        if pages == 0 || pages as u32 > self.entry_count {
+            return None;
+        }
+        let need = pages as u32;
+        let mut run = 0u32;
+        let mut start = 0u32;
+        for bit in 0..self.entry_count {
+            if self.bit_free(bit) {
+                if run == 0 {
+                    start = bit;
+                }
+                run += 1;
+                if run == need {
+                    for clear in start..start + need {
+                        self.bits[(clear / 8) as usize] &= !(1 << (clear % 8));
+                    }
+                    let byte_start = u64::from(self.base_entry + start) * PAGE_BYTES;
+                    return Region::new(byte_start, pages * PAGE_BYTES as usize);
+                }
+            } else {
+                run = 0;
+            }
+        }
+        None
+    }
 }
