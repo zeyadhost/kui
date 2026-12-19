@@ -107,6 +107,17 @@ pub struct DhcpRx {
     pub dhcp_drop: u32,
     pub eapol: u32,
     pub verified: u32,
+    pub pairwise: u32,
+    pub qos: u32,
+    pub amsdu: u32,
+    pub bad_iv: u32,
+    pub replay_pairwise: u32,
+    pub arp: u32,
+    pub ipv6: u32,
+    pub other_udp: u32,
+    pub other_ip: u32,
+    pub last_fc: u16,
+    pub last_key_id: Option<u8>,
     pub ipv4: u32,
     pub replies: u32,
 }
@@ -127,6 +138,7 @@ pub struct Probe {
     offer: Option<DhcpMessage>,
     pub rx: DhcpRx,
     pub discover_secs: u16,
+    pub request_unicast: bool,
     pub status: Option<u8>,
     pub reply: Option<DhcpMessage>,
 }
@@ -148,6 +160,7 @@ impl Probe {
             offer: None,
             rx: DhcpRx::default(),
             discover_secs: 0,
+            request_unicast: false,
             status: None,
             reply: None,
         }
@@ -179,6 +192,16 @@ impl Probe {
         };
         // REQUEST uses the same secs as the DISCOVER that elicited the offer.
         dhcp[8..10].copy_from_slice(&self.discover_secs.to_be_bytes());
+        // RFC 2131 §4.1. We can receive unicast before installing an IP.
+        // Keep the proven broadcast first attempt. If it goes unanswered,
+        // request a pairwise reply on the existing retry, then retain the
+        // winning flags for REQUEST. The requests still go to broadcast.
+        if self.offer.is_none() {
+            self.request_unicast = self.tx_pn != 0;
+        }
+        if self.request_unicast {
+            dhcp[10..12].fill(0);
+        }
         self.rx = DhcpRx::default();
         let udp = ipv4::build_udp([0; 4], BROADCAST, 68, 67, &dhcp);
         let ip = ipv4::build_ipv4([0; 4], BROADCAST, IP_PROTO_UDP, slot.into(), &udp);
@@ -368,11 +391,20 @@ impl Probe {
         {
             self.rx.eapol = self.rx.eapol.saturating_add(1);
         }
-        if let Some((_, llc)) = self.open(data) {
+        if let Some((mac, llc)) = self.open(data) {
+            if mac[..6] == self.local {
+                self.rx.pairwise = self.rx.pairwise.saturating_add(1);
+            }
             self.rx.verified = self.rx.verified.saturating_add(1);
             if let Some(payload) = llc.strip_prefix(&LLC_IP) {
                 self.rx.ipv4 = self.rx.ipv4.saturating_add(1);
                 self.reply = self.parse_reply(payload);
+            } else if llc.starts_with(&LLC_IP[..6]) {
+                match llc.get(6..8) {
+                    Some([8, 6]) => self.rx.arp = self.rx.arp.saturating_add(1),
+                    Some([0x86, 0xdd]) => self.rx.ipv6 = self.rx.ipv6.saturating_add(1),
+                    _ => {}
+                }
             }
         }
     }
@@ -386,16 +418,26 @@ impl Probe {
         if f.len() < 32 || f[1] & !0x38 != 0x42 || f[10..16] != self.ap || f[22] & 15 != 0 {
             return None;
         }
-        let (off, tid) = match f[0] {
-            8 => (24, 0),
-            0x88 if f[24] & 0x80 == 0 => (26, usize::from(f[24] & 15)),
-            _ => return None,
-        };
         let group = f[4..10] == [255; 6];
         if !group && f[4..10] != self.local {
             return None;
         }
         // Count only protected frames from this BSS addressed to us or broadcast.
+        // Never inspect the MSDU of a failed MIC or replay for diagnostics.
+        self.rx.last_fc = u16::from_le_bytes([f[0], f[1]]);
+        self.rx.last_key_id = None;
+        let (off, tid) = match f[0] {
+            8 => (24, 0),
+            0x88 => {
+                self.rx.qos = self.rx.qos.saturating_add(1);
+                if f[24] & 0x80 != 0 {
+                    self.rx.amsdu = self.rx.amsdu.saturating_add(1);
+                    return None;
+                }
+                (26, usize::from(f[24] & 15))
+            }
+            _ => return None,
+        };
         if status & 0xf00 != 0xa00 {
             self.rx.decrypt = self.rx.decrypt.saturating_add(1);
             return None;
@@ -405,14 +447,19 @@ impl Probe {
             return None;
         }
         let iv = f.get(off..off + 8)?;
+        self.rx.last_key_id = Some(iv[3] >> 6);
         let id = if group { self.group_id } else { 0 };
         if iv[2] != 0 || iv[3] != (0x20 | id << 6) {
+            self.rx.bad_iv = self.rx.bad_iv.saturating_add(1);
             return None;
         }
         let pn = u64::from_le_bytes([iv[0], iv[1], iv[4], iv[5], iv[6], iv[7], 0, 0]);
         let last = &mut self.pn[usize::from(group)][tid];
         if pn <= *last {
             self.rx.replay = self.rx.replay.saturating_add(1);
+            if !group {
+                self.rx.replay_pairwise = self.rx.replay_pairwise.saturating_add(1);
+            }
             return None;
         }
         *last = pn;
@@ -428,6 +475,7 @@ impl Probe {
             return None;
         };
         if h.protocol != IP_PROTO_UDP {
+            self.rx.other_ip = self.rx.other_ip.saturating_add(1);
             return None;
         }
         if ip[6] & 0xbf != 0 || ip[7] != 0 || ipv4::checksum(&ip[..usize::from(h.ihl) * 4]) != 0 {
@@ -439,6 +487,7 @@ impl Probe {
             return None;
         };
         if (u.src_port, u.dst_port) != (67, 68) {
+            self.rx.other_udp = self.rx.other_udp.saturating_add(1);
             return None;
         }
         self.rx.replies = self.rx.replies.saturating_add(1);

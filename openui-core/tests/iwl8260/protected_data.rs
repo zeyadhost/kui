@@ -15,6 +15,7 @@ fn setup() -> (association::Beacon, wpa::DataKeys, wire::Events) {
         rsc: 4,
     };
     let mut e = wire::Events::default();
+    e.begin_station(ap.channel);
     e.data = Some(ccmp::Probe::new(&ap, LOCAL, XID, &keys));
     (ap, keys, e)
 }
@@ -101,6 +102,7 @@ fn protected_discovery_accepts_early_offer_then_matched_ack() {
         assert_eq!(u16::from_le_bytes(tx.count), 96);
         let (_, udp) = ipv4::parse_ipv4(&tx.cmd[100..]).unwrap();
         let (_, request) = ipv4::parse_udp(udp).unwrap();
+        assert_eq!(&request[10..12], &[128, 0]);
         assert_eq!(request[242], if slot == 4 { 1 } else { 3 });
         if slot == 5 {
             assert_eq!(&request[245..249], &IP);
@@ -415,8 +417,8 @@ fn dhcp_counts_filtered_frames_and_stops_on_disconnect_before_lease() {
         .transmit(&ap, &k, 4, 0x1000)
         .unwrap();
     let wrong = response(2, true, 6, |b| b[4] ^= 1);
+    e.page(&wrong[128..]).unwrap(); // no PHY in this epoch yet
     e.page(&wrong).unwrap();
-    e.page(&wrong[128..]).unwrap(); // no PHY, do not reuse an old channel
     e.page(&wrong).unwrap(); // replay, not counted as verified twice
     let data = e.data.as_ref().unwrap();
     let rx = &data.rx;
@@ -432,5 +434,116 @@ fn dhcp_counts_filtered_frames_and_stops_on_disconnect_before_lease() {
     assert_eq!(
         e.disconnect,
         Some(("deauth", u16::from_le_bytes([f[24], f[25]])))
+    );
+}
+
+#[test]
+fn silent_broadcast_retry_requests_unicast_and_survives_time_end() {
+    let (ap, k, mut e) = setup();
+    e.pending = Some((0x29, 29));
+    e.page(&event_packet(0x29, &[0, 0, 42, 0])).unwrap();
+    e.page(&event_packet(0x2a, &[123, 7, 42, 0, 1, 1])).unwrap();
+    for slot in 4..=6 {
+        let d = e.data.as_mut().unwrap();
+        if slot == 5 {
+            d.discover_secs = 4;
+        }
+        let tx = d.transmit(&ap, &k, slot, 0x1000).unwrap();
+        assert_eq!(&tx.cmd[60..62], &[8, 0x41]);
+        assert_eq!(&tx.cmd[64..70], &AP);
+        assert_eq!(&tx.cmd[76..82], &[255; 6]);
+        assert_eq!(tx.cmd[84], slot - 3);
+        let (ip, udp) = ipv4::parse_ipv4(&tx.cmd[100..]).unwrap();
+        assert_eq!((ip.src, ip.dst), ([0; 4], [255; 4]));
+        assert_eq!(ipv4::checksum(&tx.cmd[100..120]), 0);
+        let (hdr, req) = ipv4::parse_udp(udp).unwrap();
+        assert_eq!((hdr.src_port, hdr.dst_port), (68, 67));
+        let sum = ipv4::pseudo_header_sum(ip.src, ip.dst, 17, hdr.length);
+        assert_eq!(ipv4::checksum_finish(ipv4::checksum_partial(sum, udp)), 0);
+        assert_eq!(&req[4..8], &XID.to_be_bytes());
+        assert_eq!(&req[28..34], &LOCAL);
+        assert_eq!(
+            &req[8..12],
+            if slot == 4 {
+                &[0, 0, 128, 0]
+            } else {
+                &[0, 4, 0, 0]
+            }
+        );
+        e.page(&done(slot)).unwrap();
+        if slot == 4 {
+            e.page(&event_packet(0x2a, &[124, 7, 42, 0, 2, 1])).unwrap();
+            assert!(!e.session_active);
+        } else {
+            let kind = if slot == 5 {
+                ipv4::DHCP_OFFER
+            } else {
+                ipv4::DHCP_ACK
+            };
+            e.page(&response(kind, false, slot - 4, |_| {})).unwrap();
+            assert_eq!(e.data.as_ref().unwrap().reply.unwrap().msg_type, kind);
+        }
+    }
+    assert_eq!(
+        e.data.as_mut().unwrap().start_link(false).unwrap().yiaddr,
+        IP
+    );
+}
+
+// Reproduce the *counters* from the Latitude, without assuming which
+// packets the AP actually sent. No observed packet contents are available.
+#[test]
+fn busy_group_traffic_does_not_establish_ap_authorization_or_hide_unicast() {
+    let (ap, k, mut e) = setup();
+    let base = 128 + 8 + 4;
+    let llc = base + 26 + 8;
+    e.data
+        .as_mut()
+        .unwrap()
+        .transmit(&ap, &k, 4, 0x1000)
+        .unwrap();
+    e.page(&done(4)).unwrap();
+    for pn in [5, 6, 7, 8, 9, 10, 11, 11] {
+        let mut pkt = response(2, true, pn, |_| {});
+        pkt[llc + 6..llc + 8].copy_from_slice(if pn == 5 { &[8, 6] } else { &[0x86, 0xdd] });
+        e.page(&pkt).unwrap();
+    }
+    let d = e.data.as_mut().unwrap();
+    let r = &d.rx;
+    assert_eq!(
+        (
+            r.verified,
+            r.pairwise,
+            r.replay,
+            r.replay_pairwise,
+            r.arp,
+            r.ipv6
+        ),
+        (7, 0, 1, 0, 1, 6)
+    );
+    assert!(d.reply.is_none());
+    d.transmit(&ap, &k, 5, 0x1000).unwrap();
+    let mut other = response(2, true, 12, |_| {});
+    other[llc + 8 + 20 + 1] = 66;
+    e.page(&other).unwrap();
+    let pkt = response(2, false, 1, |_| {});
+    for (offset, bit) in [(24, 128), (29, 64)] {
+        let mut bad = pkt.clone();
+        bad[base + offset] ^= bit;
+        e.page(&bad).unwrap();
+    }
+    let d = e.data.as_ref().unwrap();
+    assert!(d.reply.is_none());
+    let r = &d.rx;
+    assert_eq!(
+        (r.ipv4, r.other_udp, r.replies, r.amsdu, r.bad_iv),
+        (1, 1, 0, 1, 1)
+    );
+    e.page(&pkt).unwrap();
+    let d = e.data.as_ref().unwrap();
+    assert_eq!(d.reply.unwrap().msg_type, ipv4::DHCP_OFFER);
+    assert_eq!(
+        (d.rx.pairwise, d.rx.last_fc, d.rx.last_key_id),
+        (1, 0x4288, Some(0))
     );
 }

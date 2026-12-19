@@ -24,6 +24,17 @@ struct Active {
 }
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
 
+// After desktop handoff there is no synchronous panel log callback.
+// Retain one sanitized notice for the next desktop frame, even if minimized.
+static CHUB_LINE: Mutex<Option<String>> = Mutex::new(None);
+pub(super) fn record_chub(line: &str) {
+    crate::serial_println!("{line}");
+    *CHUB_LINE.lock() = Some(line.into());
+}
+pub(crate) fn take_chub() -> Option<String> {
+    without_interrupts(|| CHUB_LINE.lock().take())
+}
+
 pub(super) fn attach(mac: [u8; 6], lease: DhcpMessage, device: Box<dyn Device>) {
     // Only the boot CPU binds a device, during startup or a panel join.
     let mut slot = ACTIVE.lock();
@@ -150,7 +161,7 @@ pub(crate) fn request(
             }
             Operation::Join(
                 super::prompt::credentials(row.name.clone(), password)?,
-                row.channel,
+                row.identity,
             )
         }
     };

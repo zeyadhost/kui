@@ -16,6 +16,7 @@ mod firmware;
 mod log_record;
 mod pci_reset;
 mod prompt;
+mod regulatory;
 #[cfg(feature = "lab-https")]
 mod reply;
 mod retry;
@@ -90,7 +91,7 @@ pub(super) enum Operation<'a> {
     #[cfg(feature = "lab-https")]
     Scan,
     #[cfg(feature = "lab-https")]
-    Join(wpa::Credentials, u16),
+    Join(wpa::Credentials, survey::Identity),
 }
 
 fn run(dev: &PciDevice, t: Timer, output: &mut Output) -> core::result::Result<(), StopError> {
@@ -136,6 +137,7 @@ fn attempt(
     let mut radio = transport::Radio::new(dev, t, mmio, dma as u32);
     let result = radio.run(&fw, rev, l1, operation, output);
     let log = &mut |s: &str| output(s, None);
+    radio.log_chub(log);
     if let Err(why) | Ok(Outcome::HandshakeFailed(why) | Outcome::NetworkFailed(why)) = &result {
         radio.report(why, log);
     }
