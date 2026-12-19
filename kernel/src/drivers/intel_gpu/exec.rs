@@ -13,12 +13,23 @@ use core::sync::atomic::{fence, Ordering};
 
 const PAGE: usize = 4096;
 
+/// Compressed scan context carried in the failure line itself: the boot
+/// console shows only a handful of lines, so the numbers that decode a
+/// hole exhaustion must ride inside the error.
+#[derive(Clone, Copy, Debug)]
+pub struct HoleFailure {
+    pub object: &'static str,
+    pub need_pages: usize,
+    pub allocatable: u32,
+    pub longest_run: u32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Fail {
     ForcewakeTimeout,
     MmioDead,
     ScanShort,
-    NoHole(&'static str),
+    NoHole(HoleFailure),
     NoMemory(&'static str),
     GgttWriteback(&'static str),
     ResetTimeout,
@@ -193,8 +204,14 @@ impl Objects {
         mmio: &Mmio,
         pages: usize,
         name: &'static str,
+        stats: &ggtt::ScanStats,
     ) -> Result<Object, Fail> {
-        let region = alloc.allocate(pages).ok_or(Fail::NoHole(name))?;
+        let region = alloc.allocate(pages).ok_or(Fail::NoHole(HoleFailure {
+            object: name,
+            need_pages: pages,
+            allocatable: stats.allocatable,
+            longest_run: stats.longest_free,
+        }))?;
         let mut frames = Vec::with_capacity(pages);
         for _ in 0..pages {
             let Some(frame) = pmm::alloc_frame() else {
@@ -252,9 +269,14 @@ pub fn run(
     scanout: Option<Scanout>,
     back: Option<BackBuffer>,
     execute: bool,
+    gmch: u32,
 ) -> Result<ProofOutcome, Fail> {
     let info = guc.info();
     log("exec: mapping BAR0 (16 MiB) persistently");
+    logf!(
+        "exec: GGTT layout fixed 8 MiB table / 4 GiB aperture (IP>=12.50), GMCH raw {:#x}",
+        gmch
+    );
     let mmio = Mmio {
         base: paging::map_mmio(mmio_phys, 16 << 20),
     };
@@ -321,32 +343,58 @@ pub fn run(
     log("exec: MOCS table programmed (uncached index 9)");
 
     // ---- GGTT scan; never past the table the hardware actually has ----
-    let first_entry = (regs::ALLOC_START / ggtt::PAGE_BYTES) as u32;
-    let table_end = (layout.address_bytes / ggtt::PAGE_BYTES) as u32;
-    let last_entry = ((ggtt::GUC_TOP / ggtt::PAGE_BYTES) as u32).min(table_end);
-    let entry_count = last_entry - first_entry;
-    let mut bits = alloc::vec![0u8; (entry_count as usize + 7) / 8];
-    let (mut holes, stats) = {
-        let mut table = MmioTable { mmio: &mmio };
-        ggtt::HoleAllocator::scan(&mut table, first_entry, last_entry, &mut bits)
-            .ok_or(Fail::ScanShort)?
-    };
-    logf!(
-        "exec: GGTT scan {} entries: {} free, {} occupied, longest free run {} pages",
-        stats.scanned,
-        stats.free,
-        stats.occupied,
-        stats.longest_free
-    );
-
-    // ---- objects, largest first so the ADS finds its long hole ----
-    let mut objects = Objects { list: Vec::new() };
+    // Every class number lands in the evidence before any allocation runs:
+    // a hole failure on hardware must decode itself from the log alone.
     let engines = [
         engine_info(lrc::EngineClass::Render, regs::RENDER_RING_BASE),
         engine_info(lrc::EngineClass::Copy, regs::BLT_RING_BASE),
     ];
     let ads_layout = ads::AdsLayout::new(&engines, info.private_bytes).ok_or(Fail::Layout)?;
-    let ads_obj = objects.create(&mut holes, &mmio, ads_layout.total_bytes / PAGE, "ads")?;
+    let ads_pages = ads_layout.total_bytes / PAGE;
+    let first_entry = (regs::ALLOC_START / ggtt::PAGE_BYTES) as u32;
+    let table_end = (layout.address_bytes / ggtt::PAGE_BYTES) as u32;
+    let last_entry = ((ggtt::GUC_TOP / ggtt::PAGE_BYTES) as u32).min(table_end);
+    let entry_count = last_entry - first_entry;
+    let scanout_range = scanout.map(|sc| {
+        let aligned = sc.phys & !(PAGE as u64 - 1);
+        let bytes = (sc.phys - aligned) as usize
+            + sc.pitch as usize * sc.height as usize;
+        (aligned, aligned + bytes as u64)
+    });
+    logf!(
+        "exec: GGTT window [{}..{}) of {} entries, table {} KiB at {:#x}, ADS needs {} pages",
+        first_entry,
+        last_entry,
+        entry_count,
+        layout.table_bytes >> 10,
+        ggtt::TABLE_OFFSET,
+        ads_pages
+    );
+    let mut bits = alloc::vec![0u8; (entry_count as usize + 7) / 8];
+    let (mut holes, stats) = {
+        let mut table = MmioTable { mmio: &mmio };
+        ggtt::HoleAllocator::scan(&mut table, first_entry, last_entry, &mut bits, scanout_range)
+            .ok_or(Fail::ScanShort)?
+    };
+    logf!(
+        "exec: GGTT scan {} entries: {} zero, {} invalid-residue, {} scratch-fill, {} live-preserved",
+        stats.scanned,
+        stats.zero,
+        stats.invalid,
+        stats.scratch,
+        stats.live
+    );
+    logf!(
+        "exec: GGTT scratch {:#x}, scanout overlaps {}, allocatable {} entries, longest run {} pages",
+        stats.scratch_value,
+        stats.scanout_overlap,
+        stats.allocatable,
+        stats.longest_free
+    );
+
+    // ---- objects, largest first so the ADS finds its long hole ----
+    let mut objects = Objects { list: Vec::new() };
+    let ads_obj = objects.create(&mut holes, &mmio, ads_pages, "ads", &stats)?;
     logf!(
         "exec: ADS {} pages at GGTT {:#x}",
         ads_obj.pages.len(),
@@ -459,10 +507,10 @@ pub fn run(
     };
 
     let log_pages = 1 + 16 + 1; // crash + event + capture in 4 KiB units
-    let log_obj = objects.create(&mut holes, &mmio, log_pages, "log")?;
+    let log_obj = objects.create(&mut holes, &mmio, log_pages, "log", &stats)?;
 
     let fw_pages = (info.upload_bytes + info.rsa_bytes + PAGE - 1) / PAGE;
-    let fw_obj = objects.create(&mut holes, &mmio, fw_pages, "firmware")?;
+    let fw_obj = objects.create(&mut holes, &mmio, fw_pages, "firmware", &stats)?;
     fw_obj.write_bytes(0, guc.upload());
     fw_obj.write_bytes(info.upload_bytes, guc.rsa());
     logf!(
@@ -472,17 +520,17 @@ pub fn run(
         fw_obj.ggtt + info.upload_bytes as u32
     );
 
-    let h2g_obj = objects.create(&mut holes, &mmio, hxg::H2G_BYTES / PAGE, "ct-h2g")?;
-    let g2h_obj = objects.create(&mut holes, &mmio, hxg::G2H_BYTES / PAGE, "ct-g2h")?;
+    let h2g_obj = objects.create(&mut holes, &mmio, hxg::H2G_BYTES / PAGE, "ct-h2g", &stats)?;
+    let g2h_obj = objects.create(&mut holes, &mmio, hxg::G2H_BYTES / PAGE, "ct-g2h", &stats)?;
 
     // Every GGTT insertion happens before the single pre-boot invalidate;
     // post-boot the register belongs to the GuC.
     let class = lrc::EngineClass::Copy;
     let lrc_layout = lrc::Layout::new(class);
-    let lrc_obj = objects.create(&mut holes, &mmio, lrc_layout.pages(), "lrc")?;
+    let lrc_obj = objects.create(&mut holes, &mmio, lrc_layout.pages(), "lrc", &stats)?;
     let rcs_layout = lrc::Layout::new(lrc::EngineClass::Render);
-    let lrc_rcs_obj = objects.create(&mut holes, &mmio, rcs_layout.pages(), "lrc-rcs")?;
-    let proof_obj = objects.create(&mut holes, &mmio, 1, "proof")?;
+    let lrc_rcs_obj = objects.create(&mut holes, &mmio, rcs_layout.pages(), "lrc-rcs", &stats)?;
+    let proof_obj = objects.create(&mut holes, &mmio, 1, "proof", &stats)?;
 
 
     fence(Ordering::SeqCst);

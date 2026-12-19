@@ -77,6 +77,7 @@ pub struct Inventory {
     pub device_id: u16,
     pub revision: u8,
     pub mmio_base: u64,
+    pub gmch: u32,
     pub aperture_base: u64,
     pub graphics: Option<IpVersion>,
     pub media: Option<IpVersion>,
@@ -197,7 +198,11 @@ pub fn init(
     };
     let mmio = dev.read_bar(0);
     let aperture = dev.read_bar(2);
-    let ggtt = GgttLayout::from_gmch(dev.read32(0x50));
+    // Every supported device is graphics IP 12.70, where xe sizes the GGTT
+    // as a fixed 8 MiB table / 4 GiB aperture regardless of what GMCH
+    // reports; the register value is evidence, not a sizing input.
+    let gmch = dev.read32(0x50);
+    let ggtt = Some(GgttLayout::meteor_lake());
     let firmware_mapping = match (ggtt, firmware) {
         (Some(layout), FirmwareStatus::Ready(info)) => FirmwareMapping::new(layout, &info),
         _ => None,
@@ -212,6 +217,7 @@ pub fn init(
     };
     let mut status = Inventory {
         device_id: dev.device_id,
+        gmch,
         revision: dev.read32(0x08) as u8,
         mmio_base: mmio.base,
         aperture_base: aperture.base,
@@ -483,6 +489,7 @@ fn attempt_guc_exec(
         if options.guc_exec { options.scanout } else { None },
         if options.guc_exec { options.back } else { None },
         options.guc_exec,
+        status.gmch,
     ) {
         Ok(outcome) if outcome.passed && options.guc_exec => {
             alloc::format!("PROOF PASS {}", outcome.detail)

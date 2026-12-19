@@ -40,6 +40,18 @@ impl Layout {
         })
     }
 
+    /// Fixed layout for graphics IP 12.50+: xe ignores the GMCH GGMS field
+    /// on these platforms because the hardware always has the full 8 MiB
+    /// table (1 Mi entries, 4 GiB aperture) no matter what the register
+    /// says. The GMCH value is still worth logging as evidence, never for
+    /// sizing.
+    pub fn meteor_lake() -> Self {
+        Self {
+            table_bytes: 8 << 20,
+            address_bytes: 1 << 32,
+        }
+    }
+
     pub fn entries(&self) -> u32 {
         (self.address_bytes / PAGE_BYTES) as u32
     }
@@ -328,14 +340,36 @@ fn page_align(bytes: usize) -> Option<usize> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScanStats {
     pub scanned: u32,
-    pub free: u32,
-    pub occupied: u32,
+    /// All-zero entries: never written by anyone.
+    pub zero: u32,
+    /// Non-zero entries with the present bit clear. Nothing can translate
+    /// through an invalid entry, so this residue is inert and reusable no
+    /// matter what garbage the firmware left behind.
+    pub invalid: u32,
+    /// Entries holding the dominant present-bit value. Thousands of entries
+    /// mapping one identical page cannot be real translations - display
+    /// scanout and object mappings all use distinct physical pages - so a
+    /// strict-majority repeated value is scratch-style fill and reusable.
+    pub scratch: u32,
+    pub scratch_value: u64,
+    /// Present entries outside the scratch class: potentially live firmware
+    /// or display mappings. Never overwritten under any circumstances.
+    pub live: u32,
+    /// Non-zero entries whose decoded physical page lands inside the scanout
+    /// framebuffer byte range. Evidence for whether the boot display reads
+    /// through the GGTT at all.
+    pub scanout_overlap: u32,
+    /// zero + invalid + scratch: what the allocator may hand out.
+    pub allocatable: u32,
+    /// Longest contiguous allocatable run, in entries.
     pub longest_free: u32,
 }
 
-/// First-fit hole allocator over a scan bitmap. Any non-zero PTE — present
-/// or not, scratch-prefilled or firmware-owned — counts as occupied and is
-/// never overwritten. Bits outside the scanned window read as occupied.
+/// First-fit hole allocator over a scan bitmap. Only entries proven
+/// inert - all-zero, present-clear residue, or strict-majority uniform
+/// scratch fill - count as free. Present entries outside the scratch
+/// class are treated as live and never overwritten. Bits outside the
+/// scanned window read as occupied.
 pub struct HoleAllocator<'a> {
     bits: &'a mut [u8],
     base_entry: u32,
@@ -344,12 +378,17 @@ pub struct HoleAllocator<'a> {
 
 impl<'a> HoleAllocator<'a> {
     /// Scan GGTT entries `[start_entry, end_entry)` into `bits`, one bit per
-    /// entry (set = free). Returns the allocator plus occupancy statistics.
+    /// entry (set = allocatable). Two passes: the first finds the dominant
+    /// present-bit value by Boyer-Moore majority vote, the second classifies
+    /// every entry. `scanout_phys` is the framebuffer byte range `[start,
+    /// end)`, used only for overlap evidence. Returns the allocator plus the
+    /// full occupancy breakdown.
     pub fn scan<T: EntryTable>(
         table: &mut T,
         start_entry: u32,
         end_entry: u32,
         bits: &'a mut [u8],
+        scanout_phys: Option<(u64, u64)>,
     ) -> Option<(Self, ScanStats)> {
         let count = end_entry.checked_sub(start_entry)?;
         if count == 0 || (bits.len() * 8) < count as usize {
@@ -358,23 +397,78 @@ impl<'a> HoleAllocator<'a> {
         for byte in bits.iter_mut() {
             *byte = 0;
         }
+        // One MMIO pass, buffered: GGTT reads are uncached and slow, while
+        // the heap copy is cheap even at a megabyte-scale table size.
+        let mut values = alloc::vec::Vec::with_capacity(count as usize);
+        for i in 0..count {
+            values.push(table.read(start_entry + i)?);
+        }
+        // Boyer-Moore majority vote over present-bit nonzero entries: the
+        // scratch-fill value, if one dominates.
+        let mut candidate = 0u64;
+        let mut vote = 0i32;
+        let mut present_total = 0u32;
+        for &value in &values {
+            if value != 0 && value & 1 != 0 {
+                present_total += 1;
+                if vote == 0 {
+                    candidate = value;
+                    vote = 1;
+                } else if value == candidate {
+                    vote += 1;
+                } else {
+                    vote -= 1;
+                }
+            }
+        }
+        let candidate_hits = if candidate != 0 {
+            values.iter().filter(|&&v| v == candidate).count() as u32
+        } else {
+            0
+        };
+        let scratch_confirmed = candidate != 0 && candidate_hits * 2 > present_total;
         let mut stats = ScanStats {
             scanned: 0,
-            free: 0,
-            occupied: 0,
+            zero: 0,
+            invalid: 0,
+            scratch: 0,
+            scratch_value: if scratch_confirmed { candidate } else { 0 },
+            live: 0,
+            scanout_overlap: 0,
+            allocatable: 0,
             longest_free: 0,
         };
         let mut run = 0u32;
-        for i in 0..count {
-            let value = table.read(start_entry + i)?;
+        for (i, &value) in values.iter().enumerate() {
+            let i = i as u32;
             stats.scanned += 1;
-            if value == 0 {
+            if value != 0 {
+                if let Some((fb_start, fb_end)) = scanout_phys {
+                    let phys = value & ADDRESS_MASK;
+                    if phys >= fb_start && phys < fb_end {
+                        stats.scanout_overlap += 1;
+                    }
+                }
+            }
+            let free = if value == 0 {
+                stats.zero += 1;
+                true
+            } else if value & 1 == 0 {
+                stats.invalid += 1;
+                true
+            } else if scratch_confirmed && value == candidate {
+                stats.scratch += 1;
+                true
+            } else {
+                stats.live += 1;
+                false
+            };
+            if free {
                 bits[(i / 8) as usize] |= 1 << (i % 8);
-                stats.free += 1;
+                stats.allocatable += 1;
                 run += 1;
                 stats.longest_free = stats.longest_free.max(run);
             } else {
-                stats.occupied += 1;
                 run = 0;
             }
         }

@@ -3,6 +3,8 @@
 //! behavior; they pin every encoder and state machine against the extracted
 //! xe protocol so a hardware failure points at silicon, not arithmetic.
 
+extern crate alloc;
+
 #[path = "../../kernel/src/drivers/intel_gpu/ads.rs"]
 mod ads;
 #[path = "../../kernel/src/drivers/intel_gpu/bootseq.rs"]
@@ -530,15 +532,17 @@ fn hole_allocator_never_touches_occupied_entries() {
     let mut table = FakeTable {
         entries: Default::default(),
     };
-    // Scatter occupied entries, including a scratch-like nonzero value.
-    for i in [100u32, 101, 250, 4096] {
-        table.entries.insert(i, 0xffff_ffff_ffff_f001);
+    // Scatter live entries: present bit set, distinct physical pages. Real
+    // mappings never share one page, so they must stay untouchable.
+    for (n, i) in [100u32, 101, 250, 4096].iter().enumerate() {
+        table.entries.insert(*i, 0x10_0000 * (n as u64 + 1) | 1);
     }
     let mut bits = vec![0u8; 1024];
-    let (mut alloc, stats) = ggtt::HoleAllocator::scan(&mut table, 0, 8192, &mut bits).unwrap();
+    let (mut alloc, stats) = ggtt::HoleAllocator::scan(&mut table, 0, 8192, &mut bits, None).unwrap();
     assert_eq!(stats.scanned, 8192);
-    assert_eq!(stats.occupied, 4);
-    assert_eq!(stats.free, 8192 - 4);
+    assert_eq!(stats.live, 4);
+    assert_eq!(stats.scratch, 0);
+    assert_eq!(stats.allocatable, 8192 - 4);
     assert_eq!(stats.longest_free, 8192 - 4096 - 1);
 
     // Small allocation lands before the first occupied entry.
@@ -558,6 +562,127 @@ fn hole_allocator_never_touches_occupied_entries() {
     let third = alloc.allocate(10).unwrap();
     assert_ne!(third.start, first.start);
     assert_ne!(third.start, second.start);
+}
+
+#[test]
+fn scratch_prefilled_ggtt_is_allocatable() {
+    // The dominant scratch-fill pattern: thousands of entries with the
+    // present bit set, all pointing at one shared dump page. No legitimate
+    // mapping replicates like this, so the scratch class must be reusable.
+    let mut table = FakeTable {
+        entries: Default::default(),
+    };
+    let scratch_pte = 0x3_4000_0000 | 1; // present, one physical page
+    for i in 0..6000u32 {
+        table.entries.insert(i, scratch_pte);
+    }
+    // A few genuinely live entries interspersed: distinct pages, present.
+    for i in [10u32, 2000, 5999] {
+        table.entries.insert(i, 0x20_0000 * (i as u64 + 1) | 1);
+    }
+    let mut bits = vec![0u8; 1024];
+    let (mut alloc, stats) = ggtt::HoleAllocator::scan(&mut table, 0, 8192, &mut bits, None).unwrap();
+    assert_eq!(stats.scratch_value, scratch_pte);
+    assert_eq!(stats.scratch, 6000 - 3);
+    assert_eq!(stats.live, 3);
+    // Allocation succeeds over the scratch region but never covers the
+    // live entries at 10, 2000 and 5999.
+    let region = alloc.allocate(100).unwrap();
+    let start_entry = region.start / 4096;
+    assert!(start_entry + 100 <= 10 || start_entry > 10 && start_entry + 100 <= 2000 || start_entry > 2000);
+    for live in [10u64, 2000, 5999] {
+        assert!(live < start_entry || live >= start_entry + 100);
+    }
+}
+
+#[test]
+fn invalid_residue_is_reusable_but_live_entries_never_die() {
+    // The documented Latitude boot state: every entry nonzero, most with
+    // the present bit clear (inert garbage), some with it set. Present-clear
+    // entries cannot back any active translation, so reuse is safe; scattered
+    // present-set entries with distinct pages are live and never touched.
+    let mut table = FakeTable {
+        entries: Default::default(),
+    };
+    for i in 0..8192u32 {
+        // Nonzero garbage with the present bit clear, varied content.
+        table.entries.insert(i, 0xdead_0000 + u64::from(i) * 0x1000);
+    }
+    // Sprinkle live entries: present bit set, unique pages, no dominant value.
+    for i in [500u32, 501, 1500, 4000, 4001, 7000] {
+        table.entries.insert(i, 0x40_0000 * (i as u64 + 1) | 1);
+    }
+    let mut bits = vec![0u8; 1024];
+    let (mut alloc, stats) = ggtt::HoleAllocator::scan(&mut table, 0, 8192, &mut bits, None).unwrap();
+    assert_eq!(stats.zero, 0);
+    assert_eq!(stats.invalid, 8192 - 6);
+    assert_eq!(stats.live, 6);
+    assert_eq!(stats.scratch, 0);
+    assert_eq!(stats.allocatable, 8192 - 6);
+    // The ADS-sized contiguous hole this branch needs: the longest run
+    // between live entries must host a 40-page object.
+    assert!(stats.longest_free >= 40);
+    let ads = alloc.allocate(40).unwrap();
+    let start = ads.start / 4096;
+    for live in [500u64, 501, 1500, 4000, 4001, 7000] {
+        assert!(live < start || live >= start + 40);
+    }
+    // And nothing even larger fits anywhere: a full-table allocation fails
+    // rather than overlapping live state.
+    assert!(alloc.allocate(8192).is_none());
+}
+
+#[test]
+fn uniform_fill_below_majority_stays_live() {
+    // Anti-overreach guard: if a repeated present value does NOT dominate
+    // the present entries, it is not scratch - no allocation may consume it.
+    let mut table = FakeTable {
+        entries: Default::default(),
+    };
+    // 100 entries of a repeated value but 200 distinct present entries.
+    for i in 0..100u32 {
+        table.entries.insert(i, 0x5_0000_0000 | 1);
+    }
+    for i in 100..300u32 {
+        table.entries.insert(i, 0x30_0000 * u64::from(i) | 1);
+    }
+    let mut bits = vec![0u8; 1024];
+    let (mut alloc, stats) = ggtt::HoleAllocator::scan(&mut table, 0, 8192, &mut bits, None).unwrap();
+    assert_eq!(stats.scratch, 0);
+    assert_eq!(stats.scratch_value, 0);
+    assert_eq!(stats.live, 300);
+    let region = alloc.allocate(50).unwrap();
+    // The allocation must start past the entire live prefix.
+    assert!(region.start / 4096 >= 300);
+}
+
+#[test]
+fn scanout_overlap_is_counted_and_preserved() {
+    // Entries decoding into the scanout byte range are evidence that the
+    // boot display scans through the GGTT. They carry distinct physical
+    // pages, so they are live: counted, never allocated.
+    let mut table = FakeTable {
+        entries: Default::default(),
+    };
+    let fb_start = 0x4000_0000u64;
+    let fb_end = fb_start + 1280 * 720 * 4;
+    let mut phys = fb_start;
+    let mut idx = 100u32;
+    while phys < fb_end {
+        table.entries.insert(idx, phys | 1);
+        phys += 4096;
+        idx += 1;
+    }
+    let mapped = idx - 100;
+    let mut bits = vec![0u8; 1024];
+    let (mut alloc, stats) =
+        ggtt::HoleAllocator::scan(&mut table, 0, 8192, &mut bits, Some((fb_start, fb_end))).unwrap();
+    assert_eq!(stats.scanout_overlap, mapped);
+    assert_eq!(stats.live, mapped);
+    // Allocate around them: nothing may cover [100, 100+mapped).
+    let region = alloc.allocate(50).unwrap();
+    let start = region.start / 4096;
+    assert!(start + 50 <= 100 || start >= 100 + u64::from(mapped));
 }
 
 #[test]
