@@ -40,7 +40,7 @@ fn model_receives_only_fixed_facts() {
     );
     assert_eq!(
         f.prompt(Fix::Explain),
-        "Command family: cat\nExit: 13\nDiagnostic: Permission denied\nAllowed tool: none"
+        "Command family: cat\nExit: 13\nDiagnostic: Permission denied\nWat action: none"
     );
     assert_eq!(
         Facts::new("unrecognized", 1, "arbitrary output").diagnostic,
@@ -91,6 +91,18 @@ fn samples_use_the_same_guard() {
             let c = sample(fix, &Facts::new(cmd, 1, ""));
             assert!(c.complete(fix));
             assert!(!c.title.is_empty() && !c.tip.is_empty() && !c.why.is_empty());
+        }
+    }
+}
+
+#[test]
+fn copy_never_calls_a_command_safe() {
+    for fix in [Fix::Create, Fix::Retry, Fix::Correct, Fix::Explain] {
+        for cmd in ["tcc", "ls", "jobs", "other", "cd"] {
+            let facts = Facts::new(cmd, 1, "arbitrary output");
+            let c = sample(fix, &facts);
+            let copy = format!("{} {} {} {}", c.title, c.why, c.tip, facts.prompt(fix));
+            assert!(!copy.to_ascii_lowercase().contains("safe"), "{copy}");
         }
     }
 }

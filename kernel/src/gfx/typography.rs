@@ -4,6 +4,11 @@ use super::font::{CHAR_H, CHAR_W};
 
 const REGULAR: &[u8] = include_bytes!("../../../assets/fonts/compact-ui/regular.atlas");
 const SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/compact-ui/semibold.atlas");
+const WAT_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/wat/sans-regular.atlas");
+const WAT_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/wat/sans-semibold.atlas");
+const WAT_TITLE: &[u8] = include_bytes!("../../../assets/fonts/wat/sans-title.atlas");
+const WAT_MONO_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/wat/mono-regular.atlas");
+const WAT_MONO_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/wat/mono-semibold.atlas");
 const HEADER: usize = 4;
 const RECORD: usize = 9;
 const ASCII_COUNT: usize = 95;
@@ -15,6 +20,9 @@ pub enum TextFace {
     Bitmap,
     Compact,
     Terminal,
+    Wat,
+    WatTitle,
+    WatMono,
 }
 
 pub(super) struct Glyph {
@@ -57,8 +65,17 @@ fn atlas(semibold: bool) -> &'static [u8] {
     }
 }
 
-pub(super) fn glyph(ch: char, semibold: bool) -> Glyph {
-    let atlas = atlas(semibold);
+pub(super) fn glyph(face: TextFace, ch: char, semibold: bool) -> Glyph {
+    let atlas = match face {
+        TextFace::Wat => {
+            if semibold { WAT_SEMIBOLD } else { WAT_REGULAR }
+        }
+        TextFace::WatTitle => WAT_TITLE,
+        TextFace::WatMono => {
+            if semibold { WAT_MONO_SEMIBOLD } else { WAT_MONO_REGULAR }
+        }
+        _ => atlas(semibold),
+    };
     let record = glyph_record(atlas, ch);
     let start = HEADER + number(atlas) * RECORD + number(&record[2..]);
     let width = usize::from(record[4]);
@@ -78,6 +95,9 @@ impl TextFace {
         match self {
             Self::Bitmap | Self::Terminal => CHAR_H,
             Self::Compact => i32::from(REGULAR[3]),
+            Self::Wat => i32::from(WAT_REGULAR[3]),
+            Self::WatTitle => i32::from(WAT_TITLE[3]),
+            Self::WatMono => i32::from(WAT_MONO_REGULAR[3]),
         }
     }
 
@@ -89,6 +109,21 @@ impl TextFace {
         match self {
             Self::Bitmap | Self::Terminal => CHAR_W,
             Self::Compact => i32::from(glyph_record(atlas(semibold), ch)[8]),
+            Self::Wat | Self::WatTitle | Self::WatMono => {
+                i32::from(glyph_record(
+                    match self {
+                        Self::Wat => {
+                            if semibold { WAT_SEMIBOLD } else { WAT_REGULAR }
+                        }
+                        Self::WatTitle => WAT_TITLE,
+                        Self::WatMono => {
+                            if semibold { WAT_MONO_SEMIBOLD } else { WAT_MONO_REGULAR }
+                        }
+                        _ => unreachable!(),
+                    },
+                    ch,
+                )[8])
+            }
         }
     }
 

@@ -1,0 +1,38 @@
+{
+  "families": {
+    "ShantellSans": {
+      "version": "5.3.1 (fontsource variable, Latin INFM subset)",
+      "source": "https://www.npmjs.com/package/@fontsource-variable/shantell-sans/v/5.3.1",
+      "file": "shantell-sans-latin-infm.woff2",
+      "sha256": "25a9e2404fe6389d6ffba38805a348e455e159581c425ab98314e1da45a852af",
+      "license": "LICENSE-ShantellSans.txt"
+    },
+    "GeistMono": {
+      "version": "5.3.1 (fontsource variable, Latin subset)",
+      "source": "https://www.npmjs.com/package/@fontsource-variable/geist-mono/v/5.3.1",
+      "file": "geist-mono-latin-wght.woff2",
+      "sha256": "684ad5b531f81d43c1e8c7038262d5db7cdc1f68006e04d6c7769efa8d33c8cc",
+      "license": "LICENSE-GeistMono.txt"
+    },
+    "WatMarks": {
+      "version": "0.1.7",
+      "source": "https://github.com/ChloeVPin/Wat/tree/v0.1.7/packages/library/src/ink/marks",
+      "files": {
+        "marks-400.woff2": "d319a23078585b760dd07d8f9e4c8517d88d9a1e3c6c31579f7499bc2a14937b",
+        "marks-600.woff2": "804b9cdfce1524aeb7f415421d4bd686e8c58cf5355caf8f0aa3c4eac949f19f",
+        "marks-700.woff2": "b1b40360a8a8b1149a5d05db2d1dd0e7e4506c45ef66f822568ee2dfaf322ac8",
+        "marks-mono-400.woff2": "7475182e7033bd016983cf572eed55bea76b3c73f59b820aee4fb8c9fa9041a0",
+        "marks-mono-700.woff2": "889c91fc828f20346515404970452db48438cb80418f4bfb7325c256df2f15a4"
+      },
+      "license": "LICENSE-Marks.txt"
+    }
+  },
+  "atlas": {
+    "size": 15,
+    "baseline": 14,
+    "line_height": 20,
+    "pillow": "12.3.0",
+    "freetype": "2.14.3"
+  },
+  "note": "AlloVariable.woff2 is used only by Wat's separate landing page, not the notebook panel, so it is not packed."
+}
