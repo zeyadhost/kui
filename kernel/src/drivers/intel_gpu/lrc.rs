@@ -2,7 +2,7 @@
 //! The context image is a command stream the hardware replays on restore;
 //! every byte written here is host-testable before it reaches a GPU.
 
-use super::mi;
+use super::{mi, regs};
 
 pub const RING_BYTES: usize = 16 * 1024;
 pub const PPHWSP_BYTES: usize = 4096;
@@ -20,6 +20,9 @@ pub const CTX_PDP0_UDW: usize = 0x30 + 1;
 pub const CTX_PDP0_LDW: usize = 0x32 + 1;
 pub const CTX_TIMESTAMP: usize = 0x22 + 1;
 pub const CTX_TIMESTAMP_UDW: usize = 0x24 + 1;
+// Saved MI_MODE is a separate field beyond the initial restore commands
+// on graphics IP >= 12.50 (xe_lrc.c, lrc_ring_mi_mode).
+const CTX_MI_MODE: usize = 0x70 + 1;
 
 pub const RING_VALID: u32 = 1;
 /// RING_CTL size field encoding: byte length minus one page.
@@ -29,8 +32,8 @@ pub fn ring_ctl_size(bytes: usize) -> u32 {
 
 // CONTEXT_CONTROL masked-write bits: inhibit synchronous context switch and
 // engine context restore inhibition, matching every xe context.
-pub const CTX_CTRL_INHIBIT_SYN_CTX_SWITCH: u32 = 1 << 0;
-pub const CTX_CTRL_ENGINE_CTX_RESTORE_INHIBIT: u32 = 1 << 1;
+pub const CTX_CTRL_INHIBIT_SYN_CTX_SWITCH: u32 = 1 << 3;
+pub const CTX_CTRL_ENGINE_CTX_RESTORE_INHIBIT: u32 = 1 << 0;
 // Masked-register write: upper half is the write mask.
 pub fn masked_enable(bits: u32) -> u32 {
     (bits << 16) | bits
@@ -233,6 +236,7 @@ pub fn init_image(mem: &mut [u8], layout: &Layout, class: EngineClass, bo_ggtt: 
     image[CTX_CONTEXT_CONTROL] = masked_enable(
         CTX_CTRL_INHIBIT_SYN_CTX_SWITCH | CTX_CTRL_ENGINE_CTX_RESTORE_INHIBIT,
     );
+    image[CTX_MI_MODE] = regs::STOP_RING << 16;
     let ring_ggtt = bo_ggtt; // ring starts at BO offset zero
     image[CTX_RING_START] = ring_ggtt;
     image[CTX_RING_HEAD] = 0;
@@ -280,19 +284,14 @@ pub fn write_ring(mem: &mut [u8], ring_bytes: usize, tail: u32, data: &[u32]) ->
     tail
 }
 
-/// Update the tail the hardware-visible context image publishes.
-pub fn set_ring_tail(mem: &mut [u8], layout: &Layout, tail: u32) {
-    let regs_off = layout.regs_offset();
-    let at = regs_off + CTX_RING_TAIL * 4;
-    mem[at..at + 4].copy_from_slice(&tail.to_le_bytes());
-}
-
 /// The hardware descriptor for registration: valid bit, legacy 64-bit
 /// context mode, and the PPHWSP GGTT address the engines restore from.
-pub fn descriptor(bo_ggtt: u32) -> u64 {
+/// Bit 8 selects a private VM when the image has a PDP0 root.
+pub fn descriptor(bo_ggtt: u32, has_vm: bool) -> u64 {
     const LRC_VALID: u64 = 1;
     const LEGACY_64B: u64 = 3 << 3;
-    LRC_VALID | LEGACY_64B | u64::from(bo_ggtt) + RING_BYTES as u64
+    let ppgtt = u64::from(has_vm) << 8;
+    LRC_VALID | LEGACY_64B | ppgtt | (u64::from(bo_ggtt) + RING_BYTES as u64)
 }
 
 /// PDP0 holds the top-level table descriptor in legacy 64-bit mode.

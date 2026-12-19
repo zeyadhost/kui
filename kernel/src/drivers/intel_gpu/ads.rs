@@ -44,7 +44,7 @@ pub struct EngineInfo {
     pub lrc_bytes: usize,
     /// xe_lrc_engine_state_size: hang-replay minus the 96-dword register area.
     pub engine_state_bytes: u32,
-    pub regset: [RegsetEntry; 2],
+    pub regset: [RegsetEntry; 3],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

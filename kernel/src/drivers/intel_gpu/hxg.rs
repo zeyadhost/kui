@@ -60,6 +60,8 @@ pub const ACTION_HOST2GUC_CONTROL_CTB: u32 = 0x4509;
 pub const ACTION_SCHED_CONTEXT: u32 = 0x1000;
 pub const ACTION_SCHED_CONTEXT_MODE_SET: u32 = 0x1001;
 pub const ACTION_SCHED_CONTEXT_MODE_DONE: u32 = 0x1002;
+pub const ACTION_CONTEXT_RESET: u32 = 0x1008;
+pub const ACTION_ENGINE_FAILURE: u32 = 0x1009;
 pub const ACTION_HOST2GUC_UPDATE_CONTEXT_POLICIES: u32 = 0x100b;
 pub const ACTION_GET_HWCONFIG: u32 = 0x4100;
 pub const ACTION_REGISTER_CONTEXT: u32 = 0x4502;
@@ -303,6 +305,9 @@ impl G2h {
         desc_tail: u32,
         out: &mut [u32],
     ) -> Option<(Message, u32)> {
+        if desc_tail >= self.size || self.head >= self.size || cmds.len() < self.size as usize {
+            return None;
+        }
         let mut avail = desc_tail.wrapping_sub(self.head) as i32;
         if avail == 0 {
             return None;
@@ -312,7 +317,9 @@ impl G2h {
         }
         let header = cmds[self.head as usize];
         let len = (header & CTB_MSG_0_NUM_DWORDS) + CTB_HDR_LEN;
-        if len as i32 > avail || len as usize > out.len() + 1 {
+        if header & CTB_MSG_0_FORMAT != 0 || len == CTB_HDR_LEN
+            || len as i32 > avail || len as usize > out.len() + 1
+        {
             return None;
         }
         let mut head = (self.head + 1) % self.size;
@@ -405,4 +412,20 @@ pub fn sched_context_mode_set_action(guc_id: u32, enable: bool) -> [u32; 3] {
 
 pub fn sched_context_action(guc_id: u32) -> [u32; 2] {
     [ACTION_SCHED_CONTEXT, guc_id]
+}
+
+/// Only a GuC event for this context can acknowledge MODE_SET. Firmware
+/// reports both enable and disable through the same action.
+pub fn enable_result(payload: &[u32], guc_id: u32) -> Option<Result<(), u32>> {
+    let &[header, id, state, ..] = payload else { return None; };
+    (origin_of(header) == ORIGIN_GUC && type_of(header) == TYPE_EVENT
+        && header & ACTION_MASK == ACTION_SCHED_CONTEXT_MODE_DONE && id == guc_id)
+        .then_some(if state == GUC_CONTEXT_ENABLE { Ok(()) } else { Err(state) })
+}
+
+/// A fast request can fail asynchronously, including after MODE_DONE.
+pub fn submission_error(header: u32) -> bool {
+    origin_of(header) == ORIGIN_GUC && (type_of(header) == TYPE_RESPONSE_FAILURE
+        || (type_of(header) == TYPE_EVENT
+            && matches!(header & ACTION_MASK, ACTION_CONTEXT_RESET | ACTION_ENGINE_FAILURE)))
 }

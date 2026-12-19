@@ -34,6 +34,7 @@ pub enum Fail {
     GgttWriteback(&'static str),
     ResetTimeout,
     ResetState,
+    RingSetup(u32),
     DmaTimeout,
     LoadFailed(u32),
     LoadTimeout(u32),
@@ -45,6 +46,7 @@ pub enum Fail {
     CtNoResponse(u16),
     CtFailure(u16, u32),
     ModeSetTimeout,
+    NotRunnable(u32, u32),
     ProofTimeout,
     ProofMismatch,
     Layout,
@@ -288,7 +290,10 @@ pub fn run(
     }
     mmio.write(regs::FORCEWAKE_GT, 0x0001_0001);
     fence(Ordering::SeqCst);
-    if !poll_ms(50, || mmio.read(regs::FORCEWAKE_ACK_GT_MTL) & 1 == 1) {
+    if !poll_ms(50, || {
+        let ack = mmio.read(regs::FORCEWAKE_ACK_GT_MTL);
+        ack != u32::MAX && ack & 1 == 1
+    }) {
         return Err(Fail::ForcewakeTimeout);
     }
     if mmio.read(regs::GMD_ID) == u32::MAX {
@@ -300,7 +305,14 @@ pub fn run(
     // values at all.
     mmio.write(regs::FORCEWAKE_RENDER, 0x0001_0001);
     fence(Ordering::SeqCst);
-    if !poll_ms(50, || mmio.read(regs::FORCEWAKE_ACK_RENDER_MTL) & 1 == 1) {
+    if !poll_ms(50, || {
+        let ack = mmio.read(regs::FORCEWAKE_ACK_RENDER_MTL);
+        ack != u32::MAX && ack & 1 == 1
+    }) {
+        if execute {
+            log("exec: render forcewake timeout, skipping engine setup");
+            return Err(Fail::ForcewakeTimeout);
+        }
         log("exec: render forcewake timeout; continuing (GuC manages engine power)");
     } else {
         log("exec: forcewake GT+render acknowledged");
@@ -472,7 +484,15 @@ pub fn run(
     let rcs_layout = lrc::Layout::new(lrc::EngineClass::Render);
     let lrc_rcs_obj = objects.create(&mut holes, &mmio, rcs_layout.pages(), "lrc-rcs", &stats)?;
     let proof_obj = objects.create(&mut holes, &mmio, 1, "proof", &stats)?;
-
+    // Engine-global status pages are distinct from each context's PPHWSP.
+    let hwsp = if execute {
+        Some([
+            objects.create(&mut holes, &mmio, 1, "bcs-hwsp", &stats)?.ggtt,
+            objects.create(&mut holes, &mmio, 1, "rcs-hwsp", &stats)?.ggtt,
+        ])
+    } else {
+        None
+    };
 
     fence(Ordering::SeqCst);
     mmio.write(regs::GUC_TLB_INV_CR, regs::GUC_TLB_INV_CR_INVALIDATE);
@@ -488,6 +508,21 @@ pub fn run(
         return Err(Fail::ResetState);
     }
     log("exec: GuC reset complete, MIA in reset");
+
+    if let Some(pages) = hwsp {
+        let engines = regs::prepare_rings(
+            pages,
+            |reg| mmio.read(u64::from(reg)),
+            |reg, value| mmio.write(u64::from(reg), value),
+        ).map_err(|(base, state)| {
+            logf!("exec: ring setup refused or readback failed at {:#x} {:?}", base, state);
+            Fail::RingSetup(base)
+        })?;
+        for (name, state) in ["BCS", "RCS"].into_iter().zip(engines) {
+            logf!("exec: {} ring ready hwsp={:#x} mode={:#x} mi_mode={:#x}",
+                name, state.hwsp, state.mode, state.mi_mode);
+        }
+    }
 
     // ---- parameter block ----
     mmio.write(regs::SOFT_SCRATCH_BASE, 0);
@@ -616,7 +651,7 @@ pub fn run(
     lrc_obj.write_bytes(0, &staging);
 
     let guc_id: u32 = 0;
-    let descriptor = lrc::descriptor(lrc_obj.ggtt);
+    let descriptor = lrc::descriptor(lrc_obj.ggtt, surfaces.is_some());
     // Registration is a fast request: no fenced response exists for it.
     // Failure evidence surfaces as a missing MODE_DONE event later.
     let action = hxg::register_context_action(guc_id, class.guc_class(), 1, descriptor);
@@ -625,7 +660,7 @@ pub fn run(
         return Err(fail);
     }
     logf!(
-        "exec: BCS context registered (guc_id {}, lrca {:#x})",
+        "exec: BCS registration queued (guc_id {}, lrca {:#x})",
         guc_id,
         descriptor
     );
@@ -642,7 +677,7 @@ pub fn run(
         dump_guc_log(&log_obj);
         return Err(fail);
     }
-    log("exec: context policies accepted");
+    log("exec: context policies queued");
 
     // ---- proof batch: 8 patterned stores, then a fence dword, then IRQ ----
     const PATTERN: [u32; 8] = [
@@ -663,28 +698,22 @@ pub fn run(
 
     // Append after the initial arbitration pair and publish the tail in the
     // context image. The write barrier matters before the GuC reads memory.
-    let mut image = alloc::vec![0u8; lrc_layout.total_bytes];
-    lrc_obj.read_bytes(0, &mut image);
     let tail = lrc::write_ring(
-        &mut image[..lrc_layout.ring_bytes],
+        &mut staging[..lrc_layout.ring_bytes],
         lrc_layout.ring_bytes,
         init_tail,
         &batch[..batch_len],
     );
-    lrc::set_ring_tail(&mut image, &lrc_layout, tail);
-    lrc_obj.write_bytes(0, &image);
+    lrc_obj.write_bytes(0, &staging[..tail as usize]);
+    lrc_obj.write32(lrc_layout.regs_offset() + lrc::CTX_RING_TAIL * 4, tail);
     fence(Ordering::SeqCst);
 
-    if let Err(fail) = ct.send_expect_event(
-        &mmio,
-        &hxg::sched_context_mode_set_action(guc_id, true),
-        hxg::ACTION_SCHED_CONTEXT_MODE_DONE,
-        guc_id,
-    ) {
+    if let Err(fail) = ct.enable_context(&mmio, guc_id) {
+        ct.dump_status();
         dump_guc_log(&log_obj);
         return Err(fail);
     }
-    logf!("exec: context enabled; batch live on BCS (tail {} bytes)", tail);
+    logf!("exec: BCS MODE_DONE runnable=1, submitted tail {} bytes", tail);
 
     // ---- verify byte-exact ----
     let deadline = pic_pit::uptime_ms() + 2000;
@@ -718,23 +747,22 @@ pub fn run(
     );
     if !fence_seen {
         logf!("exec: proof TIMEOUT — {}", detail);
-        // Execution-progress evidence: the hardware ring registers show
-        // whether the context ever ran. head==0 means never scheduled,
-        // head>0 means execution started and stalled mid-stream.
+        // An empty hardware ring can also follow a reset. Compare the
+        // saved context with MMIO and collect asynchronous GuC events.
         let bcs = u64::from(regs::BLT_RING_BASE);
-        let hw_head = mmio.read(bcs + 0x34);
-        let hw_tail = mmio.read(bcs + 0x30);
-        let hw_start = mmio.read(bcs + 0x38);
-        let hw_ctl = mmio.read(bcs + 0x3c);
-        let img_head = lrc_obj.read32(lrc_layout.regs_offset() + lrc::CTX_RING_HEAD * 4);
-        logf!(
-            "exec: BCS ring regs head {:#x} tail {:#x} start {:#x} ctl {:#x}; image head {:#x}",
-            hw_head,
-            hw_tail,
-            hw_start,
-            hw_ctl,
-            img_head
-        );
+        let hw = |offset: u64| mmio.read(bcs + offset);
+        let img = |slot: usize| lrc_obj.read32(lrc_layout.regs_offset() + slot * 4);
+        logf!("exec: BCS head/tail/start/ctl {:#x}/{:#x}/{:#x}/{:#x}",
+            hw(0x34), hw(0x30), hw(0x38), hw(0x3c));
+        logf!("exec: image head/tail/start/ctl {:#x}/{:#x}/{:#x}/{:#x} cc={:#x}",
+            img(lrc::CTX_RING_HEAD), img(lrc::CTX_RING_TAIL), img(lrc::CTX_RING_START),
+            img(lrc::CTX_RING_CTL), img(lrc::CTX_CONTEXT_CONTROL));
+        let state = regs::RingState::read(|reg| hw(u64::from(reg)));
+        logf!("exec: BCS hwsp={:#x} mode={:#x} mi_mode={:#x}",
+            state.hwsp, state.mode, state.mi_mode);
+        logf!("exec: BCS execlist={:08x}:{:08x} acthd={:08x}:{:08x} ipehr={:#x}",
+            hw(0x238), hw(0x234), hw(0x5c), hw(0x74), hw(0x68));
+        ct.dump_status();
         dump_guc_log(&log_obj);
         return Err(Fail::ProofTimeout);
     }
@@ -800,6 +828,10 @@ const SCANOUT_FENCE: u32 = 0x5ca0_beef;
 /// pixels CPU-side. Failure here never walks back the memory proof.
 impl Accel {
     fn validate_display(&mut self, outcome: &mut ProofOutcome) -> Result<(), alloc::string::String> {
+        self.ct.check_submission().map_err(|fail| {
+            self.ct.dump_status();
+            alloc::format!("CT failure before scanout: {:?}", fail)
+        })?;
         let report = self.scanout_fill()?;
         logf!("exec: SCANOUT PASS — {}", report);
         outcome.detail = alloc::format!("{} | scanout: {}", outcome.detail, report);
@@ -981,7 +1013,7 @@ fn render_proof(
     );
     lrc_rcs_obj.write_bytes(0, &staging);
 
-    let descriptor = lrc::descriptor(lrc_rcs_obj.ggtt);
+    let descriptor = lrc::descriptor(lrc_rcs_obj.ggtt, false);
     let action = hxg::register_context_action(guc_id, class.guc_class(), 1, descriptor);
     ct.send_fast(mmio, &action)
         .map_err(|_| alloc::format!("rcs registration transport failure"))?;
@@ -1011,25 +1043,20 @@ fn render_proof(
     )
     .ok_or(alloc::format!("rcs batch layout overflow"))?;
 
-    let mut image = alloc::vec![0u8; layout.total_bytes];
-    lrc_rcs_obj.read_bytes(0, &mut image);
     let tail = lrc::write_ring(
-        &mut image[..layout.ring_bytes],
+        &mut staging[..layout.ring_bytes],
         layout.ring_bytes,
         init_tail,
         &batch[..batch_len],
     );
-    lrc::set_ring_tail(&mut image, &layout, tail);
-    lrc_rcs_obj.write_bytes(0, &image);
+    lrc_rcs_obj.write_bytes(0, &staging[..tail as usize]);
+    lrc_rcs_obj.write32(layout.regs_offset() + lrc::CTX_RING_TAIL * 4, tail);
     fence(Ordering::SeqCst);
 
-    ct.send_expect_event(
-        mmio,
-        &hxg::sched_context_mode_set_action(guc_id, true),
-        hxg::ACTION_SCHED_CONTEXT_MODE_DONE,
-        guc_id,
-    )
-    .map_err(|fail| alloc::format!("rcs enable failed: {:?}", fail))?;
+    ct.enable_context(mmio, guc_id).map_err(|fail| {
+        ct.dump_status();
+        alloc::format!("rcs enable failed: {:?}", fail)
+    })?;
 
     let deadline = pic_pit::uptime_ms() + 2000;
     while pic_pit::uptime_ms() < deadline {
@@ -1088,16 +1115,8 @@ fn engine_info(class: lrc::EngineClass, mmio_base: u32) -> ads::EngineInfo {
         instance: 0,
         lrc_bytes: hang_replay + PAGE,
         engine_state_bytes: (hang_replay - reg_bytes) as u32,
-        regset: [
-            ads::RegsetEntry {
-                offset: mmio_base + 0x80, // RING_HWS_PGA
-                flags: 0,
-            },
-            ads::RegsetEntry {
-                offset: mmio_base + 0xa8, // RING_IMR
-                flags: 0,
-            },
-        ],
+        regset: [regs::RING_MODE, regs::RING_HWS_PGA, regs::RING_IMR]
+            .map(|offset| ads::RegsetEntry { offset: mmio_base + offset, flags: 0 }),
     }
 }
 
@@ -1337,7 +1356,7 @@ impl Ct {
     fn wait_response(&mut self, fence_id: u16) -> Result<u32, Fail> {
         let deadline = pic_pit::uptime_ms() + 1000;
         loop {
-            self.drain_g2h();
+            self.drain_g2h()?;
             let mut hit = None;
             for (i, (fence, _)) in self.pending.iter().enumerate() {
                 if *fence == fence_id {
@@ -1359,61 +1378,71 @@ impl Ct {
         }
     }
 
-    /// Drain every available G2H message into the pending list, publishing
-    /// the consumed head after each pop.
-    fn drain_g2h(&mut self) {
-        loop {
-            let desc = self.g2h_desc();
-            if desc.tail == self.g2h.head {
-                return;
-            }
-            let tail = desc.tail;
-            // Pop a single message using a window of the command ring.
-            let mut cmds = alloc::vec![0u32; hxg::CTB_G2H_BUFFER_DWORDS as usize];
-            let mut raw = alloc::vec![0u8; cmds.len() * 4];
-            self.g2h_mem.read_bytes(hxg::CTB_G2H_BUFFER_OFFSET, &mut raw);
-            for (i, chunk) in raw.chunks_exact(4).enumerate() {
-                cmds[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    /// Bound pending messages so a faulty producer cannot defeat the timeout.
+    fn drain_g2h(&mut self) -> Result<(), Fail> {
+        let desc = self.g2h_desc();
+        if desc.status != 0 {
+            return Err(Fail::CtBroken(desc.status));
+        }
+        if desc.tail == self.g2h.head {
+            return Ok(());
+        }
+        // Snapshot one published burst. The producer cannot reuse any of
+        // these dwords until we publish our new head.
+        fence(Ordering::Acquire);
+        let mut cmds = alloc::vec![0u32; hxg::CTB_G2H_BUFFER_DWORDS as usize];
+        let mut raw = alloc::vec![0u8; cmds.len() * 4];
+        self.g2h_mem.read_bytes(hxg::CTB_G2H_BUFFER_OFFSET, &mut raw);
+        for (word, bytes) in cmds.iter_mut().zip(raw.chunks_exact(4)) {
+            *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        }
+        while desc.tail != self.g2h.head {
+            if self.pending.len() >= 64 {
+                return Err(Fail::CtSpace);
             }
             let mut out = [0u32; 260];
-            let Some((msg, new_head)) = self.g2h.read(&cmds, tail, &mut out) else {
-                return;
-            };
-            // The host consumes G2H, so it publishes head; tail belongs to
-            // the firmware. Writing head into the tail slot corrupts the
-            // firmware's produce position and hides consumed space, which
-            // wedges multi-message exchanges.
+            let (msg, new_head) = self.g2h.read(&cmds, desc.tail, &mut out)
+                .ok_or(Fail::CtBroken(hxg::CTB_STATUS_MISMATCH))?;
             self.g2h_mem.write32(hxg::CTB_DESC_SIZE + hxg::CTB_DESC_HEAD, new_head);
-            let payload = out[..msg.len_dwords as usize].to_vec();
-            self.pending.push((msg.fence, payload));
+            self.pending.push((msg.fence, out[..msg.len_dwords as usize].to_vec()));
+        }
+        Ok(())
+    }
+
+    fn check_submission(&mut self) -> Result<(), Fail> {
+        self.drain_g2h()?;
+        for (id, payload) in &self.pending {
+            if hxg::submission_error(payload[0]) {
+                return Err(Fail::CtFailure(*id, payload[0]));
+            }
+        }
+        Ok(())
+    }
+
+    fn dump_status(&mut self) {
+        if let Err(fail) = self.drain_g2h() {
+            logf!("exec: CT drain failed {:?}", fail);
+        }
+        logf!("exec: CT H2G {:?} G2H {:?} pending={}",
+            self.h2g_desc(), self.g2h_desc(), self.pending.len());
+        for (id, payload) in self.pending.iter().rev().take(8) {
+            logf!("exec: G2H fence={} header={:#010x} args={:x?}",
+                id, payload[0], &payload[1..payload.len().min(4)]);
         }
     }
 
-    /// Send SCHED_CONTEXT_MODE_SET and wait for the fenced response plus the
-    /// asynchronous MODE_DONE event carrying this context id.
-    fn send_expect_event(
-        &mut self,
-        mmio: &Mmio,
-        action: &[u32],
-        event_action: u32,
-        guc_id: u32,
-    ) -> Result<(), Fail> {
-        self.send_fast(mmio, action)?;
+    /// The first MODE_SET starts a single queue. Only memory readback can
+    /// establish execution, even when firmware says the queue is runnable.
+    fn enable_context(&mut self, mmio: &Mmio, guc_id: u32) -> Result<(), Fail> {
+        self.send_fast(mmio, &hxg::sched_context_mode_set_action(guc_id, true))?;
         let deadline = pic_pit::uptime_ms() + 1000;
         loop {
-            self.drain_g2h();
-            let mut hit = None;
-            for (i, (_, payload)) in self.pending.iter().enumerate() {
-                if payload.len() >= 3
-                    && payload[0] & hxg::ACTION_MASK == event_action
-                    && payload[1] == guc_id
-                {
-                    hit = Some(i);
-                    break;
-                }
-            }
-            if let Some(i) = hit {
-                self.pending.remove(i);
+            self.check_submission()?;
+            if let Some((index, result)) = self.pending.iter().enumerate().find_map(|(i, (_, p))| {
+                hxg::enable_result(p, guc_id).map(|result| (i, result))
+            }) {
+                result.map_err(|state| Fail::NotRunnable(guc_id, state))?;
+                self.pending.remove(index);
                 return Ok(());
             }
             if pic_pit::uptime_ms() > deadline {
@@ -1524,9 +1553,13 @@ impl Accel {
     }
 
     fn submit(&mut self, spans: &[(u32, u32, u32)]) -> bool {
-        // Asynchronous events (reset notifications, mode completions) must
-        // not accumulate in the g2h ring over uptime.
-        self.ct.drain_g2h();
+        if let Err(fail) = self.ct.check_submission() {
+            logf!("exec: desktop CT failure {:?}", fail);
+            self.ct.dump_status();
+            return false;
+        }
+        // No mode transitions or fenced CT responses are pending here.
+        self.ct.pending.clear();
         let Some(merged) = spans::plan_spans(spans, self.scanout.width, self.scanout.height,
             self.scanout.pitch) else { return false; };
         // Two ten-dword commands per span plus completion must fit in

@@ -78,3 +78,101 @@ pub const BLT_RING_BASE: u32 = 0x22000;
 /// Xe-LPG GGTT allocation starts at the static MTL WOPCM ceiling, not the
 /// locked size: the boot ROM cannot DMA from lower GGTT addresses.
 pub const ALLOC_START: u64 = 4 << 20;
+
+// Per-engine offsets. RING_MODE and MI_MODE take upper-half write masks.
+pub const RING_MODE: u32 = 0x29c;
+pub const RING_HWS_PGA: u32 = 0x80;
+pub const RING_IMR: u32 = 0xa8;
+const RING_HWSTAM: u32 = 0x98;
+const RING_MI_MODE: u32 = 0x9c;
+const DISABLE_LEGACY: u32 = 1 << 3;
+pub const STOP_RING: u32 = 1 << 8;
+
+#[derive(Clone, Copy, Debug)]
+pub struct RingState {
+    pub ctl: u32,
+    pub mode: u32,
+    pub mi_mode: u32,
+    pub hwsp: u32,
+    hwstam: u32,
+}
+
+impl RingState {
+    pub fn read(mut read: impl FnMut(u32) -> u32) -> Self {
+        // Posting read after the last masked write.
+        let mi_mode = read(RING_MI_MODE);
+        Self {
+            ctl: read(0x3c),
+            mode: read(RING_MODE),
+            mi_mode,
+            hwsp: read(RING_HWS_PGA),
+            hwstam: read(RING_HWSTAM),
+        }
+    }
+
+    pub fn available(self) -> bool {
+        // Never unstop a valid firmware ring or touch an inaccessible engine.
+        self.ctl & 1 == 0 && ![self.mode, self.mi_mode, self.hwsp].contains(&u32::MAX)
+    }
+
+    pub fn ready(self, hwsp: u32) -> bool {
+        self.available()
+            && self.hwsp == hwsp
+            && self.mode & DISABLE_LEGACY != 0
+            && self.mi_mode & STOP_RING == 0
+    }
+
+    pub fn setup(hwsp: u32) -> [(u32, u32); 4] {
+        [
+            (RING_HWSTAM, u32::MAX),
+            (RING_HWS_PGA, hwsp),
+            (RING_MODE, (DISABLE_LEGACY << 16) | DISABLE_LEGACY),
+            (RING_MI_MODE, STOP_RING << 16),
+        ]
+    }
+
+    pub fn restore(self) -> [(u32, u32); 4] {
+        [
+            (RING_MI_MODE, (STOP_RING << 16) | (self.mi_mode & STOP_RING)),
+            (
+                RING_MODE,
+                (DISABLE_LEGACY << 16) | (self.mode & DISABLE_LEGACY),
+            ),
+            (RING_HWS_PGA, self.hwsp),
+            (RING_HWSTAM, self.hwstam),
+        ]
+    }
+}
+
+/// The GuC must still be in reset. Preflight both engines before changing
+/// either one. Roll back only before handing ownership to firmware.
+pub fn prepare_rings(
+    hwsp: [u32; 2],
+    mut read: impl FnMut(u32) -> u32,
+    mut write: impl FnMut(u32, u32),
+) -> Result<[RingState; 2], (u32, RingState)> {
+    let bases = [BLT_RING_BASE, RENDER_RING_BASE];
+    let mut states = bases.map(|base| RingState::read(|offset| read(base + offset)));
+    for (i, state) in states.iter().enumerate() {
+        if !state.available() || hwsp[i] == 0 || hwsp[i] & 4095 != 0 || hwsp[0] == hwsp[1] {
+            return Err((bases[i], *state));
+        }
+    }
+    let original = states;
+    for (i, base) in bases.into_iter().enumerate() {
+        for (offset, value) in RingState::setup(hwsp[i]) {
+            write(base + offset, value);
+        }
+        states[i] = RingState::read(|offset| read(base + offset));
+        if !states[i].ready(hwsp[i]) {
+            for j in (0..=i).rev() {
+                for (offset, value) in original[j].restore() {
+                    write(bases[j] + offset, value);
+                }
+                read(bases[j] + RING_MI_MODE);
+            }
+            return Err((base, states[i]));
+        }
+    }
+    Ok(states)
+}

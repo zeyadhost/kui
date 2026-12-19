@@ -326,10 +326,14 @@ fn lrc_image_layout_and_fields() {
     assert_eq!(dword(lrc::CTX_BB_PER_CTX_PTR), bo_ggtt + wa + 1);
     // Context control inhibits sync switch + restore, masked write.
     let cc = dword(lrc::CTX_CONTEXT_CONTROL);
+    assert_eq!(cc, 0x0009_0009); // CTXT_SR_CTL mask + value, bits 3 and 0
+    assert_eq!(dword(0x71), 0x0100_0000); // MTL saved MI_MODE clears STOP_RING
     let bits = lrc::CTX_CTRL_INHIBIT_SYN_CTX_SWITCH | lrc::CTX_CTRL_ENGINE_CTX_RESTORE_INHIBIT;
     assert_eq!(cc, (bits << 16) | bits);
     // Descriptor: valid + legacy 64b + PPHWSP address.
-    let desc = lrc::descriptor(bo_ggtt);
+    let desc = lrc::descriptor(bo_ggtt, false);
+    assert_eq!(lrc::descriptor(0x108a_0000, false), 0x108a_4019);
+    assert_eq!(lrc::descriptor(0x108a_0000, true), 0x108a_4119);
     assert_eq!(desc & 1, 1);
     assert_eq!((desc >> 3) & 3, 3);
     assert_eq!(desc & !0xfff, u64::from(bo_ggtt) + 16 * 1024);
@@ -368,6 +372,7 @@ fn test_engines() -> [ads::EngineInfo; 2] {
             lrc_bytes: 14 * 4096,
             engine_state_bytes: 13 * 4096 - 384,
             regset: [
+                ads::RegsetEntry { offset: 0x229c, flags: 0 },
                 ads::RegsetEntry { offset: 0x2080, flags: 0 },
                 ads::RegsetEntry { offset: 0x20a8, flags: 0 },
             ],
@@ -378,6 +383,7 @@ fn test_engines() -> [ads::EngineInfo; 2] {
             lrc_bytes: 2 * 4096,
             engine_state_bytes: 4096 - 384,
             regset: [
+                ads::RegsetEntry { offset: 0x2229c, flags: 0 },
                 ads::RegsetEntry { offset: 0x22080, flags: 0 },
                 ads::RegsetEntry { offset: 0x220a8, flags: 0 },
             ],
@@ -446,16 +452,21 @@ fn ads_blob_content_landmarks() {
         assert_eq!(dword(capture_instance + i * 4), null_capture);
     }
 
-    // Regset entries for the copy engine: second engine, after render's two.
+    // Regset entries for the copy engine: second engine, after render's three.
     let rs = layout.regset_offset;
-    assert_eq!(dword(rs), 0x2080);
-    assert_eq!(dword(rs + 16), 0x20a8);
-    assert_eq!(dword(rs + 32), 0x22080);
+    assert_eq!(dword(rs), 0x229c);
+    assert_eq!(dword(rs + 16), 0x2080);
+    assert_eq!(dword(rs + 32), 0x20a8);
+    assert_eq!(dword(rs + 48), 0x2229c);
+    assert_eq!(dword(rs + 64), 0x22080);
+    assert_eq!(dword(rs + 80), 0x220a8);
+    assert_eq!(dword(4), 3);
+    assert_eq!(dword(3 * 32 * 8 + 4), 3);
     // The regset list slots in the header: class0inst0 at slot 0, class3 at 3*32*8.
     assert_eq!(dword(0), ggtt_base + layout.regset_offset as u32);
     assert_eq!(
         dword(3 * 32 * 8),
-        ggtt_base + (layout.regset_offset + 32) as u32
+        ggtt_base + (layout.regset_offset + 48) as u32
     );
 
     // Private data pointer present, UM init zero.
@@ -801,19 +812,9 @@ fn ct_roundtrip_in_memory() {
     assert_eq!(out[11], (desc >> 32) as u32);
 
     // Firmware posts a mode-done event in the g2h ring.
-    let mut fw_g2h = hxg::H2g {
-        tail: 0,
-        size: hxg::CTB_G2H_BUFFER_DWORDS,
-    };
-    let event = [
-        hxg::ACTION_SCHED_CONTEXT_MODE_DONE,
-        0, // guc id
-        hxg::GUC_CONTEXT_ENABLE,
-    ];
-    let outcome = fw_g2h.write(&mut g2h_cmds, &event, 0, false).unwrap();
-    let hxg::WriteOutcome::Written { published_tail } = outcome else {
-        panic!("expected written");
-    };
+    // Use the actual GuC origin/type bits. H2g::write encodes host requests.
+    g2h_cmds[..4].copy_from_slice(&[3, 0x9000_1002, 0, 1]);
+    let published_tail = 4;
 
     // Host pops the event and matches it.
     let mut host_g2h = hxg::G2h::new();
@@ -822,6 +823,7 @@ fn ct_roundtrip_in_memory() {
     assert_eq!(out[0] & hxg::ACTION_MASK, hxg::ACTION_SCHED_CONTEXT_MODE_DONE);
     assert_eq!(out[1], 0);
     assert_eq!(out[2], hxg::GUC_CONTEXT_ENABLE);
+    assert_eq!(hxg::enable_result(&out[..3], 0), Some(Ok(())));
     assert_eq!(new_head, 4);
 }
 
@@ -1061,4 +1063,96 @@ fn fragmented_valid_mappings_outside_the_framebuffer_are_preserved() {
     assert!(alloc.allocate(40).is_none());
     assert_eq!(alloc.allocate(1).unwrap().start, 0);
     assert_eq!(alloc.allocate(1).unwrap().start, 8192);
+}
+
+#[test]
+fn meteor_lake_ring_setup_verifies_each_engine_before_submission() {
+    let mut writes = Vec::new();
+    let mut reads = Vec::new();
+    let pages = [0x108c_0000, 0x108c_1000];
+    let states = regs::prepare_rings(
+        pages,
+        |reg| {
+            let preflight = reads.len() < 10;
+            reads.push(reg);
+            match reg {
+                0x2209c | 0x209c if preflight => 0x100,
+                _ if preflight => 0,
+                0x2229c | 0x229c => 8,
+                0x22080 => pages[0],
+                0x2080 => pages[1],
+                _ => 0,
+            }
+        },
+        |reg, val| writes.push((reg, val)),
+    ).unwrap();
+    assert_eq!(writes, [
+        (0x22098, u32::MAX), (0x22080, pages[0]),
+        (0x2229c, 0x0008_0008), (0x2209c, 0x0100_0000),
+        (0x2098, u32::MAX), (0x2080, pages[1]),
+        (0x229c, 0x0008_0008), (0x209c, 0x0100_0000),
+    ]);
+    assert_eq!((reads[10], reads[15]), (0x2209c, 0x209c));
+    assert!(states[0].ready(pages[0]));
+    assert!(states[1].ready(pages[1]));
+}
+
+#[test]
+fn ring_setup_refuses_live_invalid_or_aliased_state_without_writes() {
+    let pages = [0x1000, 0x2000];
+    for (reg, value, pair) in [
+        (0x2203c, 0x3001, pages), (0x203c, 1, pages), (0x2209c, u32::MAX, pages),
+        (0, 0, [0x1000, 0x1000]), (0, 0, [0, 0x2000]), (0, 0, [0x1000, 0x2004]),
+    ] {
+        assert!(regs::prepare_rings(pair, |r| if r == reg { value } else { 0 },
+            |_, _| panic!("unexpected write")).is_err());
+    }
+}
+
+#[test]
+fn ring_setup_rolls_back_both_engines_on_stuck_render_stop_bit() {
+    let mut writes = Vec::new();
+    let mut reads = 0;
+    let failed = regs::prepare_rings([0x1000, 0x2000], |reg| {
+        reads += 1;
+        match reg {
+            0x2209c if reads <= 10 => 0x110,
+            0x209c => 0x100, // STOP_RING never clears
+            0x2229c if reads <= 10 => 0x40,
+            0x2229c | 0x229c => 8,
+            0x22080 if reads <= 10 => 0x3000,
+            0x22080 => 0x1000,
+            0x2080 if reads > 10 => 0x2000,
+            _ => 0,
+        }
+    }, |reg, val| writes.push((reg, val))).unwrap_err();
+    assert_eq!(failed.0, 0x2000);
+    assert_eq!(&writes[8..], &[
+        (0x209c, 0x0100_0100), (0x229c, 0x0008_0008), (0x2080, 0), (0x2098, 0),
+        (0x2209c, 0x0100_0100), (0x2229c, 0x0008_0000), (0x22080, 0x3000), (0x22098, 0),
+    ]);
+}
+
+#[test]
+fn mode_done_checks_origin_type_context_and_runnable_state() {
+    assert_eq!(hxg::enable_result(&[0x9000_1002, 0, 0], 0), Some(Err(0)));
+    assert_eq!(hxg::enable_result(&[0x9000_1002, 0, 2], 0), Some(Err(2)));
+    assert_eq!(hxg::enable_result(&[0x9000_1002, 0], 0), None);
+    assert_eq!(hxg::enable_result(&[0x9000_1002, 1, 1], 0), None);
+    for header in [0x1000_1002, 0xf000_1002, 0x9000_1008, 0x9000_1009] {
+        assert_eq!(hxg::enable_result(&[header, 0, 1], 0), None);
+    }
+    for header in [0x9000_1008, 0x9000_1009, 0xe000_0004] {
+        assert!(hxg::submission_error(header));
+    }
+    assert!(!hxg::submission_error(0x9000_1002));
+}
+
+#[test]
+fn g2h_rejects_bad_tail_format_and_empty_payload_without_consuming() {
+    let mut ring = hxg::G2h { head: 0, size: 4 };
+    for (header, tail) in [(1, 4), (1, u32::MAX), (0x1001, 2), (0, 1), (3, 2)] {
+        assert!(ring.read(&[header, 0, 0, 0], tail, &mut [0; 4]).is_none());
+        assert_eq!(ring.head, 0);
+    }
 }
