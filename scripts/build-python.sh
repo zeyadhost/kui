@@ -17,21 +17,34 @@ if [[ -f $out/$stamp && -x $out/python3 && -f $out/python311.zip && -f $out/pyth
     exit 0
 fi
 
+# The pinned SHA-256 is the only trust anchor, so independent mirrors are
+# interchangeable: each candidate is verified after download and a mismatch
+# or outage just moves to the next one. Every fallback below was confirmed
+# byte-identical to the pinned archive when it was added; the retired
+# MacPorts URL 404'd permanently and was no fallback at all.
 fetch(){
     local name=$1 sum=$2; shift 2
     if ! test -f "$name" || ! echo "$sum  $name" | sha256sum -c --status; then
         for url; do
-            if curl --connect-timeout 8 --max-time 180 -fsSL "$url" -o "$name.part" &&
-                echo "$sum  $name.part" | sha256sum -c --status; then
-                mv "$name.part" "$name"
-                return
-            fi
+            for attempt in 1 2 3; do
+                if curl --connect-timeout 8 --max-time 240 -fsSL "$url" -o "$name.part" &&
+                    echo "$sum  $name.part" | sha256sum -c --status; then
+                    mv "$name.part" "$name"
+                    return
+                fi
+                sleep $((attempt * 2))
+            done
         done
         echo "Could not obtain verified $name" >&2; exit 1
     fi
 }
-fetch "Python-$version.tar.xz" "$sum" "https://www.python.org/ftp/python/$version/Python-$version.tar.xz"
-fetch zlib-1.3.1.tar.gz "$zsum" https://zlib.net/fossils/zlib-1.3.1.tar.gz https://distfiles.macports.org/zlib/zlib-1.3.1.tar.gz
+fetch "Python-$version.tar.xz" "$sum" \
+    "https://www.python.org/ftp/python/$version/Python-$version.tar.xz" \
+    "https://ftp.nluug.nl/pub/languages/python/python/$version/Python-$version.tar.xz" \
+    "https://mirrors.aliyun.com/python-release/source/Python-$version.tar.xz"
+fetch zlib-1.3.1.tar.gz "$zsum" \
+    https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz \
+    https://zlib.net/fossils/zlib-1.3.1.tar.gz
 
 # musl-gcc is a spec-file wrapper around the host gcc. On Debian/Ubuntu the
 # driver's baked-in answer to --print-multiarch is the glibc tuple
