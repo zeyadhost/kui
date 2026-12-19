@@ -161,8 +161,9 @@ with tempfile.TemporaryDirectory() as folder:
     temp = Path(folder)
     (temp / "state").write_bytes(b"kui-widget-state-v1\n".ljust(262144, b"\0"))
     wav = temp / "doom.wav"
-    devices = ("-audiodev", f"wav,id=audio,path={wav},out.frequency=48000",
-               "-device", "AC97,audiodev=audio",
+    # Keep the launcher's legacy codec present but record only HDA output.
+    devices = ("-audiodev", "none,id=legacy", "-device", "AC97,audiodev=legacy",
+               "-audiodev", f"wav,id=audio,path={wav},out.frequency=48000",
                "-device", "intel-hda", "-device", "hda-output,audiodev=audio")
     with boot(temp, "doom", delay=.07, captures=out, controls=True,
               devices=devices) as (_, snap, rpc):
@@ -177,7 +178,7 @@ with tempfile.TemporaryDirectory() as folder:
 
         # Start menu -> Apps -> DOOM shareware.  The entry itself opens a
         # Terminal and autostarts the same /bin/doom command.
-        keys("meta_l", "down", "right")
+        keys("meta_l", "down", "right", "down")
         snap("00-start-apps")
         keys("ret")
         time.sleep(2.4)
