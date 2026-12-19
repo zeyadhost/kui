@@ -612,6 +612,11 @@ impl KuiOs {
     }
 
     fn open_app(&mut self, name: &str) {
+        if name == "openui3d" {
+            self.open_shell(WindowKind::Terminal);
+            self.terminal.type_text("openui3d\n");
+            return;
+        }
         if self.chrome_style == ChromeStyle::Compact && name == KERNEL_APP {
             self.open_shell(WindowKind::System);
             return;
@@ -638,13 +643,18 @@ impl KuiOs {
     }
 
     fn apps(&self) -> Vec<String> {
-        self.state
+        let mut apps: Vec<String> = self
+            .state
             .vfs
             .keys()
             .filter_map(|s| Some(s.strip_prefix("/apps/")?.strip_suffix(".oui")?.into()))
             .filter(|name: &String| self.state.installed_apps.get(name).is_none())
             .chain(self.state.installed_apps.entries().iter().map(|app| app.id.clone()))
-            .collect()
+            .collect();
+        if !apps.iter().any(|name| name == "openui3d") {
+            apps.push("openui3d".into());
+        }
+        apps
     }
 
     fn active_compact_run(&self) -> Option<usize> {
@@ -1629,8 +1639,9 @@ impl KuiOs {
         }
         if let Some(WindowKind::Surface(pid))=self.active_id().and_then(|id|self.shell.windows.iter().find(|w|w.id==id).map(|w|w.kind)) {
             let code=match key {
-                KeyEvent::Escape=>Some(27),KeyEvent::Enter=>Some(13),
+                KeyEvent::Escape=>Some(27),KeyEvent::Enter=>Some(13),KeyEvent::Tab=>Some(9),
                 KeyEvent::Up=>Some(0x101),KeyEvent::Down=>Some(0x102),
+                KeyEvent::Left=>Some(0x103),KeyEvent::Right=>Some(0x104),
                 KeyEvent::Backspace=>Some(8),
                 KeyEvent::Char(c)=>Some(c as i32),
                 KeyEvent::Interrupt=>{crate::task::kill_user(pid.0);return},
