@@ -93,10 +93,7 @@ impl TaskState {
             Self::Running => "running",
             Self::Display => "display",
             Self::Gpu => "gpu",
-            Self::TtyRead => "ttyr",
-            Self::TtyWrite => "ttyw",
-            Self::Request => "req",
-            Self::Reply => "rep",
+            Self::TtyRead | Self::TtyWrite | Self::Request | Self::Reply => "tty",
             Self::Inet(_)
             | Self::Message(_)
             | Self::Futex(_)

@@ -565,10 +565,6 @@ impl Scheduler {
                 f.rax = 0;
                 return Some(self.switch(rsp, TaskState::Ready));
             }
-            32 => self.duplicate(f.rdi, None, false),
-            33 => self.duplicate(f.rdi, Some(f.rsi), false),
-            292 if f.rdi == f.rsi || f.rdx & !0x80000 != 0 => Err(EINVAL),
-            292 => self.duplicate(f.rdi, Some(f.rsi), f.rdx != 0),
             53 => self.socketpair(f),
             56..=58 => self.clone_task(f),
             59 => match self.exec(f) {

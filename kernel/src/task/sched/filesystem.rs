@@ -172,6 +172,14 @@ impl Scheduler {
                 _ => Err(EINVAL),
             });
         }
+        if matches!(nr, 32 | 33 | 292) {
+            // dup, dup2, dup3: descriptor table copies, valid for every kind.
+            return Some(if nr == 292 && (a == b || c & !0x80000 != 0) {
+                Err(EINVAL)
+            } else {
+                self.duplicate(a, (nr != 32).then_some(b), nr == 292 && c != 0)
+            });
+        }
         if matches!(nr, 2 | 257 | 85) {
             let (dir, ptr, flags, mode) = match nr {
                 2 => (-100i64 as u64, a, b, c),
