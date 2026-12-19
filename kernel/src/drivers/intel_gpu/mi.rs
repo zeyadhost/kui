@@ -106,3 +106,44 @@ impl ProofBatch {
         Some(n)
     }
 }
+
+// ---------------------------------------------------------------------------
+// XY_FAST_COLOR_BLT: rectangle fill, emitted exactly the way xe_migrate.c and
+// i915 intel_migrate.c do on Xe-LP silicon. Length is 16 dwords on
+// graphics x100 >= 1250. The fill color lives in dword 7 (i915 writes it
+// there for migrate-clear; xe only ever zero-fills). dword 6 bit 31 marks
+// system memory (as opposed to local VRAM, which MTL lacks).
+
+pub const XY_FAST_COLOR_BLT_CMD: u32 = (2 << 29) | (0x44 << 22);
+pub const XY_FAST_COLOR_BLT_DEPTH_32: u32 = 2 << 19;
+pub const XY_FAST_COLOR_BLT_DW: usize = 16;
+pub const XY_FAST_COLOR_BLT_MEM_TYPE_SYSTEM: u32 = 1 << 31;
+// MOCS field bits 27:21 carry the table index (xe_migrate passes uc_index
+// unshifted; i915's legacy <<1 belongs to the pre-Xe encoding).
+pub const XY_FAST_COLOR_BLT_MOCS_SHIFT: u32 = 21;
+
+/// Emit a linear-system-memory rectangle fill. `pitch` is the surface pitch
+/// in bytes; x2/y2 are the exclusive bottom-right coordinates in pixels.
+pub fn xy_fast_color_blt(
+    out: &mut [u32],
+    ggtt_addr: u32,
+    pitch_bytes: u32,
+    width_px: u32,
+    height_px: u32,
+    color: u32,
+    mocs_index: u32,
+) -> usize {
+    debug_assert!(out.len() >= XY_FAST_COLOR_BLT_DW);
+    out[0] = XY_FAST_COLOR_BLT_CMD | XY_FAST_COLOR_BLT_DEPTH_32 | (XY_FAST_COLOR_BLT_DW as u32 - 2);
+    out[1] = (mocs_index << XY_FAST_COLOR_BLT_MOCS_SHIFT) | pitch_bytes.wrapping_sub(1);
+    out[2] = 0;
+    out[3] = (height_px << 16) | width_px;
+    out[4] = ggtt_addr;
+    out[5] = 0; // GGTT addresses stay below 4 GiB on this platform
+    out[6] = XY_FAST_COLOR_BLT_MEM_TYPE_SYSTEM;
+    out[7] = color;
+    for slot in &mut out[8..XY_FAST_COLOR_BLT_DW] {
+        *slot = 0;
+    }
+    XY_FAST_COLOR_BLT_DW
+}

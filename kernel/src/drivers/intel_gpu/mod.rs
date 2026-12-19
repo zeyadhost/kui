@@ -6,6 +6,7 @@
 mod ads;
 mod bootseq;
 mod exec;
+pub use exec::Scanout;
 mod firmware;
 mod ggtt;
 mod hxg;
@@ -53,6 +54,9 @@ pub struct ProbeOptions {
     /// Everything in guc_boot plus one copy-engine batch whose writes are
     /// verified byte-exact by the CPU. The non-negotiable hardware proof.
     pub guc_exec: bool,
+    /// Linear scanout memory for the visible fill stage, when the boot
+    /// framebuffer is available. Foreign memory: never allocated or freed.
+    pub scanout: Option<exec::Scanout>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -471,6 +475,7 @@ fn attempt_guc_exec(
         status.revision,
         &guc,
         layout,
+        if options.guc_exec { options.scanout } else { None },
     ) {
         Ok(outcome) if outcome.passed && options.guc_exec => {
             alloc::format!("PROOF PASS {}", outcome.detail)

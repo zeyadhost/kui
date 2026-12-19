@@ -241,11 +241,23 @@ pub extern "C" fn _start() -> ! {
     fb.enable_page_flips(&pci_devs);
     crate::drivers::gpu::init(&pci_devs);
     let intel_ggtt_probe = boot_argument(b"intel-ggtt=probe");
+    let scanout = {
+        let phys = (fb_addr as u64).wrapping_sub(crate::mm::hhdm_offset());
+        (phys != 0 && pitch % 4 == 0).then_some(
+            crate::drivers::intel_gpu::Scanout {
+                phys,
+                width: width as u32,
+                height: height as u32,
+                pitch: pitch as u32,
+            },
+        )
+    };
     let intel_options = crate::drivers::intel_gpu::ProbeOptions {
         wopcm: intel_ggtt_probe || boot_argument(b"intel-wopcm=read"),
         ggtt: intel_ggtt_probe,
         guc_boot: boot_argument(b"intel-guc=boot") || boot_argument(b"intel-guc=exec"),
         guc_exec: boot_argument(b"intel-guc=exec"),
+        scanout,
     };
     if let Some(intel) = crate::drivers::intel_gpu::init(
         &pci_devs,

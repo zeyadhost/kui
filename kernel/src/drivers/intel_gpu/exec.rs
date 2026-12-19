@@ -222,6 +222,16 @@ impl Objects {
     }
 }
 
+/// Linear scanout memory owned by the display pipeline. The GPU writes into
+/// it through foreign GGTT entries; kui never allocates or frees these pages.
+#[derive(Clone, Copy, Debug)]
+pub struct Scanout {
+    pub phys: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+}
+
 /// Full execution bring-up, step by step with serial evidence per stage.
 pub fn run(
     mmio_phys: u64,
@@ -229,6 +239,7 @@ pub fn run(
     revid: u8,
     guc: &firmware::GuC,
     layout: ggtt::Layout,
+    scanout: Option<Scanout>,
 ) -> Result<ProofOutcome, Fail> {
     let info = guc.info();
     log("exec: mapping BAR0 (16 MiB) persistently");
@@ -275,6 +286,18 @@ pub fn run(
     }
     log("exec: PAT programmed (WB coherent = idx3)");
 
+    // MOCS must be programmed before GuC boot: firmware memory traffic
+    // already honors the table. MCR registers replicate plain writes.
+    for i in 0..bootseq::MTL_NUM_MOCS {
+        let (reg, value) = bootseq::mocs_global(i);
+        mmio.write(reg, value);
+    }
+    for i in 0..bootseq::MTL_NUM_MOCS / 2 {
+        let (reg, value) = bootseq::mocs_lncf(i);
+        mmio.write(reg, value);
+    }
+    log("exec: MOCS table programmed (uncached index 9)");
+
     // ---- GGTT scan; never past the table the hardware actually has ----
     let first_entry = (regs::ALLOC_START / ggtt::PAGE_BYTES) as u32;
     let table_end = (layout.address_bytes / ggtt::PAGE_BYTES) as u32;
@@ -308,6 +331,52 @@ pub fn run(
         ads_obj.ggtt
     );
 
+// Scanout pages are foreign memory owned by the display pipeline; the
+    // insertion only writes PTEs, never the pages themselves.
+    let scanout_ggtt = if let Some(scanout) = scanout {
+        let bytes = scanout.pitch as usize * scanout.height as usize;
+        let pages = bytes.div_ceil(PAGE);
+        match holes.allocate(pages) {
+            Some(hole) => {
+                let base_index = (hole.start / ggtt::PAGE_BYTES) as u32;
+                let mut ok = true;
+                for i in 0..pages {
+                    let phys = scanout.phys + (i * PAGE) as u64;
+                    let Some(pte) = ggtt::encode_pte(phys, ggtt::WB_PAT) else {
+                        ok = false;
+                        break;
+                    };
+                    let index = base_index + i as u32;
+                    mmio.ggtt_write(index, pte);
+                    if mmio.ggtt_read(index) != pte {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    logf!(
+                        "exec: scanout {} pages ({}x{} pitch {}) at GGTT {:#x}",
+                        pages,
+                        scanout.width,
+                        scanout.height,
+                        scanout.pitch,
+                        hole.start
+                    );
+                    Some((scanout, hole.start as u32))
+                } else {
+                    log("exec: scanout insertion readback failed; skipping visible stage");
+                    None
+                }
+            }
+            None => {
+                log("exec: no GGTT hole for scanout; skipping visible stage");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let log_pages = 1 + 16 + 1; // crash + event + capture in 4 KiB units
     let log_obj = objects.create(&mut holes, &mmio, log_pages, "log")?;
 
@@ -331,6 +400,7 @@ pub fn run(
     let lrc_layout = lrc::Layout::new(class);
     let lrc_obj = objects.create(&mut holes, &mmio, lrc_layout.pages(), "lrc")?;
     let proof_obj = objects.create(&mut holes, &mmio, 1, "proof")?;
+
 
     fence(Ordering::SeqCst);
     mmio.write(regs::GUC_TLB_INV_CR, regs::GUC_TLB_INV_CR_INVALIDATE);
@@ -568,10 +638,144 @@ pub fn run(
         return Err(Fail::ProofMismatch);
     }
     logf!("exec: PROOF PASS — {}", detail);
-    Ok(ProofOutcome {
+    let mut outcome = ProofOutcome {
         passed: true,
         detail,
-    })
+    };
+
+    // ---- visible stage: fill a scanout rectangle through the blitter ----
+    if let Some((scanout, scanout_ggtt)) = scanout_ggtt {
+        match scanout_fill(
+            &mut ct,
+            &mmio,
+            scanout,
+            scanout_ggtt,
+            proof_obj.ggtt,
+            &proof_obj,
+            guc_id,
+            &lrc_layout,
+            &lrc_obj,
+            tail,
+        ) {
+            Ok(report) => {
+                logf!("exec: SCANOUT PASS — {}", report);
+                outcome.detail = alloc::format!("{} | scanout: {}", outcome.detail, report);
+            }
+            Err(report) => {
+                logf!("exec: scanout stage failed — {}", report);
+                outcome.detail = alloc::format!("{} | scanout failed: {}", outcome.detail, report);
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+const SCANOUT_FILL_COLOR: u32 = 0x0000_d700; // bright green in XRGB8888
+const SCANOUT_FENCE: u32 = 0x5ca0_beef;
+
+/// Second submission on the live context: fill the upper-left quarter of the
+/// scanout with a solid color using XY_FAST_COLOR_BLT, fence it, and verify
+/// pixels CPU-side. Failure here never walks back the memory proof.
+fn scanout_fill(
+    ct: &mut Ct,
+    mmio: &Mmio,
+    scanout: Scanout,
+    scanout_ggtt: u32,
+    proof_ggtt: u32,
+    proof_obj: &Object,
+    guc_id: u32,
+    lrc_layout: &lrc::Layout,
+    lrc_obj: &Object,
+    tail: u32,
+) -> Result<alloc::string::String, alloc::string::String> {
+    // Fill the upper-left quarter, capped so the geometry always fits.
+    let width = (scanout.width / 2).min(960).max(16);
+    let height = (scanout.height / 2).min(540).max(16);
+    if scanout.pitch == 0 || scanout.pitch % 4 != 0 {
+        return Err(alloc::format!("bad pitch {}", scanout.pitch));
+    }
+
+    // Compose batch 2: color fill + fence store + user interrupt.
+    let mut batch = [0u32; 64];
+    let mut len = mi::xy_fast_color_blt(
+        &mut batch,
+        scanout_ggtt,
+        scanout.pitch,
+        width,
+        height,
+        SCANOUT_FILL_COLOR,
+        bootseq::MTL_UC_INDEX,
+    );
+    let fence_ggtt = proof_ggtt + 0x104;
+    len += mi::emit_flush_imm_ggtt(&mut batch[len..], fence_ggtt, SCANOUT_FENCE, 0);
+    len += mi::emit_user_interrupt(&mut batch[len..]);
+
+    // Append after the first batch inside the live ring. Both batches are
+    // tiny, so wrapping never triggers here; qword alignment still holds.
+    let mut bytes = Vec::with_capacity(len * 4);
+    for dword in &batch[..len] {
+        bytes.extend_from_slice(&dword.to_le_bytes());
+    }
+    while (tail as usize + bytes.len()) % 8 != 0 {
+        bytes.extend_from_slice(&mi::MI_NOOP.to_le_bytes());
+    }
+    let new_tail = tail + bytes.len() as u32;
+    if new_tail as usize >= lrc_layout.ring_bytes {
+        return Err(alloc::format!("ring overflow at {} bytes", new_tail));
+    }
+    lrc_obj.write_bytes(tail as usize, &bytes);
+    // Propagate the new tail into the context image.
+    let tail_slot = lrc_layout.regs_offset() + lrc::CTX_RING_TAIL * 4;
+    lrc_obj.write32(tail_slot, new_tail);
+    fence(Ordering::SeqCst);
+
+    ct.send_fast(mmio, &hxg::sched_context_action(guc_id))
+        .map_err(|_| alloc::format!("scanout sched action transport failure"))?;
+
+    // Completion evidence: the fence dword in proof memory.
+    let deadline = pic_pit::uptime_ms() + 2000;
+    let mut seen = false;
+    while pic_pit::uptime_ms() < deadline {
+        if proof_obj.read32(0x104) == SCANOUT_FENCE {
+            seen = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !seen {
+        return Err(alloc::format!(
+            "scanout fence timeout (last {:#010x})",
+            proof_obj.read32(0x104)
+        ));
+    }
+
+    // Byte evidence: probe the center and a corner of the filled rectangle.
+    let center = sample_pixel(scanout, width / 2, height / 2);
+    let corner = sample_pixel(scanout, 8, 8);
+    let outside = sample_pixel(scanout, width + width / 2, height + height / 2);
+    if center != SCANOUT_FILL_COLOR || corner != SCANOUT_FILL_COLOR {
+        return Err(alloc::format!(
+            "scanout pixels mismatch center={:#010x} corner={:#010x}",
+            center,
+            corner
+        ));
+    }
+    Ok(alloc::format!(
+        "{}x{} rect color {:#010x} verified center+corner (outside {:#010x})",
+        width,
+        height,
+        SCANOUT_FILL_COLOR,
+        outside
+    ))
+}
+
+fn sample_pixel(scanout: Scanout, x: u32, y: u32) -> u32 {
+    if x >= scanout.width || y >= scanout.height {
+        return 0;
+    }
+    let offset = y * scanout.pitch + x * 4;
+    let virt = crate::mm::phys_to_virt(scanout.phys + offset as u64);
+    unsafe { core::ptr::read_volatile(virt as *const u32) }
 }
 
 fn engine_info(class: lrc::EngineClass, mmio_base: u32) -> ads::EngineInfo {

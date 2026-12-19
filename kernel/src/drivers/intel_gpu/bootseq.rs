@@ -141,3 +141,57 @@ pub fn params(log_ggtt: u32, ads_ggtt: u32, pci_devid: u16, pci_revid: u8) -> [u
     out[CTL_DEVID] = devid(pci_devid, pci_revid);
     out
 }
+
+// ---------------------------------------------------------------------------
+// MOCS: xe_mocs.c mtl_mocs_desc. Programmed before GuC boot because firmware
+// memory traffic already honors them. On MTL the registers are MCR; plain
+// writes are multicast by hardware design.
+
+pub const GLOBAL_MOCS_BASE: u64 = 0x4000;
+pub const LNCFCMOCS_BASE: u64 = 0xb020;
+pub const MTL_NUM_MOCS: usize = 16;
+/// Uncached GO:mem index used for migration/clear traffic on MTL.
+pub const MTL_UC_INDEX: u32 = 9;
+
+const IG_PAT: u32 = 1 << 8;
+const L4_3_UC: u32 = 3 << 2;
+const L4_1_WT: u32 = 1 << 2;
+const L3_LKUP: u16 = 1 << 7;
+const L3_GLBGO: u16 = 1 << 6;
+const L3_3_WB: u16 = 3 << 4;
+const L3_1_UC: u16 = 1 << 4;
+
+/// (control, l3cc) pairs; indices 10-13 mirror the unused index 1.
+pub const MTL_MOCS: [(u32, u16); MTL_NUM_MOCS] = [
+    (0, L3_LKUP | L3_3_WB),                  // 0 error/reserved
+    (IG_PAT, L3_LKUP | L3_3_WB),             // 1 cached L3+L4 (unused fill)
+    (IG_PAT, L3_LKUP | L3_1_UC),             // 2
+    (IG_PAT | L4_3_UC, L3_LKUP | L3_1_UC),   // 3
+    (IG_PAT, L3_LKUP | L3_GLBGO | L3_1_UC),  // 4
+    (IG_PAT | L4_3_UC, L3_LKUP | L3_GLBGO | L3_1_UC), // 5
+    (IG_PAT, L3_1_UC),                       // 6
+    (IG_PAT | L4_3_UC, L3_1_UC),             // 7
+    (IG_PAT, L3_GLBGO | L3_1_UC),            // 8
+    (IG_PAT | L4_3_UC, L3_GLBGO | L3_1_UC),  // 9 uncached GO:mem
+    (IG_PAT, L3_LKUP | L3_3_WB),             // 10 unused := idx1
+    (IG_PAT, L3_LKUP | L3_3_WB),             // 11
+    (IG_PAT, L3_LKUP | L3_3_WB),             // 12
+    (IG_PAT, L3_LKUP | L3_3_WB),             // 13
+    (IG_PAT | L4_1_WT, L3_LKUP | L3_3_WB),   // 14 display WT
+    (IG_PAT, L3_GLBGO | L3_1_UC),            // 15 CCS non-displayable
+];
+
+/// Register index/value pairs for the global (per-entry) table.
+pub fn mocs_global(index: usize) -> (u64, u32) {
+    (
+        GLOBAL_MOCS_BASE + index as u64 * 4,
+        MTL_MOCS[index].0,
+    )
+}
+
+/// LNCFCMOCS packs two l3cc values per register, low entry first.
+pub fn mocs_lncf(pair: usize) -> (u64, u32) {
+    let low = MTL_MOCS[pair * 2].1 as u32;
+    let high = MTL_MOCS[pair * 2 + 1].1 as u32;
+    (LNCFCMOCS_BASE + pair as u64 * 4, low | (high << 16))
+}

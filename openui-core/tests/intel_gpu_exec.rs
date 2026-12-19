@@ -529,3 +529,45 @@ fn ct_roundtrip_in_memory() {
     assert_eq!(out[2], hxg::GUC_CONTEXT_ENABLE);
     assert_eq!(new_head, 4);
 }
+
+// ---------- MOCS and blitter encoders ----------
+
+#[test]
+fn mocs_table_matches_xe_mtl() {
+    // Entry 9 is the uncached GO:mem index used for migration traffic.
+    let (control, l3cc) = bootseq::MTL_MOCS[bootseq::MTL_UC_INDEX as usize];
+    assert_eq!(control, (1 << 8) | (3 << 2)); // IG_PAT | L4_3_UC
+    assert_eq!(l3cc, (1 << 6) | (1 << 4)); // GLBGO|UC, no LKUP on idx 6-9
+    // Unused entries mirror index 1.
+    assert_eq!(bootseq::MTL_MOCS[10], bootseq::MTL_MOCS[1]);
+    // Global register layout: one control value per register.
+    let (reg, value) = bootseq::mocs_global(9);
+    assert_eq!(reg, 0x4000 + 9 * 4);
+    assert_eq!(value, (1 << 8) | (3 << 2));
+    // LNCF packing: two l3cc values per register, low entry first.
+    let (reg, packed) = bootseq::mocs_lncf(4); // entries 8,9
+    assert_eq!(reg, 0xb020 + 4 * 4);
+    let low = bootseq::MTL_MOCS[8].1 as u32;
+    let high = bootseq::MTL_MOCS[9].1 as u32;
+    assert_eq!(packed, low | (high << 16));
+}
+
+#[test]
+fn xy_fast_color_blt_layout() {
+    let mut out = [0u32; 16];
+    let len = mi::xy_fast_color_blt(&mut out, 0x80_0000, 5120, 640, 360, 0x00ff00ff, 9);
+    assert_eq!(len, 16);
+    assert_eq!((out[0] >> 22) & 0x7f, 0x44); // XY_FAST_COLOR_BLT opcode
+    assert_eq!(out[0] & 0x3f, 14); // length field 16-2
+    assert_eq!(out[0] & mi::XY_FAST_COLOR_BLT_DEPTH_32, mi::XY_FAST_COLOR_BLT_DEPTH_32);
+    // MOCS index 9 in bits 27:21, pitch-1 low.
+    assert_eq!((out[1] >> 21) & 0x7f, 9);
+    assert_eq!(out[1] & 0xffff, 5119);
+    assert_eq!(out[2], 0);
+    assert_eq!(out[3], (360 << 16) | 640);
+    assert_eq!(out[4], 0x80_0000);
+    assert_eq!(out[5], 0);
+    assert_eq!(out[6], 1 << 31); // system memory
+    assert_eq!(out[7], 0x00ff00ff); // the fill color
+    assert!(out[8..].iter().all(|&d| d == 0));
+}
