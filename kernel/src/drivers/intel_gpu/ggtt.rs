@@ -398,8 +398,12 @@ impl<'a> HoleAllocator<'a> {
             *byte = 0;
         }
         // One MMIO pass, buffered: GGTT reads are uncached and slow, while
-        // the heap copy is cheap even at a megabyte-scale table size.
-        let mut values = alloc::vec::Vec::with_capacity(count as usize);
+        // the heap copy is cheap even at a megabyte-scale table size. The
+        // buffer is large enough to deserve a fallible reserve.
+        let mut values = alloc::vec::Vec::new();
+        if values.try_reserve_exact(count as usize).is_err() {
+            return None;
+        }
         for i in 0..count {
             values.push(table.read(start_entry + i)?);
         }

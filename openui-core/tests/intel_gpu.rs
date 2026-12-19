@@ -1,3 +1,5 @@
+extern crate alloc;
+
 #[path = "../../kernel/src/drivers/intel_gpu/firmware.rs"]
 mod firmware;
 #[path = "../../kernel/src/drivers/intel_gpu/ggtt.rs"]
