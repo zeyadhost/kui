@@ -2,6 +2,9 @@
 // place inside the new process, with the same permissions as the application.
 #include <elf.h>
 #include <stdint.h>
+#ifndef DT_RELR
+#define DT_RELR 36
+#endif
 
 typedef uintptr_t Word;
 enum { AT_KUI_OBJECTS = 0x6b01, MAX_OBJECTS = 8 };

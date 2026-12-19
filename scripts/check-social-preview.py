@@ -1,6 +1,6 @@
 """Check the shipped PNG with Pillow and the same Chrome build as the renderer."""
-from pathlib import Path
 import runpy
+from pathlib import Path
 
 from PIL import Image, ImageChops, ImageColor
 

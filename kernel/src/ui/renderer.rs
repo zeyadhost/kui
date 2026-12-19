@@ -46,6 +46,8 @@ pub enum HitKind {
     Wifi(crate::os::wifi::Action),
     #[cfg(target_os = "none")]
     Desk(crate::os::desk::Action),
+    #[cfg(target_os = "none")]
+    Wat(crate::os::wat::Action),
     RedditSearch,
     RedditPage(bool),
     RedditInput(FieldView),

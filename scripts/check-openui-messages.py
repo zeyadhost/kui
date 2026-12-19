@@ -1,12 +1,12 @@
 """Stream, edit, inspect the durable message and resume in a different VM."""
 import json
-from pathlib import Path
 import runpy
 import shutil
 import socket
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 prepare = runpy.run_path("scripts/make-home.py")["prepare"]
@@ -40,19 +40,18 @@ with tempfile.TemporaryDirectory() as tmp:
     source = ['root = Window("Notebook", 480, 250, [field, echo, reference])',
               '$note = ""', 'field = TextField("Note", $note)',
               'echo = Text($note)', 'reference = Text("edited")']
-    with boot(temp, "first", captures=out, manual_bridge=True, devices=devices) as (keys, snap):
-        with socket.socket(socket.AF_UNIX) as uart:
-            uart.connect(str(temp / "uart"))
-            for line in ["KUI_SYNCED:1", "KUI_PONG", "KUI_BEGIN",
-                         *("OUI:" + s for s in source), "KUI_END"]:
-                uart.sendall((line + "\n").encode())
-                time.sleep(.09)
-            wait_line(out / "first.log", "[openui] message saved (persistent)")
-            snap("original")
-            keys("tab", *"edited", "tab")
-            wait_line(out / "first.log", "[openui] message saved (persistent)", 2)
-            time.sleep(.65)
-            snap("edited")
+    with boot(temp, "first", captures=out, manual_bridge=True, devices=devices) as (keys, snap), socket.socket(socket.AF_UNIX) as uart:
+        uart.connect(str(temp / "uart"))
+        for line in ["KUI_SYNCED:1", "KUI_PONG", "KUI_BEGIN",
+                     *("OUI:" + s for s in source), "KUI_END"]:
+            uart.sendall((line + "\n").encode())
+            time.sleep(.09)
+        wait_line(out / "first.log", "[openui] message saved (persistent)")
+        snap("original")
+        keys("tab", *"edited", "tab")
+        wait_line(out / "first.log", "[openui] message saved (persistent)", 2)
+        time.sleep(.65)
+        snap("edited")
     slots = snapshots(disk)
     raw = slots[max(slots)]["/home/.kui-openui/latest"].decode()
     body, context = raw.split("]]>openui:context\n")
@@ -72,33 +71,32 @@ with tempfile.TemporaryDirectory() as tmp:
     print("Fresh QEMU boot restored the edited value without COM1 or saved tools")
 
     # Separate RAM-only desktop for host errors and a real @Run mutation.
-    with boot(temp, "tools", captures=out, manual_bridge=True) as (keys, snap):
-        with socket.socket(socket.AF_UNIX) as uart:
-            uart.connect(str(temp / "uart"))
-            def reply(lines):
-                for line in ["KUI_BEGIN", *("OUI:" + s for s in lines), "KUI_END"]:
-                    uart.sendall((line + "\n").encode())
-                    time.sleep(.09)
-                time.sleep(1.0)
-
-            uart.sendall(b"KUI_SYNCED:1\nKUI_PONG\n")
-            reply(['root = Window("Failure", 480, 250, [data, reference])',
-                   'bad = Query("missing", {}, "fallback")', 'data = Text(bad)',
-                   'reference = Text("Error: bad - tool-not-found: missing")'])
-            snap("failed")
-            reply(['root = Window("Timer", 480, 250, [data, expected, state, run])',
-                   'clock = Query("sys.info", {}, {pit_hz: 0})',
-                   'update = Mutation("pit.set_hz", {hz: 120})',
-                   'data = Text(clock.pit_hz)', 'expected = Text(120)',
-                   'state = Text(update.status)', 'run = Button("Change", @Run(update))'])
-            snap("before")
-            keys("tab", "ret")
-            snap("timer-review")
-            assert "[timer] Rate set" not in (out / "tools.log").read_text()
-            keys("ret")
-            wait_line(out / "tools.log", "[timer] Rate set to 120 Hz")
+    with boot(temp, "tools", captures=out, manual_bridge=True) as (keys, snap), socket.socket(socket.AF_UNIX) as uart:
+        uart.connect(str(temp / "uart"))
+        def reply(lines):
+            for line in ["KUI_BEGIN", *("OUI:" + s for s in lines), "KUI_END"]:
+                uart.sendall((line + "\n").encode())
+                time.sleep(.09)
             time.sleep(1.0)
-            snap("after")
+
+        uart.sendall(b"KUI_SYNCED:1\nKUI_PONG\n")
+        reply(['root = Window("Failure", 480, 250, [data, reference])',
+               'bad = Query("missing", {}, "fallback")', 'data = Text(bad)',
+               'reference = Text("Error: bad - tool-not-found: missing")'])
+        snap("failed")
+        reply(['root = Window("Timer", 480, 250, [data, expected, state, run])',
+               'clock = Query("sys.info", {}, {pit_hz: 0})',
+               'update = Mutation("pit.set_hz", {hz: 120})',
+               'data = Text(clock.pit_hz)', 'expected = Text(120)',
+               'state = Text(update.status)', 'run = Button("Change", @Run(update))'])
+        snap("before")
+        keys("tab", "ret")
+        snap("timer-review")
+        assert "[timer] Rate set" not in (out / "tools.log").read_text()
+        keys("ret")
+        wait_line(out / "tools.log", "[timer] Rate set to 120 Hz")
+        time.sleep(1.0)
+        snap("after")
 
     # Match the independently painted reference to the native status line.
     # Chrome and content backgrounds differ, affecting antialiased edges.

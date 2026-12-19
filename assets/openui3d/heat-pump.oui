@@ -1,0 +1,43 @@
+$explode = 0.08
+$flow = 0.65
+$case = true
+$spin = 0.4
+$selected = "none"
+root = Stack([
+  Figure("Heat pump cutaway", [unit, pipes, vapor, labels], {tilt: 8}),
+  Card("Cutaway", [
+    Slider("explode", 0, 0.7, 0.01, $explode, "Exploded view"),
+    Slider("flow", 0, 1.4, 0.01, $flow, "Refrigerant flow"),
+    Toggle("case", "Show case", $case),
+    Slider("spin", 0, 2, 0.05, $spin, "Compressor spin"),
+    Metric("Clicked part", $selected),
+    Button("Reset cutaway", @Reset($explode, $flow, $case, $spin), "secondary")
+  ])
+])
+unit = Group([compressor, coil, fanRotor, valve, casing], [0, 0, 0], {explode: $explode})
+casing = Box([0.92, 0.72, 0.34], [0, 0.02, -0.02], "wire:#6da8c9", {name: "ghosted outdoor unit", hidden: !$case, opacity: 0.28, outline: true}, @Set($selected, "ghosted case"))
+compressor = Group([compressorBody, compressorTop], [-0.25, -0.16, 0.04], {explode: $explode * 0.7})
+compressorBody = Cyl(0.16, 0.34, [0, -0.12, 0], "black", {name: "compressor shell", segments: 24}, @Set($selected, "compressor shell"))
+compressorTop = Sphere(0.16, [0, 0.2, 0], "steel", {name: "compressor dome", scale: [1, 0.48, 1], segments: 16}, @Set($selected, "compressor dome"))
+coil = Group([coilA, coilB, coilC], [0.18, 0.04, -0.02], {explode: $explode * 0.45})
+coilA = Tube([[-0.22, -0.2, 0], [-0.22, 0.23, 0], [-0.1, 0.23, 0], [-0.1, -0.2, 0], [0.02, -0.2, 0], [0.02, 0.23, 0], [0.14, 0.23, 0], [0.14, -0.2, 0], [0.26, -0.2, 0], [0.26, 0.23, 0]], 0.018, [0, 0, 0.02], "copper", {name: "condenser coil"}, @Set($selected, "condenser coil"))
+coilB = Box([0.56, 0.5, 0.018], [0.02, 0.01, -0.025], "alu", {name: "fin pack", opacity: 0.28}, @Set($selected, "aluminum fin pack"))
+coilC = Repeat(fin, 9, {line: {spacing: 0.055}}, [-0.2, 0.01, -0.045], {})
+fin = Box([0.01, 0.38, 0.012], [0, 0, 0], "alu", {name: "heat-exchange fin"}, @Set($selected, "heat-exchange fin"))
+fanRotor = Group([fanHub, fanBlades], [0.2, 0.08, 0.16], {explode: $explode * 0.65, scale: 0.68})
+fanHub = Cyl(0.065, 0.07, [0, 0, -0.03], "gold", {axis: "z", name: "fan hub", segments: 18}, @Set($selected, "fan hub"))
+fanBlades = Repeat(fanBlade, 6, {ring: {radius: 0.07, axis: "z"}}, [0, 0, 0.02], {spin: $spin, spinAxis: "z"})
+fanBlade = Extrude([[0, -0.024], [0.09, -0.052], [0.15, -0.015], [0.09, 0.036], [0, 0.024]], 0.014, [0, 0, 0], "plastic", {rotate: [0, 0, 12], name: "axial fan blade"}, @Set($selected, "axial fan blade"))
+valve = Group([valveBody, valveStem], [-0.02, -0.26, 0.12], {explode: $explode * 0.9})
+valveBody = Torus(0.07, 0.018, [0, 0, 0], "copper", {rotate: [90, 0, 0], name: "expansion valve", segments: 18}, @Set($selected, "expansion valve"))
+valveStem = Cyl(0.014, 0.15, [0, -0.07, 0], "gold", {name: "valve stem", segments: 10}, @Set($selected, "valve stem"))
+pipes = Group([suction, liquid], [0, 0, 0], {explode: $explode * 0.3})
+suction = Tube([[-0.25, 0.15, 0.05], [-0.04, 0.2, 0.12], [0.16, 0.22, 0.12]], 0.025, [0, 0, 0], "glow:#74b9ea", {name: "cool suction line"}, @Set($selected, "cool suction line"))
+liquid = Tube([[0.24, -0.18, 0.02], [0.02, -0.26, 0.1], [-0.2, -0.02, 0.07]], 0.016, [0, 0, 0], "glow:#f0a45d", {name: "warm liquid line"}, @Set($selected, "warm liquid line"))
+vapor = Group([coldFlow, hotFlow], [0, 0, 0], {})
+coldFlow = Flow([[-0.25, 0.15, 0.05], [-0.04, 0.2, 0.12], [0.16, 0.22, 0.12]], "#79cfff", {speed: $flow, count: 6, size: 0.016, r: 0.008})
+hotFlow = Flow([[0.24, -0.18, 0.02], [0.02, -0.26, 0.1], [-0.2, -0.02, 0.07]], "#f2a15d", {speed: $flow, count: 6, size: 0.015, r: 0.008})
+labels = Group([lCompressor, lCoil, lValve], [0, 0, 0], {})
+lCompressor = Label(compressorBody, "compressor", {tone: "peach", side: "right"})
+lCoil = Label(coilA, "condenser coil", {tone: "mint", side: "above"})
+lValve = Label(valveBody, "valve", {tone: "lemon", side: "right"})

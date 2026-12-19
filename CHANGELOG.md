@@ -6,6 +6,7 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 ### Added
 
+- Run upstream CPython 3.11.18 as `python3` in Terminal. The pinned static musl build loads a compressed standard-library zip, supports scripts, persistent file I/O, subprocesses, threads, poll/select, IPv4 sockets and `http.server`, and records its remaining native-module gaps explicitly. `make check-python` verifies the interpreter through QEMU Terminal automation and offline home recovery.
 - In Run, `/weather` compares a seven-day forecast against your rain and temperature limits. `/help` looks up a compiler diagnostic on Stack Overflow and lets you request answers separately. `/issues` shortlists public GitHub issues and pull requests for a Markdown worklist in `/home` after approval.
 - The three windows share the Reddit and Terminal Monid budget. Each purchase checks the fixed price first. Browsing cached results is free. Offline samples are labelled. QEMU covers these tools with a local TLS fixture. Live provider responses remain unverified.
 

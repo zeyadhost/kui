@@ -6,18 +6,26 @@ use crate::home;
 struct Channel {
     pid: Option<u32>,
     queue: VecDeque<String>,
+    // Private Wat streams must never enter the general desktop evaluator.
+    wat: bool,
+    cards: VecDeque<String>,
     pairing: bool,
     cancelled: bool,
 }
 static CHANNEL: Mutex<Channel> = Mutex::new(Channel {
     pid: None,
     queue: VecDeque::new(),
+    wat: false,
+    cards: VecDeque::new(),
     pairing: false,
     cancelled: false,
 });
 
 pub fn take() -> VecDeque<String> {
     gdt_idt::without_interrupts(|| core::mem::take(&mut CHANNEL.lock().queue))
+}
+pub fn take_cards() -> VecDeque<String> {
+    gdt_idt::without_interrupts(|| core::mem::take(&mut CHANNEL.lock().cards))
 }
 pub fn busy() -> bool {
     gdt_idt::without_interrupts(|| CHANNEL.lock().pid.is_some())
@@ -39,7 +47,12 @@ pub(super) fn claim(pid: u32) -> Result<(), i64> {
 pub(super) fn finish(pid: u32) {
     let mut ch = CHANNEL.lock();
     if ch.pid == Some(pid) {
-        ch.queue.push_back(String::from("EXIT"));
+        if ch.wat {
+            ch.cards.push_back(String::from("EXIT"));
+            ch.wat = false;
+        } else {
+            ch.queue.push_back(String::from("EXIT"));
+        }
         ch.pid = None;
         ch.pairing = false;
         ch.cancelled = false;
@@ -56,7 +69,12 @@ pub fn launch(cmd: &str, input: Vec<u8>) -> bool {
     };
     gdt_idt::without_interrupts(|| {
         let mut sched = SCHED.lock();
-        if CHANNEL.lock().pid.is_some() {
+        let wat = matches!(cmd, "wat" | "wat-nebius");
+        let unavailable = {
+            let ch = CHANNEL.lock();
+            ch.pid.is_some() || (wat && !ch.cards.is_empty())
+        };
+        if unavailable {
             return false;
         }
         let Some(pid) = sched.spawn(
@@ -72,7 +90,7 @@ pub fn launch(cmd: &str, input: Vec<u8>) -> bool {
         let mut f = Files::new(None);
         f.local = true;
         f.gateway = true;
-        if cmd == "nebius" {
+        if matches!(cmd, "nebius" | "wat-nebius") {
             f.provider = Some(home::Provider::Nebius);
         }
         t.files = Some(f);
@@ -80,6 +98,7 @@ pub fn launch(cmd: &str, input: Vec<u8>) -> bool {
         t.stdin = input;
         let mut ch = CHANNEL.lock();
         ch.pid = Some(pid);
+        ch.wat = wat;
         ch.pairing = cmd == "pair";
         true
     })
@@ -105,10 +124,11 @@ pub(super) fn io(pid: u32, img: &UserImage, f: &TrapFrame) -> Result<i64, i64> {
             return Err(-22);
         }
         let mut ch = CHANNEL.lock();
-        if ch.queue.len() >= 64 {
+        let queue = if ch.wat { &mut ch.cards } else { &mut ch.queue };
+        if queue.len() >= 64 {
             return Err(-11);
         }
-        ch.queue.push_back(String::from(line));
+        queue.push_back(String::from(line));
         return Ok(n as i64);
     }
     // ioctl(LOAD/STORE) copies at most a 32-byte wrapping key and one
@@ -167,6 +187,8 @@ pub(super) fn io(pid: u32, img: &UserImage, f: &TrapFrame) -> Result<i64, i64> {
             result.map(|_| 0)
         }
         0x4b15 => Ok(i64::from(CHANNEL.lock().cancelled)),
+        // Only launch() can mark this PID's channel as a Wat session.
+        0x4b18 => Ok(i64::from(CHANNEL.lock().wat)),
         // NET_INTERFACE returns only a fixed driver label, never MAC or SSID.
         0x4b17 => {
             let name = crate::net::gateway_interface().as_bytes();
