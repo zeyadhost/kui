@@ -97,6 +97,24 @@ fn read<const N: usize>(img: &UserImage, addr: u64) -> Result<[u8; N], i64> {
 fn put(img: &UserImage, addr: u64, bytes: &[u8]) -> Result<(), i64> {
     img.copy_to_user(addr, bytes).ok_or(EFAULT)
 }
+fn rlimit(resource: u64) -> Option<[u64; 2]> {
+    if resource > 15 {
+        return None;
+    }
+    let current = match resource {
+        3 => 8 * 1024 * 1024,
+        6 => 256,
+        7 => vfs::MAX_FDS as u64,
+        _ => u64::MAX,
+    };
+    let maximum = match resource {
+        6 => 256,
+        7 => vfs::MAX_FDS as u64,
+        _ => u64::MAX,
+    };
+    Some([current, maximum])
+}
+
 impl Scheduler {
     fn clone_task(&mut self, f: &TrapFrame) -> Result64 {
         let flags = if matches!(f.rax, 57 | 58) { 17 } else { f.rdi };
@@ -225,10 +243,13 @@ impl Scheduler {
                 u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap())
             });
             // Simple handlers use the Linux SA_RESTORER calling convention.
-            // musl signal() sets SA_RESTART. Blocking calls still return
-            // EINTR in kui. SIGCHLD is sent only for exits (SA_NOCLDSTOP).
+            // SA_ONSTACK is safe to accept: without sigaltstack there is never
+            // an alternate stack, so the bit cannot change delivery. CPython
+            // sets it on every handler it installs. musl signal() sets
+            // SA_RESTART. Blocking calls still return EINTR in kui. SIGCHLD
+            // is sent only for exits (SA_NOCLDSTOP).
             if a[0] >= USER_END
-                || a[1] & !0xd4000001 != 0
+                || a[1] & !0xdc000001 != 0
                 || (a[0] > 1 && (a[2] == 0 || a[2] >= USER_END))
             {
                 return Err(EINVAL);
@@ -600,9 +621,49 @@ impl Scheduler {
                 1 => Ok(self.wake_futex(i, f.rdi, f.rdx)),
                 _ => Err(-38),
             },
+            97 => match rlimit(f.rdi) {
+                Some(values) => put(
+                    img,
+                    f.rsi,
+                    [values[0].to_le_bytes(), values[1].to_le_bytes()].as_flattened(),
+                )
+                .map(|_| 0),
+                None => Err(EINVAL),
+            },
+            302 if f.rdi != 0 && f.rdi != t.pid as u64 => Err(-3),
+            302 => match rlimit(f.rsi) {
+                None => Err(EINVAL),
+                Some(values) => {
+                    if f.rdx != 0 {
+                        Err(-1)
+                    } else if f.r10 != 0 {
+                        put(
+                            img,
+                            f.r10,
+                            [values[0].to_le_bytes(), values[1].to_le_bytes()].as_flattened(),
+                        )
+                        .map(|_| 0)
+                    } else {
+                        Ok(0)
+                    }
+                }
+            },
             218 => {
                 p.clear_tid = f.rdi;
                 Ok(t.pid as i64)
+            }
+            229 if matches!(f.rdi, 0 | 1 | 4 | 5 | 7) => {
+                let resolution = if matches!(f.rdi, 0 | 5) {
+                    [1u64, 0]
+                } else {
+                    [0, pic_pit::resolution_ns()]
+                };
+                put(
+                    img,
+                    f.rsi,
+                    [resolution[0].to_le_bytes(), resolution[1].to_le_bytes()].as_flattened(),
+                )
+                .map(|_| 0)
             }
             228 if matches!(f.rdi, 1 | 4 | 7) => {
                 let ms = pic_pit::uptime_ms();

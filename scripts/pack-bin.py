@@ -6,7 +6,7 @@ import tarfile
 from pathlib import Path
 
 boot = Path(sys.argv[1])
-programs = {name: boot / (name + ".elf") for name in ("busybox", "audio", "doom", "files", "pkg", "paint", "emacs", "glmark2", "openui3d", "tcc", "fetch", "monid", "gateway", "resolve", "print", "dropbear", "dropbearkey", "scp", "df")}
+programs = {name: boot / (name + ".elf") for name in ("busybox", "audio", "doom", "dropbear", "dropbearkey", "emacs", "files", "pkg", "paint", "glmark2", "openui3d", "tcc", "fetch", "monid", "gateway", "resolve", "print", "scp", "df", "python3")}
 for name in ("cat", "echo", "edit", "sleep", "supervise", "netcheck"):
     programs[name] = boot / f"linux-{name}.elf"
 programs["demo"] = boot / "linux-demo.elf"
@@ -38,8 +38,8 @@ with tarfile.open(boot / "bin.tar", "w", format=tarfile.USTAR_FORMAT) as archive
         info.mode = 0o555
         info.size = path.stat().st_size
         with path.open("rb") as f:
-            if info.size > 1024 * 1024 or f.read(6) != b"\x7fELF\x02\x01":
-                raise SystemExit(f"Expected a little-endian ELF64 program up to 1 MiB: {path}")
+            if info.size > 8 * 1024 * 1024 or f.read(6) != b"\x7fELF\x02\x01":
+                raise SystemExit(f"Expected a little-endian ELF64 program up to 8 MiB: {path}")
             f.seek(0)
             archive.addfile(info, f)
     for name, target in aliases.items():
@@ -48,5 +48,5 @@ with tarfile.open(boot / "bin.tar", "w", format=tarfile.USTAR_FORMAT) as archive
         info.type = tarfile.LNKTYPE
         info.linkname = target
         archive.addfile(info)
-if (boot / "bin.tar").stat().st_size > 8 * 1024 ** 2:
-    raise SystemExit("The /bin archive exceeds the 8 MiB boot module limit")
+if (boot / "bin.tar").stat().st_size > 12 * 1024 ** 2:
+    raise SystemExit("The /bin archive exceeds the 12 MiB boot module limit")

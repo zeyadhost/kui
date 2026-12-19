@@ -45,6 +45,7 @@ with Path(sys.argv[1]).open("wb") as out:
     emit("/usr/src/paint.c", Path("userspace/paint.c").read_bytes())
     emit("/usr/include/esp_at.h", Path("userspace/esp_at.h").read_bytes())
     emit("/usr/src/glmark2.c", Path("userspace/glmark2.c").read_bytes())
+    emit("/usr/src/python-matrix.py", Path("userspace/python-matrix.py").read_bytes())
     for name in ("openui3d.c", "openui3d_lang.h", "openui3d_render.h"):
         emit("/usr/src/" + name, Path("userspace", name).read_bytes())
     emit("/usr/share/doc/glmark2.COPYING", Path("gpu/glmark2-COPYING").read_bytes())

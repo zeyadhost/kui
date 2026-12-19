@@ -213,6 +213,21 @@ impl Scheduler {
                 Err(-1)
             });
         }
+        if nr == 16 && b == 0x5421 {
+            // FIONBIO is how CPython sockets change blocking mode.
+            if !files.valid(a) {
+                return Some(Err(EBADF));
+            }
+            return Some((|| {
+                let mut raw = [0; 4];
+                if !img.copy_from_user(c, &mut raw) {
+                    return Err(EFAULT);
+                }
+                let current = files.flags(a, &self.pipes)?;
+                let nonblock = if i32::from_le_bytes(raw) != 0 { 0x800 } else { 0 };
+                files.set_flags(a, (current & !0x800) | nonblock, &mut self.pipes)
+            })());
+        }
         if nr == 72 {
             if !files.valid(a) {
                 return Some(Err(EBADF));

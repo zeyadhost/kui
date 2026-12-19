@@ -122,7 +122,8 @@ fn checked_boot_asset(name: &[u8]) -> Result<Option<&'static [u8]>, ()> {
     let len = usize::try_from(file.size()).map_err(|_| ())?;
     let max_mib = match name {
         b"sdk.bin" => 12, // Includes read-only application data and sources.
-        b"bin.tar" => 8,
+        b"bin.tar" => 12,
+        b"python311.zip" => 8,
         _ => 2,
     };
     if !(1..=max_mib * 1024 * 1024).contains(&len) || file.addr().is_null() {

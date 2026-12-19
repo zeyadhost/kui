@@ -10,6 +10,9 @@ fn wait(mut ready: impl FnMut() -> bool) {
     let start = pic_pit::uptime_ms();
     while !ready() {
         assert!(pic_pit::uptime_ms() - start < 8000, "scheduler timeout");
+        // The main loop has not started yet, so pump the network and the
+        // sleeping poll/select tasks here the way the loop does.
+        task::sched::poll_inet();
         unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
     }
 }

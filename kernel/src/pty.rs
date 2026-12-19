@@ -213,33 +213,41 @@ impl Handle {
             p.input.len()
         }
     }
+    // Linux poll readiness for this endpoint. Input/output bits follow the
+    // requested mask; error and hangup bits are unconditional, as in Linux.
+    // Linux reports the write bit even when the write would fail at once,
+    // but never while the buffer cannot take more: kui writes are partial
+    // rather than blocking, so writers rely on the bit for backpressure.
     pub fn poll(&self, events: i16) -> i16 {
         let p = self.0.pair.lock();
         let master_gone = !p.master_open;
         let slaves_gone = p.had_peer && p.slaves == 0;
         let readable = if self.is_master() {
-            !p.output.is_empty() || slaves_gone
+            // Reads fail with EIO once every slave is gone; Linux reports
+            // the hangup alone, so only queued output counts here.
+            !p.output.is_empty()
         } else if master_gone {
             true
         } else if p.settings.canonical() {
+            // Any cooked line boundary counts, including a zero-byte EOF
+            // record, because the read consumes it without blocking.
             !p.lines.is_empty()
         } else {
             !p.input.is_empty()
         };
-        let writable = if master_gone {
-            false
-        } else if self.is_master() {
-            p.input.len() + p.pending.len() < CAP
+        let writable = if self.is_master() {
+            // accept() turns input away when the line discipline is full,
+            // and when there is no room to echo it: both directions of the
+            // backpressure decide the bit, since a writer would EAGAIN.
+            let echo_room = !p.settings.echo() || p.output.len() + 3 <= CAP;
+            p.input.len() + p.pending.len() < CAP && echo_room
         } else {
             p.output.len() < CAP
         };
         (if readable { events & 1 } else { 0 })
             | (if writable { events & 4 } else { 0 })
-            | (if (self.is_master() && slaves_gone) || (!self.is_master() && master_gone) {
-                16
-            } else {
-                0
-            })
+            | (if master_gone && !self.is_master() { 8 | 16 } else { 0 })
+            | (if slaves_gone && self.is_master() { 16 } else { 0 })
     }
     pub fn take_signal(&self) -> Option<(u32, u32, u8)> {
         self.0.pair.lock().signal.take()
@@ -469,5 +477,74 @@ mod tests {
         drop(m);
         assert_eq!(s.read(CAP, false, |b| b[CAP - 1] == 0), Ok(CAP as i64));
         assert_eq!(s.read(1, false, |_| true), Ok(0));
+    }
+    #[test]
+    fn poll_readiness_matches_read_states() {
+        let m = Handle::new(0, 1000);
+        m.set_locked(false);
+        let s = m.open_slave(2).unwrap();
+        // No committed input anywhere yet: only the write bit.
+        assert_eq!(s.poll(5), 4);
+        assert_eq!(m.poll(5), 4);
+        // Canonical editing is not readable until the line is committed.
+        assert_eq!(m.write(b"x"), Ok(1));
+        assert_eq!(s.poll(5), 4);
+        assert_eq!(m.write(b"\n"), Ok(1));
+        assert_eq!(s.poll(5), 5);
+        assert_eq!(s.read(4, false, |_| true), Ok(2));
+        assert_eq!(s.poll(5), 4);
+        // A zero-byte canonical EOF record leaves no bytes in the queue, but
+        // the read consumes the record at once, so the slave must be readable.
+        assert_eq!(m.write(b"\x04"), Ok(1));
+        assert_eq!(s.available(), 0);
+        assert_eq!(s.poll(5), 5);
+        assert_eq!(s.read(4, false, |_| true), Ok(0));
+        assert_eq!(s.poll(5), 4);
+        // Drain the echoed input before measuring slave output alone.
+        assert_eq!(m.read(8, false, |b| b == b"x\r\n"), Ok(3));
+        assert_eq!(m.poll(5), 4);
+        // Slave output makes the master readable.
+        assert_eq!(s.write(b"ok"), Ok(2));
+        assert_eq!(m.poll(5), 5);
+        assert_eq!(m.read(4, false, |_| true), Ok(2));
+        assert_eq!(m.poll(5), 4);
+        // Closing every slave hangs the master up without a readable bit.
+        let other = s.clone();
+        drop(s);
+        assert_eq!(m.poll(5), 4);
+        drop(other);
+        assert_eq!(m.poll(5), 4 | 16);
+        assert_eq!(m.poll(1), 16);
+        // Closing the master reports input, error and hangup on the slave.
+        let m = Handle::new(0, 1000);
+        m.set_locked(false);
+        let s = m.open_slave(2).unwrap();
+        drop(m);
+        assert_eq!(s.poll(5), 1 | 4 | 8 | 16);
+        // Error and hangup bits ignore the requested mask, input does not.
+        assert_eq!(s.poll(0), 8 | 16);
+        assert_eq!(s.poll(4), 4 | 8 | 16);
+    }
+    #[test]
+    fn poll_write_bit_yields_to_backpressure() {
+        let m = Handle::new(0, 1000);
+        m.set_locked(false);
+        let s = m.open_slave(2).unwrap();
+        // Fill the slave-to-master output byte by byte: the slave loses its
+        // write bit at capacity while the master stays readable.
+        while s.write(&[42]) == Ok(1) {}
+        assert_eq!(s.write(&[42]), Err(EAGAIN));
+        assert_eq!(s.poll(4), 0);
+        assert_eq!(m.poll(1), 1);
+        // Draining one byte reopens the write bit.
+        assert_eq!(m.read(1, false, |_| true), Ok(1));
+        assert_eq!(s.poll(4), 4);
+        // The same applies to the master-to-slave direction on a fresh pair.
+        let m = Handle::new(0, 1000);
+        m.set_locked(false);
+        let _s = m.open_slave(2).unwrap();
+        while m.write(&[42]) == Ok(1) {}
+        assert_eq!(m.write(&[42]), Err(EAGAIN));
+        assert_eq!(m.poll(4), 0);
     }
 }

@@ -63,6 +63,10 @@ else
   build_program linux-demo
 fi
 bash scripts/build-tools.sh
+bash scripts/build-python.sh
+cp build/python/python3 "$ISO_ROOT/boot/python3.elf"
+cp build/python/python311.zip "$ISO_ROOT/boot/python311.zip"
+cp build/python/python-os.py "$ISO_ROOT/boot/python-os.py"
 bash scripts/gpu-assets.sh
 bash scripts/build-doom.sh "$ISO_ROOT/boot/doom.elf"
 for app in audio files paint resolve glmark2; do
@@ -96,7 +100,7 @@ python3 scripts/pack-sdk.py "$ISO_ROOT/boot/sdk.bin"
 mkdir -p "$ISO_ROOT/userspace-source"
 cp build/gpu/glmark.tar.gz userspace/{glmark2.c,kui3d.h} scripts/{glmark_mesh.py,gpu-assets.sh,build-gpu.sh} "$ISO_ROOT/userspace-source/"
 cp -r gpu "$ISO_ROOT/userspace-source/"
-cp build/tools/{busybox.tar.bz2,musl.tar.gz,tcc.tar.bz2,mg-7.3.tar.gz} scripts/build-tools.sh scripts/pack-sdk.py userspace/{hello.c,paint.c,kui.h,openui3d.c,openui3d_lang.h,openui3d_render.h} "$ISO_ROOT/userspace-source/"
+cp build/tools/{busybox.tar.bz2,musl.tar.gz,tcc.tar.bz2,mg-7.3.tar.gz} scripts/build-tools.sh scripts/build-python.sh scripts/pack-sdk.py userspace/{hello.c,paint.c,kui.h,openui3d.c,openui3d_lang.h,openui3d_render.h} "$ISO_ROOT/userspace-source/"
 cp build/tools/{bearssl.tar.gz,cacert-2026-12-03.pem} userspace/{fetch.c,https.h,esp_at.h,monid.c,monid.h,reddit.h,desk-tools.h,resolve.c,gateway.c,pair.h,gateway-json.h,gateway-stream.h,kui-tools.c} build/gateway-prompt.h "$ISO_ROOT/userspace-source/"
 cp assets/Wat-LICENSE "$ISO_ROOT/userspace-source/"
 cp -r userspace/mg "$ISO_ROOT/userspace-source/"
@@ -105,6 +109,7 @@ if [[ ${KUI_WIFI_PROBE:-0} == 1 ]]; then cp assets/smoltcp-LICENSE "$ISO_ROOT/us
 cp build/tools/musl-1.2.5/COPYRIGHT "$ISO_ROOT/userspace-source/musl-COPYRIGHT"
 cp build/tools/busybox-1.36.1/{LICENSE,.config} "$ISO_ROOT/userspace-source/"
 cp build/tools/tcc-0.9.27/COPYING "$ISO_ROOT/userspace-source/tcc-COPYING"
+cp build/python/{Python-LICENSE,zlib-LICENSE,expat-LICENSE,mpdecimal-LICENSE,blake2-LICENSE,sha3-LICENSE} "$ISO_ROOT/userspace-source/"
 cp build/tools/dropbear.tar.bz2 userspace/dropbear-localoptions.h "$ISO_ROOT/userspace-source/"
 cp build/tools/dropbear-2026.95/LICENSE "$ISO_ROOT/userspace-source/dropbear-LICENSE"
 build_program linux-text
@@ -132,6 +137,7 @@ mkdir -p "$ISO_ROOT/font-source/assets/fonts/terminal"
 cp assets/fonts/terminal/OFL.txt "$ISO_ROOT/font-source/assets/fonts/terminal/"
 cp scripts/pack-terminal-font.py scripts/pack-ui-font.py "$ISO_ROOT/font-source/scripts/"
 cp kernel/limine.conf "$ISO_ROOT/boot/limine/limine.conf"
+sed -i '/module_path: .*bin.tar/a\    module_path: boot():/boot/python-os.py\n    module_path: boot():/boot/python311.zip' "$ISO_ROOT/boot/limine/limine.conf"
 if [[ ${KUI_WIFI_PROBE:-0} == 1 ]]; then
   mkdir -p "$ISO_ROOT/firmware-source/iwl8260"
   cp assets/firmware/iwl8260/{LICENCE.iwlwifi_firmware,source.json} "$ISO_ROOT/firmware-source/iwl8260/"
@@ -172,6 +178,7 @@ echo "==> Creating bootable UEFI + BIOS ISO ($OUT_ISO)..."
 # Keep standalone programs for fixture repacks. Only boot/bin.tar needs them on-disc.
 xorriso -as mkisofs \
   -m print.elf -m doom.elf \
+  -m python3.elf \
   -R -r -J \
   -b boot/limine/limine-bios-cd.bin \
   -no-emul-boot -boot-load-size 4 -boot-info-table \

@@ -294,11 +294,23 @@ impl Files {
             .and_then(Option::as_ref)
             .ok_or(EBADF)?;
         Ok(match desc {
+            // Unreachable through the syscall layer: inet's poll_fd decides
+            // console-input readiness from the terminal binding and the
+            // byte-stream EOF state before delegating.
             Descriptor::Stdin => 0,
             Descriptor::Ai | Descriptor::Output(_) => events & 4,
             Descriptor::Regular { .. } | Descriptor::Local(_) => events & 5,
             Descriptor::Pipe(end) => pipes.poll(*end, events),
-            Descriptor::Socket(r, w) => pipes.poll(*r, events & 1) | pipes.poll(*w, events & 4),
+            // Linux sockets, unlike pipes, report EOF as readable: the read
+            // returns 0 at once. kui sockets are pipe pairs, so the EOF bit
+            // is added here where the descriptor kind is known.
+            Descriptor::Socket(r, w) => {
+                let mut status = pipes.poll(*r, events & 1) | pipes.poll(*w, events & 4);
+                if !pipes.writer_open(*r) {
+                    status |= events & 1;
+                }
+                status
+            }
             Descriptor::Pty(h) => h.poll(events),
             // Terminal input arrives through blocked readers, so poll cannot
             // observe it. Output behaves like the other terminal streams.

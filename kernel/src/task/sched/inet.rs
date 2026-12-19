@@ -392,6 +392,28 @@ impl Scheduler {
             f.rax = abi(open(task.files.as_mut()?, f));
             return Some(rsp);
         }
+        if matches!(f.rax, 44 | 45) {
+            let end = task
+                .files
+                .as_ref()
+                .map(|files| files.endpoints(f.rdi))
+                .and_then(|[read, write]| {
+                    if read.is_some() && write.is_some() {
+                        if f.rax == 44 { write } else { read }
+                    } else {
+                        None
+                    }
+                });
+            if let Some(end) = end {
+                // Pipe-backed socketpair ends transfer over the pipe pair.
+                // MSG_NOSIGNAL is a no-op: kui reports EPIPE without ever
+                // raising SIGPIPE, so the bit cannot change behavior.
+                if f.r10 & !(DONTWAIT | 0x4000) != 0 || f.r8 != 0 || f.r9 != 0 {
+                    return Some(set_error(f, rsp, -95));
+                }
+                return Some(self.pipe_io(f, end));
+            }
+        }
         if !matches!(f.rax, 0 | 1 | 42..=52 | 54 | 55 | 288) {
             return None;
         }

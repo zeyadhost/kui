@@ -137,7 +137,10 @@ with tempfile.TemporaryDirectory() as tmp:
     elf = Path("build/iso_root/boot/emacs.elf").stat().st_size
     archive = Path("build/iso_root/boot/bin.tar").stat().st_size
     assert elf <= 1024 * 1024
-    assert archive <= 8 * 1024 ** 2
+    # /bin carries the full program set on this branch (python3, doom, the
+    # Dropbear trio, mg and the rest), so the ceiling is the boot-module
+    # limit pack-bin.py enforces rather than the base system's footprint.
+    assert archive <= 12 * 1024 ** 2
     report = "\n".join([
         f"kui-note.txt sha256 {hashlib.sha256(expected).hexdigest()}",
         f"emacs-second.txt sha256 {hashlib.sha256(second).hexdigest()}",

@@ -1,6 +1,8 @@
 //! Read-only USTAR mount. Resolve hard links to earlier regular entries so
 //! all applets can share a single, immutable copy of the BusyBox executable.
 use alloc::{string::String, vec::Vec};
+
+pub(crate) const MAX_EXECUTABLE_BYTES: usize = 8 * 1024 * 1024;
 fn octal(field: &[u8]) -> Option<usize> {
     usize::from_str_radix(
         core::str::from_utf8(field).ok()?.trim_matches([' ', '\0']),
@@ -49,7 +51,9 @@ pub fn mount(mut tar: &'static [u8]) -> Option<Vec<(String, &'static [u8])>> {
         let n = octal(&h[124..136])?;
         tar = &tar[512..];
         let data = match h[156] {
-            b'0' | 0 if n <= 1024 * 1024 && tar.get(..n)?.starts_with(b"\x7fELF\x02\x01") => {
+            b'0' | 0
+                if n <= MAX_EXECUTABLE_BYTES && tar.get(..n)?.starts_with(b"\x7fELF\x02\x01") =>
+            {
                 tar.get(..n)?
             }
             b'1' if n == 0 => {

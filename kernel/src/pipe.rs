@@ -77,7 +77,9 @@ impl Pipes {
         self.0[end.id].records = true;
     }
 
-    // Linux POLLIN/POLLOUT/POLLERR/POLLHUP bits for one endpoint.
+    // Linux POLLIN/POLLOUT/POLLERR/POLLHUP bits for one endpoint. An empty
+    // pipe at EOF reports the hangup alone, unlike a socket; measured on
+    // Linux: poll revents are POLLHUP with no POLLIN for a drained pipe.
     pub fn poll(&self, end: End, events: i16) -> i16 {
         let p = &self.0[end.id];
         let mut status = 0;
@@ -92,10 +94,15 @@ impl Pipes {
                 status |= events & 1;
             }
             if p.writer == 0 {
-                status |= 16 | (events & 1);
+                status |= 16;
             }
         }
         status
+    }
+    // True while the write side of the endpoint's pair is still open. vfs
+    // uses this to give sockets their distinct readable-at-EOF semantics.
+    pub fn writer_open(&self, end: End) -> bool {
+        self.0[end.id].writer != 0
     }
 
     pub fn retain(&mut self, end: End) {
