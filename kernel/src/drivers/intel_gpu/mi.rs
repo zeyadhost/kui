@@ -29,6 +29,10 @@ pub const MI_FLUSH_DW_CCS: u32 = 1 << 16;
 pub const MI_FLUSH_DW_OP_STOREDW: u32 = 1 << 14;
 /// Flush immediate data length selector for one dword.
 pub const MI_FLUSH_IMM_DW: u32 = 4 - 2;
+// Bit 2 selects GGTT, so the destination must be qword aligned.
+pub const PROOF_SLOT: u32 = 0x100;
+pub const COPY_SLOT: u32 = 0x108;
+pub const SCANOUT_SLOT: u32 = 0x110;
 pub const MI_FLUSH_DW_USE_GTT: u32 = 1 << 2;
 
 pub const MI_LOAD_REGISTER_IMM: u32 = instr(0x22);
@@ -61,6 +65,7 @@ pub fn emit_store_imm_ggtt(out: &mut [u32], ggtt_addr: u32, value: u32) -> usize
 /// MI_FLUSH_DW with storedw + immediate dword into a GGTT address.
 /// `flags` carries extra invalidate bits (0 when none). Returns count (4).
 pub fn emit_flush_imm_ggtt(out: &mut [u32], ggtt_addr: u32, value: u32, flags: u32) -> usize {
+    debug_assert_eq!(ggtt_addr & 7, 0);
     out[0] = MI_FLUSH_DW | MI_FLUSH_DW_OP_STOREDW | MI_FLUSH_IMM_DW | flags;
     out[1] = ggtt_addr | MI_FLUSH_DW_USE_GTT;
     out[2] = 0;
@@ -166,7 +171,7 @@ pub const XY_FAST_COLOR_BLT_MOCS_SHIFT: u32 = 21;
 /// in bytes; x2/y2 are the exclusive bottom-right coordinates in pixels.
 pub fn xy_fast_color_blt(
     out: &mut [u32],
-    ggtt_addr: u32,
+    dst_va: u32,
     pitch_bytes: u32,
     width_px: u32,
     height_px: u32,
@@ -178,8 +183,8 @@ pub fn xy_fast_color_blt(
     out[1] = (mocs_index << XY_FAST_COLOR_BLT_MOCS_SHIFT) | pitch_bytes.wrapping_sub(1);
     out[2] = 0;
     out[3] = (height_px << 16) | width_px;
-    out[4] = ggtt_addr;
-    out[5] = 0; // GGTT addresses stay below 4 GiB on this platform
+    out[4] = dst_va;
+    out[5] = 0; // Both surfaces live in the first GiB
     out[6] = XY_FAST_COLOR_BLT_MEM_TYPE_SYSTEM;
     out[7] = color;
     for slot in &mut out[8..XY_FAST_COLOR_BLT_DW] {
@@ -192,7 +197,7 @@ pub fn xy_fast_color_blt(
 // XY_FAST_COPY_BLT: emitted exactly as xe_migrate.c emit_xy_fast_copy does on
 // graphics x100 >= 1250 (len 10, TILE4 bits set, MOCS zero pre-Xe2). Only
 // dense linear runs are used: width in bytes == pitch, so tiling interpretation
-// never affects the result. Copy height is always one row.
+// never affects the result. The pitch field is only 16 bits.
 
 pub const XY_FAST_COPY_BLT_CMD: u32 = (2 << 29) | (0x42 << 22);
 pub const XY_FAST_COPY_BLT_DEPTH_32: u32 = 3 << 24;
@@ -201,20 +206,20 @@ pub const XY_FAST_COPY_BLT_SRC_TILE4: u32 = 1 << 31;
 pub const XY_FAST_COPY_BLT_DST_TILE4: u32 = 1 << 30;
 
 /// Dense linear copy of `bytes` (must be a multiple of 4) from src to dst,
-/// both GGTT byte addresses. xe keeps pitch/4 and rows inside signed 16
+/// both context virtual addresses. xe keeps pitch/4 and rows inside signed 16
 /// bits, so large copies decompose: page-pitched multi-row commands for the
 /// bulk (exactly how xe_migrate emits them) plus a final one-row command
 /// for the tail, where pitch == remaining length is a pure linear copy.
 /// May emit several commands; returns the total dword count written.
-pub fn xy_fast_copy_blt(out: &mut [u32], src_ggtt: u32, dst_ggtt: u32, bytes: u32) -> usize {
+pub fn xy_fast_copy_blt(out: &mut [u32], src_va: u32, dst_va: u32, bytes: u32) -> usize {
     debug_assert!(bytes & 3 == 0 && bytes > 0);
     let tile4 = XY_FAST_COPY_BLT_SRC_TILE4 | XY_FAST_COPY_BLT_DST_TILE4;
     let mut n = 0usize;
     let mut remaining = bytes;
-    let mut src = src_ggtt;
-    let mut dst = dst_ggtt;
+    let mut src = src_va;
+    let mut dst = dst_va;
     while remaining > 0 {
-        if remaining / 4 <= 32767 {
+        if remaining <= u16::MAX as u32 {
             // One row of pitch == length: degenerates to a pure linear copy.
             n += emit_copy_chunk(&mut out[n..], src, dst, remaining, 1, tile4);
             break;

@@ -11,6 +11,12 @@ pub const CTL_DEVID: usize = 5;
 pub const CTL_MAX_DWORDS: usize = 14;
 
 // Log params bit fields.
+// Firmware buffer state occupies one page before the three advertised sections.
+const CRASH_PAGES: u32 = 1;
+const EVENT_PAGES: u32 = 16;
+const CAPTURE_PAGES: u32 = 1;
+pub const EVENT_START_PAGE: usize = 1 + CRASH_PAGES as usize;
+pub const LOG_PAGES: usize = EVENT_START_PAGE + (EVENT_PAGES + CAPTURE_PAGES) as usize;
 pub const LOG_VALID: u32 = 1;
 pub const LOG_NOTIFY_ON_HALF_FULL: u32 = 1 << 1;
 pub const LOG_CRASH_DUMP: u32 = 0x3 << 4;
@@ -134,7 +140,7 @@ pub fn devid(devid: u16, revid: u8) -> u32 {
 /// zero by the hardware path; params[i] land in SOFT_SCRATCH(1+i).
 pub fn params(log_ggtt: u32, ads_ggtt: u32, pci_devid: u16, pci_revid: u8) -> [u32; CTL_MAX_DWORDS] {
     let mut out = [0u32; CTL_MAX_DWORDS];
-    out[CTL_LOG_PARAMS] = log_params(log_ggtt, 1, 16, 1);
+    out[CTL_LOG_PARAMS] = log_params(log_ggtt, CRASH_PAGES, EVENT_PAGES, CAPTURE_PAGES);
     out[CTL_FEATURE] = feature_flags();
     out[CTL_DEBUG] = debug_flags_verbose();
     out[CTL_ADS] = ads_flags(ads_ggtt);

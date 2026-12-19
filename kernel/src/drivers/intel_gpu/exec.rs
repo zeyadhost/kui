@@ -6,7 +6,7 @@
 //! verification, firmware DMA load, CT channel setup, one kernel context on
 //! the copy engine, and a batch whose stores are verified byte-exact by the
 //! CPU afterwards.
-use super::{ads, bootseq, firmware, ggtt, hxg, lrc, mi, regs, wopcm::Wopcm};
+use super::{ads, blt_vm, bootseq, firmware, ggtt, hxg, lrc, mi, regs, spans, wopcm::Wopcm};
 use crate::{arch::pic_pit, mm::paging, mm::pmm, serial_println};
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
@@ -240,7 +240,7 @@ impl Objects {
 }
 
 /// Linear scanout memory owned by the display pipeline. The GPU writes into
-/// it through foreign GGTT entries; kui never allocates or frees these pages.
+/// it through a private BCS mapping. The display keeps its original GGTT entries.
 #[derive(Clone, Copy, Debug)]
 pub struct Scanout {
     pub phys: u64,
@@ -250,7 +250,7 @@ pub struct Scanout {
 }
 
 /// The compositor's CPU rendering target as a virtual address plus length.
-/// The driver inserts its pages into the GGTT before boot; the allocation
+/// The driver maps its pages in the BCS VM before boot; the allocation
 /// must never move afterwards (Vec invariant in the compositor).
 #[derive(Clone, Copy, Debug)]
 pub struct BackBuffer {
@@ -262,6 +262,7 @@ pub struct BackBuffer {
 /// Full execution bring-up, step by step with serial evidence per stage.
 pub fn run(
     mmio_phys: u64,
+    aperture: u64,
     devid: u16,
     revid: u8,
     guc: &firmware::GuC,
@@ -351,7 +352,10 @@ pub fn run(
     ];
     let ads_layout = ads::AdsLayout::new(&engines, info.private_bytes).ok_or(Fail::Layout)?;
     let ads_pages = ads_layout.total_bytes / PAGE;
-    let first_entry = (regs::ALLOC_START / ggtt::PAGE_BYTES) as u32;
+    // The low GGTT window belongs to the firmware display. BAR2 exposes
+    // these indices even when their PTEs point nowhere near BAR2 in RAM.
+    let first_entry = (regs::ALLOC_START.max(super::BAR2_MIN_APERTURE_BYTES)
+        / ggtt::PAGE_BYTES) as u32;
     let table_end = (layout.address_bytes / ggtt::PAGE_BYTES) as u32;
     let last_entry = ((ggtt::GUC_TOP / ggtt::PAGE_BYTES) as u32).min(table_end);
     let entry_count = last_entry - first_entry;
@@ -361,19 +365,9 @@ pub fn run(
             + sc.pitch as usize * sc.height as usize;
         (aligned, aligned + bytes as u64)
     });
-    // Widening pressure comes from the largest single contiguous object the
-    // boot needs, not just the ADS: a scanout or back-buffer insertion is an
-    // order of magnitude longer than the ADS.
-    let scanout_pages = scanout_range
-        .map(|(start, end)| ((end - start) as usize).div_ceil(PAGE))
-        .unwrap_or(0);
-    let back_pages = back
-        .map(|b| {
-            let aligned = b.virt & !(PAGE as u64 - 1);
-            ((b.virt - aligned) as usize + b.bytes).div_ceil(PAGE)
-        })
-        .unwrap_or(0);
-    let need_pages = (ads_pages.max(scanout_pages).max(back_pages)) as u32;
+    // Surfaces use the private BCS VM, so no frame-sized GGTT holes.
+    let fw_pages = (info.upload_bytes + info.rsa_bytes + PAGE - 1) / PAGE;
+    let need_pages = ads_pages.max(fw_pages).max(hxg::G2H_BYTES / PAGE) as u32;
     logf!(
         "exec: GGTT window [{}..{}) of {} entries, table {} KiB at {:#x}, ADS needs {} pages",
         first_entry,
@@ -413,7 +407,7 @@ pub fn run(
     );
     if stats.widened {
         logf!(
-            "exec: GGTT scan WIDENED — conservative holes fragmented below {} pages; present entries outside the scanout now count as boot residue",
+            "exec: GGTT scan WIDENED — conservative holes fragmented below {} pages; including malformed high-bit residue above the aperture",
             need_pages
         );
     }
@@ -427,117 +421,36 @@ pub fn run(
         ads_obj.ggtt
     );
 
-// Scanout pages are foreign memory owned by the display pipeline; the
-    // insertion only writes PTEs, never the pages themselves. The geometry
-    // reached the scan above even in boot-only mode: the overlap guard
-    // protects display mappings no matter which stage runs.
-    let scanout_ggtt = if let (Some(scanout), true) = (scanout, execute) {
-        // The framebuffer base is not guaranteed page-aligned. Insert from
-        // the containing page and carry the byte offset into the effective
-        // GGTT base so every later address computation stays exact.
-        let aligned = scanout.phys & !(PAGE as u64 - 1);
-        let offset = scanout.phys - aligned;
-        let bytes = offset as usize + scanout.pitch as usize * scanout.height as usize;
-        let pages = bytes.div_ceil(PAGE);
-        match holes.allocate(pages) {
-            Some(hole) => {
-                let base_index = (hole.start / ggtt::PAGE_BYTES) as u32;
-                let mut ok = true;
-                for i in 0..pages {
-                    let phys = aligned + (i * PAGE) as u64;
-                    let Some(pte) = ggtt::encode_pte(phys, ggtt::WB_PAT) else {
-                        ok = false;
-                        break;
-                    };
-                    let index = base_index + i as u32;
-                    mmio.ggtt_write(index, pte);
-                    if mmio.ggtt_read(index) != pte {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    let effective = hole.start as u32 + offset as u32;
-                    logf!(
-                        "exec: scanout {} pages ({}x{} pitch {} offset {:#x}) at GGTT {:#x}",
-                        pages,
-                        scanout.width,
-                        scanout.height,
-                        scanout.pitch,
-                        offset,
-                        effective
-                    );
-                    Some((scanout, effective))
-                } else {
-                    log("exec: scanout insertion readback failed; skipping visible stage");
-                    None
-                }
-            }
-            None => {
-                log("exec: no GGTT hole for scanout; skipping visible stage");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let surfaces = if execute {
+        scanout.zip(back).and_then(|(sc, back)| {
+            logf!("exec: framebuffer {:#x} BAR2 {:#x} {}x{} pitch {}", sc.phys, aperture,
+                sc.width, sc.height, sc.pitch);
+            if back.width != sc.width { return None; }
+            let vm = blt_vm::Layout::new(
+                back.virt.checked_sub(crate::mm::hhdm_offset())?, back.bytes,
+                sc.phys, sc.width, sc.height, sc.pitch, aperture, super::BAR2_MIN_APERTURE_BYTES,
+            )?;
+            // Like the ring and proof pages these tables stay pinned for the boot.
+            let phys = pmm::alloc_contiguous(vm.pages)?;
+            let entries = unsafe {
+                core::slice::from_raw_parts_mut(crate::mm::phys_to_virt(phys).cast::<u64>(),
+                    vm.pages * PAGE / 8)
+            };
+            let Some(root) = vm.build(phys, entries, |idx| mmio.ggtt_read(idx)) else {
+                pmm::free_contiguous(phys, vm.pages);
+                return None;
+            };
+            logf!("exec: BCS PPGTT src {:#x} dst {:#x} BAR2 offset {:?}",
+                vm.src, vm.dst, vm.aperture_offset);
+            Some((sc, back, vm, root))
+        })
+    } else { None };
+    if execute && surfaces.is_none() {
+        log("exec: scanout mapping unavailable; CPU display");
+    }
 
-    // The compositor back buffer: foreign heap memory, inserted page by page.
-    // HHDM layout makes virt->phys a constant subtraction per page.
-    let back_virt = back.map(|b| b.virt);
-    let back_ggtt = if let (Some(back), Some((scanout_info, _))) = (back, scanout_ggtt) {
-        let _ = scanout_info;
-        // Heap memory is not page-aligned either: same containing-page
-        // insertion, and the effective base carries the byte offset.
-        let aligned_virt = back.virt & !(PAGE as u64 - 1);
-        let offset = back.virt - aligned_virt;
-        let pages = (offset as usize + back.bytes).div_ceil(PAGE);
-        match holes.allocate(pages) {
-            Some(hole) => {
-                let base_index = (hole.start / ggtt::PAGE_BYTES) as u32;
-                let hhdm = crate::mm::hhdm_offset();
-                let mut ok = true;
-                for i in 0..pages {
-                    let page_virt = aligned_virt + (i * PAGE) as u64;
-                    let phys = page_virt.wrapping_sub(hhdm);
-                    let Some(pte) = ggtt::encode_pte(phys, ggtt::WB_PAT) else {
-                        ok = false;
-                        break;
-                    };
-                    let index = base_index + i as u32;
-                    mmio.ggtt_write(index, pte);
-                    if mmio.ggtt_read(index) != pte {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    let effective = hole.start as u32 + offset as u32;
-                    logf!(
-                        "exec: back buffer {} pages at GGTT {:#x} (offset {:#x})",
-                        pages,
-                        effective,
-                        offset
-                    );
-                    Some((effective, back.width))
-                } else {
-                    log("exec: back insertion readback failed; no GPU composition");
-                    None
-                }
-            }
-            None => {
-                log("exec: no GGTT hole for back buffer; no GPU composition");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let log_obj = objects.create(&mut holes, &mmio, bootseq::LOG_PAGES, "log", &stats)?;
 
-    let log_pages = 1 + 16 + 1; // crash + event + capture in 4 KiB units
-    let log_obj = objects.create(&mut holes, &mmio, log_pages, "log", &stats)?;
-
-    let fw_pages = (info.upload_bytes + info.rsa_bytes + PAGE - 1) / PAGE;
     let fw_obj = objects.create(&mut holes, &mmio, fw_pages, "firmware", &stats)?;
     fw_obj.write_bytes(0, guc.upload());
     fw_obj.write_bytes(info.upload_bytes, guc.rsa());
@@ -697,6 +610,9 @@ pub fn run(
         lrc_obj.ggtt,
         regs::BLT_RING_BASE,
     );
+    if let Some((_, _, _, root)) = surfaces {
+        lrc::set_pdp0(&mut staging, &lrc_layout, root);
+    }
     lrc_obj.write_bytes(0, &staging);
 
     let guc_id: u32 = 0;
@@ -734,7 +650,7 @@ pub fn run(
         0xa5a5_5a5a, 0x0bad_f00d, 0xfeed_face, 0x1b1e_2024,
     ];
     const FENCE_VALUE: u32 = 0x600d_f00d;
-    let fence_ggtt = proof_obj.ggtt + 0x100;
+    let fence_ggtt = proof_obj.ggtt + mi::PROOF_SLOT;
     let mut batch = [0u32; 64];
     let batch_len = mi::ProofBatch::emit(
         &mut batch,
@@ -778,7 +694,7 @@ pub fn run(
         if proof_obj.read32(0) == PATTERN[0] {
             data_seen = true;
         }
-        if proof_obj.read32(0x100) == FENCE_VALUE {
+        if proof_obj.read32(mi::PROOF_SLOT as usize) == FENCE_VALUE {
             fence_seen = true;
             break;
         }
@@ -788,7 +704,7 @@ pub fn run(
     for (i, slot) in readback.iter_mut().enumerate() {
         *slot = proof_obj.read32(i * 4);
     }
-    let fence_value = proof_obj.read32(0x100);
+    let fence_value = proof_obj.read32(mi::PROOF_SLOT as usize);
     let detail = alloc::format!(
         "data[{}] fence {:#010x} data_seen={} fence_seen={}",
         readback
@@ -846,46 +762,32 @@ pub fn run(
     }
 
 
-    // Composition acceleration needs scanout and back both mapped. Build the
-    // persistent channel first: the benchmark and the visible fill both run
-    // through it, and nothing is ever torn down.
-    if let (Some((scanout_info, scanout_base)), Some((back_base, back_width))) =
-        (scanout_ggtt, back_ggtt)
-    {
+    if let Some((scanout, back, vm, _)) = surfaces {
         let mut accel = Accel {
-            mmio,
-            ct,
-            objects,
-            lrc_obj,
-            lrc_layout,
-            proof_obj,
-            scanout: scanout_info,
-            scanout_ggtt: scanout_base,
-            back_ggtt: back_base,
-            back_virt: back_virt.unwrap_or(0),
-            back_width,
-            tail,
-            guc_id,
+            mmio, ct, objects, lrc_obj, lrc_layout, proof_obj, scanout,
+            scanout_va: vm.dst,
+            back_va: vm.src,
+            back_virt: back.virt,
+            tail, guc_id,
+            desktop_started: false,
             frames: 0,
             stats_frames: 0,
             stats_spans: 0,
             stats_bytes: 0,
             stats_waits_ms: 0,
         };
-        accel.bench(&mut outcome);
-        match accel.scanout_fill() {
-            Ok(report) => {
-                logf!("exec: SCANOUT PASS — {}", report);
-                outcome.detail = alloc::format!("{} | scanout: {}", outcome.detail, report);
+        // Never retry a timed-out submission. It may still own the ring.
+        match accel.validate_display(&mut outcome) {
+            Ok(()) => {
+                *ACCEL.lock() = Some(accel);
+                log("exec: composition acceleration channel live");
+                outcome.detail.push_str(" | accel live");
             }
-            Err(report) => {
-                logf!("exec: scanout stage failed — {}", report);
-                outcome.detail = alloc::format!("{} | scanout failed: {}", outcome.detail, report);
+            Err(reason) => {
+                logf!("exec: CPU display — {}", reason);
+                outcome.detail = alloc::format!("{} | CPU display: {}", outcome.detail, reason);
             }
         }
-        *ACCEL.lock() = Some(accel);
-        log("exec: composition acceleration channel live");
-        outcome.detail = alloc::format!("{} | accel live", outcome.detail);
     }
     Ok(outcome)
 }
@@ -897,22 +799,30 @@ const SCANOUT_FENCE: u32 = 0x5ca0_beef;
 /// scanout with a solid color using XY_FAST_COLOR_BLT, fence it, and verify
 /// pixels CPU-side. Failure here never walks back the memory proof.
 impl Accel {
-    /// End-to-end comparison of the blitter copy engine against CPU memcpy
-    /// for one full frame of volume. Both sides move identical byte counts
-    /// through write-back memory; rdtsc ticks need no frequency calibration
-    /// for the ratio. The GPU side includes ring write, GuC round trip and
-    /// fence wait — honest end-to-end time, not engine-only time.
-    fn bench(&mut self, outcome: &mut ProofOutcome) {
-        let width = self.scanout.width.min(self.back_width);
-        if width < 64 || self.scanout.height < 64 {
-            return;
+    fn validate_display(&mut self, outcome: &mut ProofOutcome) -> Result<(), alloc::string::String> {
+        let report = self.scanout_fill()?;
+        logf!("exec: SCANOUT PASS — {}", report);
+        outcome.detail = alloc::format!("{} | scanout: {}", outcome.detail, report);
+
+        // Copy part of the console over the green proof, then restore the
+        // entire console. Never put test patterns into the live back buffer.
+        let partial = [(8, 3, 25), (9, 5, 27)];
+        if !self.submit(&partial) || !self.verify(&partial) {
+            return Err(alloc::format!("partial copy failed"));
         }
+        let width = self.scanout.width;
         let frame_bytes = (width * self.scanout.height * 4) as usize;
         let spans: Vec<(u32, u32, u32)> =
             (0..self.scanout.height).map(|row| (row, 0, width)).collect();
         let gpu_start = unsafe { core::arch::x86_64::_rdtsc() };
         let gpu_ok = self.submit(&spans);
         let gpu_end = unsafe { core::arch::x86_64::_rdtsc() };
+
+        if !gpu_ok || !self.verify(&spans) {
+            return Err(alloc::format!("full-frame copy failed"));
+        }
+        log("exec: COPY PROOF PASS — partial and full scanout readback");
+        outcome.detail.push_str(" | copy verified");
 
         let mut buf = alloc::vec![0u8; frame_bytes * 2];
         for i in 0..frame_bytes {
@@ -927,7 +837,7 @@ impl Accel {
 
         let gpu_ticks = gpu_end - gpu_start;
         let cpu_ticks = cpu_end - cpu_start;
-        if gpu_ok && gpu_ticks > 0 {
+        if gpu_ticks > 0 {
             let x100 = cpu_ticks.saturating_mul(100) / gpu_ticks.max(1);
             logf!(
                 "exec: bench {} KiB — gpu {} ticks, cpu {} ticks, ratio {}.{:02}x",
@@ -943,13 +853,28 @@ impl Accel {
                 x100 / 100,
                 x100 % 100
             );
-        } else {
-            logf!(
-                "exec: bench gpu side {} (ticks {})",
-                if gpu_ok { "zero-time" } else { "failed" },
-                gpu_ticks
-            );
         }
+        Ok(())
+    }
+
+    // A fence proves command retirement, not correct addressing. Compare
+    // every transferred pixel through the same CPU mapping as the cursor.
+    fn verify(&self, spans: &[(u32, u32, u32)]) -> bool {
+        fence(Ordering::SeqCst);
+        for &(row, x0, x1) in spans {
+            for x in x0..x1 {
+                let pixel = (row * self.scanout.width + x) as u64;
+                let expected = unsafe {
+                    core::ptr::read_volatile((self.back_virt + pixel * 4) as *const u32)
+                };
+                let actual = sample_pixel(self.scanout, x, row);
+                if actual != expected {
+                    logf!("accel: mismatch x={} y={} got {:#x} expected {:#x}", x, row, actual, expected);
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Visible proof: fill the upper-left quarter of scanout bright green
@@ -965,14 +890,14 @@ impl Accel {
         let mut batch = [0u32; 64];
         let mut len = mi::xy_fast_color_blt(
             &mut batch,
-            self.scanout_ggtt,
+            self.scanout_va,
             scanout.pitch,
             width,
             height,
             SCANOUT_FILL_COLOR,
             bootseq::MTL_UC_INDEX,
         );
-        let fence_ggtt = self.proof_obj.ggtt + 0x104;
+        let fence_ggtt = self.proof_obj.ggtt + mi::SCANOUT_SLOT;
         len += mi::emit_flush_imm_ggtt(&mut batch[len..], fence_ggtt, SCANOUT_FENCE, 0);
         len += mi::emit_user_interrupt(&mut batch[len..]);
 
@@ -983,22 +908,26 @@ impl Accel {
 
         self.ct
             .send_fast(&self.mmio, &hxg::sched_context_action(self.guc_id))
-            .map_err(|_| alloc::format!("scanout sched action transport failure"))?;
+            .map_err(|_| {
+                self.watch_late_fence(mi::SCANOUT_SLOT, SCANOUT_FENCE);
+                alloc::format!("scanout sched action transport failure")
+            })?;
 
         // Completion evidence: the fence dword in proof memory.
         let deadline = pic_pit::uptime_ms() + 2000;
         let mut seen = false;
         while pic_pit::uptime_ms() < deadline {
-            if self.proof_obj.read32(0x104) == SCANOUT_FENCE {
+            if self.proof_obj.read32(mi::SCANOUT_SLOT as usize) == SCANOUT_FENCE {
                 seen = true;
                 break;
             }
             core::hint::spin_loop();
         }
         if !seen {
+            self.watch_late_fence(mi::SCANOUT_SLOT, SCANOUT_FENCE);
             return Err(alloc::format!(
                 "scanout fence timeout (last {:#010x})",
-                self.proof_obj.read32(0x104)
+                self.proof_obj.read32(mi::SCANOUT_SLOT as usize)
             ));
         }
 
@@ -1186,12 +1115,12 @@ fn poll_ms(ms: u64, mut condition: impl FnMut() -> bool) -> bool {
 }
 
 /// ASCII dump of the GuC event-log region: first-class failure evidence.
-/// Buffer sections in order: crash dump (4 KiB), then event data (64 KiB).
+/// Event data follows the state header and crash dump.
 fn dump_guc_log(logbuf: &Object) {
     let mut row = [0u8; 64];
     let mut any = false;
     for line in 0..32usize {
-        logbuf.read_bytes(PAGE + line * 64, &mut row);
+        logbuf.read_bytes(bootseq::EVENT_START_PAGE * PAGE + line * 64, &mut row);
         if row.iter().all(|&b| b == 0) {
             break;
         }
@@ -1509,12 +1438,12 @@ pub struct Accel {
     lrc_layout: lrc::Layout,
     proof_obj: Object,
     scanout: Scanout,
-    scanout_ggtt: u32,
-    back_ggtt: u32,
+    scanout_va: u32,
+    back_va: u32,
     back_virt: u64,
-    back_width: u32,
     tail: u32,
     guc_id: u32,
+    desktop_started: bool,
     frames: u32,
     stats_frames: u32,
     stats_spans: u32,
@@ -1523,6 +1452,23 @@ pub struct Accel {
 }
 
 static ACCEL: spin::Mutex<Option<Accel>> = spin::Mutex::new(None);
+
+// A timed-out command can retire after the immediate CPU repaint. Keep
+// only the pinned fence page, never resubmit or reuse the failed channel.
+static LATE_FENCE: spin::Mutex<Option<(Object, u32, u32)>> = spin::Mutex::new(None);
+
+pub fn late_display_write() -> bool {
+    let mut pending = LATE_FENCE.lock();
+    if let Some((page, slot, expected)) = pending.as_ref() {
+        if page.read32(*slot as usize) == *expected {
+            *pending = None;
+            fence(Ordering::SeqCst);
+            log("accel: late fence retired; repeating full CPU repaint");
+            return true;
+        }
+    }
+    false
+}
 
 /// True once the exec proof passed with everything composition needs.
 pub fn acceleration_ready() -> bool {
@@ -1535,7 +1481,7 @@ pub fn acceleration_ready() -> bool {
 /// copies on the CPU. A fence timeout disables the channel permanently -
 /// falling back forever beats stuttering forever.
 ///
-/// The pointer identity check guards the GGTT mapping: the pages inserted
+/// The pointer identity check guards the BCS mapping: the pages inserted
 /// at boot belong to the compositor's original back allocation, so if the
 /// buffer is ever replaced the GPU would read freed or repurposed heap while
 /// every fence still completes. Composition copies composited frames back
@@ -1552,58 +1498,40 @@ pub fn blit_frame(spans: &[(u32, u32, u32)], back_ptr: u64) -> bool {
     if accel.back_virt != 0 && back_ptr != accel.back_virt {
         log("accel: back buffer allocation moved; disabling GPU composition");
         *guard = None;
+        drop(guard);
+        super::flush_evidence();
         return false;
     }
-    if !accel.submit(spans) {
-        log("accel: frame submission failed; disabling GPU composition");
+    if !accel.submit(spans) || !accel.verify(spans) {
+        log("accel: submission or readback failed; full CPU repaint");
         *guard = None;
+        drop(guard);
+        super::flush_evidence();
         return false;
+    }
+    if !accel.desktop_started {
+        accel.desktop_started = true;
+        log("accel: first desktop frame verified");
+        drop(guard);
+        super::flush_evidence();
     }
     true
 }
 
 impl Accel {
+    fn watch_late_fence(&self, slot: u32, expected: u32) {
+        *LATE_FENCE.lock() = Some((self.proof_obj.clone(), slot, expected));
+    }
+
     fn submit(&mut self, spans: &[(u32, u32, u32)]) -> bool {
         // Asynchronous events (reset notifications, mode completions) must
         // not accumulate in the g2h ring over uptime.
         self.ct.drain_g2h();
-        // Dense merging: when the scanout stride equals the back stride in
-        // bytes, adjacent full-width rows are contiguous memory on both
-        // sides and merge into a single copy command. A full-frame redraw
-        // collapses from hundreds of commands and several fence round-trips
-        // into one. Partial-width spans never merge - their row starts are
-        // not contiguous in the scanout.
-        let dense = self.scanout.pitch == self.back_width * 4;
-        let mut merged: Vec<(u32, u32, u32)> = Vec::with_capacity(spans.len());
-        let mut run: Option<(u32, u32)> = None; // (start_row, rows) full-width
-        let width = self.back_width;
-        let flush = |run: &mut Option<(u32, u32)>, merged: &mut Vec<(u32, u32, u32)>| {
-            if let Some((start, rows)) = run.take() {
-                merged.push((start, rows, u32::MAX));
-            }
-        };
-        for &(row, x0, x1) in spans {
-            if dense && x0 == 0 && x1 == width {
-                match run {
-                    Some((start, rows)) if start + rows == row => run = Some((start, rows + 1)),
-                    _ => {
-                        flush(&mut run, &mut merged);
-                        run = Some((row, 1));
-                    }
-                }
-            } else {
-                flush(&mut run, &mut merged);
-                merged.push((row, x0, x1));
-            }
-        }
-        flush(&mut run, &mut merged);
-
-        // A full-frame redraw is hundreds of spans; one ring batch holds at
-        // most a fraction of the 4096-dword ring. Chunk into independent
-        // synchronous submissions - completion of each before the next is
-        // written is what makes ring reuse safe without head tracking.
-        const CHUNK: usize = 256;
-        for chunk in merged.chunks(CHUNK) {
+        let Some(merged) = spans::plan_spans(spans, self.scanout.width, self.scanout.height,
+            self.scanout.pitch) else { return false; };
+        // Two ten-dword commands per span plus completion must fit in
+        // half a ring, leaving room for wrap padding before the batch.
+        for chunk in merged.chunks(spans::MAX_COPIES) {
             if !self.submit_chunk(chunk) {
                 return false;
             }
@@ -1611,47 +1539,19 @@ impl Accel {
         true
     }
 
-    fn submit_chunk(&mut self, spans: &[(u32, u32, u32)]) -> bool {
+    fn submit_chunk(&mut self, spans: &[spans::Copy]) -> bool {
         self.frames = self.frames.wrapping_add(1);
         let fence_value = 0xf0a0_0000 | (self.frames & 0xffff);
         let mut batch = Vec::with_capacity(spans.len() * mi::XY_FAST_COPY_BLT_DW * 2 + 8);
         let mut tmp = [0u32; mi::XY_FAST_COPY_BLT_DW * 4];
-        let pitch = self.scanout.pitch;
-        let mut valid = 0usize;
-        for &(row, x0, x1) in spans {
-            let (src, dst, bytes) = if x1 == u32::MAX {
-                // Dense multi-row run: contiguous on both sides because the
-                // strides are equal and the rows full-width.
-                let rows = x0;
-                if rows == 0 || row + rows > self.scanout.height {
-                    continue;
-                }
-                let src = self.back_ggtt + row * self.back_width * 4;
-                let dst = self.scanout_ggtt + row * pitch;
-                let bytes = rows * self.back_width * 4;
-                (src, dst, bytes)
-            } else {
-                if x1 <= x0 || row >= self.scanout.height {
-                    continue;
-                }
-                let src = self.back_ggtt + (row * self.back_width + x0) * 4;
-                let dst = self.scanout_ggtt + (row * pitch / 4 + x0) * 4;
-                let bytes = (x1 - x0) * 4;
-                if bytes == 0 || bytes > pitch {
-                    continue;
-                }
-                (src, dst, bytes)
-            };
-            let len = mi::xy_fast_copy_blt(&mut tmp, src, dst, bytes);
+        for copy in spans {
+            let len = mi::xy_fast_copy_blt(&mut tmp, self.back_va + copy.src,
+                self.scanout_va + copy.dst, copy.bytes);
             batch.extend_from_slice(&tmp[..len]);
-            valid += 1;
             self.stats_spans += 1;
-            self.stats_bytes += bytes as u64;
+            self.stats_bytes += copy.bytes as u64;
         }
-        if valid == 0 {
-            return true;
-        }
-        let fence_ggtt = self.proof_obj.ggtt + 0x108;
+        let fence_ggtt = self.proof_obj.ggtt + mi::COPY_SLOT;
         let mut tailbuf = [0u32; 8];
         let flen = mi::emit_flush_imm_ggtt(&mut tailbuf, fence_ggtt, fence_value, 0);
         batch.extend_from_slice(&tailbuf[..flen]);
@@ -1668,13 +1568,14 @@ impl Accel {
             .send_fast(&self.mmio, &hxg::sched_context_action(self.guc_id))
             .is_err()
         {
+            self.watch_late_fence(mi::COPY_SLOT, fence_value);
             return false;
         }
         // Synchronous completion: bounded and brief.
         let start = pic_pit::uptime_ms();
         let deadline = start + 100;
         while pic_pit::uptime_ms() < deadline {
-            if self.proof_obj.read32(0x108) == fence_value {
+            if self.proof_obj.read32(mi::COPY_SLOT as usize) == fence_value {
                 self.stats_frames += 1;
                 self.stats_waits_ms += pic_pit::uptime_ms() - start;
                 if self.stats_frames % 600 == 0 {
@@ -1693,6 +1594,9 @@ impl Accel {
             }
             core::hint::spin_loop();
         }
+        self.watch_late_fence(mi::COPY_SLOT, fence_value);
+        logf!("accel: fence timeout expected {:#x} got {:#x}", fence_value,
+            self.proof_obj.read32(mi::COPY_SLOT as usize));
         false
     }
 
@@ -1709,6 +1613,7 @@ impl Accel {
             bytes.extend_from_slice(&mi::MI_NOOP.to_le_bytes());
         }
         let len = bytes.len() as u32;
+        debug_assert!(len <= ring_bytes / 2);
         if self.tail + len > ring_bytes {
             // Fill the slack with NOPs and restart at zero.
             let slack = (ring_bytes - self.tail) as usize;
@@ -1717,7 +1622,7 @@ impl Accel {
             self.tail = 0;
         }
         self.lrc_obj.write_bytes(self.tail as usize, &bytes);
-        self.tail += len;
+        self.tail = (self.tail + len) % ring_bytes;
         self.tail
     }
 }

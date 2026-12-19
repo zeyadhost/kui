@@ -16,6 +16,8 @@ pub const CTX_RING_TAIL: usize = 0x06 + 1;
 pub const CTX_RING_START: usize = 0x08 + 1;
 pub const CTX_RING_CTL: usize = 0x0a + 1;
 pub const CTX_BB_PER_CTX_PTR: usize = 0x12 + 1;
+pub const CTX_PDP0_UDW: usize = 0x30 + 1;
+pub const CTX_PDP0_LDW: usize = 0x32 + 1;
 pub const CTX_TIMESTAMP: usize = 0x22 + 1;
 pub const CTX_TIMESTAMP_UDW: usize = 0x24 + 1;
 
@@ -291,4 +293,12 @@ pub fn descriptor(bo_ggtt: u32) -> u64 {
     const LRC_VALID: u64 = 1;
     const LEGACY_64B: u64 = 3 << 3;
     LRC_VALID | LEGACY_64B | u64::from(bo_ggtt) + RING_BYTES as u64
+}
+
+/// PDP0 holds the top-level table descriptor in legacy 64-bit mode.
+pub fn set_pdp0(image: &mut [u8], layout: &Layout, root: u64) {
+    for (slot, word) in [(CTX_PDP0_UDW, (root >> 32) as u32), (CTX_PDP0_LDW, root as u32)] {
+        let at = layout.regs_offset() + slot * 4;
+        image[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
 }

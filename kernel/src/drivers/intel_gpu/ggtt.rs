@@ -13,7 +13,7 @@ pub const UNCACHED_PAT: u8 = 2;
 /// Xe-LPG write-back one-way-coherent PAT index: what xe uses for every
 /// system-memory object, including firmware, ADS, CT buffers and rings.
 pub const WB_PAT: u8 = 3;
-const ADDRESS_MASK: u64 = ((1u64 << 46) - 1) & !0xfff;
+pub(super) const ADDRESS_MASK: u64 = ((1u64 << 46) - 1) & !0xfff;
 const MAX_PAT: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -363,21 +363,12 @@ pub struct ScanStats {
     pub allocatable: u32,
     /// Longest contiguous allocatable run, in entries.
     pub longest_free: u32,
-    /// True when the conservative classes could not host the required
-    /// object and the scan widened: present entries outside the scanout
-    /// range then count as residue too. Stale boot garbage sets the present
-    /// bit at random, so an entry being present proves nothing on its own;
-    /// the only mappings that must survive are the display's own, and those
-    /// decode inside the scanout byte range. Widening never touches an
-    /// entry overlapping the framebuffer.
+    /// Also classified words with reserved high bits set as boot residue.
     pub widened: bool,
 }
 
-/// First-fit hole allocator over a scan bitmap. Only entries proven
-/// inert - all-zero, present-clear residue, or strict-majority uniform
-/// scratch fill - count as free. Present entries outside the scratch
-/// class are treated as live and never overwritten. Bits outside the
-/// scanned window read as occupied.
+/// First-fit allocator. The caller excludes the aperture before scanning.
+/// Outside it, retain plausible mappings even when large holes are scarce.
 pub struct HoleAllocator<'a> {
     bits: &'a mut [u8],
     base_entry: u32,
@@ -389,7 +380,7 @@ impl<'a> HoleAllocator<'a> {
     /// entry (set = allocatable). Two passes: the first finds the dominant
     /// present-bit value by Boyer-Moore majority vote, the second classifies
     /// every entry. `scanout_phys` is the framebuffer byte range `[start,
-    /// end)`, used only for overlap evidence. Returns the allocator plus the
+    /// end)`, protected in both passes. Returns the allocator plus the
     /// full occupancy breakdown.
     pub fn scan<T: EntryTable>(
         table: &mut T,
@@ -420,10 +411,8 @@ impl<'a> HoleAllocator<'a> {
         // scratch-fill value, if one dominates.
         let mut candidate = 0u64;
         let mut vote = 0i32;
-        let mut present_total = 0u32;
         for &value in &values {
             if value != 0 && value & 1 != 0 {
-                present_total += 1;
                 if vote == 0 {
                     candidate = value;
                     vote = 1;
@@ -439,7 +428,7 @@ impl<'a> HoleAllocator<'a> {
         } else {
             0
         };
-        let scratch_confirmed = candidate != 0 && candidate_hits * 2 > present_total;
+        let scratch_confirmed = candidate != 0 && candidate_hits * 2 > count;
         let overlaps = |value: u64| -> bool {
             if value == 0 {
                 return false;
@@ -477,12 +466,16 @@ impl<'a> HoleAllocator<'a> {
                 } else if value & 1 == 0 {
                     stats.invalid += 1;
                     true
+                } else if overlaps(value) || value == u64::MAX {
+                    stats.live += 1;
+                    false
                 } else if scratch_confirmed && value == candidate {
                     stats.scratch += 1;
                     true
-                } else if widened && !overlaps(value) {
-                    // Boot residue sets the present bit at random; outside
-                    // the scanout range nothing present can be live display.
+                } else if widened && value >> 54 != 0 {
+                    // A valid MTL GGTT PTE has no fields above PAT1 (bit 53).
+                    // A non-display address alone is insufficient evidence.
+                    stats.invalid += 1;
                     true
                 } else {
                     stats.live += 1;

@@ -269,15 +269,30 @@ pub extern "C" fn _start() -> ! {
             width: fb.width as u32,
         }),
     };
+    let mut intel_desktop = false;
     if let Some(intel) = crate::drivers::intel_gpu::init(
         &pci_devs,
         boot_asset(b"mtl_guc_70.bin"),
         intel_options,
     ) {
         if let Some(proof) = intel.guc_proof.as_deref() {
-            // Truncate for the boot console; the full evidence is on serial.
-            let short: alloc::string::String = proof.chars().take(72).collect();
-            boot_log(&mut fb, &mut console, &format!("intel-gpu: {short}"));
+            intel_desktop = intel_options.guc_exec;
+            if intel_desktop {
+                // Restore the console even if a proof failed after writing scanout.
+                fb.repaint_cpu();
+            }
+            for line in crate::drivers::intel_gpu::evidence() {
+                console.push(&mut fb, &format!("intel-gpu: {line}"), None);
+            }
+            boot_log(&mut fb, &mut console, &format!("intel-gpu: {proof}"));
+            if intel_desktop {
+                let mode = if crate::drivers::intel_gpu::acceleration_ready() {
+                    "verified GPU copies"
+                } else {
+                    "CPU copies"
+                };
+                boot_log(&mut fb, &mut console, &format!("intel-gpu: desktop {mode}"));
+            }
         } else if intel.wopcm_requested {
             let message = format!("intel-gpu: {}", intel.probe_summary());
             boot_log(&mut fb, &mut console, &message);
@@ -391,6 +406,9 @@ pub extern "C" fn _start() -> ! {
         desktop.gateway_greeting(text);
     }
     desktop.render_and_interact(&mut fb);
+    if intel_desktop {
+        fb.start_intel_desktop();
+    }
     fb.present();
     #[cfg(feature = "wifi-probe")]
     if greeting.is_some() {
@@ -429,6 +447,10 @@ pub extern "C" fn _start() -> ! {
             blank=None;
             last_frame_tick=0;
             serial_println!("[power] display awake");
+        }
+        if intel_desktop && crate::drivers::intel_gpu::late_display_write() {
+            fb.repaint_cpu();
+            crate::drivers::intel_gpu::flush_evidence();
         }
         fb.move_cursor(mouse.x,mouse.y);
         desktop.tick();

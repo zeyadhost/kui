@@ -5,10 +5,11 @@
 //! opt-in GGTT probe restores its single entry and never enables DMA.
 mod ads;
 mod bootseq;
+mod blt_vm;
 mod exec;
 pub use exec::{BackBuffer, Scanout};
 
-pub use exec::{acceleration_ready, blit_frame};
+pub use exec::{acceleration_ready, blit_frame, late_display_write};
 mod firmware;
 mod ggtt;
 mod hxg;
@@ -17,6 +18,7 @@ mod mi;
 mod model;
 mod probe;
 mod regs;
+mod spans;
 mod staging;
 mod wopcm;
 
@@ -482,6 +484,7 @@ fn attempt_guc_exec(
     }
     match exec::run(
         status.mmio_base,
+        status.aperture_base,
         status.device_id,
         status.revision,
         &guc,

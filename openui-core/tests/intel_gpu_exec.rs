@@ -19,6 +19,10 @@ mod lrc;
 mod mi;
 #[path = "../../kernel/src/drivers/intel_gpu/regs.rs"]
 mod regs;
+#[path = "../../kernel/src/drivers/intel_gpu/spans.rs"]
+mod spans;
+#[path = "../../kernel/src/drivers/intel_gpu/blt_vm.rs"]
+mod blt_vm;
 #[path = "../../kernel/src/drivers/intel_gpu/firmware.rs"]
 mod firmware;
 
@@ -707,7 +711,8 @@ fn random_boot_residue_triggers_widening_and_still_preserves_scanout() {
         // Distinct garbage physical pages outside the scanout range, the
         // present bit set roughly half the time.
         let phys = 0x8000_0000 + u64::from(i) * 4096;
-        let value = phys | (next() & 1);
+        // Carry random reserved high bits as well as a random present bit.
+        let value = phys | (next() & 0xffc0_0000_0000_0001) | (1 << 63);
         table.entries.insert(i, value);
     }
     // Overlay the true display mappings: consecutive scanout pages, present.
@@ -925,4 +930,135 @@ fn pipe_control_completion_matches_xe_render_packet() {
     assert_eq!(out[3], 0);
     assert_eq!(out[4], 0xec5f_000d);
     assert_eq!(out[5], 0);
+}
+
+#[test]
+fn scanout_fence_has_its_own_address() {
+    let mut packet = [0; 4];
+    let slots = [mi::PROOF_SLOT, mi::SCANOUT_SLOT, mi::COPY_SLOT];
+    assert_eq!(slots, [0x100, 0x110, 0x108]);
+    for offset in slots {
+        mi::emit_flush_imm_ggtt(&mut packet, 0x400000 + offset, 1, 0);
+        assert_eq!(packet[1] & !mi::MI_FLUSH_DW_USE_GTT, 0x400000 + offset);
+    }
+}
+
+#[test]
+fn latitude_sixteen_rows_fit_the_pitch_field() {
+    let mut out = [0; 20];
+    let len = mi::xy_fast_copy_blt(&mut out, 0x400000, 0x800000, 16 * 5120);
+    let mut bytes = 0;
+    for cmd in out[..len].chunks_exact(10) {
+        assert!(cmd[7] <= 65535);
+        assert_eq!(cmd[1] & 0xffff, cmd[7]);
+        bytes += cmd[7] * (cmd[3] >> 16);
+    }
+    assert_eq!(bytes, 16 * 5120);
+}
+
+#[test]
+fn dense_desktop_merges_but_padded_dirty_rows_keep_both_offsets() {
+    let all: Vec<_> = (0..720).map(|y| (y, 0, 1280)).collect();
+    let plan = spans::plan_spans(&all, 1280, 720, 5120).unwrap();
+    assert_eq!(plan, [spans::Copy { src: 0, dst: 0, bytes: 720 * 5120 }]);
+    let plan = spans::plan_spans(&[(1, 0, 1280), (2, 0, 1280), (719, 1279, 1280)],
+        1280, 720, 5376).unwrap();
+    assert_eq!(plan.len(), 3);
+    assert_eq!(plan[1], spans::Copy { src: 10240, dst: 10752, bytes: 5120 });
+    assert_eq!(plan[2], spans::Copy { src: 720 * 5120 - 4, dst: 719 * 5376 + 5116, bytes: 4 });
+    for bad in [(0, 0, 1281), (720, 0, 1), (0, 3, 2), (4, 5, 5)] {
+        assert!(spans::plan_spans(&[bad], 1280, 720, 5120).is_none());
+    }
+    assert!(spans::plan_spans(&all, 1280, 720, 5116).is_none());
+}
+
+#[test]
+fn bcs_pdp0_points_to_private_tables_and_resolves_noncontiguous_bar2() {
+    let bar = 0x40_0000_0000;
+    let vm = blt_vm::Layout::new(0x1_2345_6080, 5120 * 720, bar + 4096 + 16,
+        1280, 720, 5120, bar, 256 << 20).unwrap();
+    let mut mem = vec![0; vm.pages * 512];
+    let phys = 0x2_0000_0000;
+    let root = vm.build(phys, &mut mem, |i| 0x5000_0001 + u64::from(i) * 8192).unwrap();
+    let layout = lrc::Layout::new(lrc::EngineClass::Copy);
+    let mut image = vec![0; layout.total_bytes];
+    lrc::init_image(&mut image, &layout, lrc::EngineClass::Copy, 0x10000000, regs::BLT_RING_BASE);
+    lrc::set_pdp0(&mut image, &layout, root);
+    let word = |idx: usize| {
+        let at = layout.regs_offset() + idx * 4;
+        u32::from_le_bytes(image[at..at+4].try_into().unwrap())
+    };
+    assert_eq!(word(0x30), regs::BLT_RING_BASE + 0x274);
+    assert_eq!(word(0x32), regs::BLT_RING_BASE + 0x270);
+    assert_eq!((u64::from(word(0x31)) << 32) | u64::from(word(0x33)), phys | 0x1b);
+    let walk = |va: u32| {
+        let mut entry = root;
+        for shift in [39, 30, 21, 12] {
+            let base = (entry & !4095) - phys;
+            let idx = ((u64::from(va) >> shift) & 511) as usize;
+            entry = mem[base as usize / 8 + idx];
+            if entry & 1 == 0 { return None; }
+        }
+        Some((entry & !4095 | u64::from(va & 4095), entry & 4095))
+    };
+    assert_eq!(walk(vm.src), Some((0x1_2345_6080, 0x19)));
+    assert_eq!(walk(vm.dst), Some((0x5000_2010, 0x13)));
+    assert_eq!(walk(vm.dst + 899 * 4096), Some((0x5000_0010 + 900 * 8192, 0x13)));
+    assert_eq!(walk(vm.dst - 4096), None);
+    assert_eq!(walk(vm.dst + 901 * 4096), None);
+    for bad in [0, 3, u64::MAX] {
+        assert!(vm.build(phys, &mut mem, |_| bad).is_none());
+    }
+    assert!(blt_vm::Layout::new(0x1_2345_6080, 5120 * 720, bar + (256 << 20) - 4096,
+        1280, 720, 5120, bar, 256 << 20).is_none());
+}
+
+#[test]
+fn majority_fill_cannot_override_a_display_mapping() {
+    let mut table = FakeTable { entries: (0..128).map(|i| (i, 0x80000001)).collect() };
+    let mut bits = [0; 16];
+    let (mut alloc, stats) = ggtt::HoleAllocator::scan(&mut table, 0, 128, &mut bits,
+        Some((0x80000000, 0x80001000)), 8).unwrap();
+    assert_eq!(stats.live, 128);
+    assert!(alloc.allocate(1).is_none());
+}
+
+#[test]
+fn live_ring_can_wrap_without_overwriting_the_consumer() {
+    // Worst case is a page-pitched bulk command plus a short linear tail.
+    let mut cmds = [0; 20];
+    let dw = mi::xy_fast_copy_blt(&mut cmds, 0x200000, 0x800000, 65540);
+    let batch = (spans::MAX_COPIES * dw + 8) * 4;
+    assert!(batch <= lrc::RING_BYTES / 2);
+    for tail in (0..lrc::RING_BYTES).step_by(8) {
+        if tail + batch > lrc::RING_BYTES {
+            assert!(batch < tail);
+        }
+    }
+}
+
+#[test]
+fn guc_log_includes_header_before_advertised_regions() {
+    let params = bootseq::params(0x800000, 0x900000, 0x7d45, 8);
+    let log = params[bootseq::CTL_LOG_PARAMS];
+    let crash = ((log >> 4) & 3) + 1;
+    let event = ((log >> 6) & 15) + 1;
+    let capture = ((log >> 10) & 3) + 1;
+    assert_eq!(bootseq::EVENT_START_PAGE, 1 + crash as usize);
+    assert_eq!(bootseq::LOG_PAGES, 1 + (crash + event + capture) as usize);
+}
+
+#[test]
+fn fragmented_valid_mappings_outside_the_framebuffer_are_preserved() {
+    let mut table = FakeTable {
+        entries: (0..128).map(|i| (i, 0x80000000 + 4096 * u64::from(i) + u64::from(i & 1))).collect(),
+    };
+    let mut bits = [0; 16];
+    let (mut alloc, stats) = ggtt::HoleAllocator::scan(&mut table, 0, 128, &mut bits,
+        Some((0x40000000, 0x40400000)), 40).unwrap();
+    assert!(stats.widened);
+    assert_eq!(stats.live, 64);
+    assert!(alloc.allocate(40).is_none());
+    assert_eq!(alloc.allocate(1).unwrap().start, 0);
+    assert_eq!(alloc.allocate(1).unwrap().start, 8192);
 }

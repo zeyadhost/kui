@@ -708,3 +708,29 @@ fn boot_console_wraps_local_rows_and_preserves_public_redactions() {
     expected.draw_text(8, 72, "[redacted]", 0xc0c0c0, false);
     assert_eq!(&screen.back[24 * 256..], &expected.back[24 * 256..]);
 }
+
+#[test]
+fn failed_scanout_recovers_clean_rows_and_cursor_background_with_padded_pitch() {
+    let (w, h, pitch) = (1280, 720, 1344);
+    let mut display = vec![0xdeadbeef; pitch * h];
+    let mut fb = unsafe { Framebuffer::new(display.as_mut_ptr().cast(), w, h, pitch * 4) };
+    fb.clear(0);
+    fb.present();
+    fb.back[0] = 0xffffff;
+    fb.back[100 * w + 840] = 0x008080;
+    fb.present();
+    // A retired but misdirected copy leaves stale pixels outside the dirty row.
+    display[50 * pitch..50 * pitch + w].fill(0xff00ff);
+    fb.back[719 * w + 1279] = 0x99;
+    fb.present();
+    assert_eq!(display[50 * pitch], 0xff00ff);
+    fb.repaint_cpu();
+    fb.move_cursor(840, 100);
+    fb.move_cursor(1120, 370);
+    fb.move_cursor(1279, 719);
+    fb.present();
+    for y in 0..h {
+        assert_eq!(&display[y * pitch..y * pitch + w], &fb.back[y * w..(y + 1) * w]);
+        assert!(display[y * pitch + w..(y + 1) * pitch].iter().all(|&p| p == 0xdeadbeef));
+    }
+}

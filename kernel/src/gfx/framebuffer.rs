@@ -44,7 +44,7 @@ struct Scanout {
 
 pub struct Framebuffer {
     #[cfg(target_os = "none")]
-    gpu_present: i8,
+    gpu_present: bool,
     #[cfg(target_os = "none")]
     alternate:Option<Scanout>,
     pub width: i32,
@@ -63,7 +63,7 @@ impl Framebuffer {
         let back = vec![0x008080u32; width * height];
         Self {
             #[cfg(target_os = "none")]
-            gpu_present: 0,
+            gpu_present: false,
             #[cfg(target_os = "none")]
             alternate:None,
             width: width as i32,
@@ -81,7 +81,7 @@ impl Framebuffer {
     /// Merge a composited frame into the persistent back buffer.
     ///
     /// The back allocation must never be replaced: on Meteor Lake hardware
-    /// its pages are inserted into the GPU's GGTT once at boot, so a fresh
+    /// its pages are mapped in the copy engine once at boot, so a fresh
     /// Vec would leave the GPU reading freed heap. Compositing therefore
     /// copies back instead of swapping, keeping the allocation - and the
     /// acceleration mapping - valid for the lifetime of the desktop.
@@ -598,6 +598,30 @@ impl Framebuffer {
         }
     }
 
+    /// The proof or a failed blit can change arbitrary scanout pixels
+    /// behind the dirty tracker. Repair the device and its cursor shadow
+    /// together, even for rows that compare equal to the last frame.
+    pub fn repaint_cpu(&mut self) {
+        #[cfg(target_os = "none")]
+        { self.gpu_present = false; }
+        self.cursor = None;
+        let w = self.width as usize;
+        for (y, row) in self.back.chunks_exact(w).enumerate() {
+            unsafe {
+                core::ptr::copy_nonoverlapping(row.as_ptr(), self.mmio.add(y * self.pitch_pixels), w);
+            }
+        }
+        self.presented.get_or_insert_with(|| vec![0; self.back.len()])
+            .copy_from_slice(&self.back);
+    }
+
+    /// Keep the boot console on CPU, then force one complete first frame.
+    #[cfg(target_os = "none")]
+    pub fn start_intel_desktop(&mut self) {
+        self.presented = None;
+        self.gpu_present = crate::drivers::intel_gpu::acceleration_ready();
+    }
+
     pub fn present(&mut self) {
         self.erase_cursor();
         let w = self.width as usize;
@@ -634,7 +658,7 @@ impl Framebuffer {
         #[cfg(target_os = "none")]
         let mut gpu_spans: alloc::vec::Vec<(u32, u32, u32)> = alloc::vec::Vec::new();
         #[cfg(target_os = "none")]
-        let gpu_active = self.gpu_present >= 0 && crate::drivers::intel_gpu::acceleration_ready();
+        let gpu_active = self.gpu_present;
         for (y, (row, old)) in self
             .back
             .chunks_exact(w)
@@ -692,25 +716,10 @@ impl Framebuffer {
             old[left..right].copy_from_slice(&row[left..right]);
         }
         #[cfg(target_os = "none")]
-        if gpu_active && !gpu_spans.is_empty() {
-            if crate::drivers::intel_gpu::blit_frame(&gpu_spans, self.back.as_ptr() as u64) {
-                self.gpu_present = self.gpu_present.saturating_add(1);
-            } else {
-                // The channel died or never really worked: copy this frame on
-                // the CPU and never ask again.
-                self.gpu_present = -1;
-                for &(y, left, right) in &gpu_spans {
-                    let (y, left, right) = (y as usize, left as usize, right as usize);
-                    let row = &self.back[y * w + left..y * w + right];
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            row.as_ptr(),
-                            self.mmio.add(y * self.pitch_pixels + left),
-                            right - left,
-                        );
-                    }
-                }
-            }
+        if gpu_active && !gpu_spans.is_empty()
+            && !crate::drivers::intel_gpu::blit_frame(&gpu_spans, self.back.as_ptr() as u64)
+        {
+            self.repaint_cpu();
         }
         #[cfg(target_os = "none")]
         if let Some(next)=self.alternate.as_mut(){
