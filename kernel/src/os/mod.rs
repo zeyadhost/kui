@@ -2172,7 +2172,11 @@ impl KuiOs {
             // The sequential raster remains available on a failed submission.
             frame.finish(&mut fb.back);
         }
-        if !output.is_empty() { fb.back = output; }
+        if !output.is_empty() {
+            // Copy back, never replace: the back allocation's pages are
+            // GGTT-mapped for GPU composition and must not move.
+            fb.absorb_composited(&output);
+        }
         if down {
             // Build hit targets before dropping focus so a click uses the visible scroll offset.
             self.shell.text_focus = None;

@@ -527,6 +527,10 @@ Both diagnostics are off by default. For a one-time check, edit the Limine kerne
 
 If you see `RESTORE-FAIL`, reboot into your usual OS and report the result before trying the probe again.
 
+The optional `intel-guc=exec` entry enables bus mastering, boots GuC and checks fenced memory writes on the copy and render engines. The copy engine uses private page tables for the desktop buffers. The driver reserves the low 256 MiB of GGTT for firmware display mappings. The experimental allocator can reclaim malformed entries with reserved high bits above that window if it cannot find enough space. Use this entry only for hardware testing. Default boot is unchanged.
+
+On the Latitude 5450, press F1 to review the boot log. Look for `PROOF PASS`, `RENDER PROOF PASS`, the green upper-left fill and `SCANOUT PASS`, then `COPY PROOF PASS` and `desktop verified GPU copies`. Check `/home/intel-gpu-proof.txt` for `first desktop frame verified`. Move the pointer diagonally across a window and the background, then reopen F1. Photograph the full desktop and the proof or failure lines. A failed display check selects CPU copies and repaints the entire screen. The benchmark times a fenced copy before readback against RAM memcpy. It does not measure desktop FPS. QEMU cannot verify native execution or panel output.
+
 `make check-hardware` includes an xHCI absolute USB tablet and a test that wakes the display with pointer motion. Boot diagnostics report constant battery, AC adapter and I²C HID IDs found in ACPI tables. Method-based discovery and generic device initialization remain incomplete. Only the matching Latitude 5450 profile enables its embedded controller battery reader and clickpad driver.
 
 ## Audio and networking

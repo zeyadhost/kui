@@ -3,10 +3,22 @@
 //! The default boot does not reset the GT, enable bus mastering, acquire
 //! forcewake, write GGTT entries, load firmware or submit commands. Even the
 //! opt-in GGTT probe restores its single entry and never enables DMA.
+mod ads;
+mod bootseq;
+mod blt_vm;
+mod exec;
+pub use exec::{BackBuffer, Scanout};
+
+pub use exec::{acceleration_ready, blit_frame, late_display_write};
 mod firmware;
 mod ggtt;
+mod hxg;
+mod lrc;
+mod mi;
 mod model;
 mod probe;
+mod regs;
+mod spans;
 mod staging;
 mod wopcm;
 
@@ -40,6 +52,18 @@ pub enum FirmwareStatus {
 pub struct ProbeOptions {
     pub wopcm: bool,
     pub ggtt: bool,
+    /// Load the GuC firmware and bring up CT. Implies WOPCM access, PCI
+    /// memory space and bus mastering staying enabled, forcewake held.
+    pub guc_boot: bool,
+    /// Everything in guc_boot plus one copy-engine batch whose writes are
+    /// verified byte-exact by the CPU. The non-negotiable hardware proof.
+    pub guc_exec: bool,
+    /// Linear scanout memory for the visible fill stage, when the boot
+    /// framebuffer is available. Foreign memory: never allocated or freed.
+    pub scanout: Option<exec::Scanout>,
+    /// The compositor back buffer for copy acceleration. Its pages are
+    /// inserted pre-boot; the allocation must never move afterwards.
+    pub back: Option<exec::BackBuffer>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -50,11 +74,12 @@ pub enum WopcmFailure {
     Invalid(WopcmError),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Inventory {
     pub device_id: u16,
     pub revision: u8,
     pub mmio_base: u64,
+    pub gmch: u32,
     pub aperture_base: u64,
     pub graphics: Option<IpVersion>,
     pub media: Option<IpVersion>,
@@ -69,10 +94,46 @@ pub struct Inventory {
     pub bootstrap: Option<BootstrapPlan>,
     pub ggtt_requested: bool,
     pub ggtt_probe: Option<Result<ggtt::ProbeResult, ProbeError>>,
+    pub guc_exec_attempted: bool,
+    pub guc_proof: Option<alloc::string::String>,
 }
 
 static INVENTORY: Once<Inventory> = Once::new();
 static STAGED: Once<StagedBuffers> = Once::new();
+static EVIDENCE: spin::Mutex<alloc::vec::Vec<alloc::string::String>> =
+    spin::Mutex::new(alloc::vec::Vec::new());
+
+/// Append one evidence line from the exec path; mirrored to serial by callers.
+pub(crate) fn evidence_push(line: alloc::string::String) {
+    let mut lines = EVIDENCE.lock();
+    if lines.len() < 240 {
+        lines.push(line);
+    }
+}
+
+/// Exec-path evidence for on-screen capture on hardware without a serial port.
+pub fn evidence() -> alloc::vec::Vec<alloc::string::String> {
+    EVIDENCE.lock().clone()
+}
+
+/// Persist evidence to the writable home volume so a hardware run can be
+/// documented after the desktop comes up. Best effort: never fails boot.
+pub fn flush_evidence() {
+    let lines = EVIDENCE.lock().clone();
+    if lines.is_empty() {
+        return;
+    }
+    let mut text = alloc::string::String::new();
+    for line in &lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    let _ = crate::home::with(|fs| {
+        let handle = fs.open("/home/intel-gpu-proof.txt", 1 | 64 | 512, 0o644, 1000)?;
+        fs.write(&handle, text.as_bytes())?;
+        Ok(())
+    });
+}
 
 impl Inventory {
     /// Keep the short boot and Hardware readouts consistent on machines without serial.
@@ -139,7 +200,11 @@ pub fn init(
     };
     let mmio = dev.read_bar(0);
     let aperture = dev.read_bar(2);
-    let ggtt = GgttLayout::from_gmch(dev.read32(0x50));
+    // Every supported device is graphics IP 12.70, where xe sizes the GGTT
+    // as a fixed 8 MiB table / 4 GiB aperture regardless of what GMCH
+    // reports; the register value is evidence, not a sizing input.
+    let gmch = dev.read32(0x50);
+    let ggtt = Some(GgttLayout::meteor_lake());
     let firmware_mapping = match (ggtt, firmware) {
         (Some(layout), FirmwareStatus::Ready(info)) => FirmwareMapping::new(layout, &info),
         _ => None,
@@ -154,6 +219,7 @@ pub fn init(
     };
     let mut status = Inventory {
         device_id: dev.device_id,
+        gmch,
         revision: dev.read32(0x08) as u8,
         mmio_base: mmio.base,
         aperture_base: aperture.base,
@@ -170,6 +236,8 @@ pub fn init(
         bootstrap: None,
         ggtt_requested: options.ggtt,
         ggtt_probe: None,
+        guc_exec_attempted: false,
+        guc_proof: None,
     };
     // Linux validates these Gen8+ BAR layouts before using the GGTT. Do not
     // touch even read-only registers through an unexpected PCI aperture.
@@ -256,7 +324,12 @@ pub fn init(
             }
         }
     }
-    let status = *INVENTORY.call_once(|| status);
+    if options.guc_boot || options.guc_exec {
+        status.guc_exec_attempted = true;
+        let outcome = attempt_guc_exec(dev, &status, parsed, options);
+        status.guc_proof = Some(outcome);
+    }
+    let status = INVENTORY.call_once(|| status).clone();
     crate::serial_println!(
         "[intel-gpu] Meteor Lake {:04x} rev {:02x}, MMIO {:#x}, aperture {:#x}",
         status.device_id,
@@ -371,12 +444,66 @@ pub fn init(
         }
         None => crate::serial_println!("[intel-gpu] GGTT hardware writes disabled"),
     }
-    crate::serial_println!("[intel-gpu] native execution disabled; CPU rendering active");
+    match (status.guc_exec_attempted, status.guc_proof.as_deref()) {
+        (true, Some(line)) => crate::serial_println!("[intel-gpu] exec outcome: {}", line),
+        (true, None) => crate::serial_println!("[intel-gpu] exec attempted without outcome"),
+        _ => crate::serial_println!("[intel-gpu] native execution disabled; CPU rendering active"),
+    }
     Some(status)
 }
 
+/// Opt-in GuC boot/exec attempt. Preconditions mirror the conservative probe
+/// gates; every failure is evidence, not a hang. PCI memory space and bus
+/// mastering stay enabled on success paths that need the GPU alive.
+fn attempt_guc_exec(
+    dev: &PciDevice,
+    status: &Inventory,
+    parsed: Option<firmware::GuC>,
+    options: ProbeOptions,
+) -> alloc::string::String {
+    let missing = |what: &str| alloc::format!("exec skipped: {what}");
+    let Some(guc) = parsed else {
+        return missing("firmware unavailable");
+    };
+    let Some(layout) = status.ggtt else {
+        return missing("GGTT layout unavailable");
+    };
+    if status.graphics.is_none() {
+        return missing("graphics IP undetected");
+    }
+    if status.mmio_base == 0 || status.mmio_base & (BAR0_MMIO_BYTES - 1) != 0 {
+        return missing("BAR0 unexpected");
+    }
+    // Bus mastering is required for GPU DMA. Unlike the probe path it stays
+    // enabled: the loaded firmware owns the GT after this point.
+    let command = dev.read32(0x04) as u16;
+    dev.write32(0x04, u32::from(command) | 0x6);
+    fence(Ordering::SeqCst);
+    if dev.read32(0x04) & 0x6 != 0x6 {
+        return missing("PCI memory/bmaster refused");
+    }
+    match exec::run(
+        status.mmio_base,
+        status.aperture_base,
+        status.device_id,
+        status.revision,
+        &guc,
+        layout,
+        options.scanout,
+        if options.guc_exec { options.back } else { None },
+        options.guc_exec,
+        status.gmch,
+    ) {
+        Ok(outcome) if outcome.passed && options.guc_exec => {
+            alloc::format!("PROOF PASS {}", outcome.detail)
+        }
+        Ok(outcome) => alloc::format!("boot ok ({})", outcome.detail),
+        Err(fail) => alloc::format!("exec failed: {:?}", fail),
+    }
+}
+
 pub fn inventory() -> Option<Inventory> {
-    INVENTORY.get().copied()
+    INVENTORY.get().cloned()
 }
 
 fn read_register(base: u64, offset: u64) -> u32 {
