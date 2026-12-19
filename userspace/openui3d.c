@@ -1009,7 +1009,13 @@ static void handle_input(O3App *app,kui_window_input *in) {
 static void draw_hud(O3App *app) {
     char buf[160];
     rect(app,0,0,O3W,24,0x081018,.76f);
-    text_clip(app,8,4,app->title[0]?app->title:"OpenUI 3D",0xf0f7fb,20);
+    const char *scene_title=app->title[0]?app->title:"OpenUI 3D";
+    if(strlen(scene_title)<=20)text_clip(app,8,4,scene_title,0xf0f7fb,20);
+    else {
+        char hud_title[24];
+        snprintf(hud_title,sizeof hud_title,"%.23s",scene_title);
+        text_tight(app,8,4,hud_title,0xf0f7fb);
+    }
     snprintf(buf,sizeof buf,"%.0f/%.0f FPS %dT",app->fps,app->headroom,app->rr.tri_count);
     text_clip(app,176,4,buf,0x9fc3d5,17);
     rect(app,0,O3H-18,O3W,18,0x081018,.7f);
