@@ -36,10 +36,26 @@ typedef struct { int32_t x, y, buttons, key, flags, press_x, press_y; } kui_wind
 static inline int kui_poll_window(unsigned id, kui_window_input *input) {
     return syscall(KUI_SURFACE, 6, input, id);
 }
+typedef struct {
+    int32_t x, y, buttons, key, flags, press_x, press_y, modifiers, wheel;
+} kui_raw_input;
+static inline int kui_poll_raw(unsigned id, kui_raw_input *input) {
+    return syscall(KUI_SURFACE, 7, input, id);
+}
 static inline int kui_close(unsigned id) {
     return syscall(KUI_SURFACE, 4, 0, id);
 }
 static inline int kui_viewport(unsigned id, int32_t size[2]) {
     return syscall(KUI_SURFACE, 5, size, id);
+}
+static inline int kui_title(unsigned id, const char *title) {
+    return syscall(KUI_SURFACE, 8, title, id);
+}
+static inline int kui_raise(unsigned id) {
+    return syscall(KUI_SURFACE, 9, 0, id);
+}
+#define KUI_SURFACE_BORDERLESS 1
+static inline int kui_surface_flags(unsigned id, unsigned flags) {
+    return syscall(KUI_SURFACE, 10, flags, id);
 }
 #endif

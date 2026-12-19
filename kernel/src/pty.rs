@@ -192,6 +192,31 @@ impl Handle {
             p.input.len()
         }
     }
+    pub fn poll(&self, events: i16) -> i16 {
+        let p = self.0.pair.lock();
+        let readable = if self.is_master() {
+            !p.output.is_empty() || p.had_peer && p.slaves == 0
+        } else {
+            !p.input.is_empty() || !p.master_open
+        };
+        let queued = if self.is_master() {
+            p.input.len() + p.pending.len()
+        } else {
+            p.output.len()
+        };
+        let writable = if self.is_master() {
+            p.master_open && queued < CAP
+        } else {
+            p.master_open && queued < CAP
+        };
+        (if readable { events & 1 } else { 0 })
+            | (if writable { events & 4 } else { 0 })
+            | if self.is_master() && p.had_peer && p.slaves == 0 || !self.is_master() && !p.master_open {
+                16
+            } else {
+                0
+            }
+    }
     pub fn read(
         &self,
         n: usize,

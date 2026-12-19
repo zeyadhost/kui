@@ -78,6 +78,7 @@ fn child(cmd: &Command, n: usize, identity: i64, prev: i64, pair: [i32; 2]) -> !
         }
         .as_ptr(),
         c"TERM=xterm".as_ptr(),
+        c"DISPLAY=:0".as_ptr(),
         c"SHELL=/bin/ash".as_ptr(),
         core::ptr::null(),
     ];

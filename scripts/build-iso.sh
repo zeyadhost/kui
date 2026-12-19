@@ -64,7 +64,7 @@ else
 fi
 bash scripts/build-tools.sh
 bash scripts/gpu-assets.sh
-for app in audio files paint resolve glmark2; do
+for app in audio files paint resolve glmark2 x11-server; do
   build/tools/sdk/bin/musl-gcc -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie -Wl,-z,separate-code \
     -o "$ISO_ROOT/boot/$app.elf" "userspace/$app.c" -lm
 done
@@ -84,10 +84,15 @@ build/tools/sdk/bin/musl-gcc -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie
 cp build/tools/busybox "$ISO_ROOT/boot/busybox.elf"
 cp build/tools/tcc "$ISO_ROOT/boot/tcc.elf"
 python3 scripts/pack-sdk.py "$ISO_ROOT/boot/sdk.bin"
+bash scripts/build-emacs-gui.sh
+cp build/x11/xdemo "$ISO_ROOT/boot/xdemo.elf"
+if [[ -f build/emacs/emacs && -f build/emacs/emacs.pdmp ]]; then
+  python3 scripts/pack-emacs.py build/emacs/emacs build/emacs/emacs.pdmp build/emacs-src "$ISO_ROOT/boot/emacs.bin"
+fi
 mkdir -p "$ISO_ROOT/userspace-source"
 cp build/gpu/glmark.tar.gz userspace/{glmark2.c,kui3d.h} scripts/{glmark_mesh.py,gpu-assets.sh,build-gpu.sh} "$ISO_ROOT/userspace-source/"
 cp -r gpu "$ISO_ROOT/userspace-source/"
-cp build/tools/{busybox.tar.bz2,musl.tar.gz,tcc.tar.bz2} scripts/build-tools.sh scripts/pack-sdk.py userspace/{hello.c,paint.c,kui.h} "$ISO_ROOT/userspace-source/"
+cp build/tools/{busybox.tar.bz2,musl.tar.gz,tcc.tar.bz2} scripts/build-tools.sh scripts/pack-sdk.py userspace/{hello.c,paint.c,kui.h,x11-server.c,x11font.h,x11colors.h} "$ISO_ROOT/userspace-source/"
 cp build/tools/{bearssl.tar.gz,cacert-2026-12-03.pem} userspace/{fetch.c,https.h,esp_at.h,monid.c,monid.h,reddit.h,desk-tools.h,resolve.c,gateway.c,pair.h,gateway-json.h,gateway-stream.h} build/gateway-prompt.h "$ISO_ROOT/userspace-source/"
 cp assets/Wat-LICENSE "$ISO_ROOT/userspace-source/"
 cp build/tools/bearssl-0.6/LICENSE.txt "$ISO_ROOT/userspace-source/bearssl-LICENSE"
@@ -95,6 +100,15 @@ if [[ ${KUI_WIFI_PROBE:-0} == 1 ]]; then cp assets/smoltcp-LICENSE "$ISO_ROOT/us
 cp build/tools/musl-1.2.5/COPYRIGHT "$ISO_ROOT/userspace-source/musl-COPYRIGHT"
 cp build/tools/busybox-1.36.1/{LICENSE,.config} "$ISO_ROOT/userspace-source/"
 cp build/tools/tcc-0.9.27/COPYING "$ISO_ROOT/userspace-source/tcc-COPYING"
+mkdir -p "$ISO_ROOT/userspace-source/x11-licenses"
+for package in emacs-30.1 ncurses-6.5 libX11-1.8.12 libxcb-1.17.0 xcb-proto-1.17.0 libXau-1.0.12 libXdmcp-1.1.5 libXext-1.3.6 libICE-1.1.2 libSM-1.2.6 libXt-1.3.1 libXmu-1.2.1 libXpm-3.5.17 libXaw-1.0.16 xtrans-1.6.0 pkgconf-2.3.0; do
+  if [[ -f "build/x11/src/$package/COPYING" ]]; then
+    cp "build/x11/src/$package/COPYING" "$ISO_ROOT/userspace-source/x11-licenses/$package-COPYING"
+  fi
+done
+for license in build/x11/src/xorgproto-2024.1/COPYING-*; do
+  [[ -f "$license" ]] && cp "$license" "$ISO_ROOT/userspace-source/x11-licenses/xorgproto-${license##*/}"
+done
 build_program linux-text
 build_program compositor
 build_program linux-cat

@@ -5,7 +5,7 @@ use crate::mm::phys_to_virt;
 
 pub(super) const MAX_ARGS: usize = 32;
 const MAX_HEADERS: usize = 32;
-const MAX_PAGES: u64 = 256;
+const MAX_PAGES: u64 = 32768;
 
 fn u16_at(input: &[u8], offset: usize) -> Option<u16> {
     Some(u16::from_le_bytes(
@@ -297,9 +297,10 @@ fn linux_stack(
     if !(1..=MAX_ARGS).contains(&argv.len()) || env.len() > MAX_ARGS {
         return None;
     }
-    // Give libc and compilers room for startup and nested calls.
-    for page in 1..32 {
-        space.map_fresh(STACK - page * PAGE_SIZE, true, false)?;
+    // Reserve an 8 MiB lazily materialized main stack. Only the top page is
+    // eager because it carries argv/env and the initial auxiliary vector.
+    for page in 1..2048 {
+        space.map_anonymous(STACK - page * PAGE_SIZE)?;
     }
     let stack = space.map_fresh(STACK, true, false)?;
     let mut frame = [0; 1 + MAX_ARGS * 2 + 18];

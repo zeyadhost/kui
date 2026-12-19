@@ -120,7 +120,7 @@ fn checked_boot_asset(name: &[u8]) -> Result<Option<&'static [u8]>, ()> {
         return Ok(None);
     };
     let len = usize::try_from(file.size()).map_err(|_| ())?;
-    let max_mib = if name == b"sdk.bin" || name == b"bin.tar" { 8 } else { 2 };
+    let max_mib = if name == b"emacs.bin" { 128 } else if name == b"sdk.bin" || name == b"bin.tar" { 8 } else { 2 };
     if !(1..=max_mib * 1024 * 1024).contains(&len) || file.addr().is_null() {
         return Err(());
     }
@@ -370,6 +370,7 @@ pub extern "C" fn _start() -> ! {
     #[cfg(feature = "gpu-profile")]
     gpu_profile::init();
     task::init();
+    task::sched::xserver_job();
     #[cfg(feature = "selftest")]
     selftest::run(desktop.data.unwrap());
     let mut last_frame_tick = pic_pit::ticks();

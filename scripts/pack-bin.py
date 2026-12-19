@@ -6,10 +6,12 @@ import sys
 import tarfile
 
 boot = Path(sys.argv[1])
-programs = {name: boot / (name + ".elf") for name in ("busybox", "audio", "files", "pkg", "paint", "glmark2", "tcc", "fetch", "monid", "gateway", "resolve", "print")}
+programs = {name: boot / (name + ".elf") for name in ("busybox", "audio", "files", "pkg", "paint", "glmark2", "tcc", "fetch", "monid", "gateway", "resolve", "print", "xserver")}
 for name in ("cat", "echo", "edit", "sleep", "supervise", "netcheck"):
     programs[name] = boot / f"linux-{name}.elf"
 programs["demo"] = boot / "linux-demo.elf"
+programs["xdemo"] = boot / "xdemo.elf"
+programs["xserver"] = boot / "x11-server.elf"
 programs["dyncheck"] = boot / "dynamic-probe.elf"
 programs["words"] = boot / "linux-text.elf"
 aliases = {name: "words" for name in ("lines", "uppercase", "reverse")}

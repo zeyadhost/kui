@@ -12,9 +12,23 @@ impl KuiOs {
         {
             self.close(window.id)
         }
-        for (pid, name) in live {
+        for (pid, name, task_name) in live {
             let kind = WindowKind::Surface(pid);
-            if self.shell.windows.iter().any(|w| w.kind == kind) {
+            let borderless = surface::window_flags(pid) & surface::BORDERLESS != 0;
+            if let Some(window) = self.shell.windows.iter_mut().find(|w| w.kind == kind) {
+                if window.title != name {
+                    window.title = name;
+                }
+                window.borderless = borderless;
+                if borderless {
+                    window.rect = self.area;
+                    window.restore_rect = None;
+                    window.auto_place = false;
+                }
+                let id = window.id;
+                if surface::take_raise(pid) {
+                    self.focus(id);
+                }
                 continue;
             }
             let title = format!(
@@ -22,7 +36,15 @@ impl KuiOs {
                 name.rsplit('/').next().unwrap_or("Application"),
                 pid.0
             );
-            let win = self.create_window(kind, &title, self.center_window(528, 332));
+            let rect = if borderless {
+                self.area
+            } else if task_name == "xserver" {
+                self.center_window(1040, 682)
+            } else {
+                self.center_window(528, 332)
+            };
+            let mut win = self.create_window(kind, &title, rect);
+            win.borderless = borderless;
             self.shell.windows.push(win);
             self.shell.prompt_focused = false;
         }
@@ -64,7 +86,7 @@ pub(super) fn paint(fb: &mut Framebuffer, id: surface::Id, r: Rect, state: Clien
             .filter(|m| state.focused && area.contains(m.x, m.y))
             .map_or([-1, -1, 0], |m| {
                 let [x, y] = map(m.x, m.y);
-                [x, y, m.left as i32 | (m.right as i32) << 1]
+                [x, y, m.left as i32 | (m.right as i32) << 1 | (m.middle as i32) << 2]
             });
         let press = state
             .press
@@ -75,6 +97,7 @@ pub(super) fn paint(fb: &mut Framebuffer, id: surface::Id, r: Rect, state: Clien
             press,
             flags: state.teal.is_some() as i32 * surface::TEAL
                 | state.focused as i32 * surface::FOCUSED,
+            wheel: if state.focused { i32::from(crate::drivers::ps2::take_wheel()) } else { 0 },
         }
     }) else {
         return;

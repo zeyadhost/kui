@@ -122,6 +122,7 @@ pub(super) struct OsWindow {
     pub expect_setup: bool,
     pub fit_content: bool,
     pub auto_place: bool,
+    pub borderless: bool,
 }
 
 impl OsWindow {
@@ -151,6 +152,7 @@ impl OsWindow {
             expect_setup: false,
             fit_content: false,
             auto_place: true,
+            borderless: false,
         }
     }
 

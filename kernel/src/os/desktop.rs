@@ -235,31 +235,45 @@ impl KuiOs {
         let press = self.shell.pressed
             .filter(|(w, _, _)| *w == id && pointed)
             .map(|(_, x, y)| (x, y));
-        let chrome = draw_window_frame(
-            fb,
-            win.rect,
-            &win.title,
-            window_icon(style, win.kind, &win.title, win.pinned_name.as_deref()),
-            active,
-            win.restore_rect.is_some(),
-            win.streaming,
-            match win.kind {
-                WindowKind::Surface(_) | WindowKind::Terminal | WindowKind::Files | WindowKind::Viewer(_) => WindowFooter::ResizeOnly,
-                #[cfg(feature = "lab-https")]
-                WindowKind::Wifi => WindowFooter::None,
-                WindowKind::About | WindowKind::Wat | WindowKind::Desk(_) | WindowKind::Reddit => WindowFooter::None,
-                WindowKind::Run | WindowKind::Power(_) | WindowKind::Gateway
-                    if controls.is_compact() => WindowFooter::ResizeOnly,
-                _ => WindowFooter::Status,
-            },
-            style,
-            &base,
-            CaptionInput {
-                pointer: pointed.then_some((mouse.x, mouse.y)),
-                press: press.filter(|_| mouse.left),
-                button_down: mouse.left,
-            },
-        );
+        let borderless_surface = win.borderless && matches!(win.kind, WindowKind::Surface(_));
+        let chrome = if borderless_surface {
+            let zero = Rect::new(0, 0, 0, 0);
+            WindowChromeRects {
+                titlebar: zero,
+                body: win.rect,
+                statusbar: zero,
+                btn_min: zero,
+                btn_max: zero,
+                btn_close: zero,
+                resize_grip: None,
+            }
+        } else {
+            draw_window_frame(
+                fb,
+                win.rect,
+                &win.title,
+                window_icon(style, win.kind, &win.title, win.pinned_name.as_deref()),
+                active,
+                win.restore_rect.is_some(),
+                win.streaming,
+                match win.kind {
+                    WindowKind::Surface(_) | WindowKind::Terminal | WindowKind::Files | WindowKind::Viewer(_) => WindowFooter::ResizeOnly,
+                    #[cfg(feature = "lab-https")]
+                    WindowKind::Wifi => WindowFooter::None,
+                    WindowKind::About | WindowKind::Wat | WindowKind::Desk(_) | WindowKind::Reddit => WindowFooter::None,
+                    WindowKind::Run | WindowKind::Power(_) | WindowKind::Gateway
+                        if controls.is_compact() => WindowFooter::ResizeOnly,
+                    _ => WindowFooter::Status,
+                },
+                style,
+                &base,
+                CaptionInput {
+                    pointer: pointed.then_some((mouse.x, mouse.y)),
+                    press: press.filter(|_| mouse.left),
+                    button_down: mouse.left,
+                },
+            )
+        };
         let status = chrome.statusbar;
         let status_button_h = if controls.is_compact() { 18 } else { 16 };
         let pointer = pointed.then_some((mouse.x, mouse.y));

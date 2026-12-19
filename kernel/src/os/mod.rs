@@ -977,6 +977,14 @@ impl KuiOs {
         self.state.poll_stopwatch_recovery();
         self.sync_offline_workspace();
         self.state.run_tasks(now);
+        while let Some(raw) = ps2::pop_raw_key() {
+            if let Some(WindowKind::Surface(pid)) = self
+                .active_id()
+                .and_then(|id| self.shell.windows.iter().find(|w| w.id == id).map(|w| w.kind))
+            {
+                crate::task::sched::tty::surface::key(pid, raw);
+            }
+        }
         while let Some(key) = ps2::pop_key() {
             self.handle_key(key);
         }
@@ -1617,10 +1625,17 @@ impl KuiOs {
         if let Some(WindowKind::Surface(pid))=self.active_id().and_then(|id|self.shell.windows.iter().find(|w|w.id==id).map(|w|w.kind)) {
             let code=match key {
                 KeyEvent::Escape=>Some(27),KeyEvent::Enter=>Some(13),
+                KeyEvent::Tab=>Some(9),
                 KeyEvent::Up=>Some(0x101),KeyEvent::Down=>Some(0x102),
+                KeyEvent::Left=>Some(0x103),KeyEvent::Right=>Some(0x104),
+                KeyEvent::Home=>Some(0x105),KeyEvent::End=>Some(0x106),
+                KeyEvent::Delete=>Some(0x107),KeyEvent::PageUp=>Some(0x108),
+                KeyEvent::PageDown=>Some(0x109),
                 KeyEvent::Backspace=>Some(8),
                 KeyEvent::Char(c)=>Some(c as i32),
-                KeyEvent::Interrupt=>{crate::task::kill_user(pid.0);return},
+                KeyEvent::SelectAll=>Some(1),
+                KeyEvent::Interrupt=>Some(3),
+                KeyEvent::Eof=>Some(4),
                 _=>None,
             };
             if let Some(code)=code {crate::task::sched::tty::surface::key(pid,code);return}

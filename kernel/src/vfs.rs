@@ -8,8 +8,9 @@ use crate::home;
 use alloc::string::String;
 use pipe::End;
 extern crate alloc;
-use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use alloc::{collections::VecDeque, string::ToString, sync::{Arc, Weak}, vec::Vec};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use spin::Mutex;
 pub const DATA_ROOT: &str = "/data/";
 pub const PATH_MAX: usize = 256;
 pub const EBADF: i64 = -9;
@@ -20,6 +21,44 @@ const EMFILE: i64 = -24;
 const EROFS: i64 = -30;
 const ESPIPE: i64 = -29;
 pub const MAX_FDS: usize = 64;
+
+pub struct TimerFd {
+    pub clock: u8,
+    pub nonblock: AtomicBool,
+    pub state: Mutex<TimerFdState>,
+}
+
+pub struct TimerFdState {
+    pub deadline: u64,
+    pub interval: u64,
+    pub unread: u64,
+}
+
+pub struct UnixListener {
+    pub path: String,
+    pub listening: bool,
+    pub backlog: usize,
+    pub nonblock: AtomicBool,
+    pub pending: VecDeque<(End, End)>,
+}
+
+static UNIX_BINDINGS: Mutex<Vec<(String, Weak<Mutex<UnixListener>>)>> = Mutex::new(Vec::new());
+
+fn unix_binding(path: &str) -> Option<Arc<Mutex<UnixListener>>> {
+    let mut bindings = UNIX_BINDINGS.lock();
+    bindings.retain(|(_, weak)| weak.strong_count() != 0);
+    bindings
+        .iter()
+        .find(|(name, _)| name == path)
+        .and_then(|(_, weak)| weak.upgrade())
+}
+
+pub fn unix_unbind(path: &str) {
+    UNIX_BINDINGS
+        .lock()
+        .retain(|(name, weak)| name != path || weak.strong_count() == 0);
+}
+
 
 #[derive(Clone, Copy)]
 pub struct File {
@@ -35,6 +74,9 @@ enum Descriptor {
     Pipe(End),
     Pty(pty::Handle),
     Socket(End, End),
+    UnixNew,
+    UnixListener(Arc<Mutex<UnixListener>>),
+    TimerFd(Arc<TimerFd>),
     #[cfg(target_os = "none")]
     Inet(crate::net::socket::Handle),
     Output(u8),
@@ -93,6 +135,9 @@ impl Files {
             Descriptor::Local(h) => h.flags(),
             Descriptor::Pipe(end) => u64::from(end.writer) | nonblock(pipes.nonblock(*end)),
             Descriptor::Socket(r, _) => 2 | nonblock(pipes.nonblock(*r)),
+            Descriptor::UnixNew => 2,
+            Descriptor::UnixListener(h) => 2 | nonblock(h.lock().nonblock.load(Relaxed)),
+            Descriptor::TimerFd(t) => nonblock(t.nonblock.load(Relaxed)),
             Descriptor::Pty(h) => 2 | nonblock(h.nonblock()),
             #[cfg(target_os = "none")]
             Descriptor::Inet(h) => 2 | nonblock(h.lock().nonblock),
@@ -115,6 +160,9 @@ impl Files {
                 pipes.set_nonblock(*r, enabled);
                 pipes.set_nonblock(*w, enabled);
             }
+            Descriptor::UnixListener(h) => h.lock().nonblock.store(enabled, Relaxed),
+            Descriptor::TimerFd(t) => t.nonblock.store(enabled, Relaxed),
+            Descriptor::UnixNew if enabled => return Err(EINVAL),
             Descriptor::Pty(h) => h.set_nonblock(enabled),
             #[cfg(target_os = "none")]
             Descriptor::Inet(h) => h.lock().nonblock = enabled,
@@ -217,6 +265,149 @@ impl Files {
             None
         }
     }
+    pub fn attach_unix(&mut self, flags: u64) -> Result<i64, i64> {
+        self.allocate(Descriptor::UnixNew, flags)
+    }
+
+    pub fn unix_new(&self, fd: u64) -> bool {
+        matches!(self.slots.get(fd as usize), Some(Some(Descriptor::UnixNew)))
+    }
+
+    pub fn unix_listener(&self, fd: u64) -> Option<Arc<Mutex<UnixListener>>> {
+        if let Descriptor::UnixListener(h) = self.slots.get(fd as usize)?.as_ref()? {
+            Some(h.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn attach_timerfd(&mut self, clock: u8, flags: u64) -> Result<i64, i64> {
+        let timer = Arc::new(TimerFd {
+            clock,
+            nonblock: AtomicBool::new(flags & 0x800 != 0),
+            state: Mutex::new(TimerFdState {
+                deadline: 0,
+                interval: 0,
+                unread: 0,
+            }),
+        });
+        self.allocate(Descriptor::TimerFd(timer), flags)
+    }
+
+    pub fn timerfd(&self, fd: u64) -> Option<Arc<TimerFd>> {
+        if let Descriptor::TimerFd(t) = self.slots.get(fd as usize)?.as_ref()? {
+            Some(t.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn unix_bind(&mut self, fd: u64, path: &str) -> Result<i64, i64> {
+        if path.len() >= 108 || !path.starts_with('/') {
+            return Err(EINVAL);
+        }
+        {
+            let mut bindings = UNIX_BINDINGS.lock();
+            bindings.retain(|(_, weak)| weak.strong_count() != 0);
+            if bindings.iter().any(|(name, _)| name == path) {
+                return Err(-98);
+            }
+            let listener = Arc::new(Mutex::new(UnixListener {
+                path: path.to_string(),
+                listening: false,
+                backlog: 0,
+                nonblock: AtomicBool::new(false),
+                pending: VecDeque::new(),
+            }));
+            bindings.push((path.to_string(), Arc::downgrade(&listener)));
+            match self.get(fd)? {
+                Descriptor::UnixNew => {
+                    *self.get(fd)? = Descriptor::UnixListener(listener);
+                    Ok(0)
+                }
+                _ => Err(EINVAL),
+            }
+        }
+    }
+
+    pub fn unix_listen(&mut self, fd: u64, backlog: u64) -> Result<i64, i64> {
+        let Some(listener) = self.unix_listener(fd) else {
+            return Err(if self.valid(fd) { -95 } else { EBADF });
+        };
+        let mut listener = listener.lock();
+        listener.listening = true;
+        listener.backlog = (backlog as usize).clamp(1, 32);
+        Ok(0)
+    }
+
+    pub fn unix_connect(
+        &mut self,
+        fd: u64,
+        path: &str,
+        pipes: &mut pipe::Pipes,
+    ) -> Result<i64, i64> {
+        if !matches!(self.get(fd)?, Descriptor::UnixNew) {
+            return Err(-106);
+        }
+        let listener = unix_binding(path).ok_or(-111i64)?;
+        let (server_read, client_write) = pipes.pair(false)?;
+        let (client_read, server_write) = match pipes.pair(false) {
+            Ok(pair) => pair,
+            Err(error) => {
+                pipes.close(server_read);
+                pipes.close(client_write);
+                return Err(error);
+            }
+        };
+        {
+            let mut listener = listener.lock();
+            if !listener.listening {
+                pipes.close(server_read);
+                pipes.close(client_write);
+                pipes.close(client_read);
+                pipes.close(server_write);
+                return Err(-111);
+            }
+            if listener.pending.len() >= listener.backlog {
+                pipes.close(server_read);
+                pipes.close(client_write);
+                pipes.close(client_read);
+                pipes.close(server_write);
+                return Err(-11);
+            }
+            listener.pending.push_back((server_read, server_write));
+        }
+        *self.get(fd)? = Descriptor::Socket(client_read, client_write);
+        Ok(0)
+    }
+
+    pub fn unix_accept(
+        &mut self,
+        fd: u64,
+        flags: u64,
+        pipes: &mut pipe::Pipes,
+    ) -> Result<i64, i64> {
+        let Some(listener) = self.unix_listener(fd) else {
+            return Err(if self.valid(fd) { -95 } else { EBADF });
+        };
+        let Some((r, w)) = listener.lock().pending.pop_front() else {
+            return Err(-11);
+        };
+        if flags & 0x800 != 0 {
+            pipes.set_nonblock(r, true);
+            pipes.set_nonblock(w, true);
+        }
+        self.allocate(Descriptor::Socket(r, w), flags)
+    }
+
+    pub fn stream_socket(&self, fd: u64) -> Option<(End, End)> {
+        if let Descriptor::Socket(r, w) = self.slots.get(fd as usize)?.as_ref()? {
+            Some((*r, *w))
+        } else {
+            None
+        }
+    }
+
     pub fn pipe_end(&self, fd: u64) -> Option<End> {
         match self.slots.get(fd as usize)? {
             Some(Descriptor::Pipe(end)) => Some(*end),

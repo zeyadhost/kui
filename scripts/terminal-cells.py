@@ -12,14 +12,14 @@ def mask(data, cutoff):
 chars = {mask(atlas[i:i+128], cutoff): chr(32+i//128)
          for i in range(0, len(atlas), 128) for cutoff in range(70, 126, 5)}
 
-def rows(image):
-    pixels = subprocess.check_output([shutil.which("magick") or "convert", str(image), "-crop", "304x342+317+171",
+def rows(image, width=304):
+    pixels = subprocess.check_output([shutil.which("magick") or "convert", str(image), "-crop", f"{width}x342+317+171",
                                       "+repage", "-depth", "8", "gray:-"])
     def cell(x, y):
-        data = b"".join(pixels[i:i+8] for i in range(y*304+x, (y+16)*304+x, 304))
+        data = b"".join(pixels[i:i+8] for i in range(y*width+x, (y+16)*width+x, width))
         bits = mask(data, 90)
         if bits.bit_count() > 64:  # inverse video on the selected row
             bits = mask(data, 159) ^ int.from_bytes(bytes([1]) * 128, "big")
         best = min(chars, key=lambda m: (m ^ bits).bit_count())
         return chars[best] if (best ^ bits).bit_count() <= 3 else "?"
-    return ["".join(cell(x,y) for x in range(0,304,8)).rstrip() for y in range(0,342,18)]
+    return ["".join(cell(x,y) for x in range(0,width,8)).rstrip() for y in range(0,342,18)]

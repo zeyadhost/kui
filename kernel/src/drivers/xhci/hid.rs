@@ -175,6 +175,7 @@ struct InputEndpoint {
     pending: u64,
     buttons: u8,
     keys: [u8; 6],
+    modifiers: u8,
     super_held: bool,
     super_tap: bool,
 }
@@ -214,6 +215,7 @@ impl InputEndpoint {
                 ps2::usb_mouse_motion(
                     read_volatile(data.add(1)) as i8,
                     read_volatile(data.add(2)) as i8,
+                    if length >= 4 { read_volatile(data.add(3)) as i8 } else { 0 },
                 );
             },
             DeviceKind::Keyboard if length >= 8 => {
@@ -230,14 +232,28 @@ impl InputEndpoint {
                     ps2::super_tap();
                 }
                 self.super_held = super_held;
-                if !keys.iter().any(|&key| (1..=3).contains(&key)) {
+                ps2::usb_modifiers(modifiers);
+                for bit in 0..8 {
+                    if modifiers & (1 << bit) != self.modifiers & (1 << bit) {
+                        ps2::usb_raw_key(0xe0 + bit, modifiers & (1 << bit) != 0);
+                    }
+                }
+                self.modifiers = modifiers;
+                let rollover = keys.iter().any(|&key| (1..=3).contains(&key));
+                for &key in self.keys.iter().filter(|&&key| key != 0) {
+                    if rollover || !keys.contains(&key) {
+                        ps2::usb_raw_key(key, false);
+                    }
+                }
+                if rollover {
+                    self.keys = [0; 6];
+                } else {
                     for (index, &key) in keys.iter().enumerate() {
-                        if !super_held
-                            && key != 0
-                            && !self.keys.contains(&key)
-                            && !keys[..index].contains(&key)
-                        {
-                            ps2::usb_key(key, modifiers);
+                        if key != 0 && !self.keys.contains(&key) && !keys[..index].contains(&key) {
+                            ps2::usb_raw_key(key, true);
+                            if !super_held {
+                                ps2::usb_key(key, modifiers);
+                            }
                         }
                     }
                     self.keys = keys;
@@ -503,6 +519,7 @@ impl XhciState {
                 pending: 0,
                 buttons: 0,
                 keys: [0; 6],
+                modifiers: 0,
                 super_held: false,
                 super_tap: false,
             });

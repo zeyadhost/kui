@@ -192,3 +192,10 @@ check-desktop: iso check-clock
 	python3 scripts/check-pulse.py
 	python3 scripts/check-files.py
 	python3 scripts/check-viewers.py
+
+.PHONY: check-x11 check-emacs-gui
+check-x11: iso
+	python3 scripts/check-x11.py
+
+check-emacs-gui: iso
+	python3 scripts/check-emacs-gui.py

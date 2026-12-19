@@ -77,6 +77,7 @@ enum Action {
     App(String),
     Prompt(&'static str),
     RestartDesktop,
+    Emacs,
 }
 
 struct Entry {
@@ -251,6 +252,7 @@ impl KuiOs {
                     Entry::new("Examples", IconKind::App, Action::Page(Page::Examples)),
                     Entry::new("Open file...", Folder, Window(WindowKind::Files)),
                     Entry::new("Terminal", IconKind::Console, Window(WindowKind::Terminal)),
+                    Entry::new("GNU Emacs", IconKind::App, Action::Emacs),
                     Entry::new("Event Recorder", Events, App("events".into())),
                     Entry::new("OpenUI", OpenUi, Window(WindowKind::Monitor)),
                     Entry::new("Gateway setup", Gateway, Window(WindowKind::Gateway)),
@@ -353,6 +355,9 @@ impl KuiOs {
             Action::App(app) => self.open_app(&app),
             Action::Prompt(prompt) => self.send_prompt(prompt),
             Action::RestartDesktop => self.restart_shell(),
+            Action::Emacs => {
+                crate::task::emacs_job();
+            }
         }
     }
 
