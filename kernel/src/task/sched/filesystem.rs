@@ -567,6 +567,16 @@ impl Scheduler {
                     put(img, b, &uid.to_le_bytes())?;
                     Ok(1)
                 }
+                // musl seteuid/setegid use setresuid/setresgid when opening
+                // authorized_keys. All six IDs equal the task's single UID.
+                // A 32-bit -1 leaves a field unchanged. No transitions here.
+                117 | 119 => {
+                    if [a, b, c].iter().all(|&id| id as u32 == u32::MAX || id as u32 == uid) {
+                        Ok(0)
+                    } else {
+                        Err(-1)
+                    }
+                }
                 96 | 201 | 228 if nr != 228 || matches!(a, 0 | 5) => {
                     let secs = crate::drivers::rtc::unix_seconds().ok_or(-5i64)?;
                     let pair = [secs.to_le_bytes(), 0u64.to_le_bytes()];

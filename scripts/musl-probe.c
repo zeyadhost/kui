@@ -60,6 +60,8 @@ int main(void) {
     CHECK(close(master) == 0 && close(slave) == 0);
     CHECK(stat(name, &pts) == -1 && errno == ENOENT);
     CHECK(setgid(1001) == -1 && setgroups(0, NULL) == -1 && getgid() == 1000);
+    CHECK(seteuid(getuid()) == 0 && setegid(getgid()) == 0);
+    CHECK(seteuid(0) == -1 && errno == EPERM && setegid(0) == -1 && errno == EPERM);
     struct sigaction chld = {.sa_handler=child_exited, .sa_flags=SA_NOCLDSTOP};
     CHECK(sigaction(SIGCHLD, &chld, NULL) == 0);
     int child = fork(), child_status;
