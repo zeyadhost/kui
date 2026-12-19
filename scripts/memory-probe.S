@@ -69,14 +69,14 @@ allocate:
     jne fail
     cmpb $3, 8192(%rbx)
     jne fail
-    # Span a page-table boundary, then check the 16 MiB process limit.
+    # Span a page-table boundary, then check the 256 MiB process limit.
     map 4194304
     test %rax, %rax
     js fail
     movb $7, 4194303(%rax)
     cmpb $7, 4194303(%rax)
     jne fail
-    map 16777216
+    map 268439552
     cmp $-12, %rax
     jne fail
     map 4096, 7

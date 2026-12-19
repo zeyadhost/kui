@@ -13,20 +13,18 @@ const ENOMEM: u64 = (-12i64) as u64;
 
 impl UserImage {
     fn free_mmap(&self, count: u64) -> Option<u64> {
-        let hint = self.mmap_hint().load(Ordering::Relaxed).min(PAGES - 1);
-        for (lo, hi) in [(hint, PAGES), (0, hint)] {
-            let mut free = 0;
-            for i in lo..hi {
-                if paging::occupied(self.cr3(), BASE + i * PAGE_SIZE) {
-                    free = 0;
-                    continue;
-                }
-                free += 1;
-                if free == count {
-                    let first = i + 1 - count;
-                    self.mmap_hint().store((first + count) % PAGES, Ordering::Relaxed);
-                    return Some(BASE + first * PAGE_SIZE);
-                }
+        // First fit from the arena base: lowest-hole reuse is part of kui's
+        // mmap contract and is exercised by the kernel selftest probe.
+        let mut free = 0;
+        for i in 0..PAGES {
+            if paging::occupied(self.cr3(), BASE + i * PAGE_SIZE) {
+                free = 0;
+                continue;
+            }
+            free += 1;
+            if free == count {
+                let first = i + 1 - count;
+                return Some(BASE + first * PAGE_SIZE);
             }
         }
         None
@@ -46,7 +44,7 @@ impl UserImage {
     pub(super) fn mmap(&self, addr: u64, length: u64, prot: u64, flags: u64, offset: u64) -> u64 {
         let fixed = flags & 0x10 != 0;
         let kind = flags & 3;
-        if length == 0 || flags & 0x20 == 0 || !matches!(kind, 1 | 2) || flags & !0x33 != 0 || prot > 7 || offset != 0 {
+        if length == 0 || flags & 0x20 == 0 || !matches!(kind, 1 | 2) || flags & !0x33 != 0 || prot > 3 || offset != 0 {
             return EINVAL;
         }
         let count = length.div_ceil(PAGE_SIZE);

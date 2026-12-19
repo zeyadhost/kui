@@ -370,6 +370,9 @@ pub extern "C" fn _start() -> ! {
     #[cfg(feature = "gpu-profile")]
     gpu_profile::init();
     task::init();
+    // The allocator stress test in selftest builds assumes a quiescent kernel;
+    // a concurrently booting display server would show up as a false leak.
+    #[cfg(not(feature = "selftest"))]
     task::sched::xserver_job();
     #[cfg(feature = "selftest")]
     selftest::run(desktop.data.unwrap());

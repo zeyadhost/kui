@@ -10,7 +10,8 @@ programs = {name: boot / (name + ".elf") for name in ("busybox", "audio", "files
 for name in ("cat", "echo", "edit", "sleep", "supervise", "netcheck"):
     programs[name] = boot / f"linux-{name}.elf"
 programs["demo"] = boot / "linux-demo.elf"
-programs["xdemo"] = boot / "xdemo.elf"
+if (boot / "xdemo.elf").exists():
+    programs["xdemo"] = boot / "xdemo.elf"
 programs["xserver"] = boot / "x11-server.elf"
 programs["dyncheck"] = boot / "dynamic-probe.elf"
 programs["words"] = boot / "linux-text.elf"

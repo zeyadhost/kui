@@ -164,7 +164,7 @@ impl AddressSpace {
     }
 
     pub(super) fn map_anonymous(&self, virt: u64) -> Option<()> {
-        paging::map_anonymous(self.0, virt, 3, true)
+        paging::map_anonymous(self.0, virt, 3, false)
     }
 
     pub(super) fn map_eager(&self, virt: u64, writable: bool, executable: bool) -> Option<()> {
