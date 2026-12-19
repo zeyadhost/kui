@@ -289,6 +289,11 @@ impl KuiOs {
                     IconKind::App,
                     Action::Command("doom"),
                 ));
+                entries.push(Entry::new(
+                    "Emacs (mg)",
+                    IconKind::App,
+                    Action::Command("emacs"),
+                ));
                 entries.extend(self.apps().into_iter().map(|app| {
                     let title = if compact && app == super::KERNEL_APP {
                         String::from("System")

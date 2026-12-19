@@ -287,20 +287,17 @@ impl Files {
             r
         }
     }
-    pub fn poll(&self, fd: u64, events: i16, pipes: &pipe::Pipes, stdin_ready: bool) -> Result<i16, i64> {
+    pub fn poll(&self, fd: u64, events: i16, pipes: &pipe::Pipes) -> Result<i16, i64> {
         let desc = self
             .slots
             .get(fd as usize)
             .and_then(Option::as_ref)
             .ok_or(EBADF)?;
         Ok(match desc {
-            Descriptor::Stdin => {
-                if stdin_ready {
-                    events & 1
-                } else {
-                    0
-                }
-            }
+            // Unreachable through the syscall layer: inet's poll_fd decides
+            // console-input readiness from the terminal binding and the
+            // byte-stream EOF state before delegating.
+            Descriptor::Stdin => 0,
             Descriptor::Ai | Descriptor::Output(_) => events & 4,
             Descriptor::Regular { .. } | Descriptor::Local(_) => events & 5,
             Descriptor::Pipe(end) => pipes.poll(*end, events),

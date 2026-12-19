@@ -136,6 +136,7 @@ fn dispatch(
                 "login   files [DIR]   mount   umount /home   sync   guest COMMAND\nmount --bind SOURCE TARGET   recover /home/FILE /tmp/FILE\nrunas UID COMMAND   give UID PATH\n",
                 "tcc -static -o /home/hello /usr/src/hello.c   pkg install FILE NAME\n",
                 "paint   left draw   right erase   s save   q quit\n",
+                "emacs FILE   mg editor   C-x C-s save   C-x C-c quit   Esc x = M-x\n",
                 "edit FILE   Ctrl+S save   Ctrl+Q quit   Ctrl+Z suspend a job\n",
                 "Tab complete   Ctrl+D EOF   Ctrl+C interrupt   PgUp/PgDn scroll\n"
             )
