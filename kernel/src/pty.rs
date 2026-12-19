@@ -52,6 +52,8 @@ impl Termios {
 }
 struct Pair {
     number: u32,
+    owner: u32,
+    session: Option<u32>,
     locked: bool,
     master_open: bool,
     slaves: usize,
@@ -62,6 +64,7 @@ struct Pair {
     input: VecDeque<u8>,
     output: VecDeque<u8>,
     pending: Vec<u8>,
+    signal: Option<(u32, u32, u8)>,
     // Each cooked line has an independent boundary, including zero-byte EOF.
     lines: VecDeque<usize>,
 }
@@ -83,9 +86,11 @@ impl Drop for End {
 #[derive(Clone)]
 pub struct Handle(Arc<End>);
 impl Handle {
-    pub fn new(flags: u64) -> Self {
+    pub fn new(flags: u64, owner: u32) -> Self {
         let pair = Pair {
             number: NEXT.fetch_add(1, Ordering::Relaxed),
+            owner,
+            session: None,
             locked: true,
             master_open: true,
             slaves: 0,
@@ -96,6 +101,7 @@ impl Handle {
             input: VecDeque::new(),
             output: VecDeque::new(),
             pending: Vec::new(),
+            signal: None,
             lines: VecDeque::new(),
         };
         Self(Arc::new(End {
@@ -116,15 +122,30 @@ impl Handle {
     pub fn number(&self) -> u32 {
         self.0.pair.lock().number
     }
+    pub fn owner(&self) -> u32 {
+        self.0.pair.lock().owner
+    }
+    pub fn session(&self) -> Option<u32> {
+        self.0.pair.lock().session
+    }
+    pub fn claim(&self, sid: u32, pgid: u32) -> Result<(), i64> {
+        let mut p = self.0.pair.lock();
+        if self.is_master() || p.session.is_some_and(|owner| owner != sid) {
+            return Err(-1);
+        }
+        p.session = Some(sid);
+        p.pgid = pgid;
+        Ok(())
+    }
     pub fn locked(&self) -> bool {
         self.0.pair.lock().locked
     }
     pub fn set_locked(&self, value: bool) {
         self.0.pair.lock().locked = value
     }
-    pub fn peer(&self, flags: u64) -> Result<Self, i64> {
+    pub fn open_slave(&self, flags: u64) -> Result<Self, i64> {
         let mut p = self.0.pair.lock();
-        if !self.is_master() || p.locked {
+        if !p.master_open || p.locked {
             return Err(EIO);
         }
         if flags & !(0x80000 | 0x800 | 0x100 | 0x8000 | 3) != 0 {
@@ -191,6 +212,37 @@ impl Handle {
         } else {
             p.input.len()
         }
+    }
+    pub fn poll(&self, events: i16) -> i16 {
+        let p = self.0.pair.lock();
+        let master_gone = !p.master_open;
+        let slaves_gone = p.had_peer && p.slaves == 0;
+        let readable = if self.is_master() {
+            !p.output.is_empty() || slaves_gone
+        } else if master_gone {
+            true
+        } else if p.settings.canonical() {
+            !p.lines.is_empty()
+        } else {
+            !p.input.is_empty()
+        };
+        let writable = if master_gone {
+            false
+        } else if self.is_master() {
+            p.input.len() + p.pending.len() < CAP
+        } else {
+            p.output.len() < CAP
+        };
+        (if readable { events & 1 } else { 0 })
+            | (if writable { events & 4 } else { 0 })
+            | (if (self.is_master() && slaves_gone) || (!self.is_master() && master_gone) {
+                16
+            } else {
+                0
+            })
+    }
+    pub fn take_signal(&self) -> Option<(u32, u32, u8)> {
+        self.0.pair.lock().signal.take()
     }
     pub fn read(
         &self,
@@ -289,6 +341,30 @@ impl Pair {
         if echo && self.output.len() + 3 > CAP {
             return false;
         }
+        let cc = &term.0[17..];
+        if term.isig() && b != 0 {
+            let signal = if b == cc[0] {
+                Some(2)
+            } else if b == cc[1] {
+                Some(3)
+            } else if b == cc[10] {
+                Some(20)
+            } else {
+                None
+            };
+            if let Some(number) = signal {
+                self.pending.clear();
+                self.input.clear();
+                self.lines.clear();
+                if echo {
+                    self.emit(b'\n');
+                }
+                if let Some(sid) = self.session {
+                    self.signal.get_or_insert((sid, self.pgid, number));
+                }
+                return true;
+            }
+        }
         if !term.canonical() {
             if self.input.len() >= CAP {
                 return false;
@@ -299,7 +375,6 @@ impl Pair {
             }
             return true;
         }
-        let cc = &term.0[17..];
         if b != 0 && b == cc[2] {
             if self.pending.pop().is_some() && echo {
                 self.output.extend(b"\x08 \x08")
@@ -339,11 +414,26 @@ impl Pair {
 mod tests {
     use super::*;
     #[test]
-    fn canonical_echo_eof_and_hangup() {
-        let master = Handle::new(0);
-        assert!(master.peer(2).is_err());
+    fn interrupts_target_only_the_controlling_session() {
+        let master = Handle::new(0, 1000);
         master.set_locked(false);
-        let slave = master.peer(2).unwrap();
+        let slave = master.open_slave(2).unwrap();
+        assert_eq!(master.claim(4, 4), Err(-1));
+        slave.claim(4, 4).unwrap();
+        assert_eq!(slave.claim(5, 5), Err(-1));
+        slave.set_pgid(8);
+        assert_eq!(master.write(b"unfinished\x03"), Ok(11));
+        assert_eq!(master.take_signal(), Some((4, 8, 2)));
+        assert_eq!(master.take_signal(), None);
+        master.write(b"done\n").unwrap();
+        assert_eq!(slave.read(16, false, |data| data == b"done\n"), Ok(5));
+    }
+    #[test]
+    fn canonical_echo_eof_and_hangup() {
+        let master = Handle::new(0, 1000);
+        assert!(master.open_slave(2).is_err());
+        master.set_locked(false);
+        let slave = master.open_slave(2).unwrap();
         master.write(b"ab\x7fc").unwrap();
         assert_eq!(slave.read(4, false, |_| false), Err(EAGAIN));
         master.write(b"\rX\n\x04").unwrap();
@@ -363,9 +453,9 @@ mod tests {
     }
     #[test]
     fn raw_flow_control_and_partial_reads() {
-        let m = Handle::new(0);
+        let m = Handle::new(0, 1000);
         m.set_locked(false);
-        let s = m.peer(2).unwrap();
+        let s = m.open_slave(2).unwrap();
         let mut settings = Termios([0; 36]);
         settings.0[23] = 4;
         s.configure(settings);

@@ -1,6 +1,6 @@
-from pathlib import Path
-import subprocess
 import shutil
+import subprocess
+from pathlib import Path
 
 # Match grayscale terminal cells by their ink masks. The threshold varies
 # slightly across prompt, stdout and stderr colors.

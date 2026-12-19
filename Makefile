@@ -96,6 +96,14 @@ check-wat: iso
 check-shell: iso
 	python3 scripts/check-shell.py
 
+.PHONY: check-doom
+check-doom: iso
+	python3 scripts/check-doom.py
+
+.PHONY: check-ssh
+check-ssh: iso
+	python3 scripts/check-ssh.py
+
 .PHONY: check-hardware
 check-hardware: iso
 	python3 scripts/check-hardware.py
@@ -111,9 +119,13 @@ check-dns: iso
 check-clock: iso
 	python3 scripts/check-clock.py
 
-.PHONY: check-print
+.PHONY: check-print check-print-ippeve
 check-print: iso
 	python3 scripts/check-print.py
+
+check-print-ippeve: iso
+	cargo build --locked -p openui-core --example openui-paper
+	python3 scripts/check-print-ippeve.py
 
 .PHONY: check-gateway check-gateway-live
 check-gateway: iso

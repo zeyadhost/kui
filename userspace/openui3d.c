@@ -1075,8 +1075,6 @@ static int check_file(const char *path,const char *out,int frames) {
             if(write_ppm(framedst,&app)){perror(framedst);return 2;}
         }
     }
-    int nonbg=0;
-    for(int i=0;i<O3W*O3H;i++)if(app.rr.pixels[i]!=0)nonbg++;
     printf("openui3d check: %s: %d statements, %d triangles, %d objects, %d ui, %d labels\n",
            path,app.scenes[0].program.count,app.rr.tri_count,app.rr.object_count,app.ui_count,app.label_count);
     if(app.rr.tri_overflow)printf("warning: triangle budget overflow %d\n",app.rr.tri_overflow);

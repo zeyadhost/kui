@@ -1,11 +1,11 @@
 """Compare clock settings and verify Network Watch timestamps in QEMU."""
-from pathlib import Path
 import re
 import runpy
 import shutil
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 out = Path("build/clock").resolve()
@@ -37,7 +37,7 @@ def check_watch(temp, image):
         raise AssertionError(marker)
 
     with boot(temp, "watch", captures=out, devices=devices, demo=True,
-              controls=True, boot_iso=image, delay=.11) as (keys, snap, rpc):
+              controls=True, boot_iso=image, delay=.11) as (keys, _snap, rpc):
         keys("meta_l", "ret")
         time.sleep(.4)
         keys("slash", *"network", "spc", *"watch", "ret")

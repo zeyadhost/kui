@@ -346,8 +346,8 @@ static void o3raster_tri(O3Render *r, O3PVert a, O3PVert b, O3PVert c,
     int highlight = object && (object==r->hover_object || object==r->selected_object);
     for (int y=top; y<=bottom; y++) {
         float py=y+.5f;
-        float e0=o3edge(b,c,left+.5f,py), e1=o3edge(c,a,left+.5f,py), e2=o3edge(a,b,left+.5f,py);
-        float d0=-(c.y-b.y), d1=-(a.y-c.y), d2=-(b.y-a.y);
+        float e0=o3edge(b,c,left+.5f,py), e1=o3edge(c,a,left+.5f,py);
+        float d0=-(c.y-b.y), d1=-(a.y-c.y);
         for (int x=left; x<=right; x++) {
             float u=e0/area, v=e1/area, t=1-u-v;
             if (u>=-.0004f && v>=-.0004f && t>=-.0004f) {
@@ -362,7 +362,7 @@ static void o3raster_tri(O3Render *r, O3PVert a, O3PVert b, O3PVert c,
                     o3blend_pixel(r,x,y,color,alpha);
                 }
             }
-            e0 += d0; e1 += d1; e2 += d2;
+            e0 += d0; e1 += d1;
         }
     }
 }

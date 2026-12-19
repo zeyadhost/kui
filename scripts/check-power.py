@@ -1,8 +1,8 @@
 """Confirm that the real Start menu powers down and restarts distinct QEMU guests."""
-from pathlib import Path
 import runpy
 import tempfile
 import time
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 out = Path("build/power").resolve()
@@ -15,7 +15,7 @@ for label, action, select in (("shutdown", "Shut down", []), ("restart", "Restar
         log = out / (label + ".log")
         # Keep QEMU alive after shutdown so QMP can distinguish it from reset.
         with boot(temp, label, captures=out, controls=True, devices=("-no-shutdown",)) as (keys, snap, rpc):
-            def dialog():
+            def dialog(select=select):
                 keys("meta_l", "up", "ret", *select, "ret")
 
             dialog()

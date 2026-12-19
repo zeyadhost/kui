@@ -66,6 +66,7 @@ elif [ ! -f "$OVMF" ] && [ -f "/usr/share/OVMF/OVMF_CODE.fd" ]; then
   OVMF="/usr/share/OVMF/OVMF_CODE.fd"
 fi
 
+# shellcheck disable=SC2054 # commas are inside QEMU option values
 QEMU_ARGS=(
   -smp 4
   -m 512M
@@ -84,9 +85,11 @@ QEMU_ARGS=(
 if [ -n "$DATA_DISK" ]; then
   case "${KUI_DATA_BUS:-atapi}" in
     virtio)
+      # shellcheck disable=SC2054 # commas are inside QEMU option values
       QEMU_ARGS+=(-drive "file=${DATA_DISK//,/,,},format=raw,readonly=on,if=none,id=kui-data"
                   -device virtio-blk-pci,drive=kui-data,disable-legacy=on) ;;
     atapi)
+      # shellcheck disable=SC2054 # commas are inside QEMU option values
       QEMU_ARGS+=(-drive "file=${DATA_DISK//,/,,},format=raw,readonly=on,if=none,id=kui-data,media=cdrom"
                   -device ide-cd,drive=kui-data,bus=ide.0,unit=0,serial=kui-data) ;;
     *) echo "KUI_DATA_BUS must be atapi or virtio" >&2; exit 1 ;;
@@ -94,10 +97,12 @@ if [ -n "$DATA_DISK" ]; then
 fi
 
 if [[ "$HOME_DISK" != off ]]; then
+  # shellcheck disable=SC2054 # commas are inside QEMU option values
   QEMU_ARGS+=(-drive "file=${HOME_DISK//,/,,},format=raw,if=none,id=home" -device virtio-blk-pci,drive=home,serial=kui-home)
 fi
 
 if [[ -n "${KUI_IMPORT_DISK:-}" ]]; then
+  # shellcheck disable=SC2054 # commas are inside QEMU option values
   QEMU_ARGS+=(-drive "file=${KUI_IMPORT_DISK//,/,,},format=raw,readonly=on,if=none,id=import" -device virtio-blk-pci,drive=import)
 fi
 
@@ -122,12 +127,17 @@ if [ -f "$OVMF" ]; then
 fi
 
 if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "${XDG_RUNTIME_DIR}/pipewire-0" ]; then
+  # shellcheck disable=SC2054 # commas are inside QEMU option values
   QEMU_ARGS+=(-audiodev pipewire,id=snd0 -device AC97,audiodev=snd0 -machine pcspk-audiodev=snd0)
 elif [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+  # shellcheck disable=SC2054 # commas are inside QEMU option values
   QEMU_ARGS+=(-audiodev sdl,id=snd0 -device AC97,audiodev=snd0 -machine pcspk-audiodev=snd0)
 else
+  # shellcheck disable=SC2054 # commas are inside QEMU option values
   QEMU_ARGS+=(-audiodev none,id=snd0 -device AC97,audiodev=snd0)
 fi
+
+QEMU_ARGS+=(-device intel-hda -device hda-output,audiodev=snd0)
 
 echo "==> Launching kui in QEMU..."
 if [[ ${KUI_GPU:-auto} == on ]] || { [[ ${KUI_GPU:-auto} == auto ]] && command -v glslangValidator >/dev/null && compgen -G '/dev/dri/renderD*' >/dev/null; }; then

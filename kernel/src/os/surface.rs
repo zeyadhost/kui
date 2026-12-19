@@ -3,6 +3,34 @@ use super::*;
 use crate::task::sched::tty::surface;
 
 impl KuiOs {
+    pub(super) fn route_raw_input(&mut self) {
+        let target =
+            if self.shell.menu.is_some() || self.keys.is_some() || self.boot_console.visible() {
+                None
+            } else {
+                self.shell
+                    .windows
+                    .iter()
+                    .rev()
+                    .find(|w| !w.minimized)
+                    .and_then(|w| match w.kind {
+                        WindowKind::Surface(id) if surface::raw_input(id) => Some(id),
+                        _ => None,
+                    })
+            };
+        if target != self.raw_target {
+            if let Some(old) = self.raw_target {
+                surface::release_raw_keys(old);
+            }
+            self.raw_target = target;
+        }
+        while let Some(code) = ps2::pop_raw_key() {
+            if let Some(id) = target {
+                surface::raw_key(id, code);
+            }
+        }
+    }
+
     pub(super) fn sync_surfaces(&mut self) {
         let live = surface::windows();
         while let Some(window) =
@@ -12,7 +40,7 @@ impl KuiOs {
         {
             self.close(window.id)
         }
-        for (pid, name, custom_title) in live {
+        for (pid, name, custom_title, size) in live {
             let kind = WindowKind::Surface(pid);
             let title = if custom_title {
                 name
@@ -29,7 +57,13 @@ impl KuiOs {
                 }
                 continue;
             }
-            let win = self.create_window(kind, &title, self.center_window(528, 332));
+            // Give 320x200 clients room for a 2x integer scale.
+            let rect = if size == [320, 200] {
+                self.center_window(660.min(self.area.w), 456.min(self.area.h))
+            } else {
+                self.center_window(528, 332)
+            };
+            let win = self.create_window(kind, &title, rect);
             self.shell.windows.push(win);
             self.shell.prompt_focused = false;
         }
@@ -71,7 +105,11 @@ pub(super) fn paint(fb: &mut Framebuffer, id: surface::Id, r: Rect, state: Clien
             .filter(|m| state.focused && area.contains(m.x, m.y))
             .map_or([-1, -1, 0], |m| {
                 let [x, y] = map(m.x, m.y);
-                [x, y, m.left as i32 | (m.right as i32) << 1]
+                [
+                    x,
+                    y,
+                    m.left as i32 | (m.right as i32) << 1 | (m.middle as i32) << 2,
+                ]
             });
         let press = state
             .press

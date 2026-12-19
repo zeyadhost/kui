@@ -2,13 +2,13 @@
 """Exercise the real FAT image and USB stack with disposable KVM disks."""
 import json
 import os
-from pathlib import Path
 import runpy
 import shutil
 import struct
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 builder = runpy.run_path("scripts/make-lab-usb.py")
 prepare = runpy.run_path("scripts/make-home.py")["prepare"]
