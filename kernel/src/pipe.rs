@@ -77,6 +77,26 @@ impl Pipes {
         self.0[end.id].records = true;
     }
 
+    pub fn poll(&self, end: End, events: i16) -> i16 {
+        let p = &self.0[end.id];
+        let mut status = 0;
+        if end.writer {
+            if p.reader == 0 {
+                status |= 8;
+            } else if p.len < CAPACITY && events & 4 != 0 {
+                status |= 4;
+            }
+        } else {
+            if p.len != 0 && events & 1 != 0 {
+                status |= 1;
+            }
+            if p.writer == 0 {
+                status |= 16;
+            }
+        }
+        status
+    }
+
     pub fn retain(&mut self, end: End) {
         let p = &mut self.0[end.id];
         if end.writer {

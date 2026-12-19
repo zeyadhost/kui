@@ -945,7 +945,7 @@ fn random_bytes(img: &UserImage, f: &TrapFrame) -> Result<i64, i64> {
     Ok(n as i64)
 }
 
-fn fill_random(bytes: &mut [u8]) -> Result<(), i64> {
+pub(crate) fn fill_random(bytes: &mut [u8]) -> Result<(), i64> {
     if core::arch::x86_64::__cpuid(1).ecx & (1 << 30) == 0 {
         return Err(-19);
     }

@@ -4,7 +4,7 @@ use super::user::{UserImage, PAGE_SIZE};
 use crate::mm::paging;
 
 const BASE: u64 = 1 << 32;
-const PAGES: u64 = 4096;
+const PAGES: u64 = 32768;
 const END: u64 = BASE + PAGES * PAGE_SIZE;
 const EINVAL: u64 = (-22i64) as u64;
 const ENOMEM: u64 = (-12i64) as u64;

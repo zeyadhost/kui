@@ -18,7 +18,7 @@ In v0.2.0, the ISO grew from 5.35 MB to 28.30 MB. Of the 14.75 MB in `/userspace
 
 ## Run from source
 
-Install Rust, QEMU, xorriso, Python 3, GNU make, binutils, GCC, curl, tar, bzip2, flock and Git. OVMF is optional for UEFI. The first ISO build downloads checksum-pinned musl, BusyBox, TinyCC and glmark2 sources. Later builds reuse `build/tools` until `make clean`.
+Install Rust, QEMU, xorriso, Python 3, GNU make, binutils, GCC, curl, tar, xz, bzip2, flock and Git. OVMF is optional for UEFI. The first ISO build downloads checksum-pinned musl, BusyBox, TinyCC, glmark2, CPython and zlib sources. Later builds reuse `build/tools` until `make clean`.
 
 ```sh
 rustup target add x86_64-unknown-none
@@ -359,7 +359,7 @@ To inspect a home image offline, stop the VM and run `python3 scripts/recover-ho
 
 ### Build and install a program
 
-The bootloader supplies a read-only USTAR volume mounted at `/bin`. Its directory and executable files come from [pack-bin.py](scripts/pack-bin.py). BusyBox applets share one binary. To add your own compatible ELF programs without editing kernel code, put them in a directory and run `KUI_BIN_DIR=path/to/programs make run`. Names must be unique. The archive accepts up to 256 entries, 1 MiB per executable and 8 MiB total. For installation inside a running system, use `pkg` instead.
+The bootloader supplies a read-only USTAR volume mounted at `/bin`. Its directory and executable files come from [pack-bin.py](scripts/pack-bin.py). BusyBox applets share one binary. To add your own compatible ELF programs without editing kernel code, put them in a directory and run `KUI_BIN_DIR=path/to/programs make run`. Names must be unique. The archive accepts up to 256 entries, 8 MiB per executable and 12 MiB total. For installation inside a running system, use `pkg` instead.
 
 The SDK includes musl headers, startup objects and a static library. [scripts/kui-cc.sh](scripts/kui-cc.sh) builds the same ABI on the host. Local packages are single x86-64 ELF files stored in `/home/bin`. Only install programs you trust. They get the session's filesystem and network permissions. Built-in commands take precedence.
 
@@ -382,6 +382,33 @@ pkg remove greet
 Local exec resolves additional shared libraries in `/home/lib`, including versioned names like `libdemo.so.1`. Bundled libraries take precedence. The limited kui interpreter supports its own relocation and symbol format.
 
 Rebuild the bundled browser with `tcc -static -o /tmp/files /usr/src/files.c` and run `/tmp/files /home`. The test image builds and runs this program from source.
+
+### Run Python 3 in Terminal
+
+`python3` is a genuine upstream CPython 3.11.18 interpreter, not a reimplementation or a Python subset. [build-python.sh](scripts/build-python.sh) downloads the official `Python-3.11.18.tar.xz` release and pins its SHA-256 to `9120e0a653868f6e3698d36cdd99e5a58903ec9469e448f21d98f7b16d8fa290`; the bundled zlib 1.3.1 source is pinned to `9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23`. The script builds a static x86-64 musl executable without AVX, links its core extension modules into the interpreter, strips it into `/bin/python3`, and compresses 811 upstream standard-library files into `/lib/python311.zip` for real `zipimport` loading. One unmodified landmark copy of `os.py` remains at `/lib/python3.11/os.py` because CPython needs it while constructing `sys.path`.
+
+Try `python3 -c "print(2**20)"`, then `python3` for the interactive REPL. Scripts can import modules and use persistent files:
+
+```sh
+cat > /home/demo.py
+import json, pathlib
+pathlib.Path('/home/data.json').write_text(json.dumps({'kui': True}))
+print(json.loads(pathlib.Path('/home/data.json').read_text()))
+```
+
+Press Ctrl+D on an empty line to finish the `cat` input, then run the script or a web server:
+
+```sh
+python3 /home/demo.py
+cd /home
+python3 -m http.server 8000
+```
+
+The packaged library covers the required core modules `sys`, `os`, `io`, `json`, `re`, `math`, `time` and `pathlib`. The [stdlib probe](userspace/python-matrix.py) also exercises compression archives, hashing including SHA-3 and BLAKE2, pickle, CSV, XML, plistlib, decimal and statistics, threads and queues, subprocess pipes, anonymous memory maps, IPv4 sockets, poll/select, zoneinfo, sysconfig, unicodedata and pyexpat. `asyncio` works with an explicit `selectors.PollSelector`; the default epoll selector is not implemented. The QEMU test separately verifies file persistence on a tagged home volume and serves `matrix.txt` and JSON through `python3 -m http.server` to the host.
+
+Known gaps are explicit rather than hidden: `ssl`/TLS, SQLite, ctypes/libffi, bzip2, lzma, readline, curses, Tkinter, IDLE, turtle, the test suite, `ensurepip` and pip are not shipped or have no backing native module. Dynamic `.so` Python extensions are unsupported because the interpreter is static. `epoll` and `pselect6` remain absent; `select` and `poll` cover regular and home files, pipes, PTYs, local socket pairs and IPv4 sockets within kui's ABI. Anonymous `mmap` is private or shared memory only, never executable, and there is no file-backed `mmap`. `zoneinfo` ships without a time-zone database. Python sockets inherit kui's IPv4-only network stack; AF_UNIX support is limited to anonymous `socketpair` channels, not filesystem-bound Unix sockets. The ISO carries the Python, zlib, Expat, libmpdec, BLAKE2 and SHA-3 license notices in `/userspace-source` together with the pinned build script.
+
+`make check-python` boots the production ISO, drives Terminal in QEMU, checks the exact version and imports, runs a script with exceptions and persistent file I/O, executes the stdlib probe, verifies a subprocess pipe and the REPL, fetches two files through a host-forwarded `http.server`, and finally reopens the home disk offline to verify both files. Captures, the serial log, `stdlib-matrix.txt` and machine-readable results are written under `build/python/`.
 
 ### Check a package before installation
 
@@ -609,7 +636,7 @@ supervise /bin/echo recovered
 supervise /bin/dyncheck | uppercase
 ```
 
-`dyncheck` runs a position-independent executable linked against `libkui-demo.so`. The userspace interpreter `/lib/ld-kui.so` resolves symbols and applies eager x86-64 RELA relocations. The kernel maps up to seven named boot libraries and a total of 256 ELF pages including the interpreter.
+`dyncheck` runs a position-independent executable linked against `libkui-demo.so`. The userspace interpreter `/lib/ld-kui.so` resolves symbols and applies eager x86-64 RELA relocations. The kernel maps up to seven named boot libraries and a total of 4,096 ELF pages including the interpreter.
 
 The dynamic ABI supports freestanding programs. Static executables can use musl. The loader runs preinit, dependency constructors and executable constructors after relocation. The test resolves both versions of a function from the same DSO using GNU version requirements and definitions. Library TLS and lazy binding remain unsupported.
 
@@ -619,7 +646,7 @@ The dynamic ABI supports freestanding programs. Static executables can use musl.
 | --- | --- |
 | Processes | Copy-on-write fork, parent and thread IDs, wait for one or any child, nonblocking wait, exit status, group exit and orphan cleanup. Exec accepts a bundled program, a permitted local executable or the explicitly granted file, up to 32 arguments and 32 environment strings of 255 bytes each, subject to a shared 4 KiB initial stack frame. |
 | Scheduling | Timer preemption and bounded time slices weighted by nice value or batch/idle policy. Secondary CPUs run preemptible Ring-3 slices of Linux processes, threads and native workers using bounded work queues with stealing. Workers answer getpid, getppid and gettid from pinned task metadata. The boot CPU joins each batch before handling other calls and faults. |
-| Memory | Up to 16 MiB of anonymous memory per address space. Private pages allocate on first write. Shared pages survive fork. Anonymous mappings support protection changes and private pages support MADV_DONTNEED. A frame reserve protects kernel allocations. There is no swap. |
+| Memory | Up to 128 MiB of anonymous memory per address space. Private pages allocate on first write. Shared pages survive fork. Anonymous mappings support protection changes and private pages support MADV_DONTNEED. A frame reserve protects kernel allocations. There is no swap. |
 | Threads | The supported clone flags share memory and signal dispositions. Threads have separate stacks, FS-based TLS (including static ELF TLS initialization), x87 and SSE state, private futex wait/wake and clear-on-exit TIDs. musl pthread creation, joining, TLS, mutexes and shared descriptors are exercised in the guest. CLONE_FILES mutations propagate to sibling tables under the scheduler lock. On AVX-capable CPUs with standard XSAVE layout, context switches and signal returns also preserve the upper halves of YMM registers. AVX-512 and a full pthread runtime are unsupported. |
 | IPC | 64 descriptors per table, local scatter/gather I/O, reference-counted pipes, dup/dup2/dup3, per-descriptor close-on-exec, shared append and nonblocking status with fcntl, local stream, datagram and sequenced-packet socket pairs. Private System V queues support typed send/receive and removal. Each process can hold eight queues of up to 16 messages of 1 KiB each. |
 | Signals | Simple handlers with a userspace restorer, interruptible waits, default termination and ignore. Stop and continue work across process groups within a terminal job. Ordinary signals target the same thread group or direct children. Signal masks, pending queries and up to eight nested handlers are supported. Full POSIX signal frames remain unsupported. |
@@ -628,7 +655,7 @@ The dynamic ABI supports freestanding programs. Static executables can use musl.
 
 Run `make check` for the repository checks. See the [Contributor instructions](AGENTS.md) and [Teal workbench](DESIGN.md) for Compact controls and colour roles. Use `make icons` with librsvg and ImageMagick to regenerate icons. For the Compact font source and tool versions see [source.json](assets/fonts/compact-ui/source.json) and [pack-ui-font.py](scripts/pack-ui-font.py).
 
-`make check-shell` tests the Terminal in QEMU with ImageMagick 7. `make check-desktop` exercises Start, generated windows, Files and file viewers in QEMU.
+`make check-shell` tests the Terminal in QEMU with ImageMagick 7. `make check-python` tests native CPython, zipimport, persistent file I/O, subprocesses, select/poll, asyncio through the poll selector, sockets and `http.server` in the same environment. `make check-desktop` exercises Start, generated windows, Files and file viewers in QEMU.
 
 Run `make check-boot` with OVMF installed to present the production ISO as a read-only USB drive to BIOS and UEFI guests. The test requires the desktop, all four CPUs, a USB keyboard and the tablet. It uses a temporary copy of the firmware variables. The ISO build installs both the optical and removable-media boot paths.
 
@@ -670,4 +697,4 @@ The probe build embeds the unmodified [Intel 8260 firmware](assets/firmware/iwl8
 
 The repository and ISO include the unmodified Intel Meteor Lake GuC 70.53.0 binary (320,320 bytes) under [Intel’s separate firmware license](assets/firmware/mtl/LICENSE.i915). The build checks the [pinned SHA-256](assets/firmware/mtl/source.json) and ships the notice and source metadata in `/firmware-source` alongside the binary in `/boot`.
 
-The ISO includes sources and license notices for BusyBox, musl and TinyCC in `/userspace-source` alongside the build and SDK packaging scripts.
+The ISO includes source archives and license notices for BusyBox, musl and TinyCC in `/userspace-source` alongside the build and SDK packaging scripts. It also carries the pinned Python build script and license notices for CPython, zlib, Expat, libmpdec, BLAKE2 and SHA-3.

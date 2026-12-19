@@ -797,6 +797,25 @@ pub fn init() {
     } else {
         crate::serial_println!("[vfs] missing or invalid /bin archive");
     }
+    if let Some(zip) = crate::boot_asset(b"python311.zip") {
+        if zip.starts_with(b"PK\x03\x04") {
+            tree.publish("/lib/python311.zip", Some(zip), FILE | 0o444)
+                .expect("validated Python standard-library archive");
+            if let Some(os) = crate::boot_asset(b"python-os.py") {
+                tree.publish("/lib/python3.11/os.py", Some(os), FILE | 0o444)
+                    .expect("Python os.py landmark");
+            }
+            tree.publish(
+                "/lib/python3.11/lib-dynload/README",
+                Some(b"Static CPython has no extension modules.\n"),
+                FILE | 0o444,
+            )
+            .expect("Python extension directory placeholder");
+            crate::serial_println!("[vfs] Python stdlib mounted at /lib/python311.zip");
+        } else {
+            crate::serial_println!("[vfs] invalid Python standard-library archive");
+        }
+    }
     for &(path, bytes) in &[
         (
             "/etc/passwd",

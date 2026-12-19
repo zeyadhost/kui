@@ -44,6 +44,7 @@ with Path(sys.argv[1]).open("wb") as out:
     emit("/usr/src/paint.c", Path("userspace/paint.c").read_bytes())
     emit("/usr/include/esp_at.h", Path("userspace/esp_at.h").read_bytes())
     emit("/usr/src/glmark2.c", Path("userspace/glmark2.c").read_bytes())
+    emit("/usr/src/python-matrix.py", Path("userspace/python-matrix.py").read_bytes())
     emit("/usr/share/doc/glmark2.COPYING", Path("gpu/glmark2-COPYING").read_bytes())
     emit("/usr/include/kui3d.h", Path("userspace/kui3d.h").read_bytes())
     for name in ("horse", "cat", "cube", "asteroid-low"):
