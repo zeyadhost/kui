@@ -6,12 +6,12 @@ import json
 import os
 import re
 import shutil
-from pathlib import Path
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 out = Path("build/viewers").resolve()
 out.mkdir(exist_ok=True)
@@ -77,7 +77,7 @@ def boot(temp, label, image=None, demo=False, *, delay=.16, captures=None,
             json.loads(stream.readline())
 
             def rpc(command, **kw):
-                sock.sendall(json.dumps(dict(execute=command, arguments=kw)).encode()+b"\n")
+                sock.sendall(json.dumps({"execute": command, "arguments": kw}).encode()+b"\n")
                 while True:
                     obj = json.loads(stream.readline())
                     if "error" in obj:
@@ -87,7 +87,7 @@ def boot(temp, label, image=None, demo=False, *, delay=.16, captures=None,
 
             def keys(*codes):
                 for code in codes:
-                    rpc("send-key", keys=[dict(type="qcode", data=k) for k in code.split("+")], **{"hold-time": 35})
+                    rpc("send-key", keys=[{"type": "qcode", "data": k} for k in code.split("+")], **{"hold-time": 35})
                     time.sleep(delay)
 
             def snap(name):
@@ -115,7 +115,7 @@ def park_pointer(rpc):
     # redraws it. QMP can catch either frame. Move left of the viewer on both
     # boots so we still compare every pixel, including the rows under the pointer.
     for _ in range(5):
-        rpc("input-send-event", events=[dict(type="rel", data=dict(axis="x", value=-110))])
+        rpc("input-send-event", events=[{"type": "rel", "data": {"axis": "x", "value": -110}}])
         time.sleep(.1)
 
 
@@ -162,7 +162,7 @@ def verify():
     for scene in ("13-missing", "14-replaced", "17-other-still-blocked"):
         assert pixels(scene, "132x28+336+266") == pixels("13-missing", "132x28+336+266")
         assert min(pixels(scene, "230x90+350+330")) > 180
-    requests = re.findall(r"^KUI_VIEWER:.*$", (out/"install.log").read_text(), re.M)
+    requests = re.findall(r"^KUI_VIEWER:.*$", (out/"install.log").read_text(), re.MULTILINE)
     assert requests == ["KUI_VIEWER:1:log", "KUI_VIEWER:2:csv"], requests
     for label in ("offline", "missing", "replaced"):
         assert "KUI_VIEWER:" not in (out/(label+".log")).read_text()

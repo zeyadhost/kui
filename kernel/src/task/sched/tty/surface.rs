@@ -18,7 +18,10 @@ pub(super) struct Surface {
     pixels: Arc<Vec<u8>>,
     input: Input,
     themed: bool,
+    raw_input: bool,
     keys: alloc::collections::VecDeque<i32>,
+    raw_keys: alloc::collections::VecDeque<u32>,
+    raw_down: [u64; 8],
     size: [usize; 2],
     viewport: [i32; 2],
 }
@@ -67,7 +70,10 @@ impl TaskSlot {
                             press: [-1, -1],
                         },
                         themed: false,
+                        raw_input: false,
                         keys: alloc::collections::VecDeque::new(),
+                        raw_keys: alloc::collections::VecDeque::new(),
+                        raw_down: [0; 8],
                     });
                 }
             }
@@ -80,19 +86,28 @@ impl TaskSlot {
                     .copy_to_user(f.rsi, dims.as_flattened())
                     .ok_or(vfs::EFAULT)?;
             }
-            1 | 3 | 6 => {
+            1 | 3 | 6 | 7 => {
                 let surface = slot.as_mut().ok_or(-19i64)?;
                 let [x, y, buttons] = surface.input.pointer;
                 let [px, py] = surface.input.press;
                 let key = surface.keys.front().copied().unwrap_or(0);
-                let bytes = [x, y, buttons, key, surface.input.flags, px, py].map(i32::to_le_bytes);
-                let extended = f.rdi == 6;
-                let words = if extended { 7 } else { 4 };
+                let raw_key = surface.raw_keys.front().copied().unwrap_or(0) as i32;
+                let bytes = [x, y, buttons, key, surface.input.flags, px, py, raw_key]
+                    .map(i32::to_le_bytes);
+                let words = match f.rdi {
+                    6 => 7,
+                    7 => 8,
+                    _ => 4,
+                };
                 image
                     .copy_to_user(f.rsi, bytes[..words].as_flattened())
                     .ok_or(vfs::EFAULT)?;
-                surface.themed |= extended;
+                surface.themed |= f.rdi >= 6;
+                surface.raw_input |= f.rdi == 7;
                 surface.keys.pop_front();
+                if f.rdi == 7 {
+                    surface.raw_keys.pop_front();
+                }
             }
             _ => return Err(vfs::EINVAL),
         }
@@ -100,15 +115,15 @@ impl TaskSlot {
     }
 }
 pub type Id = (u32, u8);
-pub fn windows() -> Vec<(Id, String)> {
+pub fn windows() -> Vec<(Id, String, [usize; 2])> {
     gdt_idt::without_interrupts(|| {
         let sched = SCHED.lock();
         let mut windows = Vec::new();
         for t in sched.tasks.iter().filter(|t| t.state != TaskState::Exited) {
             if let Some(tty) = &t.tty {
                 for (i, s) in tty.surfaces.iter().enumerate() {
-                    if s.is_some() {
-                        windows.push(((t.pid, i as u8), t.name.clone()));
+                    if let Some(s) = s {
+                        windows.push(((t.pid, i as u8), t.name.clone(), s.size));
                     }
                 }
             }
@@ -128,6 +143,72 @@ pub fn frame(
         Some(s.pixels.clone())
     })?
 }
+pub fn raw_input((pid, id): Id) -> bool {
+    with_task(pid, |t| {
+        t.tty
+            .as_ref()
+            .and_then(|tty| tty.surfaces.get(id as usize))
+            .and_then(Option::as_ref)
+            .is_some_and(|surface| surface.raw_input)
+    }) == Some(true)
+}
+
+pub fn raw_key((pid, id): Id, code: u32) {
+    with_task(pid, |t| {
+        if let Some(s) = t
+            .tty
+            .as_mut()
+            .and_then(|tty| tty.surfaces[id as usize].as_mut())
+        {
+            if code == 0 {
+                s.release_keys();
+                return;
+            }
+            let index = (code & 0x1ff) as usize / 64;
+            let bit = 1u64 << (code & 63);
+            if code & 0x200 != 0 {
+                // Bound queued presses, but always reserve room for their
+                // releases. A press skipped here cannot get stuck later.
+                if s.raw_keys.len() >= 64 || s.raw_down[index] & bit != 0 {
+                    return;
+                }
+                s.raw_down[index] |= bit;
+            } else {
+                if s.raw_down[index] & bit == 0 {
+                    return;
+                }
+                s.raw_down[index] &= !bit;
+            }
+            s.raw_keys.push_back(code);
+        }
+    });
+}
+
+impl Surface {
+    fn release_keys(&mut self) {
+        for (word, bits) in self.raw_down.iter_mut().enumerate() {
+            while *bits != 0 {
+                self.raw_keys
+                    .push_back(word as u32 * 64 + bits.trailing_zeros());
+                *bits &= *bits - 1;
+            }
+        }
+        self.input.pointer = [-1, -1, 0];
+    }
+}
+
+pub fn release_raw_keys((pid, id): Id) {
+    with_task(pid, |t| {
+        if let Some(s) = t
+            .tty
+            .as_mut()
+            .and_then(|tty| tty.surfaces[id as usize].as_mut())
+        {
+            s.release_keys();
+        }
+    });
+}
+
 pub fn key((pid, id): Id, code: i32) {
     with_task(pid, |t| {
         if let Some(s) = t

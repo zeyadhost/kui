@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Create a fresh, file-backed UEFI lab image. Never open a host device for writing."""
 import argparse
-from pathlib import Path
 import runpy
 import shutil
 import struct
 import subprocess
 import tempfile
+from pathlib import Path
 
 START = 2048
 SECTORS = 131072

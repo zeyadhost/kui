@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rasterize the desktop icon sources and build the optional Limine theme module."""
-from pathlib import Path
 import subprocess
+from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parent.parent

@@ -26,3 +26,7 @@ path = "../tests/framebuffer.rs"
 [[example]]
 name = "openui-paper"
 test = true
+
+[[example]]
+name = "openui-check"
+test = true

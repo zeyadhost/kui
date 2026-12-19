@@ -6,7 +6,14 @@ mkdir -p build/tools
 cd build/tools
 exec 9>.build-lock
 flock 9
-trap 'echo "Userspace build failed" >&2; for f in musl.log bb.log tcc.log dropbear.log; do if [[ -f $f ]]; then tail -12 "$f" >&2; fi; done' ERR
+show_build_logs() {
+    echo "Userspace build failed" >&2
+    local f
+    for f in musl.log bb.log tcc.log dropbear.log; do
+        if [[ -f $f ]]; then tail -12 "$f" >&2; fi
+    done
+}
+trap show_build_logs ERR
 fetch(){
     local name=$1 sum=$2; shift 2
     if ! test -f "$name" || ! echo "$sum  $name" | sha256sum -c --status; then
@@ -17,6 +24,7 @@ fetch(){
                 return
             fi
         done
+        rm -f "$name.part"
         echo "Could not obtain verified $name" >&2; exit 1
     fi
 }
@@ -69,6 +77,7 @@ if ! test -x tcc || ! test -f tcc-0.9.27/.static-got-v2; then
      # Populate static data addresses before tidy_section_headers hides the relocation sections.
      sed -i "/tidy_section_headers(s1, sec_order);/d; /fill_local_got_entries(s1);/a\        tidy_section_headers(s1, sec_order);" tccelf.c
      # The configure probe must use the same static link as the final binary.
+     # shellcheck disable=SC2016 # the $cc/$CONFTEST expansions belong to configure, not bash
      sed -i 's/if ! \$cc -o \$CONFTEST/if ! $cc -static -no-pie -o $CONFTEST/' configure
      ./configure --cc="$cc" --prefix=/usr --crtprefix=/usr/lib64 --libpaths=/usr/lib64 --config-musl --extra-cflags="$isa -fno-pie -std=gnu11" --extra-ldflags='-static -no-pie -Wl,-z,separate-code'
      make clean

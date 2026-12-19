@@ -824,7 +824,8 @@ fn linux_dispatch(sched: &mut Scheduler, frame_rsp: u64) -> u64 {
             Ok(key.len() as i64)
         })),
         0x4b04 => abi(radio(task, frame)),
-        0x4b05 => abi(play_pcm(task, frame)),
+        0x4b05 => abi(play_pcm(task, frame, false)),
+        0x4b08 => abi(play_pcm(task, frame, true)),
         318 => abi(random_bytes(task.image.as_ref().unwrap(), frame)),
         16 => (-25i64) as u64,
         0 => abi(task.read_fd(frame.rdi, frame.rsi, frame.rdx)),
@@ -895,10 +896,13 @@ fn linux_dispatch(sched: &mut Scheduler, frame_rsp: u64) -> u64 {
     frame_rsp
 }
 
-fn play_pcm(task: &TaskSlot, f: &TrapFrame) -> Result<i64, i64> {
+fn play_pcm(task: &TaskSlot, f: &TrapFrame, stream: bool) -> Result<i64, i64> {
     let files = task.files.as_ref().ok_or(-1i64)?;
     if !files.local || files.uid != 1000 || files.granted().is_some() {
         return Err(-1);
+    }
+    if stream && f.rsi == 0 {
+        return crate::drivers::hda::stream_pcm(&[]).map(|n| n as i64).ok_or(-19);
     }
     if !(1..=48000).contains(&f.rsi) {
         return Err(vfs::EINVAL);
@@ -911,6 +915,9 @@ fn play_pcm(task: &TaskSlot, f: &TrapFrame) -> Result<i64, i64> {
         .copy_from_user(f.rdi, &mut data)
     {
         return Err(vfs::EFAULT);
+    }
+    if stream {
+        return crate::drivers::hda::stream_pcm(&data).map(|n| n as i64).ok_or(-19);
     }
     if !crate::drivers::hda::pcm(&data) {
         return Err(-19);

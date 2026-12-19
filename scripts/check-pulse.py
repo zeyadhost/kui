@@ -1,10 +1,10 @@
 """Drive the built-in VM monitor without a bridge, credentials or network."""
-from pathlib import Path
 import runpy
 import shutil
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 out = Path("build/pulse").resolve()

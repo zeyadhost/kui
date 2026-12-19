@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Boot a production ISO. Check page flips, HDA PCM and Ring-3 network I/O."""
-from pathlib import Path
 import runpy
 import socket
 import struct
 import tempfile
 import time
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 rows = runpy.run_path("scripts/terminal-cells.py")["rows"]
@@ -17,12 +17,12 @@ def click_chord(rpc):
     # Move from screen centre to the Play Chord button with PS/2 events.
     for _ in range(4):
         rpc("input-send-event", events=[
-            dict(type="rel", data=dict(axis="x", value=-114)),
-            dict(type="rel", data=dict(axis="y", value=9)),
+            {"type": "rel", "data": {"axis": "x", "value": -114}},
+            {"type": "rel", "data": {"axis": "y", "value": 9}},
         ])
         time.sleep(.1)
     for down in (True, False):
-        rpc("input-send-event", events=[dict(type="btn", data=dict(button="left", down=down))])
+        rpc("input-send-event", events=[{"type": "btn", "data": {"button": "left", "down": down}}])
         time.sleep(.2)
 
 
