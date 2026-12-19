@@ -174,6 +174,7 @@ pub(super) struct Panel {
     outcome: Option<&'static str>,
     pub(super) running: bool,
     success: bool,
+    fixed_at: Option<u64>,
 }
 
 impl Panel {
@@ -194,6 +195,7 @@ impl Panel {
             outcome: None,
             running: false,
             success: false,
+            fixed_at: None,
         };
         // Only the existing trusted guest client may read a provider key.
         // Do not send terminal context to the serial bridge or to Run.
@@ -284,6 +286,9 @@ impl KuiOs {
                     p.running = false;
                     crate::serial_println!("wat: replay exit {}", status);
                     p.success = status == 0;
+                    if p.success && p.fixed_at.is_none() {
+                        p.fixed_at = Some(pic_pit::uptime_ms());
+                    }
                     p.outcome = Some(if status != 0 {
                         "The command failed again. Check Terminal before trying another fix."
                     } else if let Ok(guide) = Guide::note(p.plan.fix) {

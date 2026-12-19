@@ -620,7 +620,7 @@ def provision_tls():
                         assert len(data["messages"]) == 2
                         assert data["messages"][1] == {"role": "user", "content": (
                             "Command family: cd\nExit: 1\nDiagnostic: No such directory or permission denied\n"
-                            "Allowed tool: mkdir_and_rerun")}
+                            "Wat action: mkdir_and_rerun")}
                         chunks = ['root = Screen([card])\ncard = FixCard("A missing directory",',
                                   '"The parent exists, but there is no child yet.", [tip], [button])\n',
                                   'tip = Text("Make the directory before entering it.")\n',

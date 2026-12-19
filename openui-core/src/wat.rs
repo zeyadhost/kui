@@ -144,7 +144,7 @@ impl Facts {
 
     pub fn prompt(&self, fix: Fix) -> String {
         format!(
-            "Command family: {}\nExit: {}\nDiagnostic: {}\nAllowed tool: {}",
+            "Command family: {}\nExit: {}\nDiagnostic: {}\nWat action: {}",
             self.verb,
             self.status,
             self.diagnostic,
@@ -244,7 +244,7 @@ pub fn sample(fix: Fix, facts: &Facts) -> Card {
         Fix::Correct => ("A slip at the prompt", "The shell did not recognize that command. Check the spelling of the built-in below.", "Type help at the prompt to see the available built-ins."),
         Fix::Explain if facts.verb == "tcc" => ("Compilation stopped", "Look for the first compiler diagnostic in Terminal. Later errors can follow from that one.", "Use /help in Run for a diagnostic you choose to share. Wat sends no source."),
         Fix::Explain if matches!(facts.verb, "fg" | "bg" | "jobs") => ("Check the job number", "The shell needs the ID of a job it still owns. A completed job leaves the list.", "Use jobs to see the current list. Wat never stops a process."),
-        Fix::Explain if matches!(facts.verb, "cd" | "ls" | "cat" | "edit") => ("Check the path", "Check the spelling, parent folder and permissions. Wat cannot safely change this path.", "Use pwd to see where a relative path starts."),
+        Fix::Explain if matches!(facts.verb, "cd" | "ls" | "cat" | "edit") => ("Check the path", "Check the spelling, parent folder and permissions. Wat cannot change this path.", "Use pwd to see where a relative path starts."),
         _ => ("The command stopped", "Read the last diagnostic in Terminal. Wat has no approved repair for this command.", "Check the command name and arguments. Use help for shell built-ins."),
     };
     let mut c = Card::default();

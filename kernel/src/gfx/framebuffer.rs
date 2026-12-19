@@ -332,7 +332,9 @@ impl Framebuffer {
     pub fn draw_char(&mut self, x: i32, y: i32, ch: char, color: u32, bold: bool) {
         match self.text_face {
             TextFace::Bitmap => self.draw_bitmap_char(x, y, ch, color, bold),
-            TextFace::Compact | TextFace::Terminal => { self.draw_atlas_glyph(x, y, ch, color, bold); }
+            TextFace::Compact | TextFace::Terminal | TextFace::Wat | TextFace::WatTitle | TextFace::WatMono => {
+                self.draw_atlas_glyph(x, y, ch, color, bold);
+            }
         }
     }
 
@@ -340,7 +342,7 @@ impl Framebuffer {
         let glyph = if self.text_face == TextFace::Terminal {
             typography::terminal_glyph(ch)
         } else {
-            typography::glyph(ch, semibold)
+            typography::glyph(self.text_face, ch, semibold)
         };
         let (cx0, cy0, cx1, cy1) = self.clip_bounds();
         let left = x + glyph.left;
@@ -399,7 +401,9 @@ impl Framebuffer {
                     self.draw_bitmap_char(pen, y, ch, color, bold);
                     font::CHAR_W
                 }
-                TextFace::Compact | TextFace::Terminal => self.draw_atlas_glyph(pen, y, ch, color, bold),
+                TextFace::Compact | TextFace::Terminal | TextFace::Wat | TextFace::WatTitle | TextFace::WatMono => {
+                    self.draw_atlas_glyph(pen, y, ch, color, bold)
+                }
             };
         }
     }
@@ -417,7 +421,7 @@ impl Framebuffer {
         }
 
         let previous = self.clip;
-        let line = Rect::new(x, y, max_w, font::CHAR_H);
+        let line = Rect::new(x, y, max_w, self.text_face.line_height());
         let clip = previous.map_or(Some(line), |rect| rect.intersect(line));
         if clip.is_none() {
             return;
@@ -443,6 +447,10 @@ impl Framebuffer {
     pub fn draw_mono_text_clipped(
         &mut self, x: i32, y: i32, max_w: i32, text: &str, color: u32, bold: bool,
     ) {
+        if self.text_face == TextFace::WatMono {
+            self.draw_text_clipped(x, y, max_w, text, color, bold);
+            return;
+        }
         let max_chars = (max_w / font::CHAR_W).max(0) as usize;
         if max_chars == 0 {
             return;
@@ -473,6 +481,22 @@ impl Framebuffer {
     /// Renders integer-scaled 8x16 text (e.g., for boot screen banner).
     pub fn draw_text_scaled(&mut self, x: i32, y: i32, text: &str, color: u32, scale: i32) {
         let scale = scale.max(1);
+        if matches!(
+            self.text_face,
+            TextFace::Wat | TextFace::WatTitle | TextFace::WatMono
+        ) {
+            let mut pen = x;
+            for ch in text.chars().take_while(|&ch| ch != '\n') {
+                let g = if self.text_face == TextFace::Terminal {
+                    typography::terminal_glyph(ch)
+                } else {
+                    typography::glyph(self.text_face, ch, false)
+                };
+                self.draw_scaled_glyph(pen, y, &g, color, scale);
+                pen += g.advance * scale;
+            }
+            return;
+        }
         let step = font::CHAR_W * scale;
         let mut cx = x;
         for ch in text.chars() {
@@ -496,6 +520,32 @@ impl Framebuffer {
                 }
             }
             cx += step;
+        }
+    }
+
+    fn draw_scaled_glyph(
+        &mut self, x: i32, y: i32, glyph: &typography::Glyph, color: u32, scale: i32,
+    ) {
+        let left = x + glyph.left * scale;
+        let top = y + glyph.top * scale;
+        for row in 0..glyph.height {
+            let src = row * glyph.width;
+            for col in 0..glyph.width {
+                let alpha = u32::from(glyph.pixels[(src + col) as usize]);
+                if alpha == 0 {
+                    continue;
+                }
+                for sy in 0..scale {
+                    for sx in 0..scale {
+                        self.blend_pixel(
+                            left + col * scale + sx,
+                            top + row * scale + sy,
+                            color,
+                            alpha,
+                        );
+                    }
+                }
+            }
         }
     }
 
