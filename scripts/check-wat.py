@@ -49,6 +49,13 @@ def paper(path):
     return x, lines[-1] + 1
 
 
+def gray(path, geometry):
+    return subprocess.check_output([
+        shutil.which("magick") or "convert", path, "-crop", geometry,
+        "-colorspace", "Gray", "-depth", "8", "gray:-",
+    ])
+
+
 def click(offset):
     point(left + offset, bottom - 35)
 
@@ -106,7 +113,14 @@ with tempfile.TemporaryDirectory() as folder:
         wait(b"wat: review", 2)
         click(510)
         wait(b"wat: replay exit 0")
+        time.sleep(.08)
+        hop = out / "05-hop.png"
+        rpc("screendump", filename=str(hop), format="png")
+        time.sleep(.55)
         snap("05-fixed")
+        before = gray(hop, "660x420+310+145")
+        after = gray(out / "05-fixed.png", "660x420+310+145")
+        assert sum(abs(a - b) > 20 for a, b in zip(before, after)) > 200, "duck did not hop"
         click(265)
         wait(guide)
         snap("06-field-guide")
@@ -116,7 +130,7 @@ with tempfile.TemporaryDirectory() as folder:
         assert log.read_bytes().count(b"wat: approved") == 1
         assert log.read_bytes().count(b"wat: replay exit") == 1
     verify_home()
-    print("Failed cd, inert Enter, Cancel, approved mkdir and exact replay passed")
+    print("Failed cd, inert Enter, Cancel, approved mkdir, duck hop and exact replay passed")
 
     with boot(temp, "reboot", **opts) as (keys, snap, rpc):
         log = out / "reboot.log"

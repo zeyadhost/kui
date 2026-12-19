@@ -135,7 +135,9 @@ mkdir -p "$ISO_ROOT/font-source/assets/fonts/compact-ui" "$ISO_ROOT/font-source/
 cp assets/fonts/compact-ui/{OFL.txt,source.json} "$ISO_ROOT/font-source/assets/fonts/compact-ui/"
 mkdir -p "$ISO_ROOT/font-source/assets/fonts/terminal"
 cp assets/fonts/terminal/OFL.txt "$ISO_ROOT/font-source/assets/fonts/terminal/"
-cp scripts/pack-terminal-font.py scripts/pack-ui-font.py "$ISO_ROOT/font-source/scripts/"
+mkdir -p "$ISO_ROOT/font-source/assets/fonts/wat"
+cp assets/fonts/wat/* "$ISO_ROOT/font-source/assets/fonts/wat/"
+cp scripts/pack-terminal-font.py scripts/pack-ui-font.py scripts/pack-wat-font.py "$ISO_ROOT/font-source/scripts/"
 cp kernel/limine.conf "$ISO_ROOT/boot/limine/limine.conf"
 sed -i '/module_path: .*bin.tar/a\    module_path: boot():/boot/python-os.py\n    module_path: boot():/boot/python311.zip' "$ISO_ROOT/boot/limine/limine.conf"
 if [[ ${KUI_WIFI_PROBE:-0} == 1 ]]; then
