@@ -1,16 +1,19 @@
 """Phone and Gateway for check-wifi-https.py --gateway. No upstream network."""
 import base64
-from concurrent.futures import ThreadPoolExecutor
-from hashlib import sha256
 import json
 import secrets
 import select
-import ssl
 import shutil
+import ssl
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import (
+    X25519PrivateKey,
+    X25519PublicKey,
+)
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
@@ -30,8 +33,8 @@ def seal(publication, key):
     secret = HKDF(algorithm=hashes.SHA256(), length=32, salt=sha256(code).digest(),
                   info=b"kui-openui-key-v1").derive(shared)
     iv = secrets.token_bytes(12)
-    return dict(eph=encode(private.public_key().public_bytes_raw()), nonce=encode(iv),
-                ct=encode(AESGCM(secret).encrypt(iv, key.encode(), code)))
+    return {"eph": encode(private.public_key().public_bytes_raw()), "nonce": encode(iv),
+                "ct": encode(AESGCM(secret).encrypt(iv, key.encode(), code))}
 
 
 def serve(tmp, server, mode):
@@ -75,12 +78,12 @@ def serve(tmp, server, mode):
                 code = data["code"]
                 private.append(code)
                 sealed = seal(data, key)
-                payload = dict(token=token)
+                payload = {"token": token}
                 if mode == "publish":
                     status = 409
             elif index < 5:
                 assert first[1] == b"/api/pair/fetch"
-                assert data == dict(code=code, token=token)
+                assert data == {"code": code, "token": token}
                 fetches += 1
                 if mode == "expiry":
                     status = 404
@@ -96,7 +99,7 @@ def serve(tmp, server, mode):
                     text = 'root = Text("Guest hello from the test model")'
                     if mode == "invalid":
                         text += '\nextra = FsWrite("x", "y")'
-                    stream = "".join("data: "+json.dumps(dict(choices=[dict(delta=dict(content=s))]))+
+                    stream = "".join("data: "+json.dumps({"choices": [{"delta": {"content": s}}]})+
                                      "\r\n\r\n" for s in (text[:8], text[8:]))+"data: [DONE]\n\n"
                     tls.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
                     parts = [stream[i:i+13].encode() for i in range(0, len(stream), 13)]

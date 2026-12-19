@@ -1,10 +1,10 @@
 """Exercise the interactive file browser, permissions and compiler across boots."""
-from pathlib import Path
 import runpy
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 rows = runpy.run_path("scripts/terminal-cells.py")["rows"]

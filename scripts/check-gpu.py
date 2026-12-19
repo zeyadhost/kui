@@ -1,11 +1,11 @@
 """Hardware integration test. Software Vulkan/GLES must not pass this gate."""
-from pathlib import Path
 import os
 import runpy
 import struct
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 from gpu_device import device
 
@@ -92,7 +92,8 @@ with tempfile.TemporaryDirectory() as folder, (out/"renderer.log").open("w") as 
         composition(mem)
         observe = None
         if os.getenv("KUI_GPU_PROFILE") == "1":
-            from gpu_profile import capture, report as profile_report
+            from gpu_profile import capture
+            from gpu_profile import report as profile_report
             observe = capture(renderer, out)
         with boot(temp, "desktop", devices=extra, delay=.13, captures=out, observe=observe) as (keys, snap):
             keys("f3", *"glmark2", "ret")

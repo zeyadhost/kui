@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """Package a standard kui ISO and native QMP screenshots. Never publish."""
 import argparse
-from contextlib import contextmanager
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import runpy
 import shutil
 import subprocess
 import tempfile
 import zipfile
-
+from contextlib import contextmanager
+from pathlib import Path
 
 REPOSITORY = "github.com/zeyadhost/kui"
 # limine-bootloader/limine v9.x-binary. Pin both the EFI image and installer.

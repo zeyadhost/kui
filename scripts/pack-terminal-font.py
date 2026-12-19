@@ -1,9 +1,10 @@
 """Generate the terminal atlas with Pillow 13.0.0 and FreeType 2.14.3.
 Source: https://raw.githubusercontent.com/JetBrains/JetBrainsMono/v2.304/fonts/ttf/JetBrainsMono-Regular.ttf
 """
+import sys
 from hashlib import sha256
 from pathlib import Path
-import sys
+
 from PIL import Image, ImageDraw, ImageFont
 
 source = Path(sys.argv[1])

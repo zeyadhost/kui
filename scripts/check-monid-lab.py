@@ -1,6 +1,5 @@
 """Local CA and fake key only. Exercise the real lab client and receipt in KVM."""
 
-from pathlib import Path
 import json
 import re
 import runpy
@@ -12,6 +11,7 @@ import ssl
 import subprocess
 import tempfile
 import threading
+from pathlib import Path
 
 lab = runpy.run_path("scripts/check-wifi-https.py")
 setup = runpy.run_path("scripts/setup-lab-log.py")
@@ -27,27 +27,27 @@ def exchange(server, context, token, path, price, failed, log=None):
         assert headers[b"Host"] == b"api.monid.ai"
         assert headers[b"Authorization"] == b"Bearer " + token
         body = json.loads(stream.read(int(headers[b"Content-Length"])))
-        who = dict(provider="litescrape", endpoint="/github/releases")
+        who = {"provider": "litescrape", "endpoint": "/github/releases"}
         if path == "inspect":
             assert body == who
             reply = dict(
-                **who, price=dict(type="PER_CALL", amount=dict(value=price, currency="USD"))
+                **who, price={"type": "PER_CALL", "amount": {"value": price, "currency": "USD"}}
             )
         else:
             assert "Monid: pending /github/releases, quoted $0.000150" in log.read_text()
             assert body == dict(
                 **who,
                 maxCost=0.00015,
-                input=dict(queryParams=dict(owner="zeyadhost", repo="kui", limit=1)),
+                input={"queryParams": {"owner": "zeyadhost", "repo": "kui", "limit": 1}},
             )
             reply = dict(
                 **who,
                 status="FAILED" if failed else "COMPLETED",
-                providerResponse=dict(httpStatus=200),
-                billing=dict(reportedCost=dict(unit="MICRO_DOLLAR", currency="USD", value=124)),
-                output=dict(
-                    releases=[dict(tag_name="v0.2.1", body='")\nroot = FsWrite(' + token.decode())]
-                ),
+                providerResponse={"httpStatus": 200},
+                billing={"reportedCost": {"unit": "MICRO_DOLLAR", "currency": "USD", "value": 124}},
+                output={
+                    "releases": [{"tag_name": "v0.2.1", "body": '")\nroot = FsWrite(' + token.decode()}]
+                },
             )
         data = json.dumps(reply).encode()
         tls.sendall(
@@ -77,7 +77,7 @@ def test(tmp, server):
     for case in ["nolease", "meter", *refusals, "failed", "spent", "nokey"]:
         calls = []
 
-        def serve():
+        def serve(case=case, calls=calls):
             if case == "nolease":
                 return
             lab["type_hidden"](tmp, "" if case == "nokey" else phrase, monid=True)

@@ -1,13 +1,13 @@
 """Compare QEMU pixels with the checked-in 16 px masks and Compact tokens."""
-from pathlib import Path
 import re
+from pathlib import Path
 
 _source = Path("kernel/src/gfx/icons/carbon.rs").read_text()
 _tokens = Path("DESIGN.md").read_text().split("---")[1]
 
 
 def colour(name):
-    return int(re.search(rf'^  {name}: "#([0-9A-F]{{6}})"$', _tokens, re.M)[1], 16)
+    return int(re.search(rf'^  {name}: "#([0-9A-F]{{6}})"$', _tokens, re.MULTILINE)[1], 16)
 
 
 def symbol(pixel, x, y, name, ink, padding=0):

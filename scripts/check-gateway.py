@@ -1,10 +1,7 @@
 """Guest pairing with disposable credentials only. --live uses the deployed relay."""
 import base64
-from hashlib import sha256
-from email.utils import formatdate
 import json
 import os
-from pathlib import Path
 import re
 import runpy
 import secrets
@@ -20,9 +17,15 @@ import time
 import urllib.error
 import urllib.request
 import zlib
+from email.utils import formatdate
+from hashlib import sha256
+from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import (
+    X25519PrivateKey,
+    X25519PublicKey,
+)
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
@@ -70,7 +73,7 @@ def phone(code, encoded):
                info=b"kui-openui-key-v1").derive(shared)
     iv = os.urandom(12)
     ct = AESGCM(key).encrypt(iv, secret, code.encode())
-    return dict(eph=encode(eph.public_key().public_bytes_raw()), nonce=encode(iv), ct=encode(ct))
+    return {"eph": encode(eph.public_key().public_bytes_raw()), "nonce": encode(iv), "ct": encode(ct)}
 
 
 def relay(action, status, **params):
@@ -93,13 +96,13 @@ def live_vector():
     pub = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
     code = "6069S5G3"
     exp = int(time.time()) + 120
-    blob = dict(eph="3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08",
-                nonce="AAECAwQFBgcICQoL", ct="GTvDGDaa6UKLHF2lgIgCJ3vGtBzcK5dDG04P6nqPj9WnxQ")
+    blob = {"eph": "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08",
+            "nonce": "AAECAwQFBgcICQoL", "ct": "GTvDGDaa6UKLHF2lgIgCJ3vGtBzcK5dDG04P6nqPj9WnxQ"}
     relay("publish", 400, code=code, pub=pub, exp=exp+700)
     relay("publish", 400, code="00000000", pub=pub, exp=exp)
-    session = dict(code=code, pub=pub, exp=exp)
+    session = {"code": code, "pub": pub, "exp": exp}
     token = relay("publish", 200, **session)["token"]
-    owner = dict(code=code, token=token)
+    owner = {"code": code, "token": token}
     try:
         relay("publish", 409, **session)
         relay("fetch", 404, code=code, token=encode(os.urandom(32)))
@@ -109,7 +112,7 @@ def live_vector():
         relay("seal", 409, code=code, **blob)
         assert relay("fetch", 200, **owner) == blob
         relay("fetch", 404, **owner)
-    except Exception:
+    except Exception:  # noqa: BLE001 # release the pairing code on any failure, then re-raise
         try:
             relay("cancel", 204, **owner)
         finally:
@@ -168,7 +171,7 @@ def guest_pair():
             polling.clear()
             try:
                 path = snap("setup-" + state)
-                def row(y, width):
+                def row(y, width, path=path):
                     return subprocess.check_output([shutil.which("magick") or "convert", path,
                         "-crop", f"{width}x18+389+{y}", "-depth", "8", "gray:-"])
                 # The tip of the software pointer reaches y=378 at x=640.
@@ -371,11 +374,11 @@ def panel_input():
     tablet = ("-device", "usb-tablet,bus=xhci.0")
     def click(x, y):
         rpc("input-send-event", events=[
-            dict(type="abs", data=dict(axis="x", value=round(x * 32767 / 1279))),
-            dict(type="abs", data=dict(axis="y", value=round(y * 32767 / 719)))])
+            {"type": "abs", "data": {"axis": "x", "value": round(x * 32767 / 1279)}},
+            {"type": "abs", "data": {"axis": "y", "value": round(y * 32767 / 719)}}])
         time.sleep(.25)
         for down in (True, False):
-            rpc("input-send-event", events=[dict(type="btn", data=dict(button="left", down=down))])
+            rpc("input-send-event", events=[{"type": "btn", "data": {"button": "left", "down": down}}])
             time.sleep(.25)
 
     with boot(temp, "pointer", boot_iso=image, devices=devices+tablet, delay=.085,
@@ -563,9 +566,9 @@ def provision_tls():
                     if wat:
                         assert "Wat OpenUI Lang" in prompt
                         assert len(data["messages"]) == 2
-                        assert data["messages"][1] == dict(role="user", content=(
+                        assert data["messages"][1] == {"role": "user", "content": (
                             "Command family: cd\nExit: 1\nDiagnostic: No such directory or permission denied\n"
-                            "Allowed tool: mkdir_and_rerun"))
+                            "Allowed tool: mkdir_and_rerun")}
                         chunks = ['root = Screen([card])\ncard = FixCard("A missing directory",',
                                   '"The parent exists, but there is no child yet.", [tip], [button])\n',
                                   'tip = Text("Make the directory before entering it.")\n',
@@ -710,7 +713,7 @@ def test_ask():
             pixels = subprocess.check_output([shutil.which("magick") or "convert", str(path), "-depth", "8", "rgb:-"])
             # Same rendered semantic bars as check-generated.py. Auto-placement
             # changes the origin between terminal and native Run submissions.
-            def bars(colour):
+            def bars(colour, pixels=pixels):
                 rgb = bytes.fromhex(colour)*3
                 return sum(pixels[i:i+9] == rgb and pixels[i+3840*32:i+3840*32+9] == rgb
                            for i in (m.start() for m in re.finditer(re.escape(rgb), pixels)))
@@ -827,9 +830,9 @@ if __name__ == "__main__":
             live_vector()
         elif not desktop_wifi:
             pairing_errors()
-        medium = dict(boot_iso=image)
+        medium = {"boot_iso": image}
         if desktop_usb:
-            medium = dict(boot_usb=image, boot_input=desktop_input)
+            medium = {"boot_usb": image, "boot_input": desktop_input}
             devices = devices[4:]
             before = image.read_bytes()
         for label, test in [("first", guest_pair), ("again", guest_check)]:
