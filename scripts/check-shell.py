@@ -1,11 +1,11 @@
 """Exercise the native Terminal via QMP without a bridge, using a disposable disk."""
-from pathlib import Path
 import re
 import runpy
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 out = Path("build/shell").resolve()

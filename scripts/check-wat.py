@@ -1,11 +1,11 @@
 """Drive Wat with a real shell, an empty tagged home and no network or bridge."""
-from collections import Counter
-from pathlib import Path
 import runpy
 import shutil
 import subprocess
 import tempfile
 import time
+from collections import Counter
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 prepare = runpy.run_path("scripts/make-home.py")["prepare"]
@@ -55,11 +55,11 @@ def click(offset):
 
 def point(x, y):
     rpc("input-send-event", events=[
-        dict(type="abs", data=dict(axis="x", value=round(x * 32767 / 1279))),
-        dict(type="abs", data=dict(axis="y", value=round(y * 32767 / 719)))])
+        {"type": "abs", "data": {"axis": "x", "value": round(x * 32767 / 1279)}},
+        {"type": "abs", "data": {"axis": "y", "value": round(y * 32767 / 719)}}])
     time.sleep(.2)
     for down in (True, False):
-        rpc("input-send-event", events=[dict(type="btn", data=dict(button="left", down=down))])
+        rpc("input-send-event", events=[{"type": "btn", "data": {"button": "left", "down": down}}])
         time.sleep(.2)
 
 
@@ -79,7 +79,7 @@ with tempfile.TemporaryDirectory() as folder:
     devices = ("-drive", f"file={disk},format=raw,if=none,id=home",
                "-device", "virtio-blk-pci,drive=home",
                "-device", "qemu-xhci,id=xhci", "-device", "usb-tablet,bus=xhci.0")
-    opts = dict(devices=devices, delay=.1, controls=True, captures=out)
+    opts = {"devices": devices, "delay": .1, "controls": True, "captures": out}
     with boot(temp, "repair", **opts) as (keys, snap, rpc):
         log = out / "repair.log"
         keys("f3")

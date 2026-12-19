@@ -18,7 +18,7 @@ In v0.2.0, the ISO grew from 5.35 MB to 28.30 MB. Of the 14.75 MB in `/userspace
 
 ## Run from source
 
-Install Rust, QEMU, xorriso, Python 3, GNU make, binutils, GCC, curl, tar, xz, bzip2, flock and Git. OVMF is optional for UEFI. The first ISO build downloads checksum-pinned musl, BusyBox, TinyCC, glmark2, CPython and zlib sources. Later builds reuse `build/tools` until `make clean`.
+Install Rust, QEMU, xorriso, Python 3, GNU make, binutils, GCC, curl, GNU tar, patch, xz, bzip2, flock and Git. OVMF is optional for UEFI. The first ISO build downloads checksum-pinned musl, BusyBox, TinyCC, glmark2, doomgeneric, CPython and zlib sources plus the DOOM shareware archive. Later builds reuse `build/tools` and `build/doom/cache` until `make clean`.
 
 ```sh
 rustup target add x86_64-unknown-none
@@ -43,6 +43,36 @@ Choose **Start → Examples → Hardware**. Watch the heap graph fill in, then s
 Use `/widget`, `/widget memory` or `/widget output` in Run to show packets, free heap space or the audio device in the same taskbar slot. `/widget undo` restores the previous definition. **Start → Event Recorder** shows the last ten matching events with timestamps in seconds since boot.
 
 `make check-examples` boots the eleven menu choices in separate QEMU guests with disposable state disks. It saves the captures under `build/examples/`.
+
+### DOOM shareware
+
+Choose **Start → Apps → DOOM shareware** or type `doom` in an idle Terminal. Press **Esc**, choose **New Game → Knee-Deep in the Dead**, then select a difficulty. The native doomgeneric process renders at 320×200. The default Compact window displays it at 640×400.
+
+Quit through the menu or press **F10** and **Y** to return to Terminal. **Ctrl+C** stops the process immediately.
+
+| Input | Action |
+|---|---|
+| Arrow keys | Move forward/back and turn |
+| Ctrl | Fire |
+| Space | Open doors, use switches or restart after death |
+| Shift | Run while moving |
+| Alt + Left/Right, or `,` / `.` | Strafe |
+| 1–7 | Select weapon |
+| Tab | Automap |
+| Esc / Enter / Backspace | Menu open, select and back |
+| F10, then Y | Quit |
+| Mouse motion over the focused game client | Turn horizontally, move forward/back vertically |
+| Left / right / middle mouse button | Fire / strafe modifier / move forward |
+
+The pointer must stay inside the focused game window. There is no pointer capture or vertical mouse look. The game receives physical key presses and releases from PS/2 and USB keyboards.
+
+`make run` and `make demo` provide Intel HD Audio in QEMU. The game mixes sound effects at 48 kHz in stereo. There is no music synthesizer. Without a supported HD Audio device, play continues silently.
+
+The build verifies SHA-256 hashes for the [doomgeneric source](https://github.com/ozkl/doomgeneric/tree/e257a09527062bfb986b6e5e0780839b6cbd5b71), [Chocolate Doom's GPLv2-or-later checksum module](https://github.com/chocolate-doom/chocolate-doom/commit/4ffeb43fb33f5899f1aaf2b4bae484d2a3d71211), the Debian shareware archive and the extracted Episode 1 `doom1.wad`. The ISO includes that WAD, the patched GPL engine source, build instructions and separate notices under `/usr/share/doom/`. See [the distribution notes](assets/doom/README.txt) and [build script](scripts/build-doom.sh). No game data is tracked in Git.
+
+`make check-doom` boots the production ISO in QEMU, uses both launch paths and checks the menus, E1M1 status bar, movement, turning, strafing, running, keyboard and mouse fire, a door, normal quit and Ctrl+C. It validates recorded stereo PCM and saves screenshots and `doom.wav` under `build/doom-check/`. QEMU uses KVM when available. Force software emulation with `KUI_TCG=1 make check-doom`, which saves to `build/doom-check-tcg/`.
+
+On normal exit Terminal reports successful frame submissions per second of guest monotonic time, including menus. The game simulation runs at 35 ticks per second.
 
 ### Edit a running VM task
 
@@ -121,11 +151,13 @@ The [Lua host](openui-lua/run.lua) runs complete local OpenUI programs without R
 ```sh
 lua5.4 openui-lua/run.lua openui-lua/samples/practice.oui
 lua5.4 openui-lua/run.lua openui-lua/samples/reading.oui --ascii
+lua5.4 openui-lua/run.lua openui-lua/samples/pomodoro.oui
+lua5.4 openui-lua/run.lua openui-lua/samples/ledger.oui --ascii
 lua5.4 openui-lua/run.lua openui-lua/samples/practice.oui --surface > /tmp/practice.xrgb
 lua5.4 openui-lua/test.lua
 ```
 
-For **Ten flashcards**, use ten cards from your own deck. Mark each **Got it** or **Again** and set the misses aside. **Retry pile** counts just those cards in the next round. **Reading plan** calculates today's target from the page count, days left including today, and last page read. **Log today** advances to that target and subtracts one day. Both samples keep state only for the session.
+For **Ten flashcards**, use ten cards from your own deck. Mark each **Got it** or **Again** and set the misses aside. **Retry pile** counts just those cards in the next round. **Reading plan** calculates today's target from the page count, days left including today, and last page read. **Log today** advances to that target and subtracts one day. **Pomodoro** runs a 25-minute focus block: **Tick 5 min** advances the clock five minutes at a press, **Start** and **Pause** flip the status, **Lap** records the clock in the Block field and counts laps, and **Restart** clears the block. **Time ledger** adds 25-minute blocks, charges them at 20 or 60 per hour, and only moves **Running** minutes into **Settled** when you press **Keep**; **Discard** drops the running blocks. Every sample keeps state only for the session.
 
 For keyboard input in a POSIX terminal at least 49 columns by 16 rows, use this subshell to restore the terminal on exit. **Tab / Shift+Tab** or **Down / Up** moves focus. Type into a field, use **Backspace** to erase, **Enter** to activate, **Page Up / Page Down** to scroll and **Ctrl-Q** to quit.
 
@@ -249,7 +281,7 @@ Terminal shows the destination, `Checking printer...`, then the code and `Sendin
 
 The Ring-3 command sends IPP 2.0 over plain HTTP to `/ipp/print` on port 631. Use `IPv4:port` for another port. Use a trusted LAN only. Get-Printer-Attributes has eight seconds to confirm `image/pwg-raster`, `sgray_8`, 600×600 dpi PWG support and the selected medium. A missing capability stops the command before Print-Job. Submission has 30 seconds. There are no redirects or automatic retries. If the reply is lost, check the queue before resubmitting. There is no IPPS, authentication, discovery, arbitrary file, PDF or PostScript printing, scanner or printer administration.
 
-`make check-print` uses a local IPP fixture and QEMU. It checks all three full-page rasters, the job response and nine failure paths. The HP LaserJet M15w still needs a physical print over the 8260.
+`make check-print` uses a local IPP fixture and QEMU. It checks all three full-page rasters, the job response and nine failure paths. With the CUPS `ippeveprinter` utility installed, `make check-print-ippeve` submits one A4 job from the QEMU guest to a local IPP Everywhere emulator and byte-compares the spooled raster with the host reference. The HP LaserJet M15w still needs a physical print over the 8260.
 
 ### From the host (rung A)
 
@@ -272,7 +304,7 @@ uri=$(LC_ALL=C lpstat -v HP_LaserJet_M15w | awk '{print $NF}')
 ipptool -T 5 -tv "$uri" get-printer-attributes.test
 ```
 
-Choose **one** command below per sheet. The first uses the tool's IPP Print-Job client with curl for HTTP transport. The second sends the saved bytes independently with CUPS. Use the same media and code for a comparison. An accepted job ID means the printer received a job. Check the queue before retrying a timeout.
+Choose **one** command below per sheet. The first uses the tool's IPP Print-Job client with curl for HTTP transport. The second sends the saved bytes independently with CUPS. Use the same media and code for a comparison. An accepted job ID and state mean the printer received a job. Check the queue before retrying a timeout.
 
 ```sh
 "$paper" "$sample" --media letter --code KUI7V2PM --printer "$uri"
@@ -655,7 +687,7 @@ The dynamic ABI supports freestanding programs. Static executables can use musl.
 
 Run `make check` for the repository checks. See the [Contributor instructions](AGENTS.md) and [Teal workbench](DESIGN.md) for Compact controls and colour roles. Use `make icons` with librsvg and ImageMagick to regenerate icons. For the Compact font source and tool versions see [source.json](assets/fonts/compact-ui/source.json) and [pack-ui-font.py](scripts/pack-ui-font.py).
 
-`make check-shell` tests the Terminal in QEMU with ImageMagick 7. `make check-python` tests native CPython, zipimport, persistent file I/O, subprocesses, select/poll, asyncio through the poll selector, sockets and `http.server` in the same environment. `make check-desktop` exercises Start, generated windows, Files and file viewers in QEMU.
+`make check-shell` tests the Terminal in QEMU with ImageMagick 7. `make check-python` tests native CPython, zipimport, persistent file I/O, subprocesses, select/poll, asyncio through the poll selector, sockets and `http.server` in the same environment. `make check-desktop` exercises Start, generated windows, Files and file viewers in QEMU. `make check-doom` proves interactive shareware DOOM gameplay, clean process exit and HD Audio PCM output in QEMU.
 
 Run `make check-boot` with OVMF installed to present the production ISO as a read-only USB drive to BIOS and UEFI guests. The test requires the desktop, all four CPUs, a USB keyboard and the tablet. It uses a temporary copy of the firmware variables. The ISO build installs both the optical and removable-media boot paths.
 

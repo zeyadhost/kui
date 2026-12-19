@@ -68,6 +68,7 @@ cp build/python/python3 "$ISO_ROOT/boot/python3.elf"
 cp build/python/python311.zip "$ISO_ROOT/boot/python311.zip"
 cp build/python/python-os.py "$ISO_ROOT/boot/python-os.py"
 bash scripts/gpu-assets.sh
+bash scripts/build-doom.sh "$ISO_ROOT/boot/doom.elf"
 for app in audio files paint resolve glmark2; do
   build/tools/sdk/bin/musl-gcc -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie -Wl,-z,separate-code \
     -o "$ISO_ROOT/boot/$app.elf" "userspace/$app.c" -lm
@@ -163,9 +164,9 @@ cp limine/limine-uefi-cd.bin "$ISO_ROOT/boot/limine/"
 cp limine/BOOTX64.EFI "$ISO_ROOT/EFI/BOOT/"
 
 echo "==> Creating bootable UEFI + BIOS ISO ($OUT_ISO)..."
-# Keep print.elf for fixture repacks. Only boot/bin.tar needs it on-disc.
+# Keep standalone programs for fixture repacks. Only boot/bin.tar needs them on-disc.
 xorriso -as mkisofs \
-  -m print.elf \
+  -m print.elf -m doom.elf \
   -m python3.elf \
   -R -r -J \
   -b boot/limine/limine-bios-cd.bin \

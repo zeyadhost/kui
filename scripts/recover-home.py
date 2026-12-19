@@ -2,10 +2,10 @@
 """Inspect or extract a kui home image offline. The input is always read-only."""
 import argparse
 import os
-from pathlib import Path
 import struct
 import sys
 import zlib
+from pathlib import Path
 
 MARKER = b"kui-home-volume-v1\n"
 

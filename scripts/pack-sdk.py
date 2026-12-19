@@ -1,9 +1,10 @@
 """Pack read-only musl and TCC development files as one boot module."""
-from pathlib import Path
 import base64
 import re
 import struct
 import sys
+from pathlib import Path
+
 from glmark_mesh import mesh
 
 tools = Path("build/tools")
@@ -29,7 +30,7 @@ with Path(sys.argv[1]).open("wb") as out:
                         b"#define __DEFINED_va_list\n#define __builtin_va_list va_list\n#endif\n" + data)
             emit(f"{dest}/{f.relative_to(root)}", data)
     pem = (tools / "cacert-2026-12-03.pem").read_bytes()
-    certs = re.findall(rb"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", pem, re.S)
+    certs = re.findall(rb"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", pem, re.DOTALL)
     roots = [base64.b64decode(cert) for cert in certs]
     assert 100 < len(roots) < 256
     emit("/usr/share/roots.der", b"".join(struct.pack("<H", len(der)) + der for der in roots))
@@ -46,7 +47,15 @@ with Path(sys.argv[1]).open("wb") as out:
     emit("/usr/src/glmark2.c", Path("userspace/glmark2.c").read_bytes())
     emit("/usr/src/python-matrix.py", Path("userspace/python-matrix.py").read_bytes())
     emit("/usr/share/doc/glmark2.COPYING", Path("gpu/glmark2-COPYING").read_bytes())
+    emit("/usr/share/doom/doom1.wad", Path("build/doom/doom1.wad").read_bytes())
+    emit("/usr/share/doom/doom-src.tar.gz", Path("build/doom/doom-src.tar.gz").read_bytes())
+    emit("/usr/share/doom/doomgeneric-COPYING", Path("assets/doom/doomgeneric-COPYING").read_bytes())
+    emit("/usr/share/doom/doom1.copyright", Path("assets/doom/doom1.copyright").read_bytes())
+    emit("/usr/share/doom/README.txt", Path("assets/doom/README.txt").read_bytes())
     emit("/usr/include/kui3d.h", Path("userspace/kui3d.h").read_bytes())
     for name in ("horse", "cat", "cube", "asteroid-low"):
         emit(f"/usr/share/{name}.mesh", mesh(name))
     emit("/usr/include/kui.h", Path("userspace/kui.h").read_bytes())
+
+if Path(sys.argv[1]).stat().st_size > 12 * 1024 ** 2:
+    raise SystemExit("The SDK archive exceeds the 12 MiB boot module limit")

@@ -30,3 +30,7 @@ path = "../tests/bin_volume.rs"
 [[example]]
 name = "openui-paper"
 test = true
+
+[[example]]
+name = "openui-check"
+test = true

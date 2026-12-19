@@ -1,11 +1,11 @@
 """Host coverage for the offline decoder, including hostile paths and bad slots."""
-from pathlib import Path
-import runpy
 import io
+import runpy
 import struct
 import tempfile
 import unittest
 import zlib
+from pathlib import Path
 
 recover = runpy.run_path(str(Path(__file__).with_name("recover-home.py")))
 

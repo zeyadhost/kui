@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Provision or rotate only the encrypted lab module on the local CachyOS ESP."""
-from getpass import getpass, GetPassWarning
-from pathlib import Path
 import os
 import resource
 import secrets
 import subprocess
 import sys
 import warnings
+from getpass import GetPassWarning, getpass
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEST = Path("/boot/kui-log.vault")
@@ -33,7 +33,7 @@ def install(data):
     # unrelated file or write into the root filesystem if the ESP is absent.
     if subprocess.check_output(["findmnt", "-n", "-M", "/boot", "-o", "FSTYPE"]).strip() != b"vfat":
         raise SystemExit("Expected a mounted FAT ESP at /boot.")
-    if subprocess.run(["sudo", "test", "-e", DEST]).returncode == 0:
+    if subprocess.run(["sudo", "test", "-e", DEST], check=False).returncode == 0:
         old = subprocess.check_output(["sudo", "head", "-c", str(len(data)+1), DEST])
         if len(old) != len(data) or not (old.startswith(data[:8]) or not any(old)):
             raise SystemExit(

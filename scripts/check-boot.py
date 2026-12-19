@@ -1,10 +1,10 @@
 """Boot the production image as read-only USB storage through BIOS and UEFI."""
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 out = Path("build/boot-tests")
 out.mkdir(exist_ok=True)
