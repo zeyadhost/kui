@@ -33,7 +33,22 @@ fetch(){
 fetch "Python-$version.tar.xz" "$sum" "https://www.python.org/ftp/python/$version/Python-$version.tar.xz"
 fetch zlib-1.3.1.tar.gz "$zsum" https://zlib.net/fossils/zlib-1.3.1.tar.gz https://distfiles.macports.org/zlib/zlib-1.3.1.tar.gz
 
-cc=$PWD/sdk/bin/musl-gcc
+# musl-gcc is a spec-file wrapper around the host gcc. On Debian/Ubuntu the
+# driver's baked-in answer to --print-multiarch is the glibc tuple
+# x86_64-linux-gnu even while compiling for musl, and CPython's configure
+# aborts when that mismatches the detected x86_64-linux-musl platform
+# triplet. Report the truth about the target through a thin wrapper.
+cat > "$PWD/musl-cc" <<EOF
+#!/bin/sh
+for arg in "\$@"; do
+    case "\$arg" in
+    --print-multiarch|-print-multiarch) echo x86_64-linux-musl; exit 0;;
+    esac
+done
+exec $PWD/sdk/bin/musl-gcc "\$@"
+EOF
+chmod +x "$PWD/musl-cc"
+cc=$PWD/musl-cc
 isa="-march=x86-64 -mtune=generic -mno-avx"
 deps=$PWD/python-deps
 if ! test -f "$deps/lib/libz.a" || ! test -f "$deps/include/zlib.h"; then
