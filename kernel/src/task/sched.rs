@@ -11,7 +11,7 @@ use crate::arch::{
     gdt_idt::{self, TrapFrame},
     pic_pit,
 };
-use crate::mm::paging;
+use crate::mm::{allocator, paging, pmm};
 use crate::vfs::{
     self,
     pipe::{End, Pipes},

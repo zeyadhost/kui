@@ -95,6 +95,52 @@ fn put(img: &UserImage, addr: u64, bytes: &[u8]) -> Result<i64> {
     img.copy_to_user(addr, bytes).ok_or(EFAULT)?;
     Ok(0)
 }
+fn sysinfo(img: &UserImage, addr: u64, procs: usize) -> Result<i64> {
+    let mut b = [0; 108];
+    let total_kb = allocator::total_ram_kb() as u64;
+    let (heap_used_kb, _) = allocator::heap_stats_kb();
+    let (frames_used, _) = pmm::stats();
+    let frame_kb = (frames_used * pmm::PAGE_SIZE / 1024) as u64;
+    let free_kb = total_kb.saturating_sub(heap_used_kb as u64 + frame_kb);
+    for (i, x) in [
+        (0, pic_pit::uptime_ms() / 1000),
+        (32, total_kb * 1024),
+        (40, free_kb * 1024),
+    ] {
+        b[i..i + 8].copy_from_slice(&x.to_le_bytes())
+    }
+    let procs = procs.min(u16::MAX as usize) as u16;
+    b[80..82].copy_from_slice(&procs.to_le_bytes());
+    b[104..108].copy_from_slice(&1u32.to_le_bytes());
+    put(img, addr, &b)
+}
+
+fn statfs_report(
+    img: &UserImage,
+    addr: u64,
+    namespace: u64,
+    (limit, free, files, ffree): (u64, u64, u64, u64),
+) -> Result<i64> {
+    // The writable namespaces enforce byte-granular rather than block-granular limits.
+    const FRAGMENT: u64 = 1;
+    let mut words = [0u64; 15];
+    words[0] = 0x4b554946;
+    words[1] = 4096;
+    words[2] = limit / FRAGMENT;
+    words[3] = free / FRAGMENT;
+    words[4] = words[3];
+    words[5] = files;
+    words[6] = ffree;
+    words[7] = namespace;
+    words[8] = 255;
+    words[9] = FRAGMENT;
+    let mut b = [0; 120];
+    for (i, word) in words.iter().enumerate() {
+        b[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes())
+    }
+    put(img, addr, &b)
+}
+
 fn stat(
     img: &UserImage,
     addr: u64,
@@ -138,9 +184,15 @@ fn path_stat(files: &Files, p: &str) -> Result<home::Metadata> {
 }
 impl Scheduler {
     pub(super) fn filesystem(&mut self, f: &TrapFrame) -> Option<Result<i64>> {
+        let procs = self
+            .tasks
+            .iter()
+            .filter(|task| task.linux && task.state != TaskState::Exited)
+            .count();
         let t = &mut self.tasks[self.current];
         let files = t.files.as_mut()?;
         let img = t.image.as_ref()?;
+        let has_tty = t.tty.is_some();
         let (nr, a, b, c, d, e) = (f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8);
         let uid = files.uid;
         if nr == 105 {
@@ -221,12 +273,22 @@ impl Scheduler {
                     return files.open_ai();
                 }
                 if path == "/dev/tty" {
+                    // A login session gets its controlling PTY slave. A desktop
+                    // terminal task gets the control descriptor for its window.
                     let slave = files
                         .ptys()
                         .find(|p| !p.is_master() && p.session() == Some(t.process.sid))
-                        .ok_or(-6i64)?
-                        .open_slave(flags)?;
-                    return files.attach_pty(slave, flags);
+                        .map(|p| p.open_slave(flags))
+                        .transpose()?;
+                    if let Some(slave) = slave {
+                        return files.attach_pty(slave, flags);
+                    }
+                    // A task that holds a login-session slave never falls back
+                    // to desktop input, even after setsid drops the association.
+                    if !has_tty || files.ptys().any(|p| !p.is_master()) {
+                        return Err(-6);
+                    }
+                    return files.attach_tty(flags);
                 }
                 if let Some(pty) = files.pts(&path) {
                     return files.attach_pty(pty.open_slave(flags)?, flags);
@@ -309,7 +371,7 @@ impl Scheduler {
                             b,
                             (
                                 a + 100,
-                                if files.stdio(a).is_some() {
+                                if files.stdio(a).is_some() || files.control_tty(a).is_some() {
                                     0o20666
                                 } else {
                                     0o10600
@@ -356,6 +418,19 @@ impl Scheduler {
                         raw[65 * i..65 * i + s.len()].copy_from_slice(s.as_bytes())
                     }
                     put(img, a, &raw)
+                }
+                99 => sysinfo(img, a, procs),
+                137 => {
+                    let p = path(at, a)?;
+                    let usage = home::with(|fs| fs.usage(&p, uid))?;
+                    statfs_report(img, b, if home::home(&p) { 1 } else { 2 }, usage)
+                }
+                138 => {
+                    let (p, usage) = home::with(|fs| {
+                        let p = fs.path(get()?)?;
+                        Ok((p.clone(), fs.usage_open(&p)?))
+                    })?;
+                    statfs_report(img, b, if home::home(&p) { 1 } else { 2 }, usage)
                 }
                 74 | 75 => {
                     get()?;

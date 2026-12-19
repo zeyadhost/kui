@@ -30,6 +30,7 @@ pub struct File {
 #[derive(Clone)]
 enum Descriptor {
     Stdin,
+    Tty(u8),
     Ai,
     Local(home::Handle),
     Pipe(End),
@@ -88,6 +89,7 @@ impl Files {
         let nonblock = |enabled| if enabled { 0x800 } else { 0 };
         Ok(match desc {
             Descriptor::Stdin => 0,
+            Descriptor::Tty(access) => u64::from(*access),
             Descriptor::Ai | Descriptor::Output(_) => 1,
             Descriptor::Regular { status, .. } => status.load(Relaxed),
             Descriptor::Local(h) => h.flags(),
@@ -118,7 +120,9 @@ impl Files {
             Descriptor::Pty(h) => h.set_nonblock(enabled),
             #[cfg(target_os = "none")]
             Descriptor::Inet(h) => h.lock().nonblock = enabled,
-            Descriptor::Stdin | Descriptor::Output(_) if enabled => return Err(EINVAL),
+            Descriptor::Stdin | Descriptor::Tty(_) | Descriptor::Output(_) if enabled => {
+                return Err(EINVAL)
+            }
             _ => (),
         }
         Ok(0)
@@ -191,6 +195,22 @@ impl Files {
 
     pub fn attach_pty(&mut self, handle: pty::Handle, flags: u64) -> Result<i64, i64> {
         self.allocate(Descriptor::Pty(handle), flags)
+    }
+    pub fn attach_tty(&mut self, flags: u64) -> Result<i64, i64> {
+        // O_NOCTTY and O_LARGEFILE are no-ops here. allocate() preserves
+        // O_CLOEXEC. Nonblocking terminal input is intentionally unsupported:
+        // delivery is driven by blocked readers.
+        if flags & !(3 | 0x100 | 0x8000 | 0x80000) != 0 {
+            return Err(EINVAL);
+        }
+        self.allocate(Descriptor::Tty((flags & 3) as u8), flags)
+    }
+    pub fn control_tty(&self, fd: u64) -> Option<u8> {
+        if let Descriptor::Tty(access) = self.slots.get(fd as usize)?.as_ref()? {
+            Some(*access)
+        } else {
+            None
+        }
     }
     fn allocate(&mut self, desc: Descriptor, flags: u64) -> Result<i64, i64> {
         let fd = self.slots.iter().position(Option::is_none).ok_or(EMFILE)?;
@@ -295,6 +315,15 @@ impl Files {
                 status
             }
             Descriptor::Pty(h) => h.poll(events),
+            // Terminal input arrives through blocked readers, so poll cannot
+            // observe it. Output behaves like the other terminal streams.
+            Descriptor::Tty(access) => {
+                if *access == 0 {
+                    0
+                } else {
+                    events & 4
+                }
+            }
             #[cfg(target_os = "none")]
             Descriptor::Inet(h) => h.lock().poll(events),
         })
@@ -423,6 +452,7 @@ impl Files {
         let desc = self.get(fd)?;
         let bytes = match desc {
             Descriptor::Stdin => *stdin,
+            Descriptor::Tty(0 | 2) => *stdin,
             Descriptor::Regular { file, offset, .. } => file
                 .bytes
                 .get(offset.load(Relaxed) as usize..)
@@ -434,7 +464,7 @@ impl Files {
             return Err(EFAULT);
         }
         match desc {
-            Descriptor::Stdin => *stdin = &stdin[len..],
+            Descriptor::Stdin | Descriptor::Tty(_) => *stdin = &stdin[len..],
             Descriptor::Regular { offset, .. } => {
                 offset.fetch_add(len as u64, Relaxed);
             }
