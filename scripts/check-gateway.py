@@ -148,7 +148,8 @@ def setup_menu():
 def advance_utc_during_pairing():
     # Start > Apps > System > Clock. A local RTC at UTC-01:00 moves
     # guest UTC forward an hour, well beyond the five-minute expiry.
-    keys("meta_l", "down", "ret", "up", "up", "ret")
+    # From the first app, wrap past Back and OpenUI 3D to System.
+    keys("meta_l", "down", "ret", "up", "up", "up", "ret")
     keys("tab", "left", "tab", "ret", "tab", "tab", "tab", "tab", "ret")
     read_clock = runpy.run_path("scripts/check-clock.py")["clock_rows"]
     # The settings commit can span several frames on a USB home.
