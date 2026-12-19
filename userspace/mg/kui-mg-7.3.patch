@@ -1,0 +1,188 @@
+--- a/cdbr.c	2023-07-25 23:51:20.000000000 +0300
++++ b/cdbr.c	2026-12-19 10:14:38.873594513 +0200
+@@ -38,6 +38,7 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <inttypes.h>
++#include <endian.h>
+ #include <limits.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -93,7 +94,7 @@
+ 
+ #if !defined(_KERNEL) && !defined(_STANDALONE)
+ static void
+-cdbr_unmap(void *cookie __unused, void *base, size_t size)
++cdbr_unmap(void *cookie, void *base, size_t size)
+ {
+ 	munmap(base, size);
+ }
+@@ -137,7 +138,7 @@
+ #endif
+ 
+ struct cdbr *
+-cdbr_open_mem(void *base, size_t size, int flags __unused,
++cdbr_open_mem(void *base, size_t size, int flags,
+     void (*unmap)(void *, void *, size_t), void *cookie)
+ {
+ 	struct cdbr *cdbr;
+--- a/configure	2023-07-25 23:57:05.000000000 +0300
++++ b/configure	2026-12-19 10:14:38.873821267 +0200
+@@ -8,7 +8,7 @@
+ cat << EOF > conftest.c
+ int main(void){return 0;}
+ EOF
+-    $CC -o conftest conftest.c > /dev/null 2>&1
++    $CC $ldflags -o conftest conftest.c > /dev/null 2>&1
+     if [ $? -eq 0 ] ; then
+       ./conftest
+       if [ $? -eq 0 ] ; then
+@@ -30,7 +30,7 @@
+ int main(void){return 0;}
+ EOF
+ 
+-    $compiler -o conftest conftest.c > /dev/null 2>&1
++    $compiler $ldflags -o conftest conftest.c > /dev/null 2>&1
+ 
+     if [ $? -eq 0 ] ; then
+       ./conftest
+@@ -78,7 +78,7 @@
+ #endif
+ int main(void){fparseln(NULL,NULL,NULL,NULL,0);return 0;}
+ EOF
+-  $cc $tflags -o conftest conftest.c $libs > /dev/null 2>&1
++  $cc $ldflags $tflags -o conftest conftest.c $libs > /dev/null 2>&1
+   if [ $? -eq 0 ] ; then
+     rm -f conftest conftest.c
+     return 0
+@@ -97,7 +97,7 @@
+ #include <stdio.h>
+ int main(void){fstatat(0, NULL, NULL, 0);return 0;}
+ EOF
+-  $cc $tflags -o conftest conftest.c > /dev/null 2>&1
++  $cc $ldflags $tflags -o conftest conftest.c > /dev/null 2>&1
+   if [ $? -eq 0 ] ; then
+     rm -f conftest conftest.c
+     return 0
+@@ -114,7 +114,7 @@
+ #include <stdio.h>
+ int main(void){futimens(0, NULL);return 0;}
+ EOF
+-  $cc $tflags -o conftest conftest.c > /dev/null 2>&1
++  $cc $ldflags $tflags -o conftest conftest.c > /dev/null 2>&1
+   if [ $? -eq 0 ] ; then
+     rm -f conftest conftest.c
+     return 0
+@@ -129,7 +129,7 @@
+ #include <stdio.h>
+ int main(void){getline(NULL,NULL,NULL);return 0;}
+ EOF
+-  $cc $tflags -o conftest conftest.c > /dev/null 2>&1
++  $cc $ldflags $tflags -o conftest conftest.c > /dev/null 2>&1
+   if [ $? -eq 0 ] ; then
+     rm -f conftest conftest.c
+     return 0
+@@ -144,7 +144,7 @@
+ #include <unistd.h>
+ int main(void){pledge(NULL,NULL);return 0;}
+ EOF
+-  $cc $tflags -o conftest conftest.c > /dev/null 2>&1
++  $cc $ldflags $tflags -o conftest conftest.c > /dev/null 2>&1
+   if [ $? -eq 0 ] ; then
+     rm -f conftest conftest.c
+     return 0
+@@ -159,7 +159,7 @@
+ #include <stdlib.h>
+ int main(void){reallocarray(NULL, 0, 0);return 0;}
+ EOF
+-  $cc $tflags -o conftest conftest.c > /dev/null 2>&1
++  $cc $ldflags $tflags -o conftest conftest.c > /dev/null 2>&1
+   if [ $? -eq 0 ] ; then
+     rm -f conftest conftest.c
+     return 0
+@@ -174,7 +174,7 @@
+ #include <string.h>
+ int main(void){strlcat(NULL,NULL,0);return 0;}
+ EOF
+-  $cc $tflags -o conftest conftest.c > /dev/null 2>&1
++  $cc $ldflags $tflags -o conftest conftest.c > /dev/null 2>&1
+   if [ $? -eq 0 ] ; then
+     rm -f conftest conftest.c
+     return 0
+@@ -189,7 +189,7 @@
+ #include <string.h>
+ int main(void){strlcpy(NULL,NULL,0);return 0;}
+ EOF
+-  $cc $tflags -o conftest conftest.c > /dev/null 2>&1
++  $cc $ldflags $tflags -o conftest conftest.c > /dev/null 2>&1
+   if [ $? -eq 0 ] ; then
+     rm -f conftest conftest.c
+     return 0
+@@ -204,7 +204,7 @@
+ #include <string.h>
+ int main(void){strndup(NULL,0);return 0;}
+ EOF
+-  $cc $tflags -o conftest conftest.c > /dev/null 2>&1
++  $cc $ldflags $tflags -o conftest conftest.c > /dev/null 2>&1
+   if [ $? -eq 0 ] ; then
+     rm -f conftest conftest.c
+     return 0
+@@ -219,7 +219,7 @@
+ #include <stdlib.h>
+ int main(void){strtonum(NULL, 0, 0, NULL);return 0;}
+ EOF
+-  $cc $tflags -o conftest conftest.c > /dev/null 2>&1
++  $cc $ldflags $tflags -o conftest conftest.c > /dev/null 2>&1
+   if [ $? -eq 0 ] ; then
+     rm -f conftest conftest.c
+     return 0
+@@ -233,7 +233,7 @@
+   cat << EOF > conftest.c
+ int main(void){return 0;}
+ EOF
+-  $cc $cflags -w -o conftest conftest.c > /dev/null 2>&1
++  $cc $ldflags $cflags -w -o conftest conftest.c > /dev/null 2>&1
+   if [ $? -eq 0 ] ; then
+     rm -f conftest conftest.o conftest.c
+     return 1
+--- a/linux.h	2023-07-25 23:51:20.000000000 +0300
++++ b/linux.h	2026-12-19 10:14:38.873997669 +0200
+@@ -8,6 +8,7 @@
+ #include <sys/types.h>
+ 
+ #include <stdio.h>
++int login_tty(int);
+ 
+ /* Defines */
+ #define TCSASOFT 0
+--- a/mi_vector_hash.c	2023-07-25 23:51:20.000000000 +0300
++++ b/mi_vector_hash.c	2026-12-19 10:14:38.874280695 +0200
+@@ -41,6 +41,7 @@
+ #include <sys/cdefs.h>
+ 
+ #include <stdint.h>
++#include <endian.h>
+ #include <stdlib.h>
+ 
+ #define mix(a, b, c) do {		\
+--- a/termcap.c	2023-07-25 23:51:20.000000000 +0300
++++ b/termcap.c	2026-12-19 10:14:38.874403880 +0200
+@@ -59,7 +59,7 @@
+ 
+ /* ARGSUSED */
+ int
+-tgetent(__unused char *bp, const char *name)
++tgetent(char *bp, const char *name)
+ {
+ 	int errret;
+ 	static TERMINAL *last = NULL;
+--- a/term_private.h	2023-07-25 23:51:20.000000000 +0300
++++ b/term_private.h	2026-12-19 10:14:38.874548304 +0200
+@@ -62,6 +62,7 @@
+  */
+ 
+ #include <sys/types.h>
++#include <stdint.h>
+ 
+ #define _TERMINFO
+ 

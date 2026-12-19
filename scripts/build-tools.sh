@@ -2,6 +2,7 @@
 # Reproducible freestanding userspace build. All toolchain files stay in build/.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+root=$PWD
 mkdir -p build/tools
 cd build/tools
 exec 9>.build-lock
@@ -9,7 +10,7 @@ flock 9
 show_build_logs() {
     echo "Userspace build failed" >&2
     local f
-    for f in musl.log bb.log tcc.log dropbear.log; do
+    for f in musl.log bb.log tcc.log dropbear.log mg.log; do
         if [[ -f $f ]]; then tail -12 "$f" >&2; fi
     done
 }
@@ -31,6 +32,7 @@ fetch(){
 fetch musl.tar.gz a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4 https://distfiles.macports.org/musl/musl-1.2.5.tar.gz https://musl.libc.org/releases/musl-1.2.5.tar.gz
 fetch busybox.tar.bz2 b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314 https://sources.buildroot.net/busybox/busybox-1.36.1.tar.bz2 https://busybox.net/downloads/busybox-1.36.1.tar.bz2
 fetch tcc.tar.bz2 de23af78fca90ce32dff2dd45b3432b2334740bb9bb7b05bf60fdbfc396ceb9c https://mirrors.ocf.berkeley.edu/nongnu/tinycc/tcc-0.9.27.tar.bz2 https://mirror.csclub.uwaterloo.ca/nongnu/tinycc/tcc-0.9.27.tar.bz2 https://download-mirror.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2 https://download.savannah.gnu.org/releases/tinycc/tcc-0.9.27.tar.bz2
+fetch mg-7.3.tar.gz 1fd52feed9a96b93ef16c28ec4ff6cb25af85542ec949867bffaddee203d1e95 https://github.com/ibara/mg/releases/download/mg-7.3/mg-7.3.tar.gz
 # Keep the guest independent of the host distro's default x86-64 ISA level.
 isa="-march=x86-64 -mtune=generic -mno-avx"
 sdk=$PWD/sdk
@@ -113,4 +115,25 @@ if [[ ! -x dropbear || ! -x dropbearkey || ! -x scp || ! -f dropbear-build/.kui-
      strip -o ../dropbearkey dropbearkey
      strip -o ../scp scp
      touch .kui-musl-v2) >dropbear.log 2>&1
+fi
+
+# mg is a real Emacs-family editor, not GNU Emacs. Build it with the bundled
+# terminal database so the guest needs no ncurses installation or terminfo files.
+mgstamp=$(cat "$root/scripts/build-tools.sh" "$root/userspace/mg/kui-mg-7.3.patch" \
+    "$root/userspace/mg/compat/sys/cdefs.h" "$root/userspace/mg/compat/sys/queue.h" | sha256sum)
+mgstamp=${mgstamp%% *}
+if ! test -x mg || ! test -f mg-7.3/.kui-musl || [[ $(cat mg-7.3/.kui-musl 2>/dev/null) != "$mgstamp" ]]; then
+    rm -rf mg-7.3
+    tar xf mg-7.3.tar.gz
+    mkdir mg-7.3/compat
+    cp -r "$root/userspace/mg/compat/sys" mg-7.3/compat/
+    (cd mg-7.3
+     patch -s -p1 < "$root/userspace/mg/kui-mg-7.3.patch"
+     CC="$cc" CFLAGS="-Icompat -Os $isa -fno-pie -fno-pic -std=gnu11" \
+       LDFLAGS="-static -no-pie -Wl,-z,separate-code" \
+       ./configure --enable-static --with-builtin-curses
+     make -j4
+     strip -o ../mg mg
+     echo "$mgstamp" > .kui-musl
+    ) >mg.log 2>&1
 fi

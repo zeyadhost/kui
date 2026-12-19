@@ -18,7 +18,7 @@ In v0.2.0, the ISO grew from 5.35 MB to 28.30 MB. Of the 14.75 MB in `/userspace
 
 ## Run from source
 
-Install Rust, QEMU, xorriso, Python 3, GNU make, binutils, GCC, curl, GNU tar, patch, bzip2, flock and Git. OVMF is optional for UEFI. The first ISO build downloads checksum-pinned musl, BusyBox, TinyCC, glmark2 and doomgeneric sources plus the DOOM shareware archive. Later builds reuse `build/tools` and `build/doom/cache` until `make clean`.
+Install Rust, QEMU, xorriso, Python 3, GNU make, binutils, GCC, curl, GNU tar, patch, bzip2, flock and Git. OVMF is optional for UEFI. The first ISO build downloads checksum-pinned musl, BusyBox, TinyCC, glmark2, doomgeneric, Dropbear and mg sources plus the DOOM shareware archive. Later builds reuse `build/tools` and `build/doom/cache` until `make clean`.
 
 ```sh
 rustup target add x86_64-unknown-none
@@ -318,6 +318,8 @@ Press **F3** or choose **Start → Terminal**. Try `ls /bin`, `echo "hello kui" 
 The native shell runs in Ring 3. It builds pipelines with `pipe`, `fork`, `dup2`, `execve` and `wait4`. The desktop receives PIDs for job display and input routing. The shell still special-cases too many commands. For example, `ls /home` requests a listing from the desktop, while `ls -l /home` runs `/bin/ls`. File grants, volume controls and terminal UI commands also go through the desktop.
 
 Pipelines support up to 16 stages. Use `>` for replacement and `>>` for append. Ctrl+C interrupts a foreground job. Ctrl+D sends EOF on an empty line. Ctrl+Z suspends a job and `bg PID` resumes it. A background reader waits for `fg PID`. Programs can use canonical and raw input, PTY pairs, window size queries and a subset of VT control sequences.
+
+Choose **Start → Apps → Emacs (mg)** or run `emacs FILE` (or the `mg` alias) for mg 7.3, the portable OpenBSD Mg editor. It is not GNU Emacs and does not run elisp, but it keeps the core Emacs interface: multiple buffers, `C-x C-f` open, `C-x C-s` save, `C-x C-c` quit, `M-x` commands, movement, incremental search, mark, kill and yank. Meta uses Escape as a prefix: press Esc, then `x` for `M-x`. mg has no UTF-8 support, so treat Terminal editing as ASCII-oriented. Shell-command and subprocess features depend on kui's limited POSIX surface.
 
 Type `login` to enter an interactive BusyBox ash login shell in the current local account. It inherits `PATH=/bin:/home/bin`, supports shell scripts, pipelines, redirection and job control, and returns to the native prompt on `exit`. Try `sleep 30 &`, `jobs`, `fg`, Ctrl+Z, `fg` and Ctrl+C. The ash login mode does not authenticate users.
 
@@ -741,7 +743,7 @@ The dynamic ABI supports freestanding programs. Static executables can use musl.
 
 Run `make check` for the repository checks. See the [Contributor instructions](AGENTS.md) and [Teal workbench](DESIGN.md) for Compact controls and colour roles. Use `make icons` with librsvg and ImageMagick to regenerate icons. For the Compact font source and tool versions see [source.json](assets/fonts/compact-ui/source.json) and [pack-ui-font.py](scripts/pack-ui-font.py).
 
-`make check-shell` tests the Terminal in QEMU with ImageMagick 7. `make check-unix` exercises the expanded Unix command set, terminal pager input, capacity reporting and unsupported-option errors in the same environment. `make check-desktop` exercises Start, generated windows, Files and file viewers in QEMU. `make check-doom` proves interactive shareware DOOM gameplay, clean process exit and HD Audio PCM output in QEMU.
+`make check-shell` tests the Terminal in QEMU with ImageMagick 7. `make check-unix` exercises the expanded Unix command set, terminal pager input, capacity reporting and unsupported-option errors in the same environment. `make check-emacs` verifies mg editing, saving, buffer switching and persistent `/home` recovery in QEMU. `make check-desktop` exercises Start, generated windows, Files and file viewers in QEMU. `make check-doom` proves interactive shareware DOOM gameplay, clean process exit and HD Audio PCM output in QEMU.
 
 `make check-ssh` needs OpenSSH `ssh`, `ssh-keygen` and `scp -O` on the host.
 It boots twice with temporary disks and keys, checks public-key rejection,
@@ -788,4 +790,4 @@ The probe build embeds the unmodified [Intel 8260 firmware](assets/firmware/iwl8
 
 The repository and ISO include the unmodified Intel Meteor Lake GuC 70.53.0 binary (320,320 bytes) under [Intel’s separate firmware license](assets/firmware/mtl/LICENSE.i915). The build checks the [pinned SHA-256](assets/firmware/mtl/source.json) and ships the notice and source metadata in `/firmware-source` alongside the binary in `/boot`.
 
-The ISO includes sources and license notices for BusyBox, musl and TinyCC in `/userspace-source` alongside the build and SDK packaging scripts.
+The ISO includes sources and license notices for BusyBox, musl, TinyCC, Dropbear and mg in `/userspace-source` alongside the build and SDK packaging scripts. mg is the portable OpenBSD editor; its notice is `/userspace-source/mg/NOTICE` on the ISO.

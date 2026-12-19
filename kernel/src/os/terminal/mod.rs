@@ -661,14 +661,14 @@ impl Terminal {
                 .unwrap_or(pid);
             if let Some(settings) = tty::settings(reader) {
                 if !settings.canonical()
-                    && (!settings.isig() || !matches!(key, Interrupt | Char('\x1a')))
+                    && (!settings.isig() || !matches!(key, Interrupt | Control(0x1a)))
                 {
                     if self.raw(reader, key) {
                         return false;
                     }
                 }
                 if settings.isig()
-                    && matches!(key, Interrupt | Char('\x1a'))
+                    && matches!(key, Interrupt | Control(0x1a))
                     && tty::foreground_signal(pid, if key == Interrupt { 2 } else { 20 })
                 {
                     self.reader = None;
@@ -677,7 +677,7 @@ impl Terminal {
                     self.print(DIM, if key == Interrupt { "^C" } else { "^Z" });
                     return false;
                 }
-                if key == Char('\x1a') && settings.isig() {
+                if key == Control(0x1a) && settings.isig() {
                     self.suspend_job();
                     return false;
                 }

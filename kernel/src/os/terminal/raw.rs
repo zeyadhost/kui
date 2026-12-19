@@ -8,6 +8,10 @@ impl Terminal {
                 c = [ch as u8];
                 &c
             }
+            Control(byte) => {
+                c = [byte];
+                &c
+            }
             SelectAll => b"\x01",
             Eof => b"\x04",
             Interrupt => b"\x03",

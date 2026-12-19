@@ -6,7 +6,7 @@ import tarfile
 from pathlib import Path
 
 boot = Path(sys.argv[1])
-programs = {name: boot / (name + ".elf") for name in ("busybox", "audio", "doom", "files", "pkg", "paint", "glmark2", "openui3d", "tcc", "fetch", "monid", "gateway", "resolve", "print", "dropbear", "dropbearkey", "scp", "df")}
+programs = {name: boot / (name + ".elf") for name in ("busybox", "audio", "doom", "files", "pkg", "paint", "emacs", "glmark2", "openui3d", "tcc", "fetch", "monid", "gateway", "resolve", "print", "dropbear", "dropbearkey", "scp", "df")}
 for name in ("cat", "echo", "edit", "sleep", "supervise", "netcheck"):
     programs[name] = boot / f"linux-{name}.elf"
 programs["demo"] = boot / "linux-demo.elf"
@@ -17,6 +17,7 @@ aliases["horse"] = "glmark2"
 # df.elf is the kui-tools multi-call binary. Keep these ABI-aware
 # implementations ahead of any future BusyBox applet with the same name.
 aliases.update({name: "df" for name in ("free", "timeout", "uptime")})
+aliases["mg"] = "emacs"
 tables = Path("build/tools/busybox-1.36.1/include/applet_tables.h").read_text()
 for name in re.findall(r'^"([a-z0-9_-]+)" "\\0"$', tables, re.MULTILINE):
     if name not in programs:
