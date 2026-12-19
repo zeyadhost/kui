@@ -345,14 +345,19 @@ pub fn run(
 // Scanout pages are foreign memory owned by the display pipeline; the
     // insertion only writes PTEs, never the pages themselves.
     let scanout_ggtt = if let Some(scanout) = scanout {
-        let bytes = scanout.pitch as usize * scanout.height as usize;
+        // The framebuffer base is not guaranteed page-aligned. Insert from
+        // the containing page and carry the byte offset into the effective
+        // GGTT base so every later address computation stays exact.
+        let aligned = scanout.phys & !(PAGE as u64 - 1);
+        let offset = scanout.phys - aligned;
+        let bytes = offset as usize + scanout.pitch as usize * scanout.height as usize;
         let pages = bytes.div_ceil(PAGE);
         match holes.allocate(pages) {
             Some(hole) => {
                 let base_index = (hole.start / ggtt::PAGE_BYTES) as u32;
                 let mut ok = true;
                 for i in 0..pages {
-                    let phys = scanout.phys + (i * PAGE) as u64;
+                    let phys = aligned + (i * PAGE) as u64;
                     let Some(pte) = ggtt::encode_pte(phys, ggtt::WB_PAT) else {
                         ok = false;
                         break;
@@ -365,15 +370,17 @@ pub fn run(
                     }
                 }
                 if ok {
+                    let effective = hole.start as u32 + offset as u32;
                     logf!(
-                        "exec: scanout {} pages ({}x{} pitch {}) at GGTT {:#x}",
+                        "exec: scanout {} pages ({}x{} pitch {} offset {:#x}) at GGTT {:#x}",
                         pages,
                         scanout.width,
                         scanout.height,
                         scanout.pitch,
-                        hole.start
+                        offset,
+                        effective
                     );
-                    Some((scanout, hole.start as u32))
+                    Some((scanout, effective))
                 } else {
                     log("exec: scanout insertion readback failed; skipping visible stage");
                     None
@@ -392,14 +399,18 @@ pub fn run(
     // HHDM layout makes virt->phys a constant subtraction per page.
     let back_ggtt = if let (Some(back), Some((scanout_info, _))) = (back, scanout_ggtt) {
         let _ = scanout_info;
-        let pages = back.bytes.div_ceil(PAGE);
+        // Heap memory is not page-aligned either: same containing-page
+        // insertion, and the effective base carries the byte offset.
+        let aligned_virt = back.virt & !(PAGE as u64 - 1);
+        let offset = back.virt - aligned_virt;
+        let pages = (offset as usize + back.bytes).div_ceil(PAGE);
         match holes.allocate(pages) {
             Some(hole) => {
                 let base_index = (hole.start / ggtt::PAGE_BYTES) as u32;
                 let hhdm = crate::mm::hhdm_offset();
                 let mut ok = true;
                 for i in 0..pages {
-                    let page_virt = back.virt + (i * PAGE) as u64;
+                    let page_virt = aligned_virt + (i * PAGE) as u64;
                     let phys = page_virt.wrapping_sub(hhdm);
                     let Some(pte) = ggtt::encode_pte(phys, ggtt::WB_PAT) else {
                         ok = false;
@@ -413,12 +424,14 @@ pub fn run(
                     }
                 }
                 if ok {
+                    let effective = hole.start as u32 + offset as u32;
                     logf!(
-                        "exec: back buffer {} pages at GGTT {:#x}",
+                        "exec: back buffer {} pages at GGTT {:#x} (offset {:#x})",
                         pages,
-                        hole.start
+                        effective,
+                        offset
                     );
-                    Some((hole.start as u32, back.width))
+                    Some((effective, back.width))
                 } else {
                     log("exec: back insertion readback failed; no GPU composition");
                     None
@@ -455,6 +468,8 @@ pub fn run(
     let class = lrc::EngineClass::Copy;
     let lrc_layout = lrc::Layout::new(class);
     let lrc_obj = objects.create(&mut holes, &mmio, lrc_layout.pages(), "lrc")?;
+    let rcs_layout = lrc::Layout::new(lrc::EngineClass::Render);
+    let lrc_rcs_obj = objects.create(&mut holes, &mmio, rcs_layout.pages(), "lrc-rcs")?;
     let proof_obj = objects.create(&mut holes, &mmio, 1, "proof")?;
 
 
@@ -686,6 +701,23 @@ pub fn run(
     );
     if !fence_seen {
         logf!("exec: proof TIMEOUT — {}", detail);
+        // Execution-progress evidence: the hardware ring registers show
+        // whether the context ever ran. head==0 means never scheduled,
+        // head>0 means execution started and stalled mid-stream.
+        let bcs = u64::from(regs::BLT_RING_BASE);
+        let hw_head = mmio.read(bcs + 0x34);
+        let hw_tail = mmio.read(bcs + 0x30);
+        let hw_start = mmio.read(bcs + 0x38);
+        let hw_ctl = mmio.read(bcs + 0x3c);
+        let img_head = lrc_obj.read32(lrc_layout.regs_offset() + lrc::CTX_RING_HEAD * 4);
+        logf!(
+            "exec: BCS ring regs head {:#x} tail {:#x} start {:#x} ctl {:#x}; image head {:#x}",
+            hw_head,
+            hw_tail,
+            hw_start,
+            hw_ctl,
+            img_head
+        );
         dump_guc_log(&log_obj);
         return Err(Fail::ProofTimeout);
     }
@@ -698,6 +730,19 @@ pub fn run(
         passed: true,
         detail,
     };
+
+    // ---- render-engine proof: same memory evidence on RCS0 ----
+    // Never fatal: the copy chain is already proven and carries composition.
+    match render_proof(&mut ct, &mmio, &lrc_rcs_obj, &proof_obj) {
+        Ok(report) => {
+            logf!("exec: RENDER PROOF PASS — {}", report);
+            outcome.detail = alloc::format!("{} | rcs: {}", outcome.detail, report);
+        }
+        Err(report) => {
+            logf!("exec: render proof failed — {}", report);
+            outcome.detail = alloc::format!("{} | rcs failed: {}", outcome.detail, report);
+        }
+    }
 
 
     // Composition acceleration needs scanout and back both mapped. Build the
@@ -874,6 +919,119 @@ impl Accel {
             outside
         ))
     }
+}
+
+/// Second-engine execution evidence: register a render-class kernel
+/// context, submit the same style of patterned-store batch on RCS0 and
+/// verify byte-exact writes plus the completion fence. Uses distinct proof
+/// memory offsets so both engines' evidence is independently readable.
+fn render_proof(
+    ct: &mut Ct,
+    mmio: &Mmio,
+    lrc_rcs_obj: &Object,
+    proof_obj: &Object,
+) -> Result<alloc::string::String, alloc::string::String> {
+    const RCS_PATTERN: [u32; 8] = [
+        0xac50_0001, 0xac50_0002, 0xac50_0003, 0xac50_0004,
+        0xac50_0005, 0xac50_0006, 0xac50_0007, 0xac50_0008,
+    ];
+    const RCS_FENCE: u32 = 0xec5f_000d;
+    let class = lrc::EngineClass::Render;
+    let layout = lrc::Layout::new(class);
+    let guc_id: u32 = 1;
+
+    let mut staging = alloc::vec![0u8; layout.total_bytes];
+    let init_tail = lrc::init_image(
+        &mut staging,
+        &layout,
+        class,
+        lrc_rcs_obj.ggtt,
+        regs::RENDER_RING_BASE,
+    );
+    lrc_rcs_obj.write_bytes(0, &staging);
+
+    let descriptor = lrc::descriptor(lrc_rcs_obj.ggtt);
+    let action = hxg::register_context_action(guc_id, class.guc_class(), 1, descriptor);
+    ct.send_fast(mmio, &action)
+        .map_err(|_| alloc::format!("rcs registration transport failure"))?;
+
+    let mut policy = [0u32; 12];
+    let policy_len = hxg::update_policies_action(
+        guc_id,
+        hxg::CLIENT_PRIORITY_KMD_NORMAL,
+        1000,
+        500_000,
+        &mut policy,
+    );
+    ct.send_fast(mmio, &policy[..policy_len])
+        .map_err(|_| alloc::format!("rcs policies transport failure"))?;
+
+    let fence_ggtt = proof_obj.ggtt + 0x180;
+    let mut batch = [0u32; 64];
+    let batch_len = mi::ProofBatch::emit(
+        &mut batch,
+        proof_obj.ggtt + 0x140,
+        &RCS_PATTERN,
+        fence_ggtt,
+        RCS_FENCE,
+    )
+    .ok_or(alloc::format!("rcs batch layout overflow"))?;
+
+    let mut image = alloc::vec![0u8; layout.total_bytes];
+    lrc_rcs_obj.read_bytes(0, &mut image);
+    let tail = lrc::write_ring(
+        &mut image[..layout.ring_bytes],
+        layout.ring_bytes,
+        init_tail,
+        &batch[..batch_len],
+    );
+    lrc::set_ring_tail(&mut image, &layout, tail);
+    lrc_rcs_obj.write_bytes(0, &image);
+    fence(Ordering::SeqCst);
+
+    ct.send_expect_event(
+        mmio,
+        &hxg::sched_context_mode_set_action(guc_id, true),
+        hxg::ACTION_SCHED_CONTEXT_MODE_DONE,
+        guc_id,
+    )
+    .map_err(|fail| alloc::format!("rcs enable failed: {:?}", fail))?;
+
+    let deadline = pic_pit::uptime_ms() + 2000;
+    while pic_pit::uptime_ms() < deadline {
+        if proof_obj.read32(0x180) == RCS_FENCE {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let fence_value = proof_obj.read32(0x180);
+    if fence_value != RCS_FENCE {
+        let rcs = u64::from(regs::RENDER_RING_BASE);
+        return Err(alloc::format!(
+            "rcs fence timeout (last {:#010x}); RCS ring head {:#x} tail {:#x}",
+            fence_value,
+            mmio.read(rcs + 0x34),
+            mmio.read(rcs + 0x30)
+        ));
+    }
+    let mut readback = [0u32; 8];
+    for (i, slot) in readback.iter_mut().enumerate() {
+        *slot = proof_obj.read32(0x140 + i * 4);
+    }
+    if readback != RCS_PATTERN {
+        return Err(alloc::format!(
+            "rcs data mismatch: {}",
+            readback
+                .iter()
+                .map(|v| alloc::format!("{v:08x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+    }
+    Ok(alloc::format!(
+        "8 patterned stores + fence {:#010x} verified on RCS0",
+        RCS_FENCE
+    ))
 }
 
 fn sample_pixel(scanout: Scanout, x: u32, y: u32) -> u32 {
@@ -1350,6 +1508,9 @@ impl Accel {
                         self.stats_bytes >> 10,
                         self.stats_waits_ms / self.stats_frames.max(1) as u64
                     );
+                    // Boot-time flush predates all runtime traffic; refresh so
+                    // the proof file reflects ongoing acceleration evidence.
+                    super::flush_evidence();
                 }
                 return true;
             }
