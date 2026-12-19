@@ -77,6 +77,27 @@ impl Pipes {
         self.0[end.id].records = true;
     }
 
+    // Linux POLLIN/POLLOUT/POLLERR/POLLHUP bits for one endpoint.
+    pub fn poll(&self, end: End, events: i16) -> i16 {
+        let p = &self.0[end.id];
+        let mut status = 0;
+        if end.writer {
+            if p.reader == 0 {
+                status |= 8;
+            } else if p.len < CAPACITY {
+                status |= events & 4;
+            }
+        } else {
+            if p.len != 0 {
+                status |= events & 1;
+            }
+            if p.writer == 0 {
+                status |= 16 | (events & 1);
+            }
+        }
+        status
+    }
+
     pub fn retain(&mut self, end: End) {
         let p = &mut self.0[end.id];
         if end.writer {

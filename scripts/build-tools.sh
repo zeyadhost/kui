@@ -9,7 +9,7 @@ flock 9
 show_build_logs() {
     echo "Userspace build failed" >&2
     local f
-    for f in musl.log bb.log tcc.log; do
+    for f in musl.log bb.log tcc.log dropbear.log; do
         if [[ -f $f ]]; then tail -12 "$f" >&2; fi
     done
 }
@@ -42,7 +42,7 @@ if ! test -f sdk/.x86-64-v1 || ! test -x sdk/bin/musl-gcc || ! grep -qF "$PWD/" 
     (cd static
      ../musl-1.2.5/configure --prefix="$sdk" --disable-shared CFLAGS="$isa -O2 -fno-pie -fno-pic -fno-strict-aliasing -std=gnu11"
      sed -i '/^AOBJS/d' config.mak
-     make -j6 install) >musl.log 2>&1
+     make -j4 install) >musl.log 2>&1
     touch sdk/.x86-64-v1
 fi
 cc=$sdk/bin/musl-gcc
@@ -51,7 +51,7 @@ fetch cacert-2026-12-03.pem e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d80
 if ! test -f bearssl-0.6/build/libbearssl.a; then
     tar xf bearssl.tar.gz
     (cd bearssl-0.6
-     make -j6 CC="$cc" CFLAGS="-Os $isa -fno-pie -fno-stack-protector -DBR_USE_URANDOM=0 -DBR_USE_RDRAND=0" lib) >bear.log 2>&1
+     make -j4 CC="$cc" CFLAGS="-Os $isa -fno-pie -fno-stack-protector -DBR_USE_URANDOM=0 -DBR_USE_RDRAND=0" lib) >bear.log 2>&1
 fi
 if ! test -x busybox || ! test -f busybox-1.36.1/.x86-64-fetch; then
     tar xf busybox.tar.bz2
@@ -64,7 +64,7 @@ if ! test -x busybox || ! test -f busybox-1.36.1/.x86-64-fetch; then
         done
         sed -i 's/^CONFIG_SH_IS_NONE=y/# CONFIG_SH_IS_NONE is not set/;s/^CONFIG_FEATURE_SH_EXTRA_QUIET=y/# CONFIG_FEATURE_SH_EXTRA_QUIET is not set/' .config
         make oldconfig </dev/null
-        make -j6 CC="$cc" EXTRA_CFLAGS="$isa -fno-pie -std=gnu11" EXTRA_LDFLAGS="-static -no-pie -Wl,-z,separate-code"
+        make -j4 CC="$cc" EXTRA_CFLAGS="$isa -fno-pie -std=gnu11" EXTRA_LDFLAGS="-static -no-pie -Wl,-z,separate-code"
         cp busybox ../busybox
         touch .x86-64-fetch
     ) >bb.log 2>&1
@@ -86,4 +86,31 @@ if ! test -x tcc || ! test -f tcc-0.9.27/.static-got-v2; then
      strip -o ../tcc tcc
      touch .static-got-v2
     ) >tcc.log 2>&1
+fi
+
+fetch dropbear.tar.bz2 931b8ed5e8f5493951af656bf0e52164e7cc49a073f8942fabb580472680ad36 https://matt.ucc.asn.au/dropbear/releases/dropbear-2026.95.tar.bz2 https://mirror.dropbear.nl/mirror/releases/dropbear-2026.95.tar.bz2
+if [[ ! -x dropbear || ! -x dropbearkey || ! -x scp || ! -f dropbear-build/.kui-musl-v2 ]] ||
+   ! cmp -s ../../userspace/dropbear-localoptions.h dropbear-build/localoptions.h; then
+    rm -rf dropbear-build
+    mkdir -p dropbear-build
+    cp ../../userspace/dropbear-localoptions.h dropbear-build/localoptions.h
+    tar xf dropbear.tar.bz2
+    # Upstream keeps stderr open without syslog. Terminal stops draining the
+    # job after the parent exits, so detach all three streams in daemon mode.
+    # Foreground (-F) still logs to the launching terminal.
+    sed -i '/int closefds = 0;/,/^#endif$/d; s/daemon(0, closefds)/daemon(0, 0)/' dropbear-2026.95/src/svr-main.c
+    grep -qF 'if (daemon(0, 0) < 0)' dropbear-2026.95/src/svr-main.c
+    (cd dropbear-build
+     ../dropbear-2026.95/configure CC="$cc" \
+        CFLAGS="-Os $isa -fno-pie -fno-pic -fno-strict-aliasing -std=gnu11" \
+        LDFLAGS="-static -no-pie -Wl,-z,separate-code" \
+        --enable-static --enable-bundled-libtom --disable-zlib --disable-syslog \
+        --disable-shadow --disable-lastlog --disable-utmp --disable-utmpx \
+        --disable-wtmp --disable-wtmpx --disable-loginfunc --disable-pututline \
+        --disable-pututxline --disable-harden
+     make -j4 dropbear dropbearkey scp
+     strip -o ../dropbear dropbear
+     strip -o ../dropbearkey dropbearkey
+     strip -o ../scp scp
+     touch .kui-musl-v2) >dropbear.log 2>&1
 fi

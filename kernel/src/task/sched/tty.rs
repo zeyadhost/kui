@@ -138,10 +138,13 @@ impl Scheduler {
                         },
                     ));
                 }
-                f.rax = abi(result);
                 if result.is_ok() {
+                    if let Some((sid, pgid, sig)) = p.take_signal() {
+                        self.terminal_signal(f, sid, pgid, sig);
+                    }
                     self.wake_ptys();
                 }
+                f.rax = abi(result);
                 return Some(rsp);
             }
         }
