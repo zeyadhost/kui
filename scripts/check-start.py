@@ -15,7 +15,7 @@ devices = ("-device", "qemu-xhci,id=xhci", "-device", "usb-tablet,bus=xhci.0")
 focus, selected, hover, press = 0x006C65, 0xB9E4DB, 0xD5EEE8, 0x9BD6CA
 width, height = 1280, 720
 bottom = height - 36
-root = bottom - (10 * 28 + 3 * 8 + 8)
+root = bottom - (11 * 28 + 3 * 8 + 8)
 power = bottom - (4 * 28 + 8 + 8)
 
 
