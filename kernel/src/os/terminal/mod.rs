@@ -126,6 +126,7 @@ pub(super) struct Terminal {
 
     status: u8,
     wat: Wat,
+    autostart: Option<&'static str>,
 }
 
 impl Terminal {
@@ -151,6 +152,7 @@ impl Terminal {
 
             status: 0,
             wat: Wat::default(),
+            autostart: None,
         }
     }
     pub fn wat_epoch(&self) -> u64 {
@@ -212,6 +214,14 @@ impl Terminal {
                 self.history.pop_front();
             }
             self.history.push_back(line.into());
+        }
+    }
+
+    pub fn launch_command(&mut self, line: &'static str) {
+        if self.foreground().is_some() || !self.input.is_empty() || !self.pending.is_empty() {
+            self.print(DIM, "Terminal is busy. Finish the current command first.");
+        } else if self.shell.is_some() {
+            self.autostart = Some(line);
         }
     }
 
@@ -421,6 +431,18 @@ impl Terminal {
         if self.foreground().is_none() {
             if let Some(status) = self.wat.completed.take() {
                 self.wat.finish(&self.last_line, &self.cwd, status);
+            }
+        }
+        // A newly opened shell may need several polls before its first read.
+        if let Some(line) = self.autostart {
+            if self.foreground().is_some() || !self.input.is_empty() || !self.pending.is_empty() {
+                self.autostart = None;
+            } else if self.reader == Some(shell)
+                && tty::submit(shell, Some(format!("{line}\n").as_bytes()))
+            {
+                self.autostart = None;
+                self.reader = None;
+                self.shell_line(line);
             }
         }
         self.scratch = bytes;

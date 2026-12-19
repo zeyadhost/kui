@@ -76,6 +76,7 @@ enum Action {
     Window(WindowKind),
     App(String),
     Prompt(&'static str),
+    Command(&'static str),
     RestartDesktop,
 }
 
@@ -282,6 +283,7 @@ impl KuiOs {
                         action: Window(WindowKind::Viewer(app.id())),
                     })
                     .collect();
+                entries.push(Entry::new("DOOM shareware", IconKind::App, Action::Command("doom")));
                 entries.push(Entry::new("Reddit search", Events, Window(WindowKind::Reddit)));
                 entries.extend(self.apps().into_iter().map(|app| {
                     let title = if compact && app == super::KERNEL_APP {
@@ -352,6 +354,10 @@ impl KuiOs {
             Action::Window(kind) => self.open_shell(kind),
             Action::App(app) => self.open_app(&app),
             Action::Prompt(prompt) => self.send_prompt(prompt),
+            Action::Command(line) => {
+                self.open_shell(WindowKind::Terminal);
+                self.terminal.launch_command(line);
+            }
             Action::RestartDesktop => self.restart_shell(),
         }
     }

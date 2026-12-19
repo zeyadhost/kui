@@ -183,6 +183,7 @@ pub struct KuiOs {
     ai_linked: bool,
     rx_line: Vec<u8>,
     rx_line_overflow: bool,
+    raw_target: Option<crate::task::sched::tty::surface::Id>,
     widget_error: Option<String>,
     last_ping_tick: u64,
     last_rx_tick: u64,
@@ -270,6 +271,7 @@ impl KuiOs {
             ai_linked: false,
             rx_line: Vec::new(),
             rx_line_overflow: false,
+            raw_target: None,
             widget_error: None,
             last_ping_tick: 0,
             last_rx_tick: 0,
@@ -977,6 +979,7 @@ impl KuiOs {
         self.state.poll_stopwatch_recovery();
         self.sync_offline_workspace();
         self.state.run_tasks(now);
+        self.route_raw_input();
         while let Some(key) = ps2::pop_key() {
             self.handle_key(key);
         }
@@ -1579,6 +1582,16 @@ impl KuiOs {
                 KeyEvent::Escape => Navigation::Close,
                 _ => return,
             });
+            return;
+        }
+        // A raw client already received the physical transitions. Keep
+        // desktop escape routes available without forwarding a second copy.
+        if let Some((pid, _)) = self.raw_target {
+            match key {
+                KeyEvent::Interrupt => { crate::task::kill_user(pid); }
+                KeyEvent::Super => self.toggle_start(),
+                _ => {}
+            }
             return;
         }
         if key == KeyEvent::F1 {
