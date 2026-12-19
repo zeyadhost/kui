@@ -405,7 +405,7 @@ Run `paint` for a userspace graphics example. Choose a color on the top strip, d
 
 The application submits a 256 × 144 XRGB8888 surface using [kui.h](userspace/kui.h). The kernel retains window state and scanout while `kui-wm` chooses the pointer target and visible regions. The guest includes the source at `/usr/src/paint.c`.
 
-Use `kui_window` with IDs 0 through 3 to present buffers up to 640 × 480. A new size replaces the old buffer. Use `kui_viewport` to track desktop resizing, `kui_input_for` for each window and `kui_close` to withdraw it. Run `paint check` to exercise the API.
+Use `kui_window` with IDs 0 through 3 to present buffers up to 640 × 480. A new size replaces the old buffer. Use `kui_viewport` to track desktop resizing, `kui_input_for` for each window, `kui_window_title` for a short desktop/taskbar title and `kui_close` to withdraw it. Run `paint check` to exercise the API.
 
 ### QEMU graphics
 
