@@ -29,6 +29,15 @@ pub const CTB_MAX_DWORDS: u32 = 255;
 
 // CT buffer geometry shared with the firmware.
 pub const CTB_DESC_SIZE: usize = 2048;
+// Byte offsets of the fields inside one descriptor, from the CTB ABI: the
+// consumer owns head, the producer owns tail, both read status. H2G has the
+// host producing and the GuC consuming; G2H is the reverse. Publishing to the
+// wrong field either hides consumed space from the peer or corrupts its
+// produce position - the offsets below are shared by the read and write
+// paths so the two can never drift apart.
+pub const CTB_DESC_HEAD: usize = 0;
+pub const CTB_DESC_TAIL: usize = 4;
+pub const CTB_DESC_STATUS: usize = 8;
 pub const CTB_H2G_BUFFER_OFFSET: usize = CTB_DESC_SIZE * 2;
 pub const CTB_G2H_BUFFER_OFFSET: usize = CTB_DESC_SIZE * 2;
 pub const CTB_H2G_BUFFER_SIZE: usize = 16 * 1024;

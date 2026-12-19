@@ -22,6 +22,28 @@ fn pixel(fb: &Framebuffer, x: i32, y: i32) -> u32 {
 }
 
 #[test]
+fn absorb_composited_preserves_the_back_allocation() {
+    // On Meteor Lake the back buffer's pages are inserted into the GPU GGTT
+    // once at boot. Replacing the Vec would leave the GPU reading freed heap
+    // while every fence still completes, so compositing must merge into the
+    // persistent allocation instead of swapping it. This pins both halves of
+    // that contract: the pointer never moves and the content is exact.
+    let mut fb = fb();
+    let original = fb.back.as_ptr();
+    let frame: Vec<u32> = (0..fb.back.len() as u32)
+        .map(|i| i ^ 0x00a5_a5a5)
+        .collect();
+    fb.absorb_composited(&frame);
+    assert_eq!(fb.back.as_ptr(), original);
+    assert_eq!(fb.back[..], frame[..]);
+    // Repeated absorbs (one per composited frame) never drift either.
+    let second = vec![0x1122_3344u32; fb.back.len()];
+    fb.absorb_composited(&second);
+    assert_eq!(fb.back.as_ptr(), original);
+    assert!(fb.back.iter().all(|&p| p == 0x1122_3344));
+}
+
+#[test]
 fn narrow_tabs_have_shared_contiguous_hit_edges() {
     let labels = ["General", "Processes", "Network", "Hardware", "Widgets"];
     for width in 0..350 {

@@ -78,6 +78,17 @@ impl Framebuffer {
         }
     }
 
+    /// Merge a composited frame into the persistent back buffer.
+    ///
+    /// The back allocation must never be replaced: on Meteor Lake hardware
+    /// its pages are inserted into the GPU's GGTT once at boot, so a fresh
+    /// Vec would leave the GPU reading freed heap. Compositing therefore
+    /// copies back instead of swapping, keeping the allocation - and the
+    /// acceleration mapping - valid for the lifetime of the desktop.
+    pub fn absorb_composited(&mut self, composited: &[u32]) {
+        self.back.copy_from_slice(composited);
+    }
+
     #[inline]
     pub fn set_clip(&mut self, clip: Option<Rect>) {
         self.clip = clip;
@@ -682,7 +693,7 @@ impl Framebuffer {
         }
         #[cfg(target_os = "none")]
         if gpu_active && !gpu_spans.is_empty() {
-            if crate::drivers::intel_gpu::blit_frame(&gpu_spans) {
+            if crate::drivers::intel_gpu::blit_frame(&gpu_spans, self.back.as_ptr() as u64) {
                 self.gpu_present = self.gpu_present.saturating_add(1);
             } else {
                 // The channel died or never really worked: copy this frame on

@@ -408,6 +408,7 @@ pub fn run(
 
     // The compositor back buffer: foreign heap memory, inserted page by page.
     // HHDM layout makes virt->phys a constant subtraction per page.
+    let back_virt = back.map(|b| b.virt);
     let back_ggtt = if let (Some(back), Some((scanout_info, _))) = (back, scanout_ggtt) {
         let _ = scanout_info;
         // Heap memory is not page-aligned either: same containing-page
@@ -785,6 +786,7 @@ pub fn run(
             scanout: scanout_info,
             scanout_ggtt: scanout_base,
             back_ggtt: back_base,
+            back_virt: back_virt.unwrap_or(0),
             back_width,
             tail,
             guc_id,
@@ -1185,17 +1187,17 @@ impl Ct {
 
     fn h2g_desc(&self) -> hxg::Desc {
         hxg::Desc {
-            head: self.h2g_mem.read32(0),
-            tail: self.h2g_mem.read32(4),
-            status: self.h2g_mem.read32(8),
+            head: self.h2g_mem.read32(hxg::CTB_DESC_HEAD),
+            tail: self.h2g_mem.read32(hxg::CTB_DESC_TAIL),
+            status: self.h2g_mem.read32(hxg::CTB_DESC_STATUS),
         }
     }
 
     fn g2h_desc(&self) -> hxg::Desc {
         hxg::Desc {
-            head: self.g2h_mem.read32(hxg::CTB_DESC_SIZE),
-            tail: self.g2h_mem.read32(hxg::CTB_DESC_SIZE + 4),
-            status: self.g2h_mem.read32(hxg::CTB_DESC_SIZE + 8),
+            head: self.g2h_mem.read32(hxg::CTB_DESC_SIZE + hxg::CTB_DESC_HEAD),
+            tail: self.g2h_mem.read32(hxg::CTB_DESC_SIZE + hxg::CTB_DESC_TAIL),
+            status: self.g2h_mem.read32(hxg::CTB_DESC_SIZE + hxg::CTB_DESC_STATUS),
         }
     }
 
@@ -1285,7 +1287,7 @@ impl Ct {
                 slack_dwords * 4,
             );
             fence(Ordering::SeqCst);
-            self.h2g_mem.write32(4, 0);
+            self.h2g_mem.write32(hxg::CTB_DESC_TAIL, 0);
             fence(Ordering::SeqCst);
             mmio.write(regs::GUC_HOST_INTERRUPT, 0);
             self.h2g.wrap_reset();
@@ -1302,7 +1304,7 @@ impl Ct {
         );
         let new_tail = self.h2g.advance(full_len);
         fence(Ordering::SeqCst);
-        self.h2g_mem.write32(4, new_tail);
+        self.h2g_mem.write32(hxg::CTB_DESC_TAIL, new_tail);
         fence(Ordering::SeqCst);
         mmio.write(regs::GUC_HOST_INTERRUPT, 0);
         Ok(())
@@ -1372,7 +1374,11 @@ impl Ct {
             let Some((msg, new_head)) = self.g2h.read(&cmds, tail, &mut out) else {
                 return;
             };
-            self.g2h_mem.write32(hxg::CTB_DESC_SIZE + 4, new_head);
+            // The host consumes G2H, so it publishes head; tail belongs to
+            // the firmware. Writing head into the tail slot corrupts the
+            // firmware's produce position and hides consumed space, which
+            // wedges multi-message exchanges.
+            self.g2h_mem.write32(hxg::CTB_DESC_SIZE + hxg::CTB_DESC_HEAD, new_head);
             let payload = out[..msg.len_dwords as usize].to_vec();
             self.pending.push((msg.fence, payload));
         }
@@ -1429,6 +1435,7 @@ pub struct Accel {
     scanout: Scanout,
     scanout_ggtt: u32,
     back_ggtt: u32,
+    back_virt: u64,
     back_width: u32,
     tail: u32,
     guc_id: u32,
@@ -1447,16 +1454,29 @@ pub fn acceleration_ready() -> bool {
 }
 
 /// One frame of copy spans: (row, x0, x1) in pixel coordinates shared by the
-/// back buffer and the scanout. Returns false when acceleration is unusable;
-/// the caller then copies on the CPU. A fence timeout disables the channel
-/// permanently - falling back forever beats stuttering forever.
-pub fn blit_frame(spans: &[(u32, u32, u32)]) -> bool {
+/// back buffer and the scanout, plus the back buffer's current allocation
+/// pointer. Returns false when acceleration is unusable; the caller then
+/// copies on the CPU. A fence timeout disables the channel permanently -
+/// falling back forever beats stuttering forever.
+///
+/// The pointer identity check guards the GGTT mapping: the pages inserted
+/// at boot belong to the compositor's original back allocation, so if the
+/// buffer is ever replaced the GPU would read freed or repurposed heap while
+/// every fence still completes. Composition copies composited frames back
+/// into the persistent allocation precisely to keep this true; the check is
+/// the safety net for any future path that forgets.
+pub fn blit_frame(spans: &[(u32, u32, u32)], back_ptr: u64) -> bool {
     let mut guard = ACCEL.lock();
     let Some(accel) = guard.as_mut() else {
         return false;
     };
     if spans.is_empty() {
         return true;
+    }
+    if accel.back_virt != 0 && back_ptr != accel.back_virt {
+        log("accel: back buffer allocation moved; disabling GPU composition");
+        *guard = None;
+        return false;
     }
     if !accel.submit(spans) {
         log("accel: frame submission failed; disabling GPU composition");

@@ -132,6 +132,102 @@ fn g2h_read_pops_messages_across_wrap() {
     assert!(g2h.read(&cmds, 14, &mut out).is_none());
 }
 
+#[test]
+fn descriptor_field_offsets_match_ctb_abi() {
+    // The publish paths in the kernel read and write through these shared
+    // constants: head is consumer-owned, tail producer-owned. A drain that
+    // publishes head into the tail slot corrupts the firmware's produce
+    // position, which is exactly the failure these values must rule out.
+    assert_eq!(hxg::CTB_DESC_HEAD, 0);
+    assert_eq!(hxg::CTB_DESC_TAIL, 4);
+    assert_eq!(hxg::CTB_DESC_STATUS, 8);
+    assert!(hxg::CTB_DESC_HEAD != hxg::CTB_DESC_TAIL);
+}
+
+#[test]
+fn g2h_multi_message_drain_tracks_head_across_every_pop() {
+    // Mirror of exec::drain_g2h's loop shape: the descriptor tail is frozen
+    // at the end of the firmware's burst while the host pops one message at
+    // a time, publishing each new head. The invariant under test: head
+    // advances exactly by the consumed lengths and lands on the tail only
+    // after the final message - never before, never beyond.
+    let mut cmds = vec![0u32; hxg::CTB_G2H_BUFFER_DWORDS as usize];
+    let events: [(u16, &[u32]); 3] = [
+        (7, &[0x1000_0001, 0xaaaa]),
+        (8, &[0x1000_0002]),
+        (9, &[0x1000_0003, 0xbbbb, 0xcccc, 0xdddd]),
+    ];
+    // Serialize firmware-style: ctb header dword then payload, back to back.
+    let mut cursor = 0usize;
+    let mut pop_heads = Vec::new();
+    for &(fence, payload) in &events {
+        cmds[cursor] = (u32::from(fence) << 16) | payload.len() as u32;
+        for (i, &dword) in payload.iter().enumerate() {
+            cmds[cursor + 1 + i] = dword;
+        }
+        cursor += 1 + payload.len();
+        pop_heads.push(cursor as u32);
+    }
+    let desc_tail = cursor as u32;
+
+    let mut g2h = hxg::G2h::new();
+    let mut out = [0u32; 260];
+    for (round, &(fence, payload)) in events.iter().enumerate() {
+        let (msg, new_head) = g2h
+            .read(&cmds, desc_tail, &mut out)
+            .unwrap_or_else(|| panic!("message {} lost", round));
+        assert_eq!(msg.fence, fence);
+        assert_eq!(msg.len_dwords as usize, payload.len());
+        for (i, &dword) in payload.iter().enumerate() {
+            assert_eq!(out[i], dword, "payload mismatch in message {}", round);
+        }
+        assert_eq!(new_head, pop_heads[round]);
+    }
+    // Everything consumed: head equals tail, so the ring reports empty even
+    // though the frozen descriptor tail is unchanged.
+    assert_eq!(g2h.head, desc_tail);
+    assert!(g2h.read(&cmds, desc_tail, &mut out).is_none());
+}
+
+#[test]
+fn g2h_drain_across_wrap_preserves_message_boundaries() {
+    // A message straddling the ring end must pop as one unit, and the
+    // following message must start exactly where it ends. This exercises the
+    // two-half copy with head positions near the wrap point.
+    let size = hxg::CTB_G2H_BUFFER_DWORDS;
+    let mut cmds = vec![0u32; size as usize];
+    let start = size - 2; // header + first payload dword before the wrap
+    let first: [u32; 4] = [0x1111, 0x2222, 0x3333, 0x4444];
+    cmds[start as usize] = (5 << 16) | first.len() as u32;
+    for (i, &dword) in first.iter().enumerate() {
+        cmds[(start as usize + 1 + i) % size as usize] = dword;
+    }
+    let after_first = (start + 1 + first.len() as u32) % size;
+    let second: [u32; 2] = [0x5555, 0x6666];
+    cmds[after_first as usize] = (6 << 16) | second.len() as u32;
+    for (i, &dword) in second.iter().enumerate() {
+        cmds[(after_first as usize + 1 + i) % size as usize] = dword;
+    }
+    let desc_tail = (after_first + 1 + second.len() as u32) % size;
+
+    let mut g2h = hxg::G2h::new();
+    g2h.head = start;
+    let mut out = [0u32; 260];
+    let (msg, new_head) = g2h.read(&cmds, desc_tail, &mut out).unwrap();
+    assert_eq!(msg.fence, 5);
+    assert_eq!(new_head, after_first);
+    for (i, &dword) in first.iter().enumerate() {
+        assert_eq!(out[i], dword);
+    }
+    let (msg, new_head) = g2h.read(&cmds, desc_tail, &mut out).unwrap();
+    assert_eq!(msg.fence, 6);
+    assert_eq!(new_head, desc_tail);
+    for (i, &dword) in second.iter().enumerate() {
+        assert_eq!(out[i], dword);
+    }
+    assert!(g2h.read(&cmds, desc_tail, &mut out).is_none());
+}
+
 // ---------- MI encoders ----------
 
 #[test]
