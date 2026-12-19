@@ -134,6 +134,15 @@ impl TextFace {
             .sum()
     }
 
+    /// Largest integer scale up to `preferred` whose measured line fits `width`.
+    pub fn fitting_scale(self, text: &str, width: i32, preferred: i32) -> i32 {
+        let mut scale = preferred.max(1);
+        while scale > 1 && self.measure(text, false).saturating_mul(scale) > width {
+            scale -= 1;
+        }
+        scale
+    }
+
     pub fn fitting_prefix(self, text: &str, width: i32, semibold: bool) -> usize {
         let mut used = 0;
         for (index, ch) in text.char_indices() {

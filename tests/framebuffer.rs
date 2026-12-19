@@ -727,3 +727,14 @@ fn wat_atlases_use_the_notebook_fonts_and_fit_their_twenty_pixel_line() {
         .iter()
         .all(|p| *p == 0));
 }
+
+#[test]
+fn wat_proportional_title_falls_back_to_one_x_when_needed() {
+    let title = "Command arguments were unexpected";
+    let face = TextFace::WatTitle;
+    let measured = face.measure(title, false);
+    assert!(measured > 300 && measured * 2 > 600);
+    assert_eq!(face.fitting_scale(title, 600, 2), 1);
+    assert_eq!(face.fitting_scale("Fixed", 600, 2), 2);
+    assert!(face.measure(title, false) <= 600);
+}

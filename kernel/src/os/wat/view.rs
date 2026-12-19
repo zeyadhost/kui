@@ -196,10 +196,13 @@ impl Panel {
         };
         let heading = |fb: &mut Framebuffer, s: &str| {
             fb.set_text_face(TextFace::WatTitle);
-            fb.draw_text_scaled(x, y + 58, s, INK, 2);
+            let scale = fb.text_face().fitting_scale(s, width, 2);
+            let top = y + 58 + if scale == 2 { 0 } else { 14 };
+            fb.draw_text_scaled(x, top, s, INK, scale);
+            let end = (fb.text_width(s, false).saturating_mul(scale)).min(width);
             fb.set_text_face(TextFace::Wat);
-            fb.draw_line(x, y + 102, x + 145, y + 100, PEN);
-            fb.draw_line(x + 1, y + 103, x + 116, y + 102, PEN);
+            fb.draw_line(x, y + 102, x + end, y + 100, PEN);
+            fb.draw_line(x + 1, y + 103, x + (end - 20).max(40), y + 102, PEN);
         };
         match self.page {
             Page::Card => {
