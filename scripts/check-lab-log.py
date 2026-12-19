@@ -35,7 +35,7 @@ def synthetic(temp, fixture=None):
     # tree. No synthetic command-line switch or test credentials ship.
     kernel = temp / "kernel"
     shutil.copytree("kernel", kernel, ignore=shutil.ignore_patterns("target"))
-    for name in ("assets", "userspace", "openui-core"):
+    for name in ("assets", "userspace", "openui-core", "bridge"):
         (temp / name).symlink_to(Path(name).resolve(), target_is_directory=True)
     with (kernel / "Cargo.toml").open("a") as manifest:
         manifest.write("\n[workspace]\n")

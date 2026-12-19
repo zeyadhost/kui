@@ -130,7 +130,13 @@ impl Radio {
     }
     pub fn report(&mut self, why: &str, log: &mut Log) {
         self.events.log_time_event(log);
+        if let Some((kind, reason)) = self.events.disconnect {
+            log(&format!("wifi: AP {kind} reason={reason}"));
+        }
         log(&format!("wifi: {}: {why}", self.stage));
+        if self.shutdown.failed() || !super::pci_reset::mapped(&self.dev) {
+            return; // A failed reset may have removed the MMIO mapping.
+        }
         if self.size != 0 {
             log(&format!(
                 "wifi: firmware dst={:08x} len={}",
@@ -164,10 +170,14 @@ impl Radio {
     }
     // OpenBSD if_iwm.c iwm_apm_stop. Always revoke PCI mastering even
     // on a timeout. The caller quarantines DMA pages if stop fails.
-    pub fn stop(&mut self) -> core::result::Result<(), StopError> {
+    pub fn stop(&mut self, log: &mut Log) -> core::result::Result<(), StopError> {
+        super::pci_reset::trace(&self.dev, "pre-stop", log);
         let mut shutdown = core::mem::take(&mut self.shutdown);
         let result = shutdown.stop(
             || {
+                if !super::pci_reset::mapped(&self.dev) {
+                    return (Err("PCI state changed before stop"), u32::MAX);
+                }
                 self.write(MASK, 0);
                 self.set(RESET, 1 << 9);
                 let idle = self.wait(RESET, 1 << 8, 1 << 8, 100_000, "STOP_MASTER timeout");
@@ -175,17 +185,33 @@ impl Radio {
             },
             || {
                 // Write command only, leaving W1C status bits untouched.
-                self.dev.write32(4, 0x402);
+                if self.dev.read32(0) == 0x24f38086 {
+                    self.dev.write32(
+                        4,
+                        if super::pci_reset::mapped(&self.dev) {
+                            0x402
+                        } else {
+                            0x400
+                        },
+                    );
+                }
                 Readback {
                     command_status: self.dev.read32(4),
                     id: self.dev.read32(0),
                 }
             },
             || {
+                if !super::pci_reset::mapped(&self.dev) {
+                    return Err("PCI state changed before CSR reset".into());
+                }
+                let reset = self.read(RESET);
                 self.write(RESET, 0x80);
-                self.timer.delay(5000)?;
+                let delay = self.timer.delay(5000);
                 fence(Ordering::SeqCst);
-                Ok(())
+                let checked = super::pci_reset::after_stop(&self.dev, reset);
+                super::pci_reset::trace(&self.dev, "post-stop", log);
+                checked?;
+                delay.map_err(StopError::Contained)
             },
         );
         self.shutdown = shutdown;
@@ -204,8 +230,12 @@ impl Radio {
         self.set(0, 1 << 22);
         self.wait(0, 1 << 22, 1 << 22, 50_000, "NIC_READY timeout")?;
         self.set(0x88, 0x20);
+        let reset = self.read(RESET);
         self.write(RESET, 0x80);
         self.timer.delay(5000)?;
+        // Preparation also issues a CSR reset, before programming any rings.
+        // A failure here still takes the outer stop/containment path.
+        super::pci_reset::after_stop(&self.dev, reset).map_err(StopError::reason)?;
         self.write(MASK, 0);
         self.write(INT, u32::MAX);
         self.write(FH, u32::MAX);
@@ -262,11 +292,7 @@ impl Radio {
         self.write(MASK, FH_TX);
         self.write(0x5c, 2);
         self.write(0x5c, 2);
-        self.dev.write32(4, 0x406);
-        if self.dev.read32(4) & 0xffff != 0x406 {
-            return Err("PCI command");
-        }
-        Ok(())
+        super::pci_reset::enable_master(&self.dev)
     }
     fn healthy(&self) -> Result<()> {
         if self.read(INT) & 0x22000000 != 0 || self.read(FH) & 0x80000000 != 0 {
@@ -515,7 +541,7 @@ impl Radio {
         });
         log(&format!("wifi: INIT_COMPLETE {} PHY records", db.len()));
         self.stage = "stop INIT";
-        self.stop().map_err(StopError::reason)?;
+        self.stop(log).map_err(StopError::reason)?;
 
         self.rx = 0;
         self.tx = 0;
@@ -557,7 +583,8 @@ impl Radio {
         }
         self.command(0x10c, &wire::config(mac))?;
         if let Some(k) = &keys {
-            self.events.survey = super::survey::Survey::for_network(&k.ssid).on_channel(channel);
+            self.events.survey =
+                super::survey::Survey::for_network(&k.ssid).prefer_channel(channel);
         }
         for band in association::Band::ALL {
             self.stage = match band {
@@ -583,8 +610,10 @@ impl Radio {
         let ap = core::mem::take(&mut self.events.survey).finish(output)?;
         let log = &mut |s: &str| output(s, None);
         log(&format!(
-            "wifi: scan complete, strongest channel={} RSSI={} dBm",
-            ap.channel, ap.dbm
+            "wifi: scan complete, strongest channel={} RSSI={} dBm ({} GHz)",
+            ap.channel,
+            ap.dbm,
+            if ap.channel > 14 { "5" } else { "2.4" }
         ));
         self.associate(mac, &ap, output, keys, input)
     }
@@ -599,7 +628,7 @@ impl Radio {
     }
 
     // OpenBSD iwm_auth, iwm_enable_txq and FreeBSD iwm_auth. One
-    // non-aggregating queue. The firmware never receives keys.
+    // non-aggregating queue. Install the data keys only after M4 TX.
     fn associate(
         &mut self,
         mac: [u8; 6],
@@ -653,12 +682,6 @@ impl Radio {
                 if crate::boot_argument(b"wifi-gateway=pair")
                     || crate::boot_argument(b"intel-wifi=desktop")
                 {
-                    if self.stage.starts_with("DHCP") {
-                        output(
-                            "wifi: no DHCP lease. Check the access point DHCP service.",
-                            None,
-                        );
-                    }
                     return Ok(Outcome::NetworkFailed(why));
                 }
                 return Err(why);
@@ -820,7 +843,7 @@ impl Radio {
                 return Err("EAPOL TX failed");
             }
         }
-        log("wifi: M3 verified, M4 transmitted");
+        log("wifi: M3 verified, M4 transmitted. AP acceptance not yet confirmed.");
         session.into_data_keys()
     }
 
@@ -848,27 +871,26 @@ impl Radio {
             self.stage = stage;
             // Never send key commands through setup payload diagnostics.
             self.command(0x17, &ccmp::install(&keys, group)[..])?;
-            log(&format!("wifi: {stage} installed"));
+            log(&format!("wifi: {stage} installed (command status=1)"));
         }
         self.stage = "multicast filter";
         self.command(0xd0, &ccmp::multicast(ap))?;
         self.events.data = Some(ccmp::Probe::new(ap, mac, xid, &keys));
-        for (slot, stage, timeout) in [
-            (4, "DHCP DISCOVER", "DHCP OFFER timeout"),
-            (5, "DHCP REQUEST", "DHCP ACK timeout"),
-        ] {
+        let start = self.timer.now();
+        ccmp::acquire(xid, |slot, stage, attempt, wait| {
             self.stage = stage;
+            log(&format!(
+                "wifi: {stage} {attempt}/2 wait={} ms",
+                wait / 1000
+            ));
             let offset = FRAMES + usize::from(slot) * association::SLOT_BYTES;
             let addr = self.address(offset);
-            let tx = self
-                .events
-                .data
-                .as_mut()
-                .ok_or("DHCP state")?
-                .transmit(ap, &keys, slot, addr)?;
-            if !self.events.session_active {
-                return Err("session ended before CCMP TX");
+            let data = self.events.data.as_mut().ok_or("DHCP state")?;
+            if stage == "DHCP DISCOVER" && attempt == 2 {
+                data.discover_secs =
+                    (self.timer.now().wrapping_sub(start) / self.timer.0 / 1_000_000) as u16;
             }
+            let tx = data.transmit(ap, &keys, slot, addr)?;
             self.submit(usize::from(slot), &tx);
             drop(tx);
             self.receive(400_000, "CCMP TX timeout", |e| {
@@ -884,15 +906,26 @@ impl Radio {
             if !matches!(code, 1 | 2) {
                 return Err("CCMP TX failed");
             }
-            self.receive(1_500_000, timeout, |e| {
+            let result = self.receive(wait, "DHCP wait elapsed", |e| {
                 e.data.as_ref().is_some_and(|d| d.reply.is_some())
-            })?;
-            let reply = self
-                .events
-                .data
-                .as_ref()
-                .and_then(|d| d.reply)
-                .ok_or("missing DHCP reply")?;
+            });
+            self.events.log_time_event(log);
+            let data = self.events.data.as_ref().ok_or("DHCP state")?;
+            let rx = &data.rx;
+            log(&format!(
+                "wifi: {stage} RX frames={} EAPOL={} CCMP={} IPv4={} UDP67->68={}",
+                rx.frames, rx.eapol, rx.verified, rx.ipv4, rx.replies
+            ));
+            let elapsed = self.timer.now().wrapping_sub(start) / self.timer.0 / 1000;
+            log(&format!(
+                "wifi: DHCP +{elapsed} ms drops PHY={} decrypt={} MIC={} PN={} IPv4={} UDP={} DHCP={}",
+                rx.missing_phy, rx.decrypt, rx.integrity, rx.replay, rx.ip_drop, rx.udp_drop, rx.dhcp_drop
+            ));
+            if result == Err("DHCP wait elapsed") {
+                return Ok(None);
+            }
+            result?;
+            let reply = data.reply.ok_or("missing DHCP reply")?;
             match reply.msg_type {
                 super::ipv4::DHCP_OFFER => log("wifi: CCMP RX DHCP OFFER verified"),
                 super::ipv4::DHCP_ACK => {
@@ -901,9 +934,10 @@ impl Radio {
                         "wifi: CCMP RX DHCP ACK verified, address {a}.{b}.{c}.{d}"
                     ));
                 }
-                _ => return Err("DHCP NAK"),
+                _ => log("wifi: CCMP RX DHCP NAK verified"),
             }
-        }
+            Ok(Some(reply.msg_type))
+        })?;
         #[cfg(feature = "lab-https")]
         if crate::wifi_desktop() {
             self.stage = "desktop handoff";
@@ -1081,7 +1115,8 @@ impl super::desktop::Device for Connected {
         Ok(0)
     }
     fn stop(&mut self) -> core::result::Result<(), StopError> {
-        self.radio.stop()?;
+        self.radio
+            .stop(&mut |line| crate::serial_println!("{line}"))?;
         crate::mm::pmm::free_contiguous(self.radio.dma as u64, PAGES);
         Ok(())
     }

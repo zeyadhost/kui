@@ -138,7 +138,7 @@ impl Panel {
                 self.selected = index;
                 self.details = true;
                 self.status = if self.editable() {
-                    "Enter connects. F2 shows or hides the passphrase."
+                    "Enter joins the strongest matching AP. F2 shows or hides."
                 } else if self.current.is_some() && index == 0 {
                     "Connected. Signal is from the joining scan."
                 } else if self.current.is_some() || desktop::ended() {
@@ -225,7 +225,12 @@ impl Panel {
         self.status = "Disconnected. Restart to connect again.";
     }
 
-    pub(super) fn poll(&mut self, devices: &[PciDevice], active: bool) {
+    pub(super) fn poll(
+        &mut self,
+        devices: &[PciDevice],
+        active: bool,
+        console: &mut crate::gfx::boot_console::BootConsole,
+    ) {
         if self.current.is_some() && !desktop::link_up() {
             self.offline();
             self.status = "Link lost or lease expired. Restart to reconnect.";
@@ -244,19 +249,23 @@ impl Panel {
         let Some(job) = self.job.take() else {
             return;
         };
+        let log = &mut |line: &str| {
+            crate::serial_println!("{line}");
+            console.record(line.into());
+        };
         let result = match job {
             Action::Disconnect => {
                 desktop::shutdown();
                 self.offline();
                 return;
             }
-            Action::Scan => desktop::request(devices, None),
+            Action::Scan => desktop::request(devices, None, log),
             Action::Connect if self.editable() => {
                 let Some(row) = self.rows.get(self.selected) else {
                     self.dismiss();
                     return;
                 };
-                let result = desktop::request(devices, Some((row, &mut self.password)));
+                let result = desktop::request(devices, Some((row, &mut self.password)), log);
                 self.password.zeroize();
                 crate::drivers::ps2::clear_boot_keys();
                 result
@@ -264,16 +273,18 @@ impl Panel {
             _ => return,
         };
         if let Err(reason) = result {
-            if matches!(job, Action::Scan) {
-                self.rows.clear();
-                self.selected = 0;
+            // Keep the last list on a scan error. A join always performs a
+            // fresh scan and rechecks the SSID and security before any TX.
+            if matches!(job, Action::Scan) && !self.rows.is_empty() {
+                self.status = "Scan failed. Showing previous results. F1 for details.";
+                return;
             }
             self.status = match reason {
                 "M3 MIC failed" => "WPA2 key check failed. Check the passphrase and retry.",
                 "M3 timeout" => "M3 timeout. Check the passphrase and signal, then retry.",
-                "DHCP OFFER timeout" | "DHCP ACK timeout" | "DHCP NAK" => {
-                    "No DHCP lease. Check the access point and try again."
-                }
+                "DHCP OFFER timeout" => "DHCP OFFER timeout. No matching offer. F1 for details.",
+                "DHCP ACK timeout" => "DHCP ACK timeout. Offer received, no ACK. F1 for details.",
+                "DHCP NAK" => "DHCP NAK. Server refused the lease. F1 for details.",
                 "matching response timeout" => "The access point did not answer. Scan again.",
                 _ => reason,
             };
@@ -282,7 +293,7 @@ impl Panel {
         self.dismiss();
         self.update_scan();
         if matches!(job, Action::Connect) {
-            if net::init(devices, &mut |s| crate::serial_println!("{s}")) {
+            if net::init(devices, log) {
                 crate::home::set_resolver(net::stats().dns);
             } else {
                 self.status = "Intel 8260 offline. The lease was not installed.";

@@ -265,16 +265,25 @@ def install_panel_fixture(kernel, radio):
     path.write_text(source[:start] + """
 fn label(_: &Row) -> Zeroizing<String> { Zeroizing::new("[name hidden]".into()) }
 """ + source[end:])
-    path = kernel/"src/drivers/iwl8260/desktop.rs"
+    driver = kernel/"src/drivers/iwl8260"
+    shutil.copyfile("scripts/fixture-8260-pci.rs", driver/"fixture.rs")
+    with (driver/"mod.rs").open("a") as f:
+        f.write("\nmod fixture;\n")
+    path = driver/"desktop.rs"
     source = path.read_text().replace("fn execute(", "fn physical_execute(")
     path.write_text(source + """
-fn execute(devices: &[PciDevice], operation: Operation) -> Result<()> {
+fn execute(devices: &[PciDevice], operation: Operation, log: &mut super::Log) -> Result<()> {
+    super::fixture::cycle(super::Timer::new()?, log)?;
     use super::{desktop, ipv4, Timer, survey::Survey};
     use crate::drivers::virtio_net as nic;
     use core::sync::atomic::AtomicUsize;
     static JOINS: AtomicUsize = AtomicUsize::new(0);
     if !devices.iter().any(|p| p.vendor_id == 0x1af4 && matches!(p.device_id, 0x1000 | 0x1041)) {
         return Err("Intel 8260 not detected");
+    }
+    // Fail one rescan outright. The prior row must remain selectable.
+    if matches!(operation, Operation::Scan) && JOINS.load(Ordering::Relaxed) == 1 {
+        return Err("fixture scan failure");
     }
     let mut survey = Survey::default();
     for (i, ch) in [6u8, 1, 11].into_iter().enumerate() {
@@ -297,11 +306,17 @@ fn execute(devices: &[PciDevice], operation: Operation) -> Result<()> {
     scanned(rows.clone());
     if let Operation::Join(keys, channel) = operation {
         assert!(keys.ssid == rows[0].name && channel == rows[0].channel);
-        match JOINS.fetch_add(1, Ordering::Relaxed) {
-            0 => { crate::serial_println!("fixture: M3 timeout"); return Err("M3 timeout") }
-            1 => { crate::serial_println!("fixture: DHCP timeout"); return Err("DHCP OFFER timeout") }
-            _ => {}
-        }
+        let join = JOINS.fetch_add(1, Ordering::Relaxed);
+        if join == 0 { return Err("M3 timeout"); }
+        super::ccmp::acquire(42, |slot, _, _, _| {
+            Ok(match (join, slot) {
+                (1, _) => None,
+                (_, 4) => Some(ipv4::DHCP_OFFER),
+                (2, _) => None,
+                (3, _) => Some(ipv4::DHCP_NAK),
+                _ => Some(ipv4::DHCP_ACK),
+            })
+        })?;
         let mac = nic::init(devices).ok_or("missing fixture NIC")?;
         connected(rows[0].clone());
 """ + radio + """
@@ -313,12 +328,14 @@ fn execute(devices: &[PciDevice], operation: Operation) -> Result<()> {
 
 def join_panel(label):
     log = temp/(label+".log")
-    def wait(marker):
+    def wait(marker, occurrences=1):
         for _ in range(125):
-            if marker in log.read_bytes():
+            if log.read_bytes().count(marker) >= occurrences:
                 return
             time.sleep(.08)
-        raise AssertionError("Missing Wi-Fi panel stage: " + marker.decode())
+        stages = [s for s in log.read_text(errors="replace").splitlines()
+                  if s.startswith(("wifi: panel stopped:", "fixture: BAR", "[net] Intel 8260"))]
+        raise AssertionError(f"Missing Wi-Fi panel stage: {marker.decode()}, saw {stages}")
 
     def capture(name):
         path = snap(name)
@@ -326,6 +343,7 @@ def join_panel(label):
         out.mkdir(exist_ok=True)
         shutil.copyfile(path, out/path.name)
 
+    wait(b"fixture: BAR pair restored")
     if label == "first":
         capture("available")
         keys("down", "ret", "esc", "up")
@@ -336,10 +354,12 @@ def join_panel(label):
         keys("f2", "f2")
         keys(*secrets.token_hex(2), "ret")
         time.sleep(.3)
-        assert b"fixture: M3 timeout" not in log.read_bytes()
+        assert b"wifi: panel stopped: M3 timeout" not in log.read_bytes()
         keys("esc", "ret")
-    for marker, name in [(b"fixture: M3 timeout", "handshake-error"),
-                         (b"fixture: DHCP timeout", "dhcp-error"),
+    for marker, name in [(b"wifi: panel stopped: M3 timeout", "handshake-error"),
+                         (b"wifi: panel stopped: DHCP OFFER timeout", "dhcp-offer"),
+                         (b"wifi: panel stopped: DHCP ACK timeout", "dhcp-ack"),
+                         (b"wifi: panel stopped: DHCP NAK", "dhcp-nak"),
                          (b"[net] Intel 8260 online, DHCP bound", "connected")]:
         phrase = secrets.token_hex(5)
         keys(*phrase, "ret")
@@ -351,7 +371,25 @@ def join_panel(label):
             if name == "handshake-error":
                 keys("ret")
                 time.sleep(.3)
-                assert b"fixture: DHCP timeout" not in log.read_bytes(), "credential reused"
+                assert b"wifi: panel stopped: DHCP OFFER timeout" not in log.read_bytes(), "credential reused"
+        if name != "connected":
+            cycles = log.read_bytes().count(b"fixture: BAR pair restored")
+            keys("esc")
+            if label == "first" and name == "dhcp-nak":
+                keys("f1")
+                capture("dhcp-history")
+                has_row = runpy.run_path("scripts/check-boot-console.py")["has_row"]
+                for reason in ("DHCP ACK timeout", "DHCP NAK"):
+                    assert has_row(temp/"dhcp-history.png", "wifi: panel stopped: " + reason)
+                keys("esc")
+            keys("r")
+            wait(b"fixture: BAR pair restored", cycles + 1)
+            if name == "handshake-error":
+                wait(b"wifi: panel stopped: fixture scan failure")
+                if label == "first":
+                    capture("stale")
+            keys("ret")
+    assert log.read_bytes().count(b"fixture: BAR pair restored") == 10
     if label == "first":
         keys("ret")
         capture("details")
@@ -359,13 +397,13 @@ def join_panel(label):
         def pixels(name, crop):
             return subprocess.check_output([shutil.which("magick") or "convert",
                 temp/(name + ".png"), "-crop", crop, "-depth", "8", "gray:-"])
-        # Verify both error messages and the IPv4/DNS rows appear at 1280x720.
+        # Verify distinct error messages and the IPv4/DNS rows appear at 1280x720.
         status = "480x18+379+528"
-        errors = [pixels(name, status) for name in ("handshake-error", "dhcp-error")]
-        assert errors[0] != errors[1] and all(min(row) < 100 for row in errors)
+        errors = [pixels(name, status) for name in ("handshake-error", "dhcp-offer", "dhcp-ack", "dhcp-nak")]
+        assert len(set(errors)) == 4 and all(min(row) < 100 for row in errors)
         for y in (302, 331):
             assert min(pixels("details", f"160x20+529+{y}")) < 100
-    print("Wi-Fi panel handled M3 and DHCP failures, then adopted the lease")
+    print("Wi-Fi panel restored both BAR words across 10 operations, handled M3, OFFER/ACK timeouts and NAK, then adopted the lease")
 
 
 def panel_input():
@@ -388,11 +426,11 @@ def panel_input():
         phrase = secrets.token_hex(32)
         keys(*phrase)
         click(848, 422)
-        assert b"fixture: M3 timeout" not in log.read_bytes(), "overlong input truncated"
+        assert b"wifi: panel stopped: M3 timeout" not in log.read_bytes(), "overlong input truncated"
         keys("backspace")
         click(848, 422)
         time.sleep(.5)
-        assert b"fixture: M3 timeout" in log.read_bytes(), "pointer join failed"
+        assert b"wifi: panel stopped: M3 timeout" in log.read_bytes(), "pointer join failed"
         if phrase[:-1].encode() in log.read_bytes() or phrase[:-1].encode() in disk.read_bytes():
             raise AssertionError("Unexpected credential persisted")
     print("Pointer selection, overlength refusal and Backspace correction passed")
@@ -403,7 +441,7 @@ def install_desktop_fixture(root):
     # Use the production handoff, NIC registration, guest stack and vault.
     kernel = temp/"kernel"
     shutil.copytree("kernel", kernel, ignore=shutil.ignore_patterns("target"))
-    for name in ("assets", "openui-core", "userspace", "build"):
+    for name in ("assets", "openui-core", "userspace", "build", "bridge"):
         (temp/name).symlink_to(Path(name).resolve())
     with (kernel/"Cargo.toml").open("a") as f:
         f.write("\n[workspace]\n")

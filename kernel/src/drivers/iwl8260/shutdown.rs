@@ -10,7 +10,7 @@ pub struct Readback {
 }
 
 impl Readback {
-    fn contained(self) -> bool {
+    pub(super) fn contained(self) -> bool {
         // PCI Command bit 2 is Bus Master Enable. A missing function or a
         // failed config read cannot certify that this radio stopped.
         self.id == 0x24f38086 && self.command_status & 4 == 0
@@ -72,11 +72,15 @@ pub struct Shutdown {
 }
 
 impl Shutdown {
+    pub fn failed(&self) -> bool {
+        self.failure.is_some()
+    }
+
     pub fn stop(
         &mut self,
         idle: impl FnOnce() -> (Result<()>, u32),
         mut disable: impl FnMut() -> Readback,
-        reset_radio: impl FnOnce() -> Result<()>,
+        reset_radio: impl FnOnce() -> core::result::Result<(), StopError>,
     ) -> core::result::Result<(), StopError> {
         if let Some(error) = self.failure {
             return Err(error);
@@ -93,8 +97,8 @@ impl Shutdown {
         } else if last.command_status & 2 == 0 {
             Err(StopError::Contained("PCI memory decoding off"))
         } else {
-            idle.and_then(|()| reset_radio())
-                .map_err(StopError::Contained)
+            idle.map_err(StopError::Contained)
+                .and_then(|()| reset_radio())
         };
         self.failure = result.err();
         result

@@ -131,7 +131,11 @@ pub(crate) fn available() -> bool {
 
 // A scan is a complete disposable firmware session. Start fresh for a join:
 // the device's timing data and the scan GP2 are stale after human input.
-pub(crate) fn request(devices: &[PciDevice], join: Option<(&Row, &mut [u8])>) -> Result<()> {
+pub(crate) fn request(
+    devices: &[PciDevice],
+    join: Option<(&Row, &mut [u8])>,
+    log: &mut super::Log,
+) -> Result<()> {
     if !available() || ended() || link_up() {
         return Err("Restart to begin a new Wi-Fi session");
     }
@@ -150,10 +154,14 @@ pub(crate) fn request(devices: &[PciDevice], join: Option<(&Row, &mut [u8])>) ->
             )
         }
     };
-    execute(devices, operation)
+    let result = execute(devices, operation, log);
+    if let Err(why) = result {
+        log(&alloc::format!("wifi: panel stopped: {why}"));
+    }
+    result
 }
 
-fn execute(devices: &[PciDevice], operation: Operation) -> Result<()> {
+fn execute(devices: &[PciDevice], operation: Operation, log: &mut super::Log) -> Result<()> {
     let dev = devices
         .iter()
         .find(|p| (p.vendor_id, p.device_id, p.class_code, p.subclass) == (0x8086, 0x24f3, 2, 0x80))
@@ -161,7 +169,7 @@ fn execute(devices: &[PciDevice], operation: Operation) -> Result<()> {
     // Never forward the display-only network name or user input to serial.
     match super::attempt(dev, super::Timer::new()?, operation, &mut |line, _| {
         if !line.is_empty() {
-            crate::serial_println!("{line}");
+            log(line);
         }
     }) {
         Ok(Outcome::Complete) => Ok(()),

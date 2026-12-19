@@ -159,6 +159,11 @@ fn reject_unverified_mpdu_and_wrong_transaction() {
     }
     e.page(&p).unwrap(); // replay
     assert!(e.data.as_ref().unwrap().reply.is_none());
+    let rx = &e.data.as_ref().unwrap().rx;
+    assert_eq!(
+        (rx.decrypt, rx.integrity, rx.replay, rx.dhcp_drop),
+        (2, 1, 2, 5)
+    );
     e.page(&response(2, true, 10, |_| {})).unwrap();
     e.page(&done(4)).unwrap();
     e.data
@@ -318,4 +323,114 @@ fn desktop_uses_verified_lease_and_retires_on_ap_disconnect() {
     e.page(&over_air(&f, 40)).unwrap(); // wrong BSSID
     f[16..22].copy_from_slice(&AP);
     assert_eq!(e.page(&over_air(&f, 40)), Err("AP disconnected station"));
+}
+
+#[test]
+fn association_protection_can_end_during_dhcp_but_not_fail() {
+    for status in [0, 1] {
+        let (_, _, mut e) = setup();
+        e.pending = Some((0x29, 29));
+        e.page(&event_packet(0x29, &[0, 0, 42, 0])).unwrap();
+        e.page(&event_packet(0x2a, &[123, 7, 42, 0, 1, 1])).unwrap();
+        assert_eq!(
+            e.page(&event_packet(0x2a, &[124, 7, 42, 0, 2, status]))
+                .is_ok(),
+            status == 1
+        );
+        assert!(!e.session_active);
+    }
+}
+
+#[test]
+fn dhcp_retransmissions_keep_xid_and_offer_but_advance_slot_and_pn() {
+    let (ap, k, mut e) = setup();
+    for slot in 4..=7 {
+        let d = e.data.as_mut().unwrap();
+        let tx = d.transmit(&ap, &k, slot, 0x1000).unwrap();
+        assert_eq!(tx.cmd[84], slot - 3);
+        let (_, udp) = ipv4::parse_ipv4(&tx.cmd[100..]).unwrap();
+        let (_, req) = ipv4::parse_udp(udp).unwrap();
+        assert_eq!(&req[4..8], &XID.to_be_bytes());
+        assert_eq!(req[242], if slot < 6 { 1 } else { 3 });
+        if slot >= 6 {
+            assert_eq!(&req[245..249], &IP);
+            assert_eq!(&req[251..255], &SERVER);
+        }
+        assert!(d.transmit(&ap, &k, slot + 1, 0x1000).is_err());
+        e.page(&done(slot)).unwrap();
+        if slot == 5 {
+            e.page(&response(2, true, 5, |_| {})).unwrap();
+        }
+    }
+    e.page(&response(5, true, 6, |_| {})).unwrap();
+    let d = e.data.as_mut().unwrap();
+    assert_eq!(d.start_link(false).unwrap().yiaddr, IP);
+    assert_eq!(d.next_slot(), Ok(8));
+}
+
+#[test]
+fn dhcp_timeouts_are_bounded_and_nak_or_tx_failure_never_retries() {
+    use ipv4::{DHCP_ACK as ACK, DHCP_NAK as NAK, DHCP_OFFER as OFFER};
+    for (replies, expected) in [
+        (vec![None, None], Err("DHCP OFFER timeout")),
+        (vec![Some(OFFER), None, None], Err("DHCP ACK timeout")),
+        (vec![Some(OFFER), Some(NAK)], Err("DHCP NAK")),
+        (vec![None, Some(OFFER), None, Some(ACK)], Ok(())),
+    ] {
+        let mut replies = replies.into_iter().enumerate();
+        let result = ccmp::acquire(0xffff0000, |slot, stage, attempt, wait| {
+            let (i, reply) = replies.next().expect("extra transmission");
+            assert_eq!(usize::from(slot), i + 4);
+            assert_eq!(
+                wait,
+                if stage == "DHCP DISCOVER" {
+                    3_000_000
+                } else {
+                    5_000_000
+                }
+            );
+            assert!((1..=2).contains(&attempt));
+            Ok(reply)
+        });
+        assert_eq!(result, expected);
+        assert!(replies.next().is_none());
+    }
+    let mut calls = 0;
+    assert_eq!(
+        ccmp::acquire(1, |_, _, _, _| {
+            calls += 1;
+            Err("CCMP TX failed")
+        }),
+        Err("CCMP TX failed")
+    );
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn dhcp_counts_filtered_frames_and_stops_on_disconnect_before_lease() {
+    let (ap, k, mut e) = setup();
+    e.data
+        .as_mut()
+        .unwrap()
+        .transmit(&ap, &k, 4, 0x1000)
+        .unwrap();
+    let wrong = response(2, true, 6, |b| b[4] ^= 1);
+    e.page(&wrong).unwrap();
+    e.page(&wrong[128..]).unwrap(); // no PHY, do not reuse an old channel
+    e.page(&wrong).unwrap(); // replay, not counted as verified twice
+    let data = e.data.as_ref().unwrap();
+    let rx = &data.rx;
+    assert_eq!(rx.missing_phy, 1);
+    assert_eq!((rx.frames, rx.verified, rx.ipv4, rx.replies), (2, 1, 1, 1));
+    assert!(data.reply.is_none());
+    let mut f = [0; 26];
+    f[0] = 0xc0;
+    f[4..10].copy_from_slice(&LOCAL);
+    f[10..16].copy_from_slice(&AP);
+    f[16..22].copy_from_slice(&AP);
+    assert_eq!(e.page(&over_air(&f, 40)), Err("AP disconnected station"));
+    assert_eq!(
+        e.disconnect,
+        Some(("deauth", u16::from_le_bytes([f[24], f[25]])))
+    );
 }

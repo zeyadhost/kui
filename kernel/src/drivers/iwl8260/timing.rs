@@ -23,6 +23,19 @@ pub fn tsc_hz(
         .ok_or("no TSC frequency")
 }
 
+// FLR requires a minimum delay. An interrupt between the old ready check
+// and its separate timeout check could report a stall after time advanced.
+pub fn delay(us: u64, ticks_per_us: u64, mut now: impl FnMut() -> u64) -> Result<()> {
+    let start = now();
+    for _ in 0..(us + 1000) * 256 {
+        if now().wrapping_sub(start) >= us * ticks_per_us {
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+    Err("TSC stalled")
+}
+
 // Use one TSC origin and calibration for DNS, TCP, TLS and the radio wait.
 // The station may have been initialized with a different RTC sample.
 #[derive(Clone, Copy)]
