@@ -20,8 +20,12 @@
 #include "x11colors.h"
 
 
+#ifndef INITIAL_SW
 #define INITIAL_SW 1024
+#endif
+#ifndef INITIAL_SH
 #define INITIAL_SH 640
+#endif
 #define MAX_SCREEN_W 1920
 #define MAX_SCREEN_H 1080
 static int SW=INITIAL_SW, SH=INITIAL_SH;
@@ -48,7 +52,42 @@ static int host_kui_window(unsigned id,const uint32_t *fb,int w,int h) {
     }
     return 0;
 }
-static int host_poll_raw(unsigned id,kui_raw_input *input) { (void)id;(void)input; return -1; }
+static unsigned long host_start_ms;
+static unsigned long present_clock_ms(void);
+/* HOST_TEST input scripting: lines in /tmp/host-input.txt of the form
+   <ms> move <x> <y> | <ms> button <n> <0|1> | <ms> key <k> <mods> |
+   <ms> wheel <delta>. Events are replayed by elapsed wall time. */
+static int host_poll_raw(unsigned id,kui_raw_input *input) {
+    (void)id;
+    static FILE *script;
+    static int tried;
+    static int done;
+    static struct { int x,y,buttons; } st;
+    if (!tried) { tried=1; script=fopen("/tmp/host-input.txt","r"); if(!host_start_ms) host_start_ms=present_clock_ms(); }
+    if (!script || done) return -1;
+    unsigned long now=present_clock_ms()-host_start_ms;
+    int got=0;
+    for (;;) {
+        long pos=ftell(script);
+        char line[128];
+        if (!fgets(line,sizeof line,script)) { done=1; break; }
+        unsigned ms; char kind[32]; int a=0,b=0,c=0;
+        if (sscanf(line,"%u %31s %d %d %d",&ms,kind,&a,&b,&c)<3) continue;
+        if (ms>now) { fseek(script,pos,SEEK_SET); break; }
+        if (!strcmp(kind,"move")) { st.x=a; st.y=b; got=1; }
+        else if (!strcmp(kind,"button")) { if (b) st.buttons|=a; else st.buttons&=~a; got=1; }
+        else if (!strcmp(kind,"key")) {
+            input->key=(unsigned)a|(1u<<28)|(b?0u:(1u<<30));
+            input->modifiers=0; input->flags=1; got=2;
+        }
+        else if (!strcmp(kind,"wheel")) { input->wheel=a; st.x=st.x; got=1; }
+    }
+    if (!got) return -1;
+    input->x=st.x; input->y=st.y; input->buttons=st.buttons;
+    if (got!=2) { input->key=0; input->flags=0; input->modifiers=0; }
+    input->press_x=0; input->press_y=0;
+    return 0;
+}
 static int host_kui_title(unsigned id,const char *title) { (void)id;(void)title; return 0; }
 static int host_kui_viewport(unsigned id,int32_t size[2]) { (void)id;(void)size; return -1; }
 static int host_kui_surface_flags(unsigned id,unsigned flags) { (void)id;(void)flags; return 0; }
@@ -141,6 +180,8 @@ typedef struct Window {
     uint16_t w, h, border, clazz;
     uint8_t mapped;
     uint8_t override_redirect;
+    uint8_t frame_pending;
+    uint64_t frame_pending_since;
     uint32_t event_mask;
     uint32_t bg;
     uint32_t border_pixel;
@@ -286,11 +327,6 @@ static PassiveGrab passive_grabs[32];
 #define ANY_BUTTON 0
 static uint64_t zcounter = 1;
 static uint32_t *framebuf;
-#ifdef HOST_TEST
-static int video_ready=1;
-#else
-static int video_ready;
-#endif
 static int surface_open;
 static int dirty = 1;
 static int root_menu_open, root_menu_x, root_menu_y;
@@ -414,6 +450,23 @@ static int alloc_pixels(Window *w) {
     w->pixels=calloc(n?n:1,4);
     if (!w->pixels) return -1;
     for (size_t i=0;i<n;i++) w->pixels[i]=w->bg;
+    return 0;
+}
+/* Real X servers keep backing-store contents across a resize; only the
+   newly exposed strip is undefined. Preserving the overlap matters for
+   clients like Emacs whose redisplay skips rows it believes unchanged:
+   wiping the buffer would leave those rows blank permanently. */
+static int resize_pixels(Window *w, int ow, int oh) {
+    size_t n=(size_t)w->w*w->h;
+    uint32_t *np=malloc((n?n:1)*4);
+    if (!np) return -1;
+    for (size_t i=0;i<n;i++) np[i]=w->bg;
+    if (w->pixels) {
+        int cw=w->w<ow?w->w:ow, ch=w->h<oh?w->h:oh;
+        for (int y=0;y<ch;y++) memcpy(np+(size_t)y*w->w,w->pixels+(size_t)y*ow,(size_t)cw*4);
+    }
+    free(w->pixels);
+    w->pixels=np;
     return 0;
 }
 
@@ -615,8 +668,19 @@ static Window *ensure_frame(Window *w) {
     Window *f = window_new(id,-1);
     if (!f) return NULL;
     f->parent=ROOT_ID;
-    f->x=(int16_t)((w->x-4)>0?w->x-4:0); f->y=(int16_t)((w->y-24)>0?w->y-24:0);
+    int fx=w->x-4, fy=w->y-24;
+    if (fx<=0 && fy<=0) {
+        int framed=0;
+        for (int i=0;i<MAX_WINDOWS;i++) if (windows[i].used && (is_server_frame(&windows[i]) || windows[i].frame_pending)) framed++;
+        fx=(framed%8)*28;
+        fy=(framed%8)*28;
+    }
+    if (fx<0) fx=0;
+    if (fy<0) fy=0;
     f->w=(uint16_t)(w->w+8); f->h=(uint16_t)(w->h+28);
+    if (fx+f->w>SW) fx=SW-f->w>0?SW-f->w:0;
+    if (fy+f->h>SH) fy=SH-f->h>0?SH-f->h:0;
+    f->x=(int16_t)fx; f->y=(int16_t)fy;
     f->bg=0x30343c; f->mapped=0; f->z=zcounter++;
     f->clientwin=w->id;
     w->frame=f->id;
@@ -661,9 +725,6 @@ static void copy_window(Window *w) {
     if (!w || !mapped_chain(w) || !w->pixels || is_server_frame(w)) return;
     int ax,ay,cx,cy,cw,ch;
     abs_pos(w,&ax,&ay); clip_window(w,&cx,&cy,&cw,&ch);
-#ifdef HOST_TEST
-    if (w->id>=0x200000) fprintf(stderr,"copy %x ax%d ay%d c%d,%d %dx%d first=%x\n",w->id,ax,ay,cx,cy,cw,ch,w->pixels?w->pixels[(cy-ay)*w->w+(cx-ax)]:0);
-#endif
     for (int yy=cy; yy<cy+ch; yy++) {
         uint32_t *dst=&framebuf[yy*SW+cx];
         uint32_t *src=&w->pixels[(yy-ay)*w->w+(cx-ax)];
@@ -674,6 +735,52 @@ static int cmp_child_z(const void *a,const void *b) {
     const Window *aa=*(Window *const*)a, *bb=*(Window *const*)b;
     return aa->z < bb->z ? -1 : aa->z > bb->z;
 }
+static int collect_siblings(uint32_t parent,Window **list) {
+    int n=0;
+    for (int i=0;i<MAX_WINDOWS;i++) if (windows[i].used&&windows[i].parent==parent) list[n++]=&windows[i];
+    qsort(list,n,sizeof list[0],cmp_child_z);
+    return n;
+}
+static void assign_stacking(Window **list,int n) {
+    for (int i=0;i<n;i++) list[i]->z=zcounter++;
+}
+static Window *stacking_target(Window *w) {
+    if (!w) return NULL;
+    if (w->frame) {
+        Window *f=window_at(w->frame);
+        if (f) return f;
+    }
+    return w;
+}
+static void restack_ordered(Window *w,int bottom) {
+    if (!w) return;
+    Window *list[MAX_WINDOWS],*out[MAX_WINDOWS];
+    int n=collect_siblings(w->parent,list),at=-1,no=0;
+    for (int i=0;i<n;i++) if (list[i]==w) at=i;
+    if (at<0) return;
+    for (int i=0;i<n;i++) if (i!=at) out[no++]=list[i];
+    if (bottom) {
+        for (int i=no;i>0;i--) out[i]=out[i-1];
+        out[0]=w;
+    } else out[no++]=w;
+    assign_stacking(out,no);
+}
+static void restack_relative(Window *w,Window *sib,int below) {
+    if (!w||!sib||w==sib||w->parent!=sib->parent) return;
+    Window *list[MAX_WINDOWS],*out[MAX_WINDOWS];
+    int n=collect_siblings(w->parent,list),wa=-1,sa=-1,no=0;
+    for (int i=0;i<n;i++) {
+        if (list[i]==w) wa=i;
+        if (list[i]==sib) sa=i;
+    }
+    if (wa<0||sa<0) return;
+    for (int i=0;i<n;i++) if (i!=wa) out[no++]=list[i];
+    int pos=0;
+    for (int i=0;i<no;i++) if (out[i]==sib) pos=i+(below?0:1);
+    for (int i=no;i>pos;i--) out[i]=out[i-1];
+    out[pos]=w;
+    assign_stacking(out,no+1);
+}
 static void prop_text(Window *w,uint32_t atom,char *out,size_t cap) {
     if (!cap) return;
     out[0]=0;
@@ -682,12 +789,14 @@ static void prop_text(Window *w,uint32_t atom,char *out,size_t cap) {
     size_t n=p->bytes<cap-1?p->bytes:cap-1;
     memcpy(out,p->data,n); out[n]=0;
 }
+static Window *top_level_client(Window *w);
 static void draw_frame_decor(Window *f) {
     if (!f || !mapped_chain(f)) return;
     int ax,ay; abs_pos(f,&ax,&ay);
     if (ax>=SW || ay>=SH || ax+f->w<=0 || ay+f->h<=0) return;
     Window *cw=window_at(f->clientwin);
-    int focused=cw && focus_window==cw->id;
+    Window *focus_top=top_level_client(window_at(focus_window));
+    int focused=cw && focus_top==cw;
     uint32_t border=focused?0x40536a:0x2d3036;
     uint32_t titlebg=focused?0x355d84:0x4a4d52;
     for (int y=ay;y<ay+(int)f->h;y++) {
@@ -793,6 +902,32 @@ static uint64_t present_clock_ms(void) {
     return (uint64_t)ts.tv_sec*1000+(uint64_t)ts.tv_nsec/1000000;
 }
 
+static void focus_content(Window *w);
+static void expose_tree(Window *w);
+static void realize_pending_frames(void) {
+    uint64_t now=present_clock_ms();
+    for (int i=0;i<MAX_WINDOWS;i++) {
+        Window *w=&windows[i];
+        if (!w->used || !w->frame_pending) continue;
+        if (now-w->frame_pending_since<100) continue;
+        w->frame_pending=0;
+        if (w->mapped || w->owner<0) continue;
+        Window *f=ensure_frame(w);
+        if (!f) continue;
+        f->mapped=1;
+        f->z=zcounter++;
+        w->mapped=1;
+        w->z=zcounter++;
+        focus_content(w);
+#ifndef HOST_TEST
+        kui_raise(0);
+#endif
+        send_map(w,19);
+        expose_tree(w);
+        dirty=1;
+    }
+}
+
 
 static int resize_screen(int w, int h) {
     if (w<320) w=320;
@@ -820,7 +955,6 @@ static void poll_surface_viewport(void) {
     int32_t size[2]={0,0};
     if (!kui_viewport(0,size) && size[0]>0 && size[1]>0) {
         if ((size[0]!=SW || size[1]!=SH) && resize_screen(size[0],size[1])<0) return;
-        video_ready=1;
     }
 }
 
@@ -833,7 +967,8 @@ static void present_screen(void) {
     last_present=now;
     if (!surface_open) {
         int any=0;
-        for (int i=0;i<MAX_CLIENTS;i++) if (clients[i].active) any=1;
+        for (int i=0;i<MAX_WINDOWS;i++)
+            if (windows[i].used && windows[i].owner>=0 && windows[i].mapped) any=1;
         if (!any) return;
         if (kui_window(0,framebuf,SW,SH)) return;
         kui_title(0,"X11");
@@ -846,19 +981,6 @@ static void present_screen(void) {
     render_children(ROOT_ID);
     draw_root_menu();
     draw_cursor();
-#ifdef HOST_TEST
-    static int once;
-    if (once++ < 80) {
-        int counts[4]={0};
-        for (int i=0;i<SW*SH;i++) {
-            if (framebuf[i]==0xe6e6e6) counts[0]++;
-            if (framebuf[i]==0xffffff) counts[1]++;
-            if (framebuf[i]==0x273240) counts[2]++;
-            if (framebuf[i]==0x222c38) counts[3]++;
-        }
-        fprintf(stderr,"fbcount e6=%d white=%d bg=%d/%d\n",counts[0],counts[1],counts[2],counts[3]);
-    }
-#endif
     kui_window(0,framebuf,SW,SH);
 #ifdef HOST_TEST
     static int dumps;
@@ -900,11 +1022,22 @@ static Window *hit_recursive(uint32_t parent,int x,int y) {
 }
 static Window *hit_window(int x,int y) { Window *w=hit_recursive(ROOT_ID,x,y); return w?w:window_at(ROOT_ID); }
 static Window *client_for_input(Window *w) {
-    while (w) {
+    for (int depth=0; w && depth<MAX_WINDOWS; depth++) {
         if (w->owner>=0) return w;
         w=window_at(w->clientwin);
     }
     return NULL;
+}
+
+static Window *top_level_client(Window *w) {
+    if (!w) return NULL;
+    if (is_server_frame(w)) return window_at(w->clientwin);
+    Window *top=NULL;
+    for (int depth=0; w && depth<MAX_WINDOWS; depth++, w=window_at(w->parent)) {
+        if (w->owner>=0) top=w;
+        if (w->id==ROOT_ID || is_server_frame(w)) break;
+    }
+    return top;
 }
 
 static int keycode_for_char(int key, unsigned *state) {
@@ -974,16 +1107,19 @@ typedef struct Drag {
 } Drag;
 static Drag drag;
 
-static void focus_content(Window *w) {
-    Window *c=client_for_input(w);
-    if (!c) return;
+static void focus_exact(Window *w) {
+    if (!w) return;
     Window *old=window_at(focus_window);
-    if (old!=c) {
+    if (old!=w) {
         send_focus(old,0);
-        focus_window=c->id;
-        send_focus(c,1);
+        focus_window=w->id;
+        send_focus(w,1);
         dirty=1;
     }
+}
+
+static void focus_content(Window *w) {
+    focus_exact(top_level_client(w));
 }
 static int frame_part(Window *f,int x,int y,int *mode) {
     if (!is_server_frame(f)) return 0;
@@ -997,14 +1133,19 @@ static int frame_part(Window *f,int x,int y,int *mode) {
     if (dx>=(int)f->w-16&&dy>=(int)f->h-16) { *mode=2; return 1; }
     return 0;
 }
-static void resize_client(Window *w,int nw,int nh) {
+static void resize_client_events(Window *w,int nw,int nh,int notify) {
     if (!w || nw<1||nh<1||nw>SW*2||nh>SH*2) return;
     w->w=(uint16_t)nw; w->h=(uint16_t)nh;
     alloc_pixels(w);
     update_frame_size(w);
-    send_configure(w);
-    send_expose(w,0,0,w->w,w->h,0);
+    if (notify) {
+        send_configure(w);
+        send_expose(w,0,0,w->w,w->h,0);
+    }
     dirty=1;
+}
+static void resize_client(Window *w,int nw,int nh) {
+    resize_client_events(w,nw,nh,1);
 }
 
 static Window *pointer_event_target(Window *target, unsigned event_bit, unsigned *effective_mask) {
@@ -1030,6 +1171,8 @@ static Window *pointer_event_target(Window *target, unsigned event_bit, unsigned
     return w;
 }
 
+static void close_x_session(void);
+
 static Window *enclosing_server_frame(Window *w) {
     while (w) {
         if (is_server_frame(w)) return w;
@@ -1039,13 +1182,14 @@ static Window *enclosing_server_frame(Window *w) {
     return NULL;
 }
 
+
 static void process_button_press(Window *target,int button) {
     if (root_menu_open) {
         int inside=pointer_x>=root_menu_x && pointer_x<root_menu_x+ROOT_MENU_W
             && pointer_y>=root_menu_y && pointer_y<root_menu_y+ROOT_MENU_H;
         if (button==1 && inside) {
             int item=(pointer_y-root_menu_y)/ROOT_MENU_ITEM_H;
-            if (item==0) exit(0);
+            if (item==0) { close_x_session(); return; }
             root_menu_open=0;
             dirty=1;
             return;
@@ -1135,19 +1279,34 @@ static void process_button_press(Window *target,int button) {
 }
 static void process_button_release(Window *target,int button) {
     if (drag.mode) {
-        if (button==1) drag.mode=0;
+        if (button==1) {
+            Window *f=window_at(drag.frame);
+            Window *cw=f?window_at(f->clientwin):NULL;
+            int mode=drag.mode;
+            drag.mode=0;
+            if (mode==2 && cw) {
+                send_configure(cw);
+                send_expose(cw,0,0,cw->w,cw->h,0);
+            }
+        }
         return;
     }
+    unsigned released_mask=button==1?BTN1:button==2?BTN2:button==3?BTN3:button==4?BTN4:BTN5;
+    unsigned remaining=pointer_buttons&~released_mask;
     unsigned mask=0;
     Window *w=pointer_event_target(target,EV_BUTTON_RELEASE,&mask);
-    if (!w) return;
-    if (!(mask & EV_BUTTON_RELEASE)) return;
-    int ax,ay; abs_pos(w,&ax,&ay);
-    uint8_t e[32];
-    unsigned state=x_modifiers(modifier_state)|pointer_buttons;
-    fill_input_event(e,w,5,(uint8_t)button,server_time,pointer_x-ax,pointer_y-ay,state);
-    send_event(w->owner,e);
-    if (!pointer_buttons) {
+    if (w && (mask & EV_BUTTON_RELEASE)) {
+        int ax,ay; abs_pos(w,&ax,&ay);
+        uint8_t e[32];
+        unsigned state=x_modifiers(modifier_state)|pointer_buttons;
+        fill_input_event(e,w,5,(uint8_t)button,server_time,pointer_x-ax,pointer_y-ay,state);
+        send_event(w->owner,e);
+    }
+    /* The implicit grab ends when the last button goes up even if the
+       grabbing window did not select ButtonRelease. Otherwise one plain
+       click can retarget every later mouse event for the rest of the
+       session. */
+    if (!remaining) {
         implicit_pointer_grab=0;
         if (pointer_grab_passive) {
             pointer_grab=0; pointer_grab_mask=0; pointer_grab_owner_events=0; pointer_grab_passive=0;
@@ -1181,7 +1340,7 @@ static void process_motion(Window *target) {
                 f->x=(int16_t)(drag.origx+dx); f->y=(int16_t)(drag.origy+dy);
             } else {
                 Window *cw=window_at(f->clientwin);
-                resize_client(cw,drag.origw+dx,drag.origh+dy);
+                resize_client_events(cw,drag.origw+dx,drag.origh+dy,0);
             }
             dirty=1;
         }
@@ -1250,7 +1409,7 @@ static void process_raw_key(int key) {
     int press=(key&KUI_RAW_RELEASE)==0;
     int code=scan_xkey(scan,(key&KUI_RAW_EXTENDED)!=0);
     if (!code) return;
-    if (press && scan==1 && (raw_modifier_state&CONTROL_MASK) && (raw_modifier_state&MOD1_MASK)) exit(0);
+    if (press && scan==1 && (raw_modifier_state&CONTROL_MASK) && (raw_modifier_state&MOD1_MASK)) { close_x_session(); return; }
     Window *w=key_target();
     unsigned state=raw_modifier_state;
     send_key_input(w,press,code,state);
@@ -1274,13 +1433,18 @@ static void poll_kui_input(void) {
     int moved=(in.x!=ox||in.y!=oy);
     pointer_x=in.x<0?ox:in.x; pointer_y=in.y<0?oy:in.y;
     Window *target=hit_window(pointer_x,pointer_y);
-    if (moved) process_motion(target);
+    if (moved) {
+        process_motion(target);
+        /* The software cursor follows every move even when no client
+           selected motion events. */
+        dirty=1;
+    }
     static const int xbutton[3]={1,3,2};
     static const unsigned xmask[3]={BTN1,BTN3,BTN2};
     for (int bit=0;bit<3;bit++) {
         int down=(in.buttons&(1<<bit))!=0, old=(ob&(1<<bit))!=0;
-        if (down&&!old) { pointer_buttons|=xmask[bit]; process_button_press(target,xbutton[bit]); }
-        if (!down&&old) { pointer_buttons&=~xmask[bit]; process_button_release(target,xbutton[bit]); }
+        if (down&&!old) { process_button_press(target,xbutton[bit]); pointer_buttons|=xmask[bit]; }
+        if (!down&&old) { process_button_release(target,xbutton[bit]); pointer_buttons&=~xmask[bit]; }
     }
     if (in.wheel) {
         int button=in.wheel>0?4:5;
@@ -1588,6 +1752,16 @@ static void close_client(int i) {
     dirty=1;
 }
 
+static void close_x_session(void) {
+    for (int i=0;i<MAX_CLIENTS;i++) close_client(i);
+    root_menu_open=0;
+    surface_open=0;
+    dirty=0;
+#ifndef HOST_TEST
+    kui_close(0);
+#endif
+}
+
 static void setup_screen(uint8_t *s) {
     memset(s,0,72);
     wu32(s+0,ROOT_ID); wu32(s+4,COLORMAP_ID); wu32(s+8,0xffffff); wu32(s+12,0);
@@ -1688,14 +1862,37 @@ static void handle_window_request(Client *c,uint8_t op,uint8_t data,const uint8_
         if (!w) { send_error(c,3,op,0,ru32(r+4)); return; }
         int map=(op==8||op==9);
         if (op==9||op==11) { /* subwindows */
-            for (int i=0;i<MAX_WINDOWS;i++) if (windows[i].used && windows[i].parent==w->id) windows[i].mapped=map;
+            for (int i=0;i<MAX_WINDOWS;i++) if (windows[i].used && windows[i].parent==w->id) {
+                Window *child=&windows[i];
+                if (map && !child->mapped) {
+                    child->mapped=1;
+                    child->z=zcounter++;
+                    send_map(child,19);
+                    expose_tree(child);
+                } else if (!map && child->mapped) {
+                    child->mapped=0;
+                    send_map(child,18);
+                }
+            }
         } else {
             int top_level=map && !w->override_redirect && w->owner>=0 && (w->parent==ROOT_ID || w->frame);
+            if (top_level && !w->frame) {
+                /* Defer the whole map like a redirecting window manager:
+                   the window becomes viewable only after it has been
+                   reparented into its frame, so the first expose arrives
+                   once, in final position, instead of mid-startup at a
+                   temporary root position. */
+                w->frame_pending=1;
+                w->frame_pending_since=present_clock_ms();
+                dirty=1;
+                break;
+            }
             if (top_level) {
-                Window *f=ensure_frame(w);
+                Window *f=window_at(w->frame);
                 if (f) { f->mapped=1; f->z=zcounter++; }
             }
             w->mapped=map;
+            w->frame_pending=0;
             Window *f=window_at(w->frame);
             if (f) f->mapped=map;
             if (map) {
@@ -1715,32 +1912,67 @@ static void handle_window_request(Client *c,uint8_t op,uint8_t data,const uint8_
         uint32_t mask=ru16(r+8);
         if (!w) { send_error(c,3,op,0,ru32(r+4)); return; }
         if (mask_bytes(mask,7)+12>n) { send_error(c,16,op,0,w->id); return; }
-        unsigned at=12; int resized=0;
+        int ow=w->w, oh=w->h;
+        unsigned at=12; int resized=0,stack=-1; uint32_t sibling=0;
+        int16_t reqx=0,reqy=0;
         for (int bit=0;bit<7;bit++) if (mask&(1u<<bit)) {
             uint32_t x=ru32(r+at); at+=4;
             switch(bit) {
-                case 0: w->x=(int16_t)x; break;
-                case 1: w->y=(int16_t)x; break;
+                case 0: reqx=(int16_t)x; break;
+                case 1: reqy=(int16_t)x; break;
                 case 2: if (x&&x<=4096) { w->w=x; resized=1; } break;
                 case 3: if (x&&x<=4096) { w->h=x; resized=1; } break;
                 case 4: w->border=x; break;
-                case 6: if (x==0) w->z=zcounter++; break;
+                case 5: sibling=x; break;
+                case 6: stack=(int)x; break;
+            }
+        }
+        if (mask&3) {
+            Window *f=window_at(w->frame);
+            if (f) {
+                int curx=f->x+4,cury=f->y+24;
+                int nx=(mask&1)?reqx:curx;
+                int ny=(mask&2)?reqy:cury;
+                /* Toolkit startup often emits a default XMoveWindow(0,0)
+                   just after the asynchronous WM would have reparented it.
+                   Treat framed moves as root coordinates and let WM cascade
+                   placement win over that default origin. */
+                if (!(nx==0&&ny==0)) {
+                    f->x=(int16_t)(nx-4);
+                    f->y=(int16_t)(ny-24);
+                }
+                w->x=4; w->y=24;
+            } else {
+                if (mask&1) w->x=reqx;
+                if (mask&2) w->y=reqy;
             }
         }
         if (resized) {
-            alloc_pixels(w);
+            resize_pixels(w,ow,oh);
             if (w->frame) update_frame_size(w);
             send_configure(w);
             send_expose(w,0,0,w->w,w->h,0);
         } else send_configure(w);
-        Window *f=window_at(w->frame);
-        if (f && (mask&64)) f->z=zcounter++;
+        if (stack>=0) {
+            Window *target=stacking_target(w);
+            Window *sib=stacking_target(window_at(sibling));
+            if (sib) restack_relative(target,sib,stack==1||stack==3);
+            else restack_ordered(target,stack==1||stack==3);
+        }
         dirty=1;
         break;
     }
     case 13: { /* CirculateWindow */
         Window *w=window_at(ru32(r+4));
-        if (w) w->z=zcounter++;
+        if (!w) { send_error(c,3,op,0,ru32(r+4)); return; }
+        Window *list[MAX_WINDOWS]; int nkids=collect_siblings(w->id,list),pick=-1;
+        if (data==0) {
+            for (int i=0;i<nkids;i++) if (list[i]->mapped) { pick=i; break; }
+            if (pick>=0) restack_ordered(list[pick],0);
+        } else {
+            for (int i=nkids-1;i>=0;i--) if (list[i]->mapped) { pick=i; break; }
+            if (pick>=0) restack_ordered(list[pick],1);
+        }
         dirty=1; break;
     }
     case 14: { /* GetGeometry */
@@ -1758,8 +1990,9 @@ static void handle_window_request(Client *c,uint8_t op,uint8_t data,const uint8_
     case 15: { /* QueryTree */
         Window *w=window_at(ru32(r+4));
         if (!w) { send_error(c,3,op,0,ru32(r+4)); return; }
-        uint32_t kids[MAX_WINDOWS]; int nk=0;
-        for (int i=0;i<MAX_WINDOWS;i++) if (windows[i].used&&windows[i].parent==w->id) kids[nk++]=windows[i].id;
+        Window *list[MAX_WINDOWS]; int nk=collect_siblings(w->id,list);
+        uint32_t kids[MAX_WINDOWS];
+        for (int i=0;i<nk;i++) kids[i]=list[i]->id;
         wu32(body+0,ROOT_ID); wu32(body+4,w->parent==w->id?0:w->parent); wu16(body+8,nk);
         send_reply(c,0,body,kids,nk*4);
         break;
@@ -1948,7 +2181,7 @@ static void handle_font_request(Client *c,uint8_t op,uint8_t data,const uint8_t 
         uint32_t id=ru32(r+4);
         Window *w= id==1 ? NULL : window_at(id);
         if (id==0||id==1) focus_window=ROOT_ID;
-        else if (w) focus_content(w);
+        else if (w) focus_exact(w);
         else send_error(c,3,op,0,id);
         break;
     }
@@ -2469,7 +2702,7 @@ static void handle_misc_request(Client *c,uint8_t op,uint8_t data,const uint8_t 
         send_reply(c,0,body,NULL,0); break;
     }
     case 119: { /* GetModifierMapping */
-        uint8_t mods[16]={50,62,0,0,37,105,0,0,64,108,0,0,0,0,0,0};
+        uint8_t mods[16]={50,62,0,0,37,105,64,108,0,0,0,0,133,134,0,0};
         send_reply(c,2,body,mods,16); break;
     }
     }
@@ -2480,7 +2713,7 @@ static void handle_request(Client *c,const uint8_t *r,unsigned n) {
     c->seq++;
     if ((op>=1&&op<=25)) handle_window_request(c,op,data,r,n);
     else if ((op>=26&&op<=52)) handle_font_request(c,op,data,r,n);
-    else if ((op>=53&&op<=60)||(op>=78&&op<=99)||op==112||op==113) handle_resource_request(c,op,data,r,n);
+    else if ((op>=53&&op<=60)||(op>=78&&op<=99)) handle_resource_request(c,op,data,r,n);
     else if (op>=61&&op<=77) handle_drawing_request(c,op,data,r,n);
     else if ((op>=100&&op<=119)||op==127||op==6) handle_misc_request(c,op,data,r,n);
     else send_error(c,1,op,0,0);
@@ -2583,12 +2816,13 @@ int main(int argc,char **argv) {
                     }
                 } else {
                     int i=idx[j];
-                    if (video_ready && pf[j].revents&(POLLIN|POLLERR|POLLHUP)) read_client(i);
+                    if (pf[j].revents&(POLLIN|POLLERR|POLLHUP)) read_client(i);
                     if (clients[i].active && pf[j].revents&POLLOUT) flush_client(i);
                 }
             }
         }
         for (int i=0;i<MAX_CLIENTS;i++) if (clients[i].active && clients[i].outpos<clients[i].outlen) flush_client(i);
+        realize_pending_frames();
         poll_kui_input();
         poll_surface_viewport();
         if (dirty) present_screen();

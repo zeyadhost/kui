@@ -36,7 +36,7 @@ if build_doc.exists():
 
 # libX11 is statically linked but still reads its locale/compose database at
 # runtime. The pinned build configures that data directory as /usr/local/share.
-x11_locale = root / "build/x11/root/share/X11/locale"
+x11_locale = root / "build/x11/sysroot/usr/local/share/X11/locale"
 if x11_locale.exists():
     for file in sorted(p for p in x11_locale.rglob("*") if p.is_file()):
         add_file(x11_locale, file, "/usr/local/share/X11/locale/")

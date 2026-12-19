@@ -1,6 +1,7 @@
 #include <xcb/xcb.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 
 
 static uint32_t atom(xcb_connection_t *c, const char *name) {
@@ -58,9 +59,9 @@ static int copy_mode(xcb_connection_t *c, const char *text) {
     }
 }
 
-static size_t paste_text(xcb_connection_t *c, char *out, size_t capacity) {
+static size_t paste_text(xcb_connection_t *c, char *out, size_t capacity, int primary) {
     xcb_screen_t *s = xcb_setup_roots_iterator(xcb_get_setup(c)).data;
-    uint32_t clipboard = atom(c, "CLIPBOARD");
+    uint32_t clipboard = atom(c, primary ? "PRIMARY" : "CLIPBOARD");
     uint32_t utf8 = atom(c, "UTF8_STRING");
     uint32_t property = atom(c, "XDEMO_CLIPBOARD");
     uint32_t w = xcb_generate_id(c);
@@ -101,6 +102,27 @@ static void draw(xcb_connection_t *c, uint32_t w, uint32_t g, const char *label)
     xcb_flush(c);
 }
 
+
+static void dump_tree(xcb_connection_t *c, xcb_window_t win, int depth) {
+    xcb_query_tree_reply_t *t = xcb_query_tree_reply(c, xcb_query_tree(c, win), NULL);
+    xcb_get_geometry_reply_t *g = xcb_get_geometry_reply(c, xcb_get_geometry(c, win), NULL);
+    xcb_get_window_attributes_reply_t *a =
+        xcb_get_window_attributes_reply(c, xcb_get_window_attributes(c, win), NULL);
+    if (g) {
+        printf("%x p=%x %d,%d %dx%d map=%d\n", (unsigned)win,
+               (unsigned)(t ? t->parent : 0), g->x, g->y, g->width, g->height,
+               a ? a->map_state : -1);
+    }
+    if (t) {
+        xcb_window_t *kids = xcb_query_tree_children(t);
+        int n = xcb_query_tree_children_length(t);
+        for (int i = 0; i < n && depth < 6; i++) dump_tree(c, kids[i], depth + 1);
+        free(t);
+    }
+    free(g);
+    free(a);
+}
+
 int main(int argc, char **argv) {
     int screen = 0;
     const char *label = argc > 1 ? argv[1] : "xdemo";
@@ -111,10 +133,26 @@ int main(int argc, char **argv) {
     if (xcb_connection_has_error(c)) return 2;
     char pasted[160];
     if (argc > 1 && !strcmp(argv[1], "copy")) return copy_mode(c, argc > 2 ? argv[2] : "copy");
-    if (argc > 1 && !strcmp(argv[1], "paste") && paste_text(c, pasted, sizeof pasted)) {
+    if (argc > 1 && !strcmp(argv[1], "tree")) {
+        xcb_screen_t *scr = xcb_setup_roots_iterator(xcb_get_setup(c)).data;
+        dump_tree(c, scr->root, 0);
+        fflush(stdout);
+        return 0;
+    }
+    int paste_mode = argc > 1 && !strcmp(argv[1], "paste") ? 1 :
+        (argc > 1 && !strcmp(argv[1], "ppaste") ? 2 :
+        (argc > 1 && !strcmp(argv[1], "qpaste") ? 3 :
+        (argc > 1 && !strcmp(argv[1], "qppaste") ? 4 : 0)));
+    if (paste_mode && paste_text(c, pasted, sizeof pasted, paste_mode == 2 || paste_mode == 4)) {
         label = pasted;
         x = argc > 2 ? atoi(argv[2]) : 260;
         y = argc > 3 ? atoi(argv[3]) : 170;
+        FILE *result = fopen(paste_mode == 2 || paste_mode == 4 ? "/home/xdemo-ppaste.txt" : "/home/xdemo-paste.txt", "w");
+        if (result) {
+            fputs(pasted, result);
+            fclose(result);
+        }
+        if (paste_mode >= 3) return 0;
     }
     xcb_screen_t *s = xcb_setup_roots_iterator(xcb_get_setup(c)).data;
     uint32_t w = xcb_generate_id(c), g = xcb_generate_id(c), f = xcb_generate_id(c);

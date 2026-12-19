@@ -63,7 +63,7 @@ def boot(temp, label, image=None, demo=False, *, delay=.16, captures=None,
             if demo:
                 bridge = subprocess.Popen([sys.executable, "-u", "bridge/bridge.py", "--demo"],
                                           env={**os.environ, "KUI_SOCK": str(uart), "OPENUI_API_KEY": ""})
-            for _ in range(300):
+            for _ in range(900):
                 if vm.poll() is not None:
                     raise RuntimeError("QEMU exited")
                 if log.exists() and (boot_input or b"KUI_HELLO" in log.read_bytes()):

@@ -473,12 +473,6 @@ pub fn emacs_job() -> Option<u32> {
         )?;
         let task = sched.tasks.iter_mut().find(|t| t.pid == pid)?;
         task.files = Some(files);
-        task.tty = Some(tty::Endpoint::new(tty::Binding {
-            shell: false,
-            size: [0, 0, 0, 0],
-            input: false,
-            output: false,
-        }));
         task.private_output = true;
         Some(pid)
     })

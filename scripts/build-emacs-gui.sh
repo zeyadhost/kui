@@ -5,12 +5,31 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO=$PWD
 bash scripts/build-tools.sh
-ROOT_DIR=$PWD/build/x11
-ROOT=$ROOT_DIR/root
+# Autotools and Emacs's portable dumper record absolute configure/build paths
+# in several artifacts. Build in a fixed canonical root so independent
+# checkouts compile the same bytes instead of embedding the clone path.
+CANON=/tmp/kui-x11-build
+mkdir -p "$PWD/build/x11" "$CANON/bin" "$CANON/work"
+ln -sfn "$PWD/build/tools/sdk" "$CANON/sdk"
+cat >"$CANON/bin/musl-gcc" <<'EOF'
+#!/bin/bash
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        -[LI]/usr/local/*) arg="${arg:0:2}/tmp/kui-x11-build/work/sysroot${arg:2}" ;;
+    esac
+    args+=("$arg")
+done
+exec /tmp/kui-x11-build/sdk/bin/musl-gcc --sysroot=/tmp/kui-x11-build/work/sysroot "${args[@]}"
+EOF
+chmod +x "$CANON/bin/musl-gcc"
+ROOT_DIR=$CANON/work
+SYSROOT=$ROOT_DIR/sysroot
+PREFIX=$SYSROOT/usr/local
 HOST=$ROOT_DIR/host
-SDK=$PWD/build/tools/sdk
-CC=$SDK/bin/musl-gcc
-mkdir -p "$ROOT_DIR/archives" "$ROOT_DIR/src" "$ROOT_DIR/logs" "$ROOT" "$HOST"
+SDK=$CANON/sdk
+CC=musl-gcc
+mkdir -p "$ROOT_DIR/archives" "$ROOT_DIR/src" "$ROOT_DIR/logs" "$SYSROOT" "$HOST"
 cd "$ROOT_DIR/archives"
 exec 8>.build-lock
 flock 8
@@ -56,9 +75,10 @@ extract(){
     fi
 }
 
-export PATH="$HOST/bin:$PATH"
-export PKG_CONFIG_PATH="$ROOT/lib/pkgconfig:$ROOT/share/pkgconfig"
-export ACLOCAL_PATH="$ROOT/share/aclocal"
+export PATH="$CANON/bin:$HOST/bin:/usr/bin:/bin"
+export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
+export PKG_CONFIG_SYSROOT_DIR="$SYSROOT"
+export ACLOCAL_PATH="$PREFIX/share/aclocal"
 export PKG_CONFIG="$HOST/bin/pkgconf"
 CFLAGS='-O2 -march=x86-64 -mtune=generic -mno-avx -fno-pie -fno-pic -fno-strict-aliasing'
 LDFLAGS='-static -no-pie -Wl,-z,separate-code'
@@ -70,34 +90,37 @@ fi
 
 install_proto(){
     extract xorgproto-2024.1.tar.xz xorgproto-2024.1
-    if [[ ! -f $ROOT/share/pkgconfig/xproto.pc ]]; then
-        (cd "$ROOT_DIR/src/xorgproto-2024.1" && ./configure --prefix="$ROOT" --disable-legacy && make -j8 install) >"$ROOT_DIR/logs/xorgproto.log" 2>&1
+    if [[ ! -f $PREFIX/share/pkgconfig/xproto.pc ]]; then
+        (cd "$ROOT_DIR/src/xorgproto-2024.1" && ./configure --prefix=/usr/local --disable-legacy && make -j8 install DESTDIR="$SYSROOT") >"$ROOT_DIR/logs/xorgproto.log" 2>&1
     fi
     extract xcb-proto-1.17.0.tar.xz xcb-proto-1.17.0
-    if [[ ! -f $ROOT/lib/pkgconfig/xcb-proto.pc ]]; then
-        (cd "$ROOT_DIR/src/xcb-proto-1.17.0" && PYTHON=python3 ./configure --prefix="$ROOT" && make -j8 install) >"$ROOT_DIR/logs/xcbproto.log" 2>&1
+    if [[ ! -f $PREFIX/lib/pkgconfig/xcb-proto.pc ]]; then
+        (cd "$ROOT_DIR/src/xcb-proto-1.17.0" && PYTHON=python3 ./configure --prefix=/usr/local && make -j8 install DESTDIR="$SYSROOT") >"$ROOT_DIR/logs/xcbproto.log" 2>&1
     fi
 }
 
 build_lib(){
     local archive=$1 dir=$2; shift 2
     extract "$archive" "$dir"
-    local stamp="$ROOT/.built-$dir"
+    local stamp="$SYSROOT/.built-$dir"
     if [[ ! -f $stamp ]]; then
-        (cd "$ROOT_DIR/src/$dir" && ./configure --prefix="$ROOT" --disable-shared --enable-static CC="$CC" CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS" PKG_CONFIG_PATH="$PKG_CONFIG_PATH" "$@" && make -j8 && make install) >"$ROOT_DIR/logs/$dir.log" 2>&1
+        (cd "$ROOT_DIR/src/$dir" && ./configure --prefix=/usr/local --disable-shared --enable-static CC="$CC" CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS" "$@" && make -j8 && make install DESTDIR="$SYSROOT") >"$ROOT_DIR/logs/$dir.log" 2>&1
+        find "$PREFIX/lib" -name '*.la' -delete
         touch "$stamp"
     fi
 }
 
 install_proto
+find "$PREFIX/lib" -name '*.la' -delete 2>/dev/null || true
 build_lib libXau-1.0.12.tar.xz libXau-1.0.12
 build_lib libXdmcp-1.1.5.tar.xz libXdmcp-1.1.5
-build_lib libxcb-1.17.0.tar.xz libxcb-1.17.0 XCB_PROTO_XCBPYTHONDIR="$ROOT/lib/python3.12/site-packages" XCB_PROTO_XCBINCLUDEDIR="$ROOT/share/xcb" PYTHON=python3
+build_lib libxcb-1.17.0.tar.xz libxcb-1.17.0 PYTHON=python3
 build_lib xtrans-1.6.0.tar.xz xtrans-1.6.0
 extract libX11-1.8.12.tar.xz libX11-1.8.12
-if [[ ! -f $ROOT/.built-libX11-1.8.12 ]]; then
-    (cd "$ROOT_DIR/src/libX11-1.8.12" && ./configure --prefix="$ROOT" --disable-shared --enable-static --disable-secure-rpc --without-launchd --datadir=/usr/local/share CC="$CC" CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS" PKG_CONFIG_PATH="$PKG_CONFIG_PATH" && make -j8 && make install datadir="$ROOT/share" X11_DATADIR="$ROOT/share/X11" x11datadir="$ROOT/share/X11" X11_LOCALEDATADIR="$ROOT/share/X11/locale" X11_LOCALEDIR="$ROOT/share/X11/locale" XLOCALEDATADIR="$ROOT/share/X11/locale" XLOCALEDIR="$ROOT/share/X11/locale") >"$ROOT_DIR/logs/libX11-1.8.12.log" 2>&1
-    touch "$ROOT/.built-libX11-1.8.12"
+if [[ ! -f $SYSROOT/.built-libX11-1.8.12 ]]; then
+    (cd "$ROOT_DIR/src/libX11-1.8.12" && ./configure --prefix=/usr/local --disable-shared --enable-static --disable-secure-rpc --without-launchd --datadir=/usr/local/share CC="$CC" CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS" && make -j8 && make install DESTDIR="$SYSROOT") >"$ROOT_DIR/logs/libX11-1.8.12.log" 2>&1
+    find "$PREFIX/lib" -name '*.la' -delete
+    touch "$SYSROOT/.built-libX11-1.8.12"
 fi
 build_lib libXext-1.3.6.tar.xz libXext-1.3.6
 build_lib libICE-1.1.2.tar.xz libICE-1.1.2
@@ -108,17 +131,18 @@ build_lib libXmu-1.2.1.tar.xz libXmu-1.2.1
 # Emacs needs only the library and public headers, so build/install those
 # subdirectories directly rather than patching upstream or requiring gettext.
 extract libXpm-3.5.17.tar.xz libXpm-3.5.17
-if [[ ! -f $ROOT/.built-libXpm-3.5.17 ]]; then
-    (cd "$ROOT_DIR/src/libXpm-3.5.17" &&       ./configure --prefix="$ROOT" --disable-shared --enable-static --disable-nls CC="$CC" CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS" PKG_CONFIG_PATH="$PKG_CONFIG_PATH" &&       make -j8 -C src && make -C src install && make -C include install &&       /usr/bin/install -c -m 644 xpm.pc "$ROOT/lib/pkgconfig/xpm.pc") >"$ROOT_DIR/logs/libXpm-3.5.17.log" 2>&1
-    touch "$ROOT/.built-libXpm-3.5.17"
+if [[ ! -f $SYSROOT/.built-libXpm-3.5.17 ]]; then
+    (cd "$ROOT_DIR/src/libXpm-3.5.17" &&       ./configure --prefix=/usr/local --disable-shared --enable-static --disable-nls CC="$CC" CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS" &&       make -j8 -C src && make -C src install DESTDIR="$SYSROOT" && make -C include install DESTDIR="$SYSROOT" &&       /usr/bin/install -c -m 644 xpm.pc "$PREFIX/lib/pkgconfig/xpm.pc") >"$ROOT_DIR/logs/libXpm-3.5.17.log" 2>&1
+    find "$PREFIX/lib" -name '*.la' -delete
+    touch "$SYSROOT/.built-libXpm-3.5.17"
 fi
 build_lib libXaw-1.0.16.tar.xz libXaw-1.0.16
-ln -sfn libXaw7.a "$ROOT/lib/libXaw.a"
+ln -sfn libXaw7.a "$PREFIX/lib/libXaw.a"
 
 extract ncurses-6.5.tar.gz ncurses-6.5
-if [[ ! -f $ROOT/lib/libncurses.a ]]; then
+if [[ ! -f $PREFIX/lib/libncurses.a ]]; then
     mkdir -p "$ROOT_DIR/build-ncurses"
-    (cd "$ROOT_DIR/build-ncurses" && "$ROOT_DIR/src/ncurses-6.5/configure" --prefix="$ROOT" --without-shared --with-normal --without-debug --without-ada --without-cxx --without-progs --without-tests --without-manpages --disable-database --with-fallbacks=xterm,xterm-256color,vt100,linux CC="$CC" CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS" && make -j8 && make install) >"$ROOT_DIR/logs/ncurses.log" 2>&1
+    (cd "$ROOT_DIR/build-ncurses" && "$ROOT_DIR/src/ncurses-6.5/configure" --prefix=/usr/local --without-shared --with-normal --without-debug --without-ada --without-cxx --without-progs --without-tests --without-manpages --disable-database --with-fallbacks=xterm,xterm-256color,vt100,linux CC="$CC" CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS" && make -j8 && make install DESTDIR="$SYSROOT") >"$ROOT_DIR/logs/ncurses.log" 2>&1
 fi
 
 extract emacs-30.1.tar.gz emacs-30.1
@@ -126,19 +150,23 @@ mkdir -p "$ROOT_DIR/build-emacs"
 if [[ ! -x $ROOT_DIR/build-emacs/src/emacs || ! -f $ROOT_DIR/build-emacs/src/emacs.pdmp ]]; then
     (cd "$ROOT_DIR/build-emacs" && \
       "$ROOT_DIR/src/emacs-30.1/configure" --prefix=/usr/local --with-x --with-x-toolkit=lucid --without-all \
-        --x-includes="$ROOT/include" --x-libraries="$ROOT/lib" \
+        --x-includes=/usr/local/include --x-libraries=/usr/local/lib \
         --without-xim --without-xdbe --without-xinput2 --without-gpm --without-dbus \
         --without-gsettings --without-selinux --without-gnutls --without-zlib --without-modules \
         --without-threads --without-native-compilation --without-tree-sitter \
         --without-file-notification --without-sound --disable-acl --disable-xattr \
         --disable-largefile --with-pdumper=yes --with-dumping=pdumper --disable-build-details \
-        CC="$CC" CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS" PKG_CONFIG_PATH="$PKG_CONFIG_PATH" \
-        LIBS="-L$ROOT/lib -lXmu -lXpm -lXt -lSM -lICE -lXext -lX11 -lxcb -lXau -lXdmcp" && \
+        CC="$CC" CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS" \
+        LIBS="-L/usr/local/lib -lXmu -lXpm -lXt -lSM -lICE -lXext -lX11 -lxcb -lXau -lXdmcp" && \
       make -j8 LIBXMU='-lXmu -lXpm' XCB_LIBS='-lX11-xcb -lxcb -lXau -lXdmcp' XSHAPE_LIBS='-lxcb-shape -lxcb -lXau -lXdmcp') \
       >"$ROOT_DIR/logs/emacs.log" 2>&1
 fi
 
 "$CC" $CFLAGS -o "$ROOT_DIR/xdemo" "$REPO/userspace/xdemo.c"   $("$PKG_CONFIG" --cflags xcb) $LDFLAGS $("$PKG_CONFIG" --static --libs xcb)
+cp "$ROOT_DIR/xdemo" "$REPO/build/x11/xdemo"
+rm -rf "$REPO/build/x11/sysroot" "$REPO/build/x11/src"
+ln -s "$ROOT_DIR/sysroot" "$REPO/build/x11/sysroot"
+ln -s "$ROOT_DIR/src" "$REPO/build/x11/src"
 
 mkdir -p "$REPO/build/emacs"
 cp "$ROOT_DIR/build-emacs/src/emacs" "$REPO/build/emacs/emacs"

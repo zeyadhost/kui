@@ -1,6 +1,6 @@
 # Pinned X11 and GNU Emacs sources
 
-`scripts/build-emacs-gui.sh` downloads every archive into `build/x11/archives`, verifies the SHA-256 below before extraction, and builds static x86-64 v1 musl artifacts with `-mno-avx`, no PIE, and no upstream source patches. Emacs is configured `--with-x --with-x-toolkit=lucid` with the optional subsystems listed in the script disabled. The portable dump is loaded through kui's fixed file-backed mmap support.
+`scripts/build-emacs-gui.sh` downloads every archive into the fixed canonical staging root `/tmp/kui-x11-build/work`, verifies the SHA-256 below before extraction, and builds static x86-64 v1 musl artifacts with `-mno-avx`, no PIE, and no upstream source patches. The fixed root is deliberate: autotools and the Emacs portable dumper otherwise record the clone-specific absolute build path. Runtime data uses the logical `/usr/local` prefix through a sysrooted compiler wrapper, so artifacts contain the deterministic canonical build path only where upstream records build-time source locations, never the checkout path. Final distributable artifacts are copied back under untracked `build/`. Emacs is configured `--with-x --with-x-toolkit=lucid` with the optional subsystems listed in the script disabled. The portable dump is loaded through kui's fixed file-backed mmap support.
 
 | Archive | SHA-256 | License file in upstream archive |
 |---|---|---|

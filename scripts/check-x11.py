@@ -114,4 +114,12 @@ with tempfile.TemporaryDirectory() as tmp:
         checker = xt.count_box(exited, (700, 40, 1200, 650), lambda r, g, b: (r, g, b) in ((0x27, 0x32, 0x40), (0x22, 0x2c, 0x38)))
         assert checker < 1000, ('X11 server did not exit back to the kui desktop', checker)
         assert not xt.color_box(exited, (0x60, 0x30, 0x20), 10), 'X client remained visible after server exit'
+
+        # The server remains available as a session endpoint after the visible
+        # X desktop is closed: launching a new client reopens it cleanly.
+        command(keys, 'xdemo one 80 80 0x203060 &')
+        time.sleep(3)
+        relaunched = snap('x11-relaunched')
+        relaunch_blue = xt.color_box(relaunched, (0x20, 0x30, 0x60), 10)
+        assert relaunch_blue and relaunch_blue[4] > 1500, ('X11 did not reopen for a new client after exit', relaunch_blue)
 print('X11 QEMU checks passed')
