@@ -45,7 +45,15 @@ with Path(sys.argv[1]).open("wb") as out:
     emit("/usr/include/esp_at.h", Path("userspace/esp_at.h").read_bytes())
     emit("/usr/src/glmark2.c", Path("userspace/glmark2.c").read_bytes())
     emit("/usr/share/doc/glmark2.COPYING", Path("gpu/glmark2-COPYING").read_bytes())
+    emit("/usr/share/doom/doom1.wad", Path("build/doom/doom1.wad").read_bytes())
+    emit("/usr/share/doom/doom-src.tar.gz", Path("build/doom/doom-src.tar.gz").read_bytes())
+    emit("/usr/share/doom/doomgeneric-COPYING", Path("assets/doom/doomgeneric-COPYING").read_bytes())
+    emit("/usr/share/doom/doom1.copyright", Path("assets/doom/doom1.copyright").read_bytes())
+    emit("/usr/share/doom/README.txt", Path("assets/doom/README.txt").read_bytes())
     emit("/usr/include/kui3d.h", Path("userspace/kui3d.h").read_bytes())
     for name in ("horse", "cat", "cube", "asteroid-low"):
         emit(f"/usr/share/{name}.mesh", mesh(name))
     emit("/usr/include/kui.h", Path("userspace/kui.h").read_bytes())
+
+if Path(sys.argv[1]).stat().st_size > 12 * 1024 ** 2:
+    raise SystemExit("The SDK archive exceeds the 12 MiB boot module limit")

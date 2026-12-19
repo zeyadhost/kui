@@ -129,6 +129,8 @@ else
   QEMU_ARGS+=(-audiodev none,id=snd0 -device AC97,audiodev=snd0)
 fi
 
+QEMU_ARGS+=(-device intel-hda -device hda-output,audiodev=snd0)
+
 echo "==> Launching kui in QEMU..."
 if [[ ${KUI_GPU:-auto} == on ]] || { [[ ${KUI_GPU:-auto} == auto ]] && command -v glslangValidator >/dev/null && compgen -G '/dev/dri/renderD*' >/dev/null; }; then
   python3 scripts/gpu_device.py "${QEMU_ARGS[@]}" &

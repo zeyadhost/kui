@@ -95,6 +95,10 @@ check-wat: iso
 check-shell: iso
 	python3 scripts/check-shell.py
 
+.PHONY: check-doom
+check-doom: iso
+	python3 scripts/check-doom.py
+
 .PHONY: check-hardware
 check-hardware: iso
 	python3 scripts/check-hardware.py
