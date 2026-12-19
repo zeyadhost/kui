@@ -1,14 +1,19 @@
 /* Verify libc startup and filesystem behavior through the public Linux ABI. */
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
+#include <pty.h>
 #include <sys/auxv.h>
+#include <sys/select.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <time.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/uio.h>
 static volatile sig_atomic_t order;
+static void child_exited(int n) { order = n; }
 static void nested(int n) {
     if(n==SIGUSR2) { order=order*10+2; return; }
     order=1;
@@ -37,6 +42,36 @@ static _Thread_local volatile unsigned initialized = 37;
 static _Thread_local volatile unsigned empty;
 int main(void) {
     CHECK(getauxval(AT_PHDR) && getauxval(AT_PHNUM) && getauxval(AT_PHENT) == 56);
+    int master, slave;
+    char name[64];
+    struct stat pts;
+    CHECK(openpty(&master, &slave, NULL, NULL, NULL) == 0);
+    CHECK(ttyname_r(slave, name, sizeof name) == 0 && !strncmp(name, "/dev/pts/", 9));
+    CHECK(stat(name, &pts) == 0 && S_ISCHR(pts.st_mode) && pts.st_uid == getuid());
+    CHECK((pts.st_mode & 0777) == 0600 && chmod(name, 0666) == -1 && errno == EROFS);
+    CHECK(write(master, "x\n", 2) == 2);
+    // select counts ready bits in both sets and touches only whole words
+    // covering nfds. Keep sentinels in the unused part of each fd_set.
+    unsigned long bit = 1UL << slave;
+    unsigned long sets[2][16] = {{bit, 42}, {bit, 43}};
+    struct timeval now = {0};
+    CHECK(syscall(SYS_select, slave+1, sets[0], sets[1], NULL, &now) == 2);
+    CHECK(sets[0][0] == bit && sets[1][0] == bit && sets[0][1] == 42 && sets[1][1] == 43);
+    CHECK(close(master) == 0 && close(slave) == 0);
+    CHECK(stat(name, &pts) == -1 && errno == ENOENT);
+    CHECK(setgid(1001) == -1 && setgroups(0, NULL) == -1 && getgid() == 1000);
+    struct sigaction chld = {.sa_handler=child_exited, .sa_flags=SA_NOCLDSTOP};
+    CHECK(sigaction(SIGCHLD, &chld, NULL) == 0);
+    int child = fork(), child_status;
+    CHECK(child >= 0);
+    if (child == 0) {
+        sleep(10);
+        _exit(1);
+    }
+    CHECK(kill(child, SIGKILL) == 0 && order == SIGCHLD);
+    CHECK(waitpid(child, &child_status, 0) == child && WTERMSIG(child_status) == SIGKILL);
+    chld.sa_handler = SIG_DFL;
+    CHECK(sigaction(SIGCHLD, &chld, NULL) == 0);
     struct sigaction act={.sa_handler=nested};
     CHECK(sigaction(SIGUSR2,&act,NULL)==0 && sigaction(SIGUSR1,&act,NULL)==0);
     CHECK(kill(getpid(),SIGUSR1)==0 && order==123);

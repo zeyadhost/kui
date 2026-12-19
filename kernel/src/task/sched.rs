@@ -741,6 +741,9 @@ pub(crate) fn on_linux_syscall(frame_rsp: u64) -> u64 {
     ) {
         sched.share_files(current, nr);
     }
+    if sched.current == current && rsp == frame_rsp && sched.tasks[current].process.has_pending() {
+        return sched.deliver_pending(unsafe { &mut *(rsp as *mut TrapFrame) });
+    }
     rsp
 }
 

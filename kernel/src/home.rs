@@ -181,6 +181,9 @@ impl Tree {
             ("/bin", 0o555, 0),
             ("/dev", 0o555, 0),
             ("/dev/pts", 0o555, 0),
+            ("/proc", 0o555, 0),
+            ("/proc/self", 0o555, 0),
+            ("/proc/self/fd", 0o555, 0),
             ("/data", 0o555, 0),
         ] {
             fs.insert(p, DIR | mode, uid);

@@ -119,7 +119,7 @@ impl Scheduler {
         let parent = self
             .tasks
             .iter()
-            .find(|t| t.process.group == group)
+            .find(|t| t.pid == group)
             .map(|t| t.process.parent);
         // No init process in kui. Orphans are detached and reaped on exit.
         for t in &mut self.tasks {
@@ -127,14 +127,12 @@ impl Scheduler {
                 t.process.parent = 0;
             }
         }
-        if let Some(i) = parent.and_then(|group| {
-            self.tasks.iter().position(|t| {
-                t.linux && t.state != TaskState::Exited && t.pid == group && t.process.group == group
-            })
-        }) {
-            self.inject_other(i, 17);
-        }
+        // Complete a waiting parent's wait4 before saving its return value
+        // for the signal handler. Reaping can clear the child's parent field.
         self.notify_parent(group);
+        if let Some(pid) = parent.filter(|&pid| pid != 0) {
+            self.child_exited(pid);
+        }
     }
 
     pub(super) fn job_control(&mut self, group: u32, signal: u8) {

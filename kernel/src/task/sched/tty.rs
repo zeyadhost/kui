@@ -139,8 +139,8 @@ impl Scheduler {
                     ));
                 }
                 if result.is_ok() {
-                    if let Some((pgid, sig)) = p.take_signal() {
-                        self.terminal_signal(f, pgid, sig);
+                    if let Some((sid, pgid, sig)) = p.take_signal() {
+                        self.terminal_signal(f, sid, pgid, sig);
                     }
                     self.wake_ptys();
                 }

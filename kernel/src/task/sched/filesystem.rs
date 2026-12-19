@@ -119,7 +119,15 @@ fn stat(
     }
     put(img, addr, &b)
 }
+fn pts_stat(pty: &vfs::pty::Handle) -> home::Metadata {
+    let owner = pty.owner();
+    let ino = (1u64 << 63) | u64::from(pty.number());
+    (ino, 0o20600, owner, owner, 0, [0; 3], 1)
+}
 fn path_stat(files: &Files, p: &str) -> Result<home::Metadata> {
+    if let Some(pty) = files.pts(p) {
+        return Ok(pts_stat(pty));
+    }
     if let Some(file) = files
         .granted()
         .filter(|f| p.strip_prefix("/data/") == Some(f.name))
@@ -197,15 +205,16 @@ impl Scheduler {
                     gateway::claim(t.pid)?;
                     return files.open_ai();
                 }
-                if let Some(n) = path
-                    .strip_prefix("/dev/pts/")
-                    .and_then(|s| s.parse::<u32>().ok())
-                {
-                    let master = (0..vfs::MAX_FDS as u64)
-                        .filter_map(|fd| files.pty(fd))
-                        .find(|h| h.is_master() && h.number() == n)
-                        .ok_or(-2i64)?;
-                    return files.attach_pty(master.peer(flags)?, flags);
+                if path == "/dev/tty" {
+                    let slave = files
+                        .ptys()
+                        .find(|p| !p.is_master() && p.session() == Some(t.process.sid))
+                        .ok_or(-6i64)?
+                        .open_slave(flags)?;
+                    return files.attach_pty(slave, flags);
+                }
+                if let Some(pty) = files.pts(&path) {
+                    return files.attach_pty(pty.open_slave(flags)?, flags);
                 }
                 files.open_path(&path, flags, mode as u32)
             })());
@@ -255,6 +264,9 @@ impl Scheduler {
                     let (dir, ptr, out) = if nr == 262 { (a, b, c) } else { (at, a, b) };
                     let name = string(img, ptr)?;
                     if name.is_empty() && nr == 262 && d & 4096 != 0 {
+                        if let Some(p) = files.pty(a).filter(|p| !p.is_master()) {
+                            return stat(img, out, pts_stat(&p));
+                        }
                         return stat(img, out, home::with(|fs| fs.metadata(get()?))?);
                     }
                     stat(
@@ -272,6 +284,8 @@ impl Scheduler {
                     }
                     if let Some(h) = &h {
                         stat(img, b, home::with(|fs| fs.metadata(h))?)
+                    } else if let Some(p) = files.pty(a).filter(|p| !p.is_master()) {
+                        stat(img, b, pts_stat(&p))
                     } else if let Some(file) = files.regular(a) {
                         stat(img, b, (43, 0o100444, 0, 0, file.bytes.len(), [0; 3], 1))
                     } else {
@@ -450,6 +464,18 @@ impl Scheduler {
                     if len == 0 {
                         return Err(EINVAL);
                     }
+                    // musl ttyname_r reads this link, then checks both inodes.
+                    if let Some(p) = name
+                        .strip_prefix("/proc/self/fd/")
+                        .and_then(|s| s.parse().ok())
+                        .and_then(|fd| files.pty(fd))
+                        .filter(|p| !p.is_master())
+                    {
+                        let target = alloc::format!("/dev/pts/{}", p.number());
+                        let n = target.len().min(len as usize);
+                        put(img, buf, &target.as_bytes()[..n])?;
+                        return Ok(n as i64);
+                    }
                     home::with(|fs| {
                         let target = fs.readlink(&name, uid)?;
                         let n = target.len().min(len as usize);
@@ -519,6 +545,11 @@ impl Scheduler {
                         90 => (path(at, a)?, b),
                         _ => (path(a, b)?, c),
                     };
+                    // devpts permissions stay private even when a login
+                    // service requests group or world write access.
+                    if files.pts(&p).is_some() {
+                        return Err(-30);
+                    }
                     home::with(|fs| {
                         fs.chmod(&p, mode as u32, uid)?;
                         fs.sync()
@@ -535,23 +566,6 @@ impl Scheduler {
                 115 => {
                     put(img, b, &uid.to_le_bytes())?;
                     Ok(1)
-                }
-                // kui is single-user: identity transitions are meaningful only
-                // as the shell-mediated downgrade in the setuid arm above or
-                // as same-uid no-ops for portable daemons (Dropbear's privdrop
-                // targets the authenticated user's own uid, which is the uid
-                // it already runs as). Everything else fails closed.
-                106 | 116 => Ok(0),
-                117 | 119 => {
-                    let wanted = [a, b, c];
-                    if wanted
-                        .iter()
-                        .all(|&id| id as i64 == -1 || id == uid as u64)
-                    {
-                        Ok(0)
-                    } else {
-                        Err(-1)
-                    }
                 }
                 96 | 201 | 228 if nr != 228 || matches!(a, 0 | 5) => {
                     let secs = crate::drivers::rtc::unix_seconds().ok_or(-5i64)?;

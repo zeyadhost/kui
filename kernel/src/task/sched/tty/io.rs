@@ -15,17 +15,20 @@ impl TaskSlot {
             pty.map(Handle::settings)
                 .unwrap_or_else(|| self.tty.as_ref().unwrap().settings)
         };
-        match f.rsi {
+        // musl sign-extends ioctl commands with the read bit set (TIOCGPTN).
+        // Linux interprets the low 32 bits as an unsigned int.
+        let request = f.rsi as u32;
+        match request {
             0x5401 => put(&settings().0),
             0x5402..=0x5404 => {
                 let term = Termios(get(img, f.rdx)?);
                 if let Some(p) = pty {
-                    if f.rsi == 0x5404 {
+                    if request == 0x5404 {
                         p.flush(0)?;
                     }
                     p.configure(term);
                 } else {
-                    if f.rsi == 0x5404 {
+                    if request == 0x5404 {
                         self.stdin.clear();
                         self.stdin_offset = 0;
                     }
@@ -88,6 +91,9 @@ impl TaskSlot {
                     return Err(EINVAL);
                 }
                 if let Some(p) = pty {
+                    if p.session() != Some(self.process.sid) {
+                        return Err(-25);
+                    }
                     p.set_pgid(pgid)
                 } else {
                     self.tty
@@ -98,18 +104,19 @@ impl TaskSlot {
                 }
                 Ok(0)
             }
-            // TIOCSCTTY: sessions are scoped by pgid/sid already; the login
-            // shell only needs this not to fail.
+            // TIOCSCTTY starts the login session in the foreground.
             0x540e => {
-                if pty.is_some_and(|p| !p.is_master()) || pty.is_none() {
-                    Ok(0)
-                } else {
-                    Err(-25)
+                if let Some(p) = pty {
+                    if self.process.sid != self.process.group {
+                        return Err(-1);
+                    }
+                    p.claim(self.process.sid, self.process.pgid)?;
                 }
+                Ok(0)
             }
             0x80045430 | 0x40045431 | 0x80045439 | 0x5441 => {
                 let p = pty.filter(|p| p.is_master()).ok_or(-25i64)?;
-                match f.rsi {
+                match request {
                     0x80045430 => put(&p.number().to_le_bytes()),
                     0x40045431 => {
                         p.set_locked(i32::from_le_bytes(get(img, f.rdx)?) != 0);
@@ -120,7 +127,7 @@ impl TaskSlot {
                         .files
                         .as_mut()
                         .unwrap()
-                        .attach_pty(p.peer(f.rdx)?, f.rdx),
+                        .attach_pty(p.open_slave(f.rdx)?, f.rdx),
                 }
             }
             _ => Err(-25),

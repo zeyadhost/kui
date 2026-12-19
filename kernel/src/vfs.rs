@@ -205,6 +205,18 @@ impl Files {
             None
         }
     }
+    // PTYs are private to processes holding an endpoint. A guessed PTY
+    // number alone must never grant access to another login.
+    pub fn ptys(&self) -> impl Iterator<Item = &pty::Handle> {
+        self.slots.iter().filter_map(|slot| match slot {
+            Some(Descriptor::Pty(h)) if h.owner() == self.uid => Some(h),
+            _ => None,
+        })
+    }
+    pub fn pts(&self, path: &str) -> Option<&pty::Handle> {
+        let number = path.strip_prefix("/dev/pts/")?.parse::<u32>().ok()?;
+        self.ptys().find(|p| p.number() == number)
+    }
     #[cfg(target_os = "none")]
     pub fn attach_inet(&mut self, h: crate::net::socket::Handle, flags: u64) -> Result<i64, i64> {
         self.allocate(Descriptor::Inet(h), flags)
@@ -301,7 +313,7 @@ impl Files {
 
     pub fn open(&mut self, path: &[u8], flags: u64) -> Result<i64, i64> {
         if path == b"/dev/ptmx" {
-            return self.attach_pty(pty::Handle::new(flags), flags);
+            return self.attach_pty(pty::Handle::new(flags, self.uid), flags);
         }
         // Accept O_RDONLY, O_NONBLOCK, O_LARGEFILE and O_CLOEXEC.
         if flags & (3 | 0x40 | 0x200 | 0x400) != 0 {
