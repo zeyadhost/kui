@@ -11,6 +11,7 @@ check: test build check-libretro
 	bash scripts/test-pty.sh
 	python3 bridge/test_viewer.py
 	python3 scripts/test_recover_home.py
+	python3 scripts/test-openui3d.py
 	python3 scripts/test_release_assets.py
 	python3 scripts/check-repo.py --self-test
 	python3 scripts/check-repo.py
@@ -191,6 +192,10 @@ check-package: iso
 .PHONY: check-gpu
 check-gpu: iso
 	python3 scripts/check-gpu.py
+
+.PHONY: check-openui-3d
+check-openui-3d: iso
+	python3 scripts/check-openui-3d.py
 
 .PHONY: check-power
 check-power: iso

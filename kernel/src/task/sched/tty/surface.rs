@@ -2,6 +2,7 @@
 //! and sample input routed to that window. No user mappings of scanout or
 //! other processes' pixels, and no drawing while holding the scheduler lock.
 use super::*;
+use alloc::string::String;
 use alloc::sync::Arc;
 pub const WIDTH: usize = 256;
 pub const HEIGHT: usize = 144;
@@ -24,6 +25,7 @@ pub(super) struct Surface {
     raw_down: [u64; 8],
     size: [usize; 2],
     viewport: [i32; 2],
+    title: String,
 }
 impl TaskSlot {
     pub(super) fn surface_call(&mut self, f: &TrapFrame) -> Result<i64, i64> {
@@ -74,6 +76,7 @@ impl TaskSlot {
                         keys: alloc::collections::VecDeque::new(),
                         raw_keys: alloc::collections::VecDeque::new(),
                         raw_down: [0; 8],
+                        title: String::new(),
                     });
                 }
             }
@@ -85,6 +88,22 @@ impl TaskSlot {
                 image
                     .copy_to_user(f.rsi, dims.as_flattened())
                     .ok_or(vfs::EFAULT)?;
+            }
+            8 => {
+                let mut raw = [0u8; 96];
+                if !image.copy_from_user(f.rsi, &mut raw) {
+                    return Err(vfs::EFAULT);
+                }
+                let len = raw.iter().position(|&b| b == 0).ok_or(vfs::EINVAL)?;
+                if len == 0 {
+                    return Err(vfs::EINVAL);
+                }
+                let mut title = String::from_utf8_lossy(&raw[..len]).into_owned();
+                title.retain(|ch| !ch.is_control());
+                if title.is_empty() {
+                    return Err(vfs::EINVAL);
+                }
+                slot.as_mut().ok_or(-19i64)?.title = title;
             }
             1 | 3 | 6 | 7 => {
                 let surface = slot.as_mut().ok_or(-19i64)?;
@@ -115,15 +134,21 @@ impl TaskSlot {
     }
 }
 pub type Id = (u32, u8);
-pub fn windows() -> Vec<(Id, String, [usize; 2])> {
+pub fn windows() -> Vec<(Id, String, bool, [usize; 2])> {
     gdt_idt::without_interrupts(|| {
         let sched = SCHED.lock();
         let mut windows = Vec::new();
         for t in sched.tasks.iter().filter(|t| t.state != TaskState::Exited) {
             if let Some(tty) = &t.tty {
                 for (i, s) in tty.surfaces.iter().enumerate() {
-                    if let Some(s) = s {
-                        windows.push(((t.pid, i as u8), t.name.clone(), s.size));
+                    if let Some(surface) = s {
+                        let custom = !surface.title.is_empty();
+                        let title = if custom {
+                            surface.title.clone()
+                        } else {
+                            t.name.clone()
+                        };
+                        windows.push(((t.pid, i as u8), title, custom, surface.size));
                     }
                 }
             }

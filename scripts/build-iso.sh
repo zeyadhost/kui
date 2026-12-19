@@ -73,6 +73,8 @@ for app in audio files paint resolve glmark2; do
   build/tools/sdk/bin/musl-gcc -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie -Wl,-z,separate-code \
     -o "$ISO_ROOT/boot/$app.elf" "userspace/$app.c" -lm
 done
+build/tools/sdk/bin/musl-gcc -O3 -march=x86-64 -mno-avx -static -fno-pie -no-pie -Wl,-z,separate-code \
+  -o "$ISO_ROOT/boot/openui3d.elf" userspace/openui3d.c -lm
 build/tools/sdk/bin/musl-gcc -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie -Wl,-z,separate-code \
   -Ibuild/tools/bearssl-0.6/inc -o "$ISO_ROOT/boot/pkg.elf" userspace/pkg.c build/tools/bearssl-0.6/build/libbearssl.a
 build/tools/sdk/bin/musl-gcc -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie -Wl,-z,separate-code \
@@ -95,7 +97,7 @@ python3 scripts/pack-sdk.py "$ISO_ROOT/boot/sdk.bin"
 mkdir -p "$ISO_ROOT/userspace-source"
 cp build/gpu/glmark.tar.gz userspace/{glmark2.c,kui3d.h} scripts/{glmark_mesh.py,gpu-assets.sh,build-gpu.sh} "$ISO_ROOT/userspace-source/"
 cp -r gpu "$ISO_ROOT/userspace-source/"
-cp build/tools/{busybox.tar.bz2,musl.tar.gz,tcc.tar.bz2} scripts/{build-tools.sh,build-python.sh,pack-sdk.py} userspace/{hello.c,paint.c,kui.h} "$ISO_ROOT/userspace-source/"
+cp build/tools/{busybox.tar.bz2,musl.tar.gz,tcc.tar.bz2} scripts/build-tools.sh scripts/build-python.sh scripts/pack-sdk.py userspace/{hello.c,paint.c,kui.h,openui3d.c,openui3d_lang.h,openui3d_render.h} "$ISO_ROOT/userspace-source/"
 cp build/tools/{bearssl.tar.gz,cacert-2026-12-03.pem} userspace/{fetch.c,https.h,esp_at.h,monid.c,monid.h,reddit.h,desk-tools.h,resolve.c,gateway.c,pair.h,gateway-json.h,gateway-stream.h} build/gateway-prompt.h "$ISO_ROOT/userspace-source/"
 cp assets/Wat-LICENSE "$ISO_ROOT/userspace-source/"
 cp build/tools/bearssl-0.6/LICENSE.txt "$ISO_ROOT/userspace-source/bearssl-LICENSE"

@@ -464,9 +464,11 @@ Run `paint` for a userspace graphics example. Choose a color on the top strip, d
 
 The application submits a 256 × 144 XRGB8888 surface using [kui.h](userspace/kui.h). The kernel retains window state and scanout while `kui-wm` chooses the pointer target and visible regions. The guest includes the source at `/usr/src/paint.c`.
 
-Use `kui_window` with IDs 0 through 3 to present buffers up to 640 × 480. A new size replaces the old buffer. Use `kui_viewport` to track desktop resizing, `kui_input_for` for each window and `kui_close` to withdraw it. Run `paint check` to exercise the API.
+Use `kui_window` with IDs 0 through 3 to present buffers up to 640 × 480. A new size replaces the old buffer. Use `kui_viewport` to track desktop resizing, `kui_input_for` for each window, `kui_window_title` for a short desktop/taskbar title and `kui_close` to withdraw it. Run `paint check` to exercise the API.
 
 ### QEMU graphics
+
+Run `openui3d` for the native OpenUI 3D scene renderer. The default desk-fan scene combines repeated procedural blades, a clickable cage and motor, animated airflow particles, orbit controls, wireframe and exploded-view sliders. Press **N** for the heat-pump cutaway and primitive stress scene. The renderer is a fixed-memory CPU rasterizer written against `kui_window`; its bounded OpenUI scene dialect, backend hook and verification commands are documented in [docs/openui-3d.md](docs/openui-3d.md). Component concepts are adapted with attribution from the MIT-licensed `@openuidev/threejs-lang`, without a browser, Node, three.js or WebGL runtime.
 
 Run `glmark2` to draw the horse with client arrays and then a vertex buffer, or `horse` for an interactive rotating view. Try `glmark2 cat`, `glmark2 cube` or `glmark2 asteroid-low` for other models. This kui demo uses models from glmark2 2023.01 and its own rendering loop inspired by the build scene. The guest includes the model converter, sources and GPLv3 license.
 

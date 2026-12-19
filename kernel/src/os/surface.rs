@@ -40,16 +40,23 @@ impl KuiOs {
         {
             self.close(window.id)
         }
-        for (pid, name, size) in live {
+        for (pid, name, custom_title, size) in live {
             let kind = WindowKind::Surface(pid);
-            if self.shell.windows.iter().any(|w| w.kind == kind) {
+            let title = if custom_title {
+                name
+            } else {
+                format!(
+                    "{}  [{}]",
+                    name.rsplit('/').next().unwrap_or("Application"),
+                    pid.0
+                )
+            };
+            if let Some(window) = self.shell.windows.iter_mut().find(|w| w.kind == kind) {
+                if window.title != title {
+                    window.title = title;
+                }
                 continue;
             }
-            let title = format!(
-                "{}  [{}]",
-                name.rsplit('/').next().unwrap_or("Application"),
-                pid.0
-            );
             // Give 320x200 clients room for a 2x integer scale.
             let rect = if size == [320, 200] {
                 self.center_window(660.min(self.area.w), 456.min(self.area.h))

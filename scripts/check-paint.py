@@ -1,5 +1,6 @@
 """Draw via the emulated mouse, save, and check the PPM in a new process."""
 import runpy
+import shutil
 import subprocess
 import tempfile
 import time
@@ -11,7 +12,7 @@ out.mkdir(exist_ok=True)
 
 
 def center(name):
-    raw = subprocess.check_output(["magick", str(snap(name)), "-crop", "80x80+600+320",
+    raw = subprocess.check_output([shutil.which("magick") or "convert", str(snap(name)), "-crop", "80x80+600+320",
                                    "+repage", "-depth", "8", "rgb:-"])
     colors = [raw[i:i+3] for i in range(0,len(raw),3)]
     paper = colors.count(bytes.fromhex("faf6e9"))

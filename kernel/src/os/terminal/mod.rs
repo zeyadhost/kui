@@ -217,6 +217,17 @@ impl Terminal {
         }
     }
 
+    /// Queue a shell command exactly as if the user typed it. Keystrokes wait
+    /// in the same pending queue used while the shell is still starting.
+    pub fn type_text(&mut self, text: &str) {
+        for ch in text.chars() {
+            if self.pending.len() >= MAX_LINE {
+                break;
+            }
+            self.pending.push_back(if ch == '\n' { KeyEvent::Enter } else { KeyEvent::Char(ch) });
+        }
+    }
+
     pub fn launch_command(&mut self, line: &'static str) {
         if self.foreground().is_some() || !self.input.is_empty() || !self.pending.is_empty() {
             self.print(DIM, "Terminal is busy. Finish the current command first.");

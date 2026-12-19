@@ -1,6 +1,7 @@
 """Hardware integration test. Software Vulkan/GLES must not pass this gate."""
 import os
 import runpy
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -64,7 +65,7 @@ def composition(mem):
 
 def frame(snap, name):
     image = snap(name)
-    pixels = subprocess.check_output(["magick", str(image), "-crop", "480x264+400+214",
+    pixels = subprocess.check_output([shutil.which("magick") or "convert", str(image), "-crop", "480x264+400+214",
                                       "-depth", "8", "gray:-"])
     assert sum(p < 4 for p in pixels) > 85000, image
     assert sum(p > 55 for p in pixels) > 1000, image

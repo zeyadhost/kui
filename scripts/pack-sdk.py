@@ -46,7 +46,10 @@ with Path(sys.argv[1]).open("wb") as out:
     emit("/usr/include/esp_at.h", Path("userspace/esp_at.h").read_bytes())
     emit("/usr/src/glmark2.c", Path("userspace/glmark2.c").read_bytes())
     emit("/usr/src/python-matrix.py", Path("userspace/python-matrix.py").read_bytes())
+    for name in ("openui3d.c", "openui3d_lang.h", "openui3d_render.h"):
+        emit("/usr/src/" + name, Path("userspace", name).read_bytes())
     emit("/usr/share/doc/glmark2.COPYING", Path("gpu/glmark2-COPYING").read_bytes())
+    emit("/usr/share/doc/openui3d-threejs-lang.MIT", Path("assets/openui3d/THREEJS-LANG-MIT").read_bytes())
     emit("/usr/share/doom/doom1.wad", Path("build/doom/doom1.wad").read_bytes())
     emit("/usr/share/doom/doom-src.tar.gz", Path("build/doom/doom-src.tar.gz").read_bytes())
     emit("/usr/share/doom/doomgeneric-COPYING", Path("assets/doom/doomgeneric-COPYING").read_bytes())
@@ -55,6 +58,8 @@ with Path(sys.argv[1]).open("wb") as out:
     emit("/usr/include/kui3d.h", Path("userspace/kui3d.h").read_bytes())
     for name in ("horse", "cat", "cube", "asteroid-low"):
         emit(f"/usr/share/{name}.mesh", mesh(name))
+    for name in ("desk-fan", "heat-pump", "primitives"):
+        emit(f"/usr/share/openui3d/{name}.oui", Path("assets/openui3d", name + ".oui").read_bytes())
     emit("/usr/include/kui.h", Path("userspace/kui.h").read_bytes())
 
 if Path(sys.argv[1]).stat().st_size > 12 * 1024 ** 2:
