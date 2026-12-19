@@ -1039,13 +1039,12 @@ int main(int argc,char **argv) {
         return 1;
     }
     select_scene(&app,0);
-    double start=o3now(),last=start;
-    int frames_total=0;
+    double start=o3now(),last=start,window_start=start;
+    int frames_total=0,window_frames=0;
     int quit=0;
     while(!quit) {
         double now=o3now();
         double dt=now-last;
-        if(dt>.0001)app.fps=app.fps?app.fps*.82+(1/dt)*.18:1/dt;
         if(!app.paused)app.time+=dt;
         last=now;
         app.frame=frames_total;
@@ -1057,6 +1056,13 @@ int main(int argc,char **argv) {
         if(input.key==27||input.key=='q'||input.key=='Q')quit=1;
         else handle_input(&app,&input);
         frames_total++;
+        window_frames++;
+        double window_elapsed=o3now()-window_start;
+        if(window_elapsed>=.5) {
+            app.fps=window_frames/window_elapsed;
+            window_frames=0;
+            window_start=o3now();
+        }
     }
     double total=o3now()-start;
     printf("openui3d CPU / %d frames %.1f FPS / %d triangles\n",frames_total,frames_total/fmaxf(total,.001f),app.rr.tri_count);
