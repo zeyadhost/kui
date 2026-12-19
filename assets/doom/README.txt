@@ -7,8 +7,14 @@ stereo sound effects. It adapts configuration paths, input, sound, 64-bit
 pointer handling and shutdown in the pinned upstream sources.
 
 Upstream is https://github.com/ozkl/doomgeneric at commit
-e257a09527062bfb986b6e5e0780839b6cbd5b71. The complete patched engine
-source, kui.patch, Makefile.kui and build-doom.sh are in doom-src.tar.gz.
+e257a09527062bfb986b6e5e0780839b6cbd5b71. For the WAD checksum module,
+the build uses Chocolate Doom's unmodified GPLv2-or-later src/sha1.c
+in place of the GPLv3-or-later copy in that archive. Chocolate Doom
+documents the earlier GnuPG source and its license in this commit.
+https://github.com/chocolate-doom/chocolate-doom/commit/4ffeb43fb33f5899f1aaf2b4bae484d2a3d71211
+
+The complete patched engine source, including that file, kui.patch,
+Makefile.kui and build-doom.sh, is in doom-src.tar.gz.
 To rebuild the executable on a Linux host with the kui musl SDK, extract
 the archive in an empty directory and run the following there, replacing
 /path/to/kui with the checkout where you built the ISO.

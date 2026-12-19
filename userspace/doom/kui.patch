@@ -1,14 +1,18 @@
 --- a/doomgeneric/doomgeneric.h
 +++ b/doomgeneric/doomgeneric.h
-@@ -42,0 +43 @@
+@@ -0,0 +1 @@
++/* Modified by kui contributors on 2026-12-19 to declare the mouse input callback. */
+@@ -42,0 +44 @@
 +int DG_GetMouse(int* buttons, int* xrel, int* yrel);
 --- a/doomgeneric/i_input.c
 +++ b/doomgeneric/i_input.c
-@@ -49,0 +50,3 @@
+@@ -0,0 +1 @@
++/* Modified by kui contributors on 2026-12-19 to process queued key transitions and mouse events. */
+@@ -49,0 +51,3 @@
 +extern float mouse_acceleration;
 +extern int mouse_threshold;
 +
-@@ -278,0 +282,13 @@
+@@ -278,0 +283,13 @@
 +static int AccelerateMouse(int value)
 +{
 +    int negative = value < 0;
@@ -22,13 +26,13 @@
 +    return negative ? -magnitude : magnitude;
 +}
 +
-@@ -286 +302,2 @@
+@@ -286 +303,2 @@
 -	while (DG_GetKey(&pressed, &key))
 +    // Leave space for the mouse in the engine's 64-entry event ring.
 +    for (int n = 0; n < 32 && DG_GetKey(&pressed, &key); ++n)
-@@ -322 +338,0 @@
+@@ -322 +339,0 @@
 -            break;
-@@ -327,9 +343,15 @@
+@@ -327,9 +344,15 @@
 -                /*
 -            case SDL_MOUSEMOTION:
 -                event.type = ev_mouse;
@@ -55,12 +59,14 @@
 +    }
 --- a/doomgeneric/i_sound.c
 +++ b/doomgeneric/i_sound.c
-@@ -21,4 +20,0 @@
+@@ -0,0 +1 @@
++/* Modified by kui contributors on 2026-12-19 to use PCM sound effects without SDL mixer or music. */
+@@ -21,4 +21,0 @@
 -#if defined(FEATURE_SOUND) && !defined(__DJGPP__)
 -#include <SDL_mixer.h>
 -#endif
 -
-@@ -133,3 +129,2 @@
+@@ -133,3 +130,2 @@
 -#ifdef FEATURE_SOUND
 -    music_module = &DG_music_module;
 -#endif /* FEATURE_SOUND */
@@ -68,14 +74,18 @@
 +    music_module = NULL;
 --- a/doomgeneric/i_system.c
 +++ b/doomgeneric/i_system.c
-@@ -262,2 +261,0 @@
+@@ -0,0 +1 @@
++/* Modified by kui contributors on 2026-12-19 to exit after running shutdown callbacks. */
+@@ -262,2 +262,0 @@
 -
 -    exit(0);
-@@ -264,0 +263 @@
+@@ -264,0 +264 @@
 +    exit(0);
 --- a/doomgeneric/m_config.c
 +++ b/doomgeneric/m_config.c
-@@ -2045,5 +2045 @@
+@@ -0,0 +1 @@
++/* Modified by kui contributors on 2026-12-19 to store settings under /home/doom/. */
+@@ -2045,5 +2046 @@
 -    char *result = (char *)malloc(2);
 -    result[0] = '.';
 -    result[1] = '\0';
@@ -84,8 +94,10 @@
 +    return strdup("/home/doom/");
 --- a/doomgeneric/p_maputl.c
 +++ b/doomgeneric/p_maputl.c
-@@ -25,0 +26 @@
+@@ -0,0 +1 @@
++/* Modified by kui contributors on 2026-12-19 to handle the 64-bit pointer conversion explicitly. */
+@@ -25,0 +27 @@
 +#include <stdint.h>
-@@ -849 +850 @@
+@@ -849 +851 @@
 -    InterceptsMemoryOverrun(location + 8, (int) intercept->d.thing);
 +    InterceptsMemoryOverrun(location + 8, (int) (uintptr_t) intercept->d.thing);
