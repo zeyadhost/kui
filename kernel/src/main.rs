@@ -258,6 +258,11 @@ pub extern "C" fn _start() -> ! {
         guc_boot: boot_argument(b"intel-guc=boot") || boot_argument(b"intel-guc=exec"),
         guc_exec: boot_argument(b"intel-guc=exec"),
         scanout,
+        back: (!fb.back.is_empty()).then_some(crate::drivers::intel_gpu::BackBuffer {
+            virt: fb.back.as_ptr() as u64,
+            bytes: fb.back.len() * 4,
+            width: fb.width as u32,
+        }),
     };
     if let Some(intel) = crate::drivers::intel_gpu::init(
         &pci_devs,

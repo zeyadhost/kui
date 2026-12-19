@@ -6,7 +6,9 @@
 mod ads;
 mod bootseq;
 mod exec;
-pub use exec::Scanout;
+pub use exec::{BackBuffer, Scanout};
+
+pub use exec::{acceleration_ready, blit_frame};
 mod firmware;
 mod ggtt;
 mod hxg;
@@ -57,6 +59,9 @@ pub struct ProbeOptions {
     /// Linear scanout memory for the visible fill stage, when the boot
     /// framebuffer is available. Foreign memory: never allocated or freed.
     pub scanout: Option<exec::Scanout>,
+    /// The compositor back buffer for copy acceleration. Its pages are
+    /// inserted pre-boot; the allocation must never move afterwards.
+    pub back: Option<exec::BackBuffer>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -476,6 +481,7 @@ fn attempt_guc_exec(
         &guc,
         layout,
         if options.guc_exec { options.scanout } else { None },
+        if options.guc_exec { options.back } else { None },
     ) {
         Ok(outcome) if outcome.passed && options.guc_exec => {
             alloc::format!("PROOF PASS {}", outcome.detail)

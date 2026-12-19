@@ -44,6 +44,8 @@ struct Scanout {
 
 pub struct Framebuffer {
     #[cfg(target_os = "none")]
+    gpu_present: i8,
+    #[cfg(target_os = "none")]
     alternate:Option<Scanout>,
     pub width: i32,
     pub height: i32,
@@ -60,6 +62,8 @@ impl Framebuffer {
     pub unsafe fn new(addr: *mut u8, width: usize, height: usize, pitch_bytes: usize) -> Self {
         let back = vec![0x008080u32; width * height];
         Self {
+            #[cfg(target_os = "none")]
+            gpu_present: 0,
             #[cfg(target_os = "none")]
             alternate:None,
             width: width as i32,
@@ -616,6 +620,10 @@ impl Framebuffer {
         } else {
             None
         };
+        #[cfg(target_os = "none")]
+        let mut gpu_spans: alloc::vec::Vec<(u32, u32, u32)> = alloc::vec::Vec::new();
+        #[cfg(target_os = "none")]
+        let gpu_active = self.gpu_present >= 0 && crate::drivers::intel_gpu::acceleration_ready();
         for (y, (row, old)) in self
             .back
             .chunks_exact(w)
@@ -650,6 +658,19 @@ impl Framebuffer {
                 old[left..right].copy_from_slice(&row[left..right]);
                 continue;
             }
+            #[cfg(target_os = "none")]
+            if gpu_active {
+                gpu_spans.push((y as u32, left as u32, right as u32));
+            } else {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        row[left..right].as_ptr(),
+                        self.mmio.add(y * self.pitch_pixels + left),
+                        right - left,
+                    );
+                }
+            }
+            #[cfg(not(target_os = "none"))]
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     row[left..right].as_ptr(),
@@ -658,6 +679,27 @@ impl Framebuffer {
                 );
             }
             old[left..right].copy_from_slice(&row[left..right]);
+        }
+        #[cfg(target_os = "none")]
+        if gpu_active && !gpu_spans.is_empty() {
+            if crate::drivers::intel_gpu::blit_frame(&gpu_spans) {
+                self.gpu_present = self.gpu_present.saturating_add(1);
+            } else {
+                // The channel died or never really worked: copy this frame on
+                // the CPU and never ask again.
+                self.gpu_present = -1;
+                for &(y, left, right) in &gpu_spans {
+                    let (y, left, right) = (y as usize, left as usize, right as usize);
+                    let row = &self.back[y * w + left..y * w + right];
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            row.as_ptr(),
+                            self.mmio.add(y * self.pitch_pixels + left),
+                            right - left,
+                        );
+                    }
+                }
+            }
         }
         #[cfg(target_os = "none")]
         if let Some(next)=self.alternate.as_mut(){

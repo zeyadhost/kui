@@ -147,3 +147,34 @@ pub fn xy_fast_color_blt(
     }
     XY_FAST_COLOR_BLT_DW
 }
+
+// ---------------------------------------------------------------------------
+// XY_FAST_COPY_BLT: emitted exactly as xe_migrate.c emit_xy_fast_copy does on
+// graphics x100 >= 1250 (len 10, TILE4 bits set, MOCS zero pre-Xe2). Only
+// dense linear runs are used: width in bytes == pitch, so tiling interpretation
+// never affects the result. Copy height is always one row.
+
+pub const XY_FAST_COPY_BLT_CMD: u32 = (2 << 29) | (0x42 << 22);
+pub const XY_FAST_COPY_BLT_DEPTH_32: u32 = 3 << 24;
+pub const XY_FAST_COPY_BLT_DW: usize = 10;
+pub const XY_FAST_COPY_BLT_SRC_TILE4: u32 = 1 << 31;
+pub const XY_FAST_COPY_BLT_DST_TILE4: u32 = 1 << 30;
+
+/// Dense linear copy of `bytes` (must be a multiple of 4) from src to dst,
+/// both GGTT byte addresses. Modeled as a single row of pitch == bytes.
+pub fn xy_fast_copy_blt(out: &mut [u32], src_ggtt: u32, dst_ggtt: u32, bytes: u32) -> usize {
+    debug_assert!(out.len() >= XY_FAST_COPY_BLT_DW);
+    debug_assert!(bytes & 3 == 0 && bytes > 0);
+    let tile4 = XY_FAST_COPY_BLT_SRC_TILE4 | XY_FAST_COPY_BLT_DST_TILE4;
+    out[0] = XY_FAST_COPY_BLT_CMD | (XY_FAST_COPY_BLT_DW as u32 - 2);
+    out[1] = XY_FAST_COPY_BLT_DEPTH_32 | bytes | tile4;
+    out[2] = 0;
+    out[3] = (1 << 16) | (bytes / 4);
+    out[4] = dst_ggtt;
+    out[5] = 0;
+    out[6] = 0;
+    out[7] = bytes;
+    out[8] = src_ggtt;
+    out[9] = 0;
+    XY_FAST_COPY_BLT_DW
+}

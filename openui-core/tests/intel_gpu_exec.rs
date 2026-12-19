@@ -571,3 +571,21 @@ fn xy_fast_color_blt_layout() {
     assert_eq!(out[7], 0x00ff00ff); // the fill color
     assert!(out[8..].iter().all(|&d| d == 0));
 }
+
+#[test]
+fn xy_fast_copy_blt_dense_layout() {
+    let mut out = [0u32; 10];
+    let len = mi::xy_fast_copy_blt(&mut out, 0x40_0000, 0x80_0000, 2048);
+    assert_eq!(len, 10);
+    assert_eq!((out[0] >> 22) & 0x7f, 0x42); // opcode
+    assert_eq!(out[0] & 0x3f, 8); // len 10-2
+    // depth32 in bits 25:24, tile4 bits set, pitch in low bits.
+    assert_eq!((out[1] >> 24) & 3, 3);
+    assert_ne!(out[1] & (1 << 31), 0);
+    assert_ne!(out[1] & (1 << 30), 0);
+    assert_eq!(out[1] & 0xffff, 2048);
+    assert_eq!(out[3], (1 << 16) | 512); // one row, width in pixels
+    assert_eq!(out[4], 0x80_0000); // dst first
+    assert_eq!(out[7], 2048); // src pitch
+    assert_eq!(out[8], 0x40_0000); // src address
+}
