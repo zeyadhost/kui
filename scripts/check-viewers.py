@@ -93,7 +93,15 @@ def boot(temp, label, image=None, demo=False, *, delay=.16, captures=None,
             def snap(name):
                 time.sleep(.35)
                 path = folder / (name+".png")
-                rpc("screendump", filename=str(path), format="png")
+                try:
+                    rpc("screendump", filename=str(path), format="png")
+                except RuntimeError as error:
+                    if "format" not in str(error):
+                        raise
+                    ppm = folder / (name+".ppm")
+                    rpc("screendump", filename=str(ppm))
+                    subprocess.run([shutil.which("magick") or "convert", str(ppm), str(path)], check=True)
+                    ppm.unlink(missing_ok=True)
                 print(name, flush=True)
                 return path
 

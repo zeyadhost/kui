@@ -215,6 +215,17 @@ impl Terminal {
         }
     }
 
+    /// Queue a shell command exactly as if the user typed it. Keystrokes wait
+    /// in the same pending queue used while the shell is still starting.
+    pub fn type_text(&mut self, text: &str) {
+        for ch in text.chars() {
+            if self.pending.len() >= MAX_LINE {
+                break;
+            }
+            self.pending.push_back(if ch == '\n' { KeyEvent::Enter } else { KeyEvent::Char(ch) });
+        }
+    }
+
     pub fn start(&mut self) {
         if self.shell.is_some() {
             return;

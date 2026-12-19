@@ -409,6 +409,8 @@ Use `kui_window` with IDs 0 through 3 to present buffers up to 640 × 480. A new
 
 ### QEMU graphics
 
+Run `openui3d` for the native OpenUI 3D scene renderer. The default desk-fan scene combines repeated procedural blades, a clickable cage and motor, animated airflow particles, orbit controls, wireframe and exploded-view sliders. Press **N** for the heat-pump cutaway and primitive stress scene. The renderer is a fixed-memory CPU rasterizer written against `kui_window`; its bounded OpenUI scene dialect, backend hook and verification commands are documented in [docs/openui-3d.md](docs/openui-3d.md). Component concepts are adapted with attribution from the MIT-licensed `@openuidev/threejs-lang`, without a browser, Node, three.js or WebGL runtime.
+
 Run `glmark2` to draw the horse with client arrays and then a vertex buffer, or `horse` for an interactive rotating view. Try `glmark2 cat`, `glmark2 cube` or `glmark2 asteroid-low` for other models. This kui demo uses models from glmark2 2023.01 and its own rendering loop inspired by the build scene. The guest includes the model converter, sources and GPLv3 license.
 
 The optional host renderer uses Vulkan compute for desktop layers and OpenGL ES 2 for triangle scenes. `make run` enables it automatically when a render node and `glslangValidator` are available. Building the helper also needs a C++17 compiler and the EGL, GLES2 and Vulkan development libraries. Set `KUI_GPU=on` to require it or `KUI_GPU=off` to disable it.

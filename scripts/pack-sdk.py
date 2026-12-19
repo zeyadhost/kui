@@ -44,8 +44,13 @@ with Path(sys.argv[1]).open("wb") as out:
     emit("/usr/src/paint.c", Path("userspace/paint.c").read_bytes())
     emit("/usr/include/esp_at.h", Path("userspace/esp_at.h").read_bytes())
     emit("/usr/src/glmark2.c", Path("userspace/glmark2.c").read_bytes())
+    for name in ("openui3d.c", "openui3d_lang.h", "openui3d_render.h"):
+        emit("/usr/src/" + name, Path("userspace", name).read_bytes())
     emit("/usr/share/doc/glmark2.COPYING", Path("gpu/glmark2-COPYING").read_bytes())
+    emit("/usr/share/doc/openui3d-threejs-lang.MIT", Path("assets/openui3d/THREEJS-LANG-MIT").read_bytes())
     emit("/usr/include/kui3d.h", Path("userspace/kui3d.h").read_bytes())
     for name in ("horse", "cat", "cube", "asteroid-low"):
         emit(f"/usr/share/{name}.mesh", mesh(name))
+    for name in ("desk-fan", "heat-pump", "primitives"):
+        emit(f"/usr/share/openui3d/{name}.oui", Path("assets/openui3d", name + ".oui").read_bytes())
     emit("/usr/include/kui.h", Path("userspace/kui.h").read_bytes())
