@@ -486,7 +486,7 @@ fn attempt_guc_exec(
         status.revision,
         &guc,
         layout,
-        if options.guc_exec { options.scanout } else { None },
+        options.scanout,
         if options.guc_exec { options.back } else { None },
         options.guc_exec,
         status.gmch,

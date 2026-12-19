@@ -363,6 +363,14 @@ pub struct ScanStats {
     pub allocatable: u32,
     /// Longest contiguous allocatable run, in entries.
     pub longest_free: u32,
+    /// True when the conservative classes could not host the required
+    /// object and the scan widened: present entries outside the scanout
+    /// range then count as residue too. Stale boot garbage sets the present
+    /// bit at random, so an entry being present proves nothing on its own;
+    /// the only mappings that must survive are the display's own, and those
+    /// decode inside the scanout byte range. Widening never touches an
+    /// entry overlapping the framebuffer.
+    pub widened: bool,
 }
 
 /// First-fit hole allocator over a scan bitmap. Only entries proven
@@ -389,6 +397,7 @@ impl<'a> HoleAllocator<'a> {
         end_entry: u32,
         bits: &'a mut [u8],
         scanout_phys: Option<(u64, u64)>,
+        need_pages: u32,
     ) -> Option<(Self, ScanStats)> {
         let count = end_entry.checked_sub(start_entry)?;
         if count == 0 || (bits.len() * 8) < count as usize {
@@ -431,50 +440,74 @@ impl<'a> HoleAllocator<'a> {
             0
         };
         let scratch_confirmed = candidate != 0 && candidate_hits * 2 > present_total;
-        let mut stats = ScanStats {
-            scanned: 0,
-            zero: 0,
-            invalid: 0,
-            scratch: 0,
-            scratch_value: if scratch_confirmed { candidate } else { 0 },
-            live: 0,
-            scanout_overlap: 0,
-            allocatable: 0,
-            longest_free: 0,
+        let overlaps = |value: u64| -> bool {
+            if value == 0 {
+                return false;
+            }
+            if let Some((fb_start, fb_end)) = scanout_phys {
+                let phys = value & ADDRESS_MASK;
+                phys >= fb_start && phys < fb_end
+            } else {
+                false
+            }
         };
-        let mut run = 0u32;
-        for (i, &value) in values.iter().enumerate() {
-            let i = i as u32;
-            stats.scanned += 1;
-            if value != 0 {
-                if let Some((fb_start, fb_end)) = scanout_phys {
-                    let phys = value & ADDRESS_MASK;
-                    if phys >= fb_start && phys < fb_end {
-                        stats.scanout_overlap += 1;
-                    }
+        let classify = |widened: bool, bits: &mut [u8]| -> ScanStats {
+            let mut stats = ScanStats {
+                scanned: 0,
+                zero: 0,
+                invalid: 0,
+                scratch: 0,
+                scratch_value: if scratch_confirmed { candidate } else { 0 },
+                live: 0,
+                scanout_overlap: 0,
+                allocatable: 0,
+                longest_free: 0,
+                widened,
+            };
+            let mut run = 0u32;
+            for (i, &value) in values.iter().enumerate() {
+                let i = i as u32;
+                stats.scanned += 1;
+                if overlaps(value) {
+                    stats.scanout_overlap += 1;
+                }
+                let free = if value == 0 {
+                    stats.zero += 1;
+                    true
+                } else if value & 1 == 0 {
+                    stats.invalid += 1;
+                    true
+                } else if scratch_confirmed && value == candidate {
+                    stats.scratch += 1;
+                    true
+                } else if widened && !overlaps(value) {
+                    // Boot residue sets the present bit at random; outside
+                    // the scanout range nothing present can be live display.
+                    true
+                } else {
+                    stats.live += 1;
+                    false
+                };
+                if free {
+                    bits[(i / 8) as usize] |= 1 << (i % 8);
+                    stats.allocatable += 1;
+                    run += 1;
+                    stats.longest_free = stats.longest_free.max(run);
+                } else {
+                    run = 0;
                 }
             }
-            let free = if value == 0 {
-                stats.zero += 1;
-                true
-            } else if value & 1 == 0 {
-                stats.invalid += 1;
-                true
-            } else if scratch_confirmed && value == candidate {
-                stats.scratch += 1;
-                true
-            } else {
-                stats.live += 1;
-                false
-            };
-            if free {
-                bits[(i / 8) as usize] |= 1 << (i % 8);
-                stats.allocatable += 1;
-                run += 1;
-                stats.longest_free = stats.longest_free.max(run);
-            } else {
-                run = 0;
+            stats
+        };
+        let mut stats = classify(false, bits);
+        if stats.longest_free < need_pages {
+            // The conservative classes fragment below the largest object.
+            // Widen rather than fail: every entry overlapping the scanout
+            // still reads as live in the widened pass.
+            for byte in bits.iter_mut() {
+                *byte = 0;
             }
+            stats = classify(true, bits);
         }
         Some((
             Self {

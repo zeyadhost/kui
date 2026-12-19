@@ -361,6 +361,19 @@ pub fn run(
             + sc.pitch as usize * sc.height as usize;
         (aligned, aligned + bytes as u64)
     });
+    // Widening pressure comes from the largest single contiguous object the
+    // boot needs, not just the ADS: a scanout or back-buffer insertion is an
+    // order of magnitude longer than the ADS.
+    let scanout_pages = scanout_range
+        .map(|(start, end)| ((end - start) as usize).div_ceil(PAGE))
+        .unwrap_or(0);
+    let back_pages = back
+        .map(|b| {
+            let aligned = b.virt & !(PAGE as u64 - 1);
+            ((b.virt - aligned) as usize + b.bytes).div_ceil(PAGE)
+        })
+        .unwrap_or(0);
+    let need_pages = (ads_pages.max(scanout_pages).max(back_pages)) as u32;
     logf!(
         "exec: GGTT window [{}..{}) of {} entries, table {} KiB at {:#x}, ADS needs {} pages",
         first_entry,
@@ -373,8 +386,15 @@ pub fn run(
     let mut bits = alloc::vec![0u8; (entry_count as usize + 7) / 8];
     let (mut holes, stats) = {
         let mut table = MmioTable { mmio: &mmio };
-        ggtt::HoleAllocator::scan(&mut table, first_entry, last_entry, &mut bits, scanout_range)
-            .ok_or(Fail::ScanShort)?
+        ggtt::HoleAllocator::scan(
+            &mut table,
+            first_entry,
+            last_entry,
+            &mut bits,
+            scanout_range,
+            need_pages,
+        )
+        .ok_or(Fail::ScanShort)?
     };
     logf!(
         "exec: GGTT scan {} entries: {} zero, {} invalid-residue, {} scratch-fill, {} live-preserved",
@@ -391,6 +411,12 @@ pub fn run(
         stats.allocatable,
         stats.longest_free
     );
+    if stats.widened {
+        logf!(
+            "exec: GGTT scan WIDENED — conservative holes fragmented below {} pages; present entries outside the scanout now count as boot residue",
+            need_pages
+        );
+    }
 
     // ---- objects, largest first so the ADS finds its long hole ----
     let mut objects = Objects { list: Vec::new() };
@@ -402,8 +428,10 @@ pub fn run(
     );
 
 // Scanout pages are foreign memory owned by the display pipeline; the
-    // insertion only writes PTEs, never the pages themselves.
-    let scanout_ggtt = if let Some(scanout) = scanout {
+    // insertion only writes PTEs, never the pages themselves. The geometry
+    // reached the scan above even in boot-only mode: the overlap guard
+    // protects display mappings no matter which stage runs.
+    let scanout_ggtt = if let (Some(scanout), true) = (scanout, execute) {
         // The framebuffer base is not guaranteed page-aligned. Insert from
         // the containing page and carry the byte offset into the effective
         // GGTT base so every later address computation stays exact.

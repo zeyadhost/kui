@@ -538,7 +538,7 @@ fn hole_allocator_never_touches_occupied_entries() {
         table.entries.insert(*i, 0x10_0000 * (n as u64 + 1) | 1);
     }
     let mut bits = vec![0u8; 1024];
-    let (mut alloc, stats) = ggtt::HoleAllocator::scan(&mut table, 0, 8192, &mut bits, None).unwrap();
+    let (mut alloc, stats) = ggtt::HoleAllocator::scan(&mut table, 0, 8192, &mut bits, None, 0).unwrap();
     assert_eq!(stats.scanned, 8192);
     assert_eq!(stats.live, 4);
     assert_eq!(stats.scratch, 0);
@@ -581,7 +581,7 @@ fn scratch_prefilled_ggtt_is_allocatable() {
         table.entries.insert(i, 0x20_0000 * (i as u64 + 1) | 1);
     }
     let mut bits = vec![0u8; 1024];
-    let (mut alloc, stats) = ggtt::HoleAllocator::scan(&mut table, 0, 8192, &mut bits, None).unwrap();
+    let (mut alloc, stats) = ggtt::HoleAllocator::scan(&mut table, 0, 8192, &mut bits, None, 0).unwrap();
     assert_eq!(stats.scratch_value, scratch_pte);
     assert_eq!(stats.scratch, 6000 - 3);
     assert_eq!(stats.live, 3);
@@ -613,7 +613,7 @@ fn invalid_residue_is_reusable_but_live_entries_never_die() {
         table.entries.insert(i, 0x40_0000 * (i as u64 + 1) | 1);
     }
     let mut bits = vec![0u8; 1024];
-    let (mut alloc, stats) = ggtt::HoleAllocator::scan(&mut table, 0, 8192, &mut bits, None).unwrap();
+    let (mut alloc, stats) = ggtt::HoleAllocator::scan(&mut table, 0, 8192, &mut bits, None, 0).unwrap();
     assert_eq!(stats.zero, 0);
     assert_eq!(stats.invalid, 8192 - 6);
     assert_eq!(stats.live, 6);
@@ -647,7 +647,7 @@ fn uniform_fill_below_majority_stays_live() {
         table.entries.insert(i, 0x30_0000 * u64::from(i) | 1);
     }
     let mut bits = vec![0u8; 1024];
-    let (mut alloc, stats) = ggtt::HoleAllocator::scan(&mut table, 0, 8192, &mut bits, None).unwrap();
+    let (mut alloc, stats) = ggtt::HoleAllocator::scan(&mut table, 0, 8192, &mut bits, None, 0).unwrap();
     assert_eq!(stats.scratch, 0);
     assert_eq!(stats.scratch_value, 0);
     assert_eq!(stats.live, 300);
@@ -676,13 +676,82 @@ fn scanout_overlap_is_counted_and_preserved() {
     let mapped = idx - 100;
     let mut bits = vec![0u8; 1024];
     let (mut alloc, stats) =
-        ggtt::HoleAllocator::scan(&mut table, 0, 8192, &mut bits, Some((fb_start, fb_end))).unwrap();
+        ggtt::HoleAllocator::scan(&mut table, 0, 8192, &mut bits, Some((fb_start, fb_end)), 0).unwrap();
     assert_eq!(stats.scanout_overlap, mapped);
     assert_eq!(stats.live, mapped);
     // Allocate around them: nothing may cover [100, 100+mapped).
     let region = alloc.allocate(50).unwrap();
     let start = region.start / 4096;
     assert!(start + 50 <= 100 || start >= 100 + u64::from(mapped));
+}
+
+#[test]
+fn random_boot_residue_triggers_widening_and_still_preserves_scanout() {
+    // The worst realistic boot state: every entry holds garbage, half with
+    // the present bit set at random distinct pages. Conservative classes
+    // fragment into tiny runs; the ADS fits only after widening. Scanout
+    // entries stay untouchable even then.
+    let mut table = FakeTable {
+        entries: Default::default(),
+    };
+    let fb_start = 0x4000_0000u64;
+    let fb_end = fb_start + 1280 * 720 * 4;
+    let mut rng = 0x1234_5678_9abc_def0u64;
+    let mut next = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    for i in 0..8192u32 {
+        // Distinct garbage physical pages outside the scanout range, the
+        // present bit set roughly half the time.
+        let phys = 0x8000_0000 + u64::from(i) * 4096;
+        let value = phys | (next() & 1);
+        table.entries.insert(i, value);
+    }
+    // Overlay the true display mappings: consecutive scanout pages, present.
+    let mut phys = fb_start;
+    let mut idx = 200u32;
+    while phys < fb_end {
+        table.entries.insert(idx, phys | 1);
+        phys += 4096;
+        idx += 1;
+    }
+    let display_entries = idx - 200;
+    let mut bits = vec![0u8; 1024];
+    let (mut alloc, stats) = ggtt::HoleAllocator::scan(
+        &mut table,
+        0,
+        8192,
+        &mut bits,
+        Some((fb_start, fb_end)),
+        40,
+    )
+    .unwrap();
+    assert!(stats.widened, "random residue must force the widened pass");
+    assert_eq!(stats.scanout_overlap, display_entries);
+    assert_eq!(stats.live, display_entries);
+    // The ADS fits now, and never across the display entries.
+    let ads = alloc.allocate(40).expect("widened scan must host the ADS");
+    let start = ads.start / 4096;
+    for live in 200u64..200 + u64::from(display_entries) {
+        assert!(live < start || live >= start + 40);
+    }
+}
+
+#[test]
+fn conservative_scan_does_not_widen_unnecessarily() {
+    let mut table = FakeTable {
+        entries: Default::default(),
+    };
+    for i in [100u32, 200] {
+        table.entries.insert(i, 0x20_0000 * (i as u64 + 1) | 1);
+    }
+    let mut bits = vec![0u8; 1024];
+    let (_, stats) = ggtt::HoleAllocator::scan(&mut table, 0, 8192, &mut bits, None, 40).unwrap();
+    assert!(!stats.widened);
+    assert_eq!(stats.live, 2);
 }
 
 #[test]
