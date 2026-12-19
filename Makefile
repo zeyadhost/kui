@@ -114,9 +114,13 @@ check-dns: iso
 check-clock: iso
 	python3 scripts/check-clock.py
 
-.PHONY: check-print
+.PHONY: check-print check-print-ippeve
 check-print: iso
 	python3 scripts/check-print.py
+
+check-print-ippeve: iso
+	cargo build --locked -p openui-core --example openui-paper
+	python3 scripts/check-print-ippeve.py
 
 .PHONY: check-gateway check-gateway-live
 check-gateway: iso

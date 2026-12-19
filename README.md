@@ -279,7 +279,7 @@ Terminal shows the destination, `Checking printer...`, then the code and `Sendin
 
 The Ring-3 command sends IPP 2.0 over plain HTTP to `/ipp/print` on port 631. Use `IPv4:port` for another port. Use a trusted LAN only. Get-Printer-Attributes has eight seconds to confirm `image/pwg-raster`, `sgray_8`, 600×600 dpi PWG support and the selected medium. A missing capability stops the command before Print-Job. Submission has 30 seconds. There are no redirects or automatic retries. If the reply is lost, check the queue before resubmitting. There is no IPPS, authentication, discovery, arbitrary file, PDF or PostScript printing, scanner or printer administration.
 
-`make check-print` uses a local IPP fixture and QEMU. It checks all three full-page rasters, the job response and nine failure paths. The HP LaserJet M15w still needs a physical print over the 8260.
+`make check-print` uses a local IPP fixture and QEMU. It checks all three full-page rasters, the job response and nine failure paths. With the CUPS `ippeveprinter` utility installed, `make check-print-ippeve` submits one A4 job from the QEMU guest to a local IPP Everywhere emulator and byte-compares the spooled raster with the host reference. The HP LaserJet M15w still needs a physical print over the 8260.
 
 ### From the host (rung A)
 
@@ -302,7 +302,7 @@ uri=$(LC_ALL=C lpstat -v HP_LaserJet_M15w | awk '{print $NF}')
 ipptool -T 5 -tv "$uri" get-printer-attributes.test
 ```
 
-Choose **one** command below per sheet. The first uses the tool's IPP Print-Job client with curl for HTTP transport. The second sends the saved bytes independently with CUPS. Use the same media and code for a comparison. An accepted job ID means the printer received a job. Check the queue before retrying a timeout.
+Choose **one** command below per sheet. The first uses the tool's IPP Print-Job client with curl for HTTP transport. The second sends the saved bytes independently with CUPS. Use the same media and code for a comparison. An accepted job ID and state mean the printer received a job. Check the queue before retrying a timeout.
 
 ```sh
 "$paper" "$sample" --media letter --code KUI7V2PM --printer "$uri"
