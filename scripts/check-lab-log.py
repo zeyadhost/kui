@@ -2,13 +2,13 @@
 """Exercise the real FAT image and USB stack with disposable KVM disks."""
 import json
 import os
-from pathlib import Path
 import runpy
 import shutil
 import struct
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 builder = runpy.run_path("scripts/make-lab-usb.py")
 prepare = runpy.run_path("scripts/make-home.py")["prepare"]
@@ -35,7 +35,7 @@ def synthetic(temp, fixture=None):
     # tree. No synthetic command-line switch or test credentials ship.
     kernel = temp / "kernel"
     shutil.copytree("kernel", kernel, ignore=shutil.ignore_patterns("target"))
-    for name in ("assets", "userspace", "openui-core"):
+    for name in ("assets", "userspace", "openui-core", "bridge"):
         (temp / name).symlink_to(Path(name).resolve(), target_is_directory=True)
     with (kernel / "Cargo.toml").open("a") as manifest:
         manifest.write("\n[workspace]\n")

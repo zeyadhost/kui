@@ -7,8 +7,8 @@
 #include <fcntl.h>
 #include <sys/syscall.h>
 
-enum { LOAD = 0x4b10, STORE, FORGET, PERSISTENT, KEYPAIR, CANCELLED, NET_STATE, NET_INTERFACE };
-static int ai, nebius;
+enum { LOAD = 0x4b10, STORE, FORGET, PERSISTENT, KEYPAIR, CANCELLED, NET_STATE, NET_INTERFACE, WAT_SESSION };
+static int ai, nebius, wat;
 // No caller-provided host. A paired credential only ever goes to Thesys.
 static const char nebius_model[] = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
 static char adapter[32];
@@ -22,6 +22,9 @@ static void select_route(void) {
     route = adapter[0] ? adapter : "Unavailable";
 }
 static int frame(const char *s) {
+    // Wat accepts only its private card protocol, never Gateway telemetry.
+    if (wat && (!strncmp(s, "STAGE:", 6) || !strncmp(s, "HTTP:", 5)))
+        return 1;
     char buf[4097];
     size_t len = strlen(s);
     if (len >= sizeof buf || strpbrk(s, "\r\n"))
@@ -130,15 +133,20 @@ static int post(const char *path, const char *json, const char *key) {
     select_route();
     int radio = strcmp(adapter, "Intel 8260") && !server && access("/etc/resolv.conf", R_OK) != 0;
     failure = NULL;
+    read_timed_out = 0;
     // Try the selected transport first. Link state can change during DNS,
     // and an explicit resolver does not need the DHCP nameserver.
+    if (key) frame("STAGE:DNS/TCP");
     const char *err = connect_tls(host, port, server, root, radio);
     if (radio && err != no_radio)
         route = "ESP-AT COM2";
     if (err) {
+        if (key && err == dns_failure) frame("STAGE:DNS");
+        if (key && err == tcp_failure) frame("STAGE:TCP");
         failure = network_error(err, server != NULL);
         goto end;
     }
+    if (key) frame("STAGE:TLS");
     int n = snprintf(headers, sizeof headers,
                      "POST %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: kui-gateway/1\r\n"
                      "Content-Type: application/json\r\nAccept: %s\r\n%s%s%s"
@@ -156,18 +164,28 @@ static int post(const char *path, const char *json, const char *key) {
         // original handshake and inter-chunk timeouts and never replay a POST.
         if (key && nebius)
             read_timeout = NEBIUS_FIRST_CHUNK_MS;
+        if (key) frame("STAGE:connected");
         status = response(key ? stream_chunk : collect);
+        if (key && !status && read_timed_out) frame("STAGE:reply timeout");
+        if (key && status >= 100 && status <= 599) {
+            char result[16];
+            snprintf(result, sizeof result, "HTTP:%d", status);
+            frame(result);
+        }
         if (status == 400 && !key && relay_skew())
             failure = "Clock skew. Correct UTC in System > Clock.";
         else if (!status)
-            failure = "Incomplete HTTPS reply. Retry the connection.";
+            failure = read_timed_out ? "Timed out waiting for HTTPS reply."
+                                     : "Incomplete HTTPS reply. Retry the connection.";
     }
 end:
+    if (key) frame("STAGE:closing");
     if (fd >= 0)
         close(fd);
     if (radio && !err)
         wifi_close();
     fd = -1;
+    if (key) frame("STAGE:wiping");
     wipe(headers, sizeof headers);
     wipe(der, sizeof der);
     wipe(buffer, sizeof buffer);
@@ -381,11 +399,25 @@ static int demo_revision(const char *ctx, const char *registry, const char *id) 
 }
 #include "gateway-prompt.h"
 
+// The desktop accepts only this small Wat dialect. The host supplies the
+// command and the exact target, neither of which belongs in this request.
+static const char wat_instructions[] =
+    "Explain one kui Terminal failure in Wat OpenUI Lang. Return only these lines, no fences. "
+    "Replace the three quoted descriptions with concise printable ASCII. Title max 34 chars, "
+    "cause max 122, tip max 100. Do not invent facts, paths, commands, or tools. "
+    "mkdir_and_rerun means a missing folder was verified. correct_builtin means a known typo. "
+    "Replace TOOL with the exact allowed tool. If none, replace [button] with [] and omit the last two lines.\n"
+    "root = Screen([card])\n"
+    "card = FixCard(\"Short title\", \"What went wrong\", [tip], [button])\n"
+    "tip = Text(\"A lesson for next time\")\n"
+    "change = Mutation(\"TOOL\")\n"
+    "button = ActionButton(@Run(change))";
+
 static int ask(const char *prompt, const char *ctx, int n) {
     if (!frame("KUI_BEGIN"))
         return 0;
     int ok = 0;
-    if (!n) {
+    if (!n && !wat) {
         int command = demo_command(prompt + (*prompt == '/'), ctx);
         if (command < 0) {
             const char *example = strcasestr(prompt, "synth") ? demo_synth
@@ -397,10 +429,12 @@ static int ask(const char *prompt, const char *ctx, int n) {
     } else if (n > 0 && valid_key(plain, n) && append("{\"model\":\"") && escape(nebius ? nebius_model : model) &&
                append("\",\"stream\":true,\"temperature\":0.35,\"messages\":[{\"role\":\"system\","
                       "\"content\":\"") &&
-               escape(instructions) &&
-               append("\"},{\"role\":\"user\",\"content\":\"Current kui kernel state: ") &&
-               escape(ctx) && append("\\nUser request: ") && escape(prompt) && append("\"}]}")) {
+               escape(wat ? wat_instructions : instructions) &&
+               append("\"},{\"role\":\"user\",\"content\":\"") &&
+               (wat || (append("Current kui kernel state: ") && escape(ctx) && append("\\nUser request: "))) &&
+               escape(prompt) && append("\"}]}")) {
         int status = post("/v1/chat/completions", request, (char *)plain);
+        frame("STAGE:finish");
         ok = status == 200 && finish_stream();
         if (!ok && !failure) {
             static char why[80];
@@ -410,6 +444,7 @@ static int ask(const char *prompt, const char *ctx, int n) {
         }
     }
     if (!ok) {
+        if (n > 0) frame("STAGE:error");
         if (failure)
             fprintf(stderr, "gateway: %s via %s\n", failure, route);
         char line[144];
@@ -417,6 +452,7 @@ static int ask(const char *prompt, const char *ctx, int n) {
                  failure ? failure : "Gateway request failed or incomplete");
         frame(line);
     }
+    if (n > 0) frame("STAGE:end");
     return frame("KUI_END") && ok;
 }
 int main(int argc, char **argv) {
@@ -429,6 +465,13 @@ int main(int argc, char **argv) {
         puts("Gateway busy or unavailable");
         return 1;
     }
+    wat = argc == 2 && (!strcmp(argv[1], "wat") || !strcmp(argv[1], "wat-nebius"));
+    // A normal shell exec cannot supply arbitrary stdin to a Wat session.
+    if (wat && syscall(SYS_ioctl, ai, WAT_SESSION, 0) != 1) {
+        puts("Wat requires a desktop failure snapshot.");
+        return 1;
+    }
+    frame(!strcmp(argv[1], "pair") ? "STAGE:pairing" : "STAGE:credentials");
     select_route();
     int ok = 0;
     if (!strcmp(argv[1], "forget") && argc == 2) {
@@ -437,7 +480,7 @@ int main(int argc, char **argv) {
             frame("EMPTY");
         notice(ok ? "Key forgotten" : "Could not forget key");
     } else {
-        nebius = argc == 2 && !strcmp(argv[1], "nebius");
+        nebius = argc == 2 && (!strcmp(argv[1], "nebius") || !strcmp(argv[1], "wat-nebius"));
         int n = nebius ? (int)syscall(0x4b07, plain, KEY_MAX - 1) : load();
         if (nebius) {
             if (n <= 0 || n >= KEY_MAX) {
@@ -449,13 +492,29 @@ int main(int argc, char **argv) {
         }
         if (!strcmp(argv[1], "ask") && argc == 3)
             ok = ask(argv[2], "", n);
-        else if (nebius || (!strcmp(argv[1], "desktop") && argc == 2)) {
+        else if (wat || nebius || (!strcmp(argv[1], "desktop") && argc == 2)) {
             static char input[16385];
-            size_t len = fread(input, 1, sizeof input - 1, stdin);
+            frame("STAGE:input");
+            size_t len = 0;
+            while (len < sizeof input - 1) {
+                ssize_t nr = read(STDIN_FILENO, input + len, sizeof input - 1 - len);
+                if (nr < 0 && errno == EINTR)
+                    continue;
+                if (nr <= 0) {
+                    if (nr < 0) len = 0;
+                    break;
+                }
+                len += (size_t)nr;
+            }
             char *ctx = memchr(input, '\n', len);
-            if (ctx) {
+            if (wat) {
+                ok = ask(input, "", n);
+            } else if (ctx) {
                 *ctx++ = 0;
                 ok = ask(input, ctx, n);
+            } else {
+                frame("KUI_ERR:Gateway input missing or unreadable");
+                frame("KUI_END");
             }
         } else if (n < 0)
             notice("Vault unavailable or damaged");

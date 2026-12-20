@@ -51,7 +51,10 @@ impl Endpoint {
 impl TaskSlot {
     fn waits_on_desktop(&self) -> bool {
         let f = unsafe { &*(self.saved_rsp as *const TrapFrame) };
-        self.terminal_fd(f.rdi).is_some()
+        self.files
+            .as_ref()
+            .is_some_and(|files| files.control_tty(f.rdi).is_some())
+            || self.terminal_fd(f.rdi).is_some()
     }
     fn terminal_fd(&self, fd: u64) -> Option<u8> {
         let t = self.tty.as_ref()?;
@@ -138,10 +141,13 @@ impl Scheduler {
                         },
                     ));
                 }
-                f.rax = abi(result);
                 if result.is_ok() {
+                    if let Some((sid, pgid, sig)) = p.take_signal() {
+                        self.terminal_signal(f, sid, pgid, sig);
+                    }
                     self.wake_ptys();
                 }
+                f.rax = abi(result);
                 return Some(rsp);
             }
         }
@@ -151,6 +157,27 @@ impl Scheduler {
                 return Some(set_error(f, rsp, vfs::EINVAL));
             }
             return Some(self.switch(rsp, TaskState::Request));
+        }
+        if let Some(access) = task
+            .files
+            .as_ref()
+            .and_then(|files| files.control_tty(f.rdi))
+        {
+            let (input, output) = (tty.binding.input, tty.binding.output);
+            match (f.rax, access) {
+                (0, 0 | 2) if input => match task.desktop_read(f) {
+                    Some(n) => f.rax = n as u64,
+                    None => return Some(self.switch(rsp, TaskState::TtyRead)),
+                },
+                (1, 1 | 2) if output => match task.tty_write(f) {
+                    None => return Some(self.switch(rsp, TaskState::TtyWrite)),
+                    Some(n) => f.rax = n,
+                },
+                (16, _) => f.rax = abi(task.terminal_ioctl(f, None)),
+                (0 | 1, _) => return Some(set_error(f, rsp, vfs::EBADF)),
+                _ => return None,
+            }
+            return Some(rsp);
         }
         let stream = task.terminal_fd(f.rdi)?;
         match (f.rax, stream) {

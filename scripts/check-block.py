@@ -2,10 +2,9 @@
 
 import argparse
 import os
-from pathlib import Path
 import subprocess
 import tempfile
-
+from pathlib import Path
 
 DEVICES = {
     "virtio": ["virtio-blk-pci,disable-legacy=on,queue-size=8"],
@@ -49,7 +48,7 @@ def boot(iso, kind, large):
             command += ["-device", controller]
         command += ["-device", f"{device},drive=home,serial=kui-home"]
         try:
-            result = subprocess.run(command, stdout=subprocess.PIPE, timeout=60)
+            result = subprocess.run(command, stdout=subprocess.PIPE, timeout=60, check=False)
         except subprocess.TimeoutExpired as error:
             raise SystemExit((error.stdout or b"").decode(errors="replace") + f"\n{kind} timed out")
         log = result.stdout.decode(errors="replace")

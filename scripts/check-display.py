@@ -1,9 +1,10 @@
 """Verify SVGA II drawing, xHCI absolute input, blanking and wake in a guest."""
-from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 out = Path("build/display").resolve()
@@ -13,7 +14,7 @@ devices = ("-vga", "vmware", "-device", "qemu-xhci,id=xhci",
 
 
 def pixels(name):
-    return subprocess.check_output(["magick", str(snap(name)), "-depth", "8", "rgb:-"])
+    return subprocess.check_output([shutil.which("magick") or "convert", str(snap(name)), "-depth", "8", "rgb:-"])
 
 
 with tempfile.TemporaryDirectory() as folder:
@@ -27,8 +28,8 @@ with tempfile.TemporaryDirectory() as folder:
         time.sleep(.5)
         assert not any(pixels("blank"))
         rpc("input-send-event", events=[
-            dict(type="abs",data=dict(axis="x",value=8192)),
-            dict(type="abs",data=dict(axis="y",value=8192))])
+            {"type": "abs","data": {"axis": "x","value": 8192}},
+            {"type": "abs","data": {"axis": "y","value": 8192}}])
         time.sleep(.4)
         assert any(pixels("awake"))
         log=(out/"svga.log").read_text()

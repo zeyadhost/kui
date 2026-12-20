@@ -3,6 +3,7 @@
 //! layout crosses the device boundary. Numbers below are wire offsets.
 use super::association::{self, Band, Beacon, Exchange};
 use super::firmware::{word, Result};
+use super::regulatory::{BoardProfile, ChannelPlan};
 use super::{survey::Survey, wpa};
 use alloc::{format, vec::Vec};
 use zeroize::Zeroizing;
@@ -88,25 +89,28 @@ pub fn aux() -> [u8; 48] {
 
 const CAPACITY: usize = 52;
 pub const TAIL: usize = 48 + 8 * CAPACITY;
-pub fn config(mac: [u8; 6]) -> [u8; 36 + CAPACITY] {
+pub fn config(mac: [u8; 6], plan: &ChannelPlan) -> [u8; 36 + CAPACITY] {
     let mut body = [0; 36 + CAPACITY];
     // Linux mvm/scan.c iwl_mvm_fill_scan_config_v1 lists both bands
     // in one config. Version 7 channel descriptors carry the channel number.
-    let channels = Band::ALL.into_iter().flat_map(Band::channels);
-    let count = channels.clone().count();
+    let channels = Band::ALL.into_iter().flat_map(|band| plan.channels(band));
+    let count = Band::ALL
+        .into_iter()
+        .map(|b| plan.channels(b).count())
+        .sum::<usize>();
     put(&mut body, 0, 0x2ef09 | ((count as u32) << 26));
-    put(&mut body, 4, 3);
-    put(&mut body, 8, 3);
+    put(&mut body, 4, plan.tx.into());
+    put(&mut body, 8, plan.rx.into());
     put(&mut body, 12, 0x0fff0fff);
     body[24..28].copy_from_slice(&[10, 110, 44, 90]);
     body[28..34].copy_from_slice(&mac);
     body[34] = 1;
-    for (n, &channel) in channels.enumerate() {
+    for (n, channel) in channels.enumerate() {
         body[36 + n] = channel;
     }
     body
 }
-pub fn scan(band: Band) -> [u8; TAIL + 1220] {
+pub fn scan(band: Band, plan: &ChannelPlan) -> [u8; TAIL + 1220] {
     let mut body = [0; TAIL + 1220];
     put(&mut body, 8, 2);
     // Passive, pass all, iteration complete, adaptive dwell. No probe
@@ -114,8 +118,8 @@ pub fn scan(band: Band) -> [u8; TAIL + 1220] {
     put(&mut body, 12, 0x202c);
     body[16..24].copy_from_slice(&[10, 110, 44, 2, 10, 0, 44, 1]);
     put(&mut body, 40, 2);
-    body[45] = band.channels().len() as u8;
-    for (n, &channel) in band.channels().iter().enumerate() {
+    body[45] = plan.channels(band).count() as u8;
+    for (n, channel) in plan.channels(band).enumerate() {
         body[48 + 8 * n + 4] = channel;
         body[48 + 8 * n + 5] = 1;
     }
@@ -126,14 +130,14 @@ pub fn scan(band: Band) -> [u8; TAIL + 1220] {
 // OpenBSD if_iwmreg.h iwm_rx_phy_info, iwm_rx_mpdu_res_start and
 // NetBSD if_iwm.c iwm_get_signal_strength. Energy is the magnitude in dBm.
 pub fn signal(data: &[u8]) -> Option<(u16, i16)> {
-    let channel = u16::from_le_bytes(data.get(22..24)?.try_into().ok()?);
+    let data = data.get(..68)?; // require the full legacy PHY notification
+    let channel = u16::from_le_bytes(data[22..24].try_into().ok()?);
     let energy = data
         .get(28..31)?
         .iter()
         .copied()
         .filter(|n| *n != 0)
         .min()?;
-    Band::for_channel(channel)?;
     Some((channel, -i16::from(energy)))
 }
 // At most one incoming EAPOL-Key. M1 can share the association RX page,
@@ -175,6 +179,27 @@ impl KeyEvents {
     }
 }
 
+// OpenBSD iwm_mcc_chub_notif and Linux v6.12 iwl_mcc_chub_notif:
+// LE16 MCC, source byte, reserved byte. Geo belongs to the 0xc8 reply.
+// Coalesce bursts without retaining a DMA payload or logging inside page().
+struct Chub {
+    id: u16,
+    flags: u32,
+    len: usize,
+    fields: Option<(u16, u8)>,
+    count: u32,
+}
+
+// The log can be drained independently of the decision to refresh.
+// A CHUB identity is only for matching duplicates, never a channel grant.
+#[derive(Default)]
+enum PolicyHint {
+    #[default]
+    Clear,
+    Pending(Option<(u16, u8)>),
+    Refreshed((u16, u8)),
+}
+
 // FreeBSD if_iwm.c iwm_handle_rxb, OpenBSD if_iwmreg.h iwm_rx_packet.
 // A completed page may contain several 64-byte-aligned notifications.
 // Keep asynchronous events even if they arrive beside a command response.
@@ -192,8 +217,16 @@ pub struct Events {
     auth_retried: bool,
     pub keys: Option<KeyEvents>,
     pub data: Option<super::ccmp::Probe>,
-    phy_gp2: u32,
+    plan: Option<ChannelPlan>,
+    chub: Option<Chub>,
+    hint: PolicyHint,
+    tx_armed: bool,
+    primary: Option<u16>,
+    epoch: u32,
+    capture: Option<(u16, u8, usize)>,
+    pub reply: Option<Vec<u8>>,
     pub session_active: bool,
+    pub disconnect: Option<(&'static str, u16)>,
     session_uid: Option<u32>,
     // Preserve the two replies independently of later packets on the same page.
     add_reply: Option<[u32; 4]>,
@@ -201,17 +234,105 @@ pub struct Events {
     pub last_len: usize,
     pub pending: Option<(u16, u8)>,
     pub last: u16,
-    pub status: u32,
-    phy: Option<(u16, i16)>,
+    phy: Option<(u16, i16, u32, u32)>,
 }
 impl Events {
+    // Only these two read-only commands may copy a bounded reply from DMA.
+    pub fn expect_reply(&mut self, id: u16, slot: u8) -> Result<()> {
+        let limit = match id {
+            0x88 => 8 + 2048,
+            0xc8 => 16 + 51 * 4,
+            _ => return Err("unexpected reply command"),
+        };
+        if self.pending.is_some() || self.capture.is_some() || self.reply.is_some() {
+            return Err("command still pending");
+        }
+        if id == 0xc8 && self.tx_armed {
+            return Err("cannot refresh an active station");
+        }
+        self.capture = Some((id, slot, limit));
+        Ok(())
+    }
+
+    pub fn log_chub(&mut self, log: &mut dyn FnMut(&str)) {
+        if let Some(n) = self.chub.take() {
+            let fields = match n.fields {
+                Some((mcc, source)) => format!("mcc={mcc:04x} source={source}"),
+                None => "mcc=? source=?".into(),
+            };
+            log(&format!(
+                "wifi: CHUB id={:04x} flags={:08x} len={} {fields} n={}",
+                n.id, n.flags, n.len, n.count
+            ));
+        }
+    }
+
+    pub fn needs_profile(&self) -> bool {
+        matches!(self.hint, PolicyHint::Pending(_))
+    }
+
+    // Consume the matched Q0 reply only after the entire RX page. A valid
+    // GET_CURRENT covers the burst of hints received through that page.
+    // Do not clear a pending refresh on submission, timeout or bad policy.
+    pub fn finish_join_refresh(
+        &mut self,
+        board: &BoardProfile,
+        indoor: bool,
+    ) -> Result<ChannelPlan> {
+        let reply = self.reply.take().ok_or("missing MCC refresh reply")?;
+        let plan = board.plan(Some(&reply), indoor)?;
+        self.hint = match self.hint {
+            PolicyHint::Pending(Some(fields)) => PolicyHint::Refreshed(fields),
+            _ => PolicyHint::Clear,
+        };
+        Ok(plan)
+    }
+
+    pub fn arm_station(&mut self, ap: &mut Beacon, plan: &ChannelPlan) -> Result<()> {
+        if self.needs_profile() || self.capture.is_some() || self.reply.is_some() {
+            return Err("MCC profile unsettled. Rescan before joining.");
+        }
+        ap.authorize(plan)?;
+        self.tx_armed = true;
+        Ok(())
+    }
+
+    pub fn check_tx(&self) -> Result<()> {
+        if !self.tx_armed {
+            return Err("station has no authorized channel");
+        }
+        self.check_policy()
+    }
+
+    pub fn check_policy(&self) -> Result<()> {
+        if self.tx_armed && self.needs_profile() {
+            return Err("MCC update during connection. Rescan before joining.");
+        }
+        Ok(())
+    }
+
+    fn reset_phy(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.phy = None;
+        self.primary = None;
+    }
+
+    pub fn begin_station(&mut self, primary: u16) {
+        self.reset_phy();
+        self.primary = Some(primary);
+    }
+
     // Reuse the firmware scan slot only after its completion notification.
-    pub fn begin_scan(&mut self, band: Band) -> Result<()> {
+    pub fn begin_scan(&mut self, band: Band, plan: &ChannelPlan) -> Result<()> {
         if self.scanning {
             return Err("previous scan still active");
         }
+        if plan.channels(band).next().is_none() {
+            return Err("empty scan pass");
+        }
         self.complete = false;
-        self.phy = None;
+        self.reset_phy();
+        self.plan = Some(plan.clone());
         self.scan_band = band;
         self.scanning = true;
         Ok(())
@@ -266,8 +387,9 @@ impl Events {
             return Err("time event not executed");
         }
         // A successful END retires the temporary association protection.
-        // Once DHCP is complete the associated MAC owns the channel.
-        if action == 2 && self.data.as_ref().is_some_and(|p| p.online()) {
+        // The associated MAC owns the channel after M4 and key installation.
+        // DHCP can outlive the 2000 TU protection window.
+        if action == 2 && self.data.is_some() {
             self.session_uid = None;
             return Ok(());
         }
@@ -288,12 +410,20 @@ impl Events {
             ));
         }
         if let Some([gp2, session, uid, mac, action, status]) = self.notification.take() {
+            if action & 2 != 0 {
+                log("wifi: association TIME END");
+            }
             log(&format!("wifi: TE notify gp2={gp2} session={session} uid={uid} mac_ctx={mac} action={action:#x} status={status}"));
         }
     }
 
     pub fn begin_exchange(&mut self, exchange: Exchange) {
-        self.phy = None;
+        // Only coalesce a delayed duplicate during pre-auth PHY/MAC setup.
+        // From the first auth TX onwards even an identical hint stops TX.
+        if matches!(self.hint, PolicyHint::Refreshed(_)) {
+            self.hint = PolicyHint::Clear;
+        }
+        self.begin_station(exchange.channel);
         self.exchange_frames = 0;
         self.exchange = Some(exchange);
     }
@@ -333,19 +463,23 @@ impl Events {
         if self.exchange.is_some() {
             self.exchange_frames = self.exchange_frames.saturating_add(1);
         }
-        let Some((channel, dbm)) = self.phy.take() else {
+        let Some((channel, dbm, gp2, _)) = self.phy.filter(|p| p.3 == self.epoch) else {
+            if let Some(probe) = &mut self.data {
+                probe.rx.missing_phy = probe.rx.missing_phy.saturating_add(1);
+            }
             return Ok(());
         };
         if let Some(probe) = &mut self.data {
-            if probe.disconnected(data, channel) {
+            if let Some(reason) = probe.disconnect_reason(data, channel) {
+                self.disconnect = Some(reason);
                 return Err("AP disconnected station");
             }
             probe.receive(data, channel);
             return Ok(());
         }
         if self.scanning {
-            if Band::for_channel(channel) == Some(self.scan_band) {
-                self.survey.observe(data, channel, dbm, self.phy_gp2);
+            if let Some(plan) = &self.plan {
+                self.survey.observe(data, channel, dbm, gp2, plan);
             }
         } else if let Some(exchange) = &mut self.exchange {
             exchange.reply(data, channel);
@@ -372,15 +506,20 @@ impl Events {
             let id = u16::from_le_bytes([page[4], page[5]]);
             self.last = id;
             self.last_len = data.len();
-            self.status = word(data, 0).unwrap_or(0);
             if id == 2 {
                 return Err("firmware error response");
             }
             if page[7] == 0 && self.pending == Some((id, page[6])) {
-                if id == 0x17 && (data.len() != 4 || self.status != 1) {
+                if let Some((cmd, slot, limit)) = self.capture.take() {
+                    if (cmd, slot) != (id, page[6]) || data.len() > limit {
+                        return Err("invalid command reply");
+                    }
+                    self.reply = Some(data.to_vec());
+                }
+                if id == 0x17 && (data.len() != 4 || word(data, 0)? != 1) {
                     return Err("CCMP station key rejected");
                 }
-                if id == 0x18 && (data.len() < 4 || self.status & 0xff != 1) {
+                if id == 0x18 && (data.len() < 4 || word(data, 0)? & 0xff != 1) {
                     return Err("station status");
                 }
                 if id == 0x2b && word(data, 0)? != 0 {
@@ -425,8 +564,19 @@ impl Events {
                         || self.keys.is_some()
                         || self.data.is_some() =>
                     {
-                        self.phy = signal(data);
-                        self.phy_gp2 = word(data, 4).unwrap_or(0);
+                        // One PHY can describe several MPDUs. A malformed or
+                        // out-of-pass notification invalidates the old sample.
+                        self.phy = signal(data).and_then(|(ch, dbm)| {
+                            let allowed = if self.scanning {
+                                self.plan
+                                    .as_ref()?
+                                    .get(ch)
+                                    .is_some_and(|c| c.may_listen && c.band == self.scan_band)
+                            } else {
+                                self.primary == Some(ch)
+                            };
+                            allowed.then_some((ch, dbm, word(data, 4).ok()?, self.epoch))
+                        });
                     }
                     0xc1 => self.mpdu(data)?,
                     // iwl_umac_scan_complete, UID zero. An iteration or a beacon
@@ -437,7 +587,26 @@ impl Events {
                         }
                         self.complete = true;
                         self.scanning = false;
-                        self.phy = None;
+                        self.reset_phy();
+                        self.plan = None;
+                    }
+                    0xc9 | 0x1c9 => {
+                        // A hint, never a channel grant. Finish this page
+                        // (including Q0 replies) and all passive scan passes.
+                        let fields = match data {
+                            [lo, hi, source, _] => Some((u16::from_le_bytes([*lo, *hi]), *source)),
+                            _ => None,
+                        };
+                        if !matches!(self.hint, PolicyHint::Refreshed(id) if Some(id) == fields) {
+                            self.hint = PolicyHint::Pending(fields);
+                        }
+                        self.chub = Some(Chub {
+                            id,
+                            flags: raw & !0x3fff,
+                            len: data.len(),
+                            fields,
+                            count: self.chub.as_ref().map_or(1, |n| n.count.saturating_add(1)),
+                        });
                     }
                     0x2a => self.time_event_notice(data)?,
                     _ => {}

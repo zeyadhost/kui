@@ -1,6 +1,4 @@
 """Offline desktop checks. Run via check-https.py --monid-tools for a private CA and guest."""
-from contextlib import contextmanager
-from pathlib import Path
 import json
 import re
 import select
@@ -8,6 +6,8 @@ import shutil
 import struct
 import subprocess
 import time
+from contextlib import contextmanager
+from pathlib import Path
 
 OUT = Path("build/monid-tools").resolve()
 TARGETS = {
@@ -23,17 +23,17 @@ TERMS = {"weather": "cairo", "help": "implicit declaration", "answers": 12345,
 
 def params(app, term):
     if app == "weather":
-        return dict(body=dict(place=term, days=7))
+        return {"body": {"place": term, "days": 7}}
     if app == "issues":
         owner, repo = term.split("/")
-        fields = dict(owner=owner, repo=repo, state="open", limit=7)
+        fields = {"owner": owner, "repo": repo, "state": "open", "limit": 7}
     elif app == "answers":
-        fields = dict(question_id=term, limit=7)
+        fields = {"question_id": term, "limit": 7}
     elif app == "help":
-        fields = dict(q=term, limit=7)
+        fields = {"q": term, "limit": 7}
     else:
-        fields = dict(query=term, sort="relevance", filter="posts", trim=True)
-    return dict(queryParams=fields)
+        fields = {"query": term, "sort": "relevance", "filter": "posts", "trim": True}
+    return {"queryParams": fields}
 
 
 def visible(pixels, text):
@@ -61,7 +61,7 @@ def visible(pixels, text):
         assert ink
         pattern = [bytes(1 if a >= 210 else 0 if a <= 20 else ord(".") for a in row[1:pen-1])
                    for row in rows[ink[0]:ink[-1]+1]]
-        gap = (".{%d}" % (width - len(pattern[0]))).encode()
+        gap = f".{{{width - len(pattern[0])}}}".encode()
         if re.search(gap.join(pattern), mask):
             return True
     return False
@@ -95,15 +95,15 @@ def check(boot, temp, devices, iso, editor, disk, token, udp, tcp, context):
         sock, _ = tcp.accept()
         sock.settimeout(6)
         provider, endpoint, quote = TARGETS[app]
-        expected = dict(provider=provider, endpoint=endpoint)
-        result = dict(expected, price=dict(type=kind, amount=dict(
-            currency="USD", value=(price or quote)/1_000_000)))
+        expected = {"provider": provider, "endpoint": endpoint}
+        result = dict(expected, price={"type": kind, "amount": {
+            "currency": "USD", "value": (price or quote)/1_000_000}})
         if op == "run":
             expected.update(input=params(app, term or TERMS[app]), maxCost=quote/1_000_000)
             billed = 949 if app == "weather" else quote
-            result.update(status="COMPLETED", providerResponse=dict(httpStatus=200),
-                          output=output, billing=dict(reportedCost=dict(
-                              currency="USD", unit="MICRO_DOLLAR", value=billed)))
+            result.update(status="COMPLETED", providerResponse={"httpStatus": 200},
+                          output=output, billing={"reportedCost": {
+                              "currency": "USD", "unit": "MICRO_DOLLAR", "value": billed}})
         with sock, context.wrap_socket(sock, server_side=True) as tls, tls.makefile("rb") as src:
             assert src.readline() == f"POST /v1/{op} HTTP/1.1\r\n".encode()
             headers = dict(line.rstrip().split(b": ", 1) for line in iter(src.readline, b"\r\n"))
@@ -162,12 +162,12 @@ def check(boot, temp, devices, iso, editor, disk, token, udp, tcp, context):
         submit(TERMS["weather"])
         snap("pending")
         exchange("weather", "inspect")
-        days = [dict(date=f"2026-12-{19+i}", weather=w, temp_max=t, precipitation_chance=r)
+        days = [{"date": f"2026-12-{19+i}", "weather": w, "temp_max": t, "precipitation_chance": r}
                 for i, (t, r, w) in enumerate([(30.2, 12, "Clear"), (28, 28, "Cloudy"),
                                                 (21, 72, "Rain"), (22, 60, "Rain"),
                                                 (25, 32, "Cloudy"), (26, 18, "Clear"),
                                                 (28, 6, "Clear")])]
-        exchange("weather", "run", output=dict(rows=days))
+        exchange("weather", "run", output={"rows": days})
         see("forecast", "Verified $0.000950", "Charged $0.000949", "Clear")
         keys("ret", "up", "pgdn")
         see("filtered", "Charged $0.000949")
@@ -187,21 +187,21 @@ def check(boot, temp, devices, iso, editor, disk, token, udp, tcp, context):
         launch("help")
         submit(TERMS["help"])
         exchange("help", "inspect")
-        questions = [dict(question_id=12345, title="<b>Header</b> &amp; declarations",
-                          score=13, answer_count=2),
-                     dict(question_id=12346, title="How do function prototypes work?",
-                          score=4, answer_count=1)]
-        exchange("help", "run", output=dict(questions=questions))
+        questions = [{"question_id": 12345, "title": "<b>Header</b> &amp; declarations",
+                          "score": 13, "answer_count": 2},
+                     {"question_id": 12346, "title": "How do function prototypes work?",
+                          "score": 4, "answer_count": 1}]
+        exchange("help", "run", output={"questions": questions})
         see("questions", "Verified $0.000150", "Header & declarations")
         keys("ret", "down", "up", "tab")
         quiet()
         keys("ret", "ret")
         exchange("answers", "inspect")
-        answers = [dict(answer_id=87, score=16, is_accepted=True,
-                        body="<p>Include the header before calling the function.</p>"),
-                   dict(answer_id=91, score=5, is_accepted=False,
-                        body="<code>@Run(other)</code> must be inert display text.")]
-        exchange("answers", "run", output=dict(answers=answers))
+        answers = [{"answer_id": 87, "score": 16, "is_accepted": True,
+                        "body": "<p>Include the header before calling the function.</p>"},
+                   {"answer_id": 91, "score": 5, "is_accepted": False,
+                        "body": "<code>@Run(other)</code> must be inert display text."}]
+        exchange("answers", "run", output={"answers": answers})
         see("answers", "Charged $0.000150", "Include the header")
         keys("down")
         see("untrusted", "@Run(other)")
@@ -211,9 +211,9 @@ def check(boot, temp, devices, iso, editor, disk, token, udp, tcp, context):
         launch("issues")
         submit(TERMS["issues"])
         exchange("issues", "inspect")
-        issues = [dict(number=321, title="<b>Fix cursor</b> &amp; wrap", comments=8, state="open", is_pull_request=False),
-                  dict(number=322, title="Improve startup", comments=2, state="open", is_pull_request=True)]
-        exchange("issues", "run", output=dict(issues=issues))
+        issues = [{"number": 321, "title": "<b>Fix cursor</b> &amp; wrap", "comments": 8, "state": "open", "is_pull_request": False},
+                  {"number": 322, "title": "Improve startup", "comments": 2, "state": "open", "is_pull_request": True}]
+        exchange("issues", "run", output={"issues": issues})
         see("issues", "Charged $0.000150", "Fix cursor & wrap")
         keys("ret", "down")
         see("pull-request", "Pull request", "Improve startup")
@@ -230,8 +230,8 @@ def check(boot, temp, devices, iso, editor, disk, token, udp, tcp, context):
         launch("reddit")
         submit(TERMS["reddit"])
         exchange("reddit", "inspect")
-        exchange("reddit", "run", output=dict(posts=[dict(
-            title="The fifth slot", author="guest", subreddit="osdev", score=1)]))
+        exchange("reddit", "run", output={"posts": [{
+            "title": "The fifth slot", "author": "guest", "subreddit": "osdev", "score": 1}]})
         see("last-slot", "The fifth slot")
         keys("esc")
         launch("weather")
@@ -247,16 +247,16 @@ def check(boot, temp, devices, iso, editor, disk, token, udp, tcp, context):
     with session("refusals") as (keys, snap):
         launch("weather")
         for term, options, error in [
-                ("berlin", dict(price=951), "Price changed"),
-                ("paris", dict(kind="PER_RESULT"), "fixed-price")]:
+                ("berlin", {"price": 951}, "Price changed"),
+                ("paris", {"kind": "PER_RESULT"}, "fixed-price")]:
             submit(term)
             exchange("weather", "inspect", **options)
             see(term, "Sample", error)
             quiet()
         for term, output, message in [
-                ("rome", dict(rows=[]), "No results"),
-                ("oslo", dict(rows=[{"date": "bad"}]), "Malformed"),
-                ("nice", dict(rows=[], padding="x" * 262144), "too large")]:
+                ("rome", {"rows": []}, "No results"),
+                ("oslo", {"rows": [{"date": "bad"}]}, "Malformed"),
+                ("nice", {"rows": [], "padding": "x" * 262144}, "too large")]:
             submit(term)
             exchange("weather", "inspect")
             exchange("weather", "run", term, output=output)

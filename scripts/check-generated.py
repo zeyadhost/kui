@@ -1,11 +1,11 @@
 """Exercise streamed OpenUI states in the default 1280x720 Compact guest."""
-from pathlib import Path
 import runpy
 import shutil
 import socket
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 from compact_pixels import colour, contrast, symbol
 

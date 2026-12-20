@@ -15,9 +15,10 @@ jobs:
       - uses: actions/checkout@v6
       - run: rustup target add x86_64-unknown-none
       - run: make check
-      - run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 xorriso imagemagick ovmf lua5.4
+      - run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 xorriso imagemagick ovmf lua5.4 openssh-client
       - run: lua5.4 openui-lua/test.lua
       - run: make check-desktop
+      - run: python3 scripts/check-ssh.py
       - run: make check-kernel
       - run: KUI_NO_ACPI=1 KUI_NO_AVX=1 python3 scripts/check-kernel.py
       - run: make check-install

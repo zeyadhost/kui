@@ -1,10 +1,8 @@
 """Boot the lab HTTPS client over a disposable virtio link and a local CA."""
-from pathlib import Path
 import json
 import os
 import runpy
 import secrets
-import time
 import shutil
 import socket
 import ssl
@@ -12,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 # Replace the absent-device exit only in a temporary kernel. Emulate the
@@ -262,8 +262,8 @@ def pages_status(directory, headers, body, secret):
     } else if (kv.size) throw Error('unauthorized write');
     console.log(JSON.stringify([response.status,await response.text()]));
     """
-    data = dict(headers={k.decode(): v.decode() for k, v in headers.items()},
-                body=body.decode(), secret=secret)
+    data = {"headers": {k.decode(): v.decode() for k, v in headers.items()},
+            "body": body.decode(), "secret": secret}
     return json.loads(subprocess.check_output(["node", "--experimental-default-type=module",
                 "--input-type=module", "-e", handler], text=True, input=json.dumps(data),
                 cwd=directory, timeout=5))

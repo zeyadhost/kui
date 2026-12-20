@@ -1,12 +1,12 @@
 """Boot the dedicated self-test image without attaching any user disks."""
 import os
 import re
-import subprocess
 import struct
-import tempfile
+import subprocess
 import sys
-from pathlib import Path
+import tempfile
 import zlib
+from pathlib import Path
 
 
 def journal(disk, torn):
@@ -38,7 +38,8 @@ def report_faults(log):
                                 f"--stop-address={start + 32}", path], check=False)
 
 
-home = tempfile.NamedTemporaryFile()
+# Stays open for the whole run: QEMU opens it as its home disk on every boot.
+home = tempfile.NamedTemporaryFile()  # noqa: SIM115
 home.write(b"kui-home-volume-v1\n")
 home.seek(64)
 home.write(b"kui-home-test-only\n")
@@ -87,7 +88,7 @@ for ram, cpus in [(128, 1), (1024, 4)]:
         command += ["-drive", f"file={disk.name},format=raw,if=none,id=state",
                     "-device", "ide-hd,drive=state,bus=ide.0,unit=1,serial=kui-widget-state"]
         try:
-            run = subprocess.run(command, stdout=subprocess.PIPE, timeout=60)
+            run = subprocess.run(command, stdout=subprocess.PIPE, timeout=60, check=False)
         except subprocess.TimeoutExpired as error:
             log = (error.stdout or b"").decode(errors="replace")
             report_faults(log)

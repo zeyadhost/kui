@@ -19,6 +19,7 @@ impl KuiOs {
         match id {
             "events" => return "Event Recorder",
             "linux-demo" => return "Linux Program",
+            "openui3d" => return "OpenUI 3D",
             _ => {}
         }
         self.state

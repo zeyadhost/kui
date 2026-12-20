@@ -29,6 +29,7 @@ mod vm_tasks;
 #[cfg(feature = "lab-https")]
 pub(crate) mod wifi;
 mod terminal;
+pub(crate) mod wat;
 mod surface;
 
 use alloc::collections::BTreeMap;
@@ -160,6 +161,7 @@ pub struct KuiOs {
     desks: [desk::Desk; 3],
     boot_console: crate::gfx::boot_console::BootConsole,
     terminal: terminal::Terminal,
+    wat: Option<wat::Panel>,
     pub(crate) data: Result<&'static crate::drivers::data::Volume, &'static str>,
     file_request: u64,
     state: KernelState,
@@ -178,9 +180,12 @@ pub struct KuiOs {
     gateway_status: String,
     gateway_retry: String,
     gateway_stream: bool,
+    gateway_stage: &'static str,
+    gateway_saw_statement: bool,
     ai_linked: bool,
     rx_line: Vec<u8>,
     rx_line_overflow: bool,
+    raw_target: Option<crate::task::sched::tty::surface::Id>,
     widget_error: Option<String>,
     last_ping_tick: u64,
     last_rx_tick: u64,
@@ -246,6 +251,7 @@ impl KuiOs {
             desks: desk::windows(),
             boot_console,
             terminal: terminal::Terminal::new(),
+            wat: None,
             data: crate::drivers::data::mount(&pci_devices),
             file_request: 0,
             state: KernelState::new(pci_devices, linux, linux_text, ps2_ports, serial_present),
@@ -264,9 +270,12 @@ impl KuiOs {
             gateway_status: String::new(),
             gateway_retry: String::new(),
             gateway_stream: false,
+            gateway_stage: "startup",
+            gateway_saw_statement: false,
             ai_linked: false,
             rx_line: Vec::new(),
             rx_line_overflow: false,
+            raw_target: None,
             widget_error: None,
             last_ping_tick: 0,
             last_rx_tick: 0,
@@ -299,6 +308,7 @@ impl KuiOs {
         gateway::cancel_setup();
         #[cfg(feature = "lab-https")]
         self.wifi.dismiss();
+        self.wat = None;
         self.shell = DesktopShell::new(ps2::mouse_state().left);
         self.generation += 1;
         self.bridge_sync_pending = true;
@@ -424,6 +434,7 @@ impl KuiOs {
                 self.shell.inspector = Inspector::default();
                 ("System", initial().0)
             }
+            WindowKind::Wat => ("Wat  /  Terminal", self.center_window(660, 420)),
             WindowKind::Terminal => { self.terminal.start(); ("Terminal", self.center_window(684, 420)) },
             WindowKind::Monitor => (
                 "OpenUI",
@@ -510,6 +521,11 @@ impl KuiOs {
     }
 
     fn close(&mut self, id: usize) {
+        if self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Wat)
+            && !self.wat.as_ref().is_some_and(|p| p.running)
+        {
+            self.wat = None;
+        }
         #[cfg(feature = "lab-https")]
         if self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Wifi) {
             self.wifi.dismiss();
@@ -529,6 +545,9 @@ impl KuiOs {
         }
         if self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Terminal) {
             self.terminal.shutdown();
+            if let Some(panel) = self.shell.windows.iter().find(|w| w.kind == WindowKind::Wat).map(|w| w.id) {
+                self.close(panel);
+            }
         }
         if self.chrome_style == ChromeStyle::Compact
             && self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Run)
@@ -597,6 +616,11 @@ impl KuiOs {
     }
 
     fn open_app(&mut self, name: &str) {
+        if name == "openui3d" {
+            self.open_shell(WindowKind::Terminal);
+            self.terminal.type_text("openui3d\n");
+            return;
+        }
         if self.chrome_style == ChromeStyle::Compact && name == KERNEL_APP {
             self.open_shell(WindowKind::System);
             return;
@@ -623,13 +647,18 @@ impl KuiOs {
     }
 
     fn apps(&self) -> Vec<String> {
-        self.state
+        let mut apps: Vec<String> = self
+            .state
             .vfs
             .keys()
             .filter_map(|s| Some(s.strip_prefix("/apps/")?.strip_suffix(".oui")?.into()))
             .filter(|name: &String| self.state.installed_apps.get(name).is_none())
             .chain(self.state.installed_apps.entries().iter().map(|app| app.id.clone()))
-            .collect()
+            .collect();
+        if !apps.iter().any(|name| name == "openui3d") {
+            apps.push("openui3d".into());
+        }
+        apps
     }
 
     fn active_compact_run(&self) -> Option<usize> {
@@ -905,7 +934,12 @@ impl KuiOs {
         if local {
             let input = format!("{}\n{}", prompt.replace(['\r', '\n'], " "), ctx);
             self.gateway_stream = gateway::launch(if nebius { "nebius" } else { "desktop" }, input.into_bytes());
-            if !self.gateway_stream {
+            if self.gateway_stream {
+                self.gateway_stage = "startup";
+                self.gateway_saw_statement = false;
+                self.gateway_trace("started");
+            } else {
+                self.gateway_trace("launch failed");
                 self.handle_ai_line("KUI_ERR:Could not start Gateway");
                 self.handle_ai_line("KUI_END");
             }
@@ -926,7 +960,7 @@ impl KuiOs {
         #[cfg(feature = "lab-https")]
         if crate::wifi_desktop() {
             let active = self.wifi_active() && self.shell.menu.is_none() && !self.boot_console.visible();
-            self.wifi.poll(self.state.pci_devices(), active);
+            self.wifi.poll(self.state.pci_devices(), active, &mut self.boot_console);
         }
         let now = pic_pit::ticks();
         let hz = u64::from(pic_pit::timer_hz().max(1));
@@ -959,47 +993,113 @@ impl KuiOs {
                 self.close(w.id);
             }
         }
+        self.poll_wat();
         self.sync_surfaces();
         self.state.poll_stopwatch_recovery();
         self.sync_offline_workspace();
         self.state.run_tasks(now);
+        self.route_raw_input();
         while let Some(key) = ps2::pop_key() {
             self.handle_key(key);
         }
     }
 
+    // Only fixed lifecycle labels and numeric outcomes enter F1 and serial.
+    // STATUS, KEY, prompts, provider data and arbitrary error text stay private.
+    fn gateway_trace(&mut self, label: &str) {
+        let net = crate::net::stats();
+        let state = if !net.link_up { "down" } else if net.dhcp_bound { "bound" } else { "no lease" };
+        let line = format!("gateway: {label} [{} {state}]", crate::net::gateway_interface());
+        crate::serial_println!("{line}");
+        self.boot_console.record(line);
+    }
+
     fn poll_gateway(&mut self) {
-        for line in gateway::take() {
-            if let Some(text) = line.strip_prefix("RETRY:") {
+        let (frames, exit, fault_detail) = gateway::take();
+        for line in frames {
+            if let Some(stage) = line.strip_prefix("STAGE:") {
+                self.gateway_stage = match stage {
+                    "pairing" => "pairing",
+                    "credentials" => "credentials",
+                    "input" => "input",
+                    "DNS/TCP" => "DNS/TCP",
+                    "TLS" => "TLS",
+                    "connected" => "connected, POST sent",
+                    "DNS" => "DNS",
+                    "TCP" => "TCP",
+                    "reply timeout" => "reply timeout",
+                    "closing" => "closing",
+                    "wiping" => "wiping",
+                    "finish" => "finish",
+                    "error" => "error",
+                    "end" => "end",
+                    _ => continue,
+                };
+                self.gateway_trace(self.gateway_stage);
+            } else if let Some(value) = line.strip_prefix("HTTP:") {
+                if let Ok(code @ 100..=599) = value.parse::<u16>() {
+                    self.gateway_trace(&format!("HTTP {code}"));
+                }
+            } else if let Some(text) = line.strip_prefix("RETRY:") {
                 self.gateway_retry = text.into();
             } else if let Some(text) = line.strip_prefix("STATUS:") {
                 self.gateway_retry.clear();
                 self.gateway_status = text.into();
             } else if let Some(fp) = line.strip_prefix("KEY:") {
                 self.gateway_retry.clear();
+                self.gateway_trace("paired");
                 self.gateway_key = Some(fp.into());
                 self.gateway_status = "Paired with OpenUI Gateway".into();
             } else if line == "EMPTY" {
                 self.gateway_key = None;
-            } else if line == "EXIT" {
-                self.gateway_retry.clear();
-                if self.gateway_status.starts_with("kernelui.pages.dev/pair  ") {
-                    self.gateway_status = "Pairing stopped. Request a new code.".into();
-                }
-                if self.gateway_stream {
-                    self.handle_ai_line("KUI_ERR:Gateway stopped before completion");
-                    self.handle_ai_line("KUI_END");
-                    self.gateway_stream = false;
-                }
             } else if line == "KUI_BEGIN" {
                 if self.shell.stream_target.is_none() || self.gateway_stream {
                     self.gateway_stream = true;
+                    self.gateway_stage = "request";
+                    self.gateway_saw_statement = false;
+                    self.gateway_trace("request");
                     self.handle_ai_line(&line);
                 }
             } else if self.gateway_stream {
+                if line.starts_with("OUI:") && !self.gateway_saw_statement {
+                    self.gateway_saw_statement = true;
+                    self.gateway_stage = "stream";
+                    self.gateway_trace("first statement");
+                } else if line.starts_with("KUI_ERR:") {
+                    self.gateway_trace(&format!("error at {}", self.gateway_stage));
+                }
                 self.handle_ai_line(&line);
-                if line == "KUI_END" { self.gateway_stream = false; }
+                if line == "KUI_END" {
+                    self.gateway_stream = false;
+                    self.gateway_trace("end");
+                }
             }
+        }
+        if let Some(reason) = exit {
+            self.gateway_retry.clear();
+            let stage = self.gateway_stage;
+            if self.gateway_stream || !matches!(reason, gateway::Exit::Code(0)) {
+                self.gateway_trace(&format!("stopped at {stage}: {reason}"));
+                if let (gateway::Exit::Fault(vector), Some((rip, err, rsp, cr2))) =
+                    (&reason, fault_detail)
+                {
+                    self.gateway_trace(&format!(
+                        "fault vec={vector} rip={rip:#x} err={err:#x} rsp={rsp:#x} cr2={cr2:#x}"
+                    ));
+                }
+            } else {
+                self.gateway_trace("client finished");
+            }
+            if self.gateway_status.starts_with("kernelui.pages.dev/pair  ") {
+                self.gateway_status = format!("Pairing stopped ({reason}). Request a new code.");
+            }
+            if self.gateway_stream {
+                self.handle_ai_line(&format!("KUI_ERR:Gateway {stage}: {reason}"));
+                self.handle_ai_line("KUI_END");
+                self.gateway_stream = false;
+            }
+            self.gateway_stage = "startup";
+            self.gateway_saw_statement = false;
         }
     }
 
@@ -1567,6 +1667,16 @@ impl KuiOs {
             });
             return;
         }
+        // A raw client already received the physical transitions. Keep
+        // desktop escape routes available without forwarding a second copy.
+        if let Some((pid, _)) = self.raw_target {
+            match key {
+                KeyEvent::Interrupt => { crate::task::kill_user(pid); }
+                KeyEvent::Super => self.toggle_start(),
+                _ => {}
+            }
+            return;
+        }
         if key == KeyEvent::F1 {
             self.boot_console.navigate(Navigation::Open);
             return;
@@ -1587,6 +1697,7 @@ impl KuiOs {
             if key == KeyEvent::Escape { self.close(id); return; }
             if self.reddit.key(key) { return; }
         }
+        if self.wat_key(key) { return; }
         if self.desk_key(key) { return; }
         if key == KeyEvent::F3 {
             self.open_shell(WindowKind::Terminal);
@@ -1601,8 +1712,9 @@ impl KuiOs {
         }
         if let Some(WindowKind::Surface(pid))=self.active_id().and_then(|id|self.shell.windows.iter().find(|w|w.id==id).map(|w|w.kind)) {
             let code=match key {
-                KeyEvent::Escape=>Some(27),KeyEvent::Enter=>Some(13),
+                KeyEvent::Escape=>Some(27),KeyEvent::Enter=>Some(13),KeyEvent::Tab=>Some(9),
                 KeyEvent::Up=>Some(0x101),KeyEvent::Down=>Some(0x102),
+                KeyEvent::Left=>Some(0x103),KeyEvent::Right=>Some(0x104),
                 KeyEvent::Backspace=>Some(8),
                 KeyEvent::Char(c)=>Some(c as i32),
                 KeyEvent::Interrupt=>{crate::task::kill_user(pid.0);return},
@@ -1762,6 +1874,7 @@ impl KuiOs {
                     #[cfg(feature = "lab-https")]
                     WindowKind::Wifi => wifi::WIDTH,
                     WindowKind::Desk(_) => 680,
+                    WindowKind::Wat => 660,
                     WindowKind::Reddit => 600,
                     WindowKind::Files => 536,
                     WindowKind::Viewer(_) => 480,
@@ -1777,6 +1890,7 @@ impl KuiOs {
                     #[cfg(feature = "lab-https")]
                     WindowKind::Wifi => wifi::HEIGHT,
                     WindowKind::Desk(_) => 510,
+                    WindowKind::Wat => 420,
                     WindowKind::Reddit => 380,
                     WindowKind::Files => 320,
                     WindowKind::Viewer(_) => 240,
@@ -1894,6 +2008,7 @@ impl KuiOs {
             HitKind::TabSelect { tab_group, value } => {
                 self.shell.active_tabs.insert(tab_group, value);
             }
+            HitKind::Wat(action) => self.wat_action(id, action),
             HitKind::Desk(action) => self.desk_action(id, action, x),
             HitKind::RedditInput(view) => self.reddit.click(view, x),
             HitKind::RedditSearch => self.reddit.submit(),
@@ -1995,7 +2110,7 @@ impl KuiOs {
                     window == id && target.rect.contains(x, y)
                 }),
                 HitKind::Pin if self.chrome_style == ChromeStyle::Classic => down,
-                HitKind::Desk(_) | HitKind::RedditSearch | HitKind::RedditPage(_) | HitKind::Pin | HitKind::Action(_) | HitKind::RunSubmit | HitKind::RunExample(_) | HitKind::Close
+                HitKind::Wat(_) | HitKind::Desk(_) | HitKind::RedditSearch | HitKind::RedditPage(_) | HitKind::Pin | HitKind::Action(_) | HitKind::RunSubmit | HitKind::RunExample(_) | HitKind::Close
                 | HitKind::ConfirmPower | HitKind::Gateway(_) | HitKind::PreviewChoice(_) | HitKind::Review(_) => {
                     up && self.shell.pressed.is_some_and(|(window, x, y)| {
                         window == id && target.rect.contains(x, y)

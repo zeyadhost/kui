@@ -2,7 +2,7 @@
 //! an output pin. Use the first output stream and a two-entry cyclic BDL.
 use super::pci::PciDevice;
 use crate::{
-    arch::pic_pit,
+    arch::{gdt_idt::without_interrupts, pic_pit},
     mm::{paging, phys_to_virt, pmm},
 };
 use core::{
@@ -25,6 +25,7 @@ struct Hda {
     read: u8,
     codec: u8,
     stop_ms: u64,
+    stream_write: Option<usize>,
     level: u8,
     balance: i8,
 }
@@ -93,6 +94,7 @@ impl Hda {
             read: 0,
             codec: 0,
             stop_ms: 0,
+            stream_write: None,
             level: 75,
             balance: 0,
         };
@@ -215,6 +217,7 @@ impl Hda {
     }
     unsafe fn halt(&mut self) -> Option<()> {
         self.stop_ms = 0;
+        self.stream_write = None;
         put(self.stream, 0u8);
         wait(|| get::<u8>(self.stream) & 2 == 0)
     }
@@ -249,10 +252,9 @@ impl Hda {
                 true,
             );
         }
-        let balance = i32::from(self.balance);
-        let gains = [100 - balance.max(0), 100 + balance.min(0)];
+        let gains = self.gains();
         for (i, sample) in pcm[..count * 2].iter_mut().enumerate() {
-            *sample = (i32::from(*sample) * gains[i % 2] * i32::from(self.level) / 10000) as i16;
+            *sample = (i32::from(*sample) * gains[i % 2] / 10000) as i16;
         }
         let bdl = self.ring + 3072;
         let length = PCM_PAGES * 4096 / 2;
@@ -275,6 +277,60 @@ impl Hda {
         self.stop_ms = pic_pit::uptime_ms() + ms as u64 + 30;
         Some(())
     }
+
+    fn gains(&self) -> [i32; 2] {
+        let balance = i32::from(self.balance);
+        [
+            (100 - balance.max(0)) * i32::from(self.level),
+            (100 + balance.min(0)) * i32::from(self.level),
+        ]
+    }
+
+    // SDnLPIB reports DMA progress in bytes. Keep at most one second of
+    // audio in the 256 KiB ring, leaving a gap to distinguish an underrun.
+    unsafe fn queued_frames(&self) -> usize {
+        let Some(write) = self.stream_write else {
+            return 0;
+        };
+        let ring = PCM_PAGES * 4096;
+        let read = get::<u32>(self.stream + 4) as usize % ring;
+        let frames = (write + ring - read) % ring / 4;
+        if frames > RATE {
+            0
+        } else {
+            frames
+        }
+    }
+
+    unsafe fn stream_pcm(&mut self, bytes: &[u8]) -> Option<usize> {
+        let queued = self.queued_frames();
+        if bytes.is_empty() {
+            return Some(queued);
+        }
+        let frames = queued + bytes.len() / 4;
+        if frames > RATE {
+            return None;
+        }
+        let ms = (frames * 1000).div_ceil(RATE) as u32;
+        if queued == 0 {
+            // Start (or recover from starvation) with a cleared ring.
+            self.play(0, ms, 0, Some(bytes))?;
+            self.stream_write = Some(bytes.len());
+        } else {
+            let gains = self.gains();
+            let mut at = self.stream_write?;
+            for (i, pair) in bytes.chunks_exact(2).enumerate() {
+                let sample = i32::from(i16::from_le_bytes([pair[0], pair[1]]));
+                let scaled = (sample * gains[i % 2] / 10000) as i16;
+                write_volatile(phys_to_virt(self.pcm).add(at).cast::<i16>(), scaled);
+                at = (at + 2) % (PCM_PAGES * 4096);
+            }
+            fence(Ordering::SeqCst);
+            self.stream_write = Some(at);
+            self.stop_ms = pic_pit::uptime_ms() + u64::from(ms) + 30;
+        }
+        Some(frames)
+    }
 }
 pub fn init(devices: &[PciDevice]) -> bool {
     for dev in devices
@@ -288,45 +344,53 @@ pub fn init(devices: &[PciDevice]) -> bool {
     }
     false
 }
+// The desktop can be preempted by a process that immediately enters the
+// audio syscall with interrupts masked. Never suspend a DEVICE lock holder.
+// Keep discovery outside this helper: codec startup waits on timer ticks.
+fn with_device<T>(f: impl FnOnce(&mut Hda) -> Option<T>) -> Option<T> {
+    without_interrupts(|| {
+        let mut device = DEVICE.lock();
+        f(device.as_mut()?)
+    })
+}
+
 pub fn present() -> bool {
-    DEVICE.lock().is_some()
+    with_device(|_| Some(())).is_some()
 }
 pub fn play(hz: u32, ms: u32, wave: u8) -> bool {
-    DEVICE
-        .lock()
-        .as_mut()
-        .is_some_and(|d| unsafe { d.play(hz, ms, wave, None).is_some() })
+    with_device(|d| unsafe { d.play(hz, ms, wave, None) }).is_some()
 }
 pub fn pcm(bytes: &[u8]) -> bool {
     if bytes.len() % 4 != 0 || bytes.is_empty() || bytes.len() > RATE * 4 {
         return false;
     }
     let ms = (bytes.len() * 1000).div_ceil(RATE * 4) as u32;
-    DEVICE
-        .lock()
-        .as_mut()
-        .is_some_and(|d| unsafe { d.play(0, ms, 0, Some(bytes)).is_some() })
+    with_device(|d| unsafe { d.play(0, ms, 0, Some(bytes)) }).is_some()
+}
+pub fn stream_pcm(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() % 4 != 0 || bytes.len() > RATE * 4 {
+        return None;
+    }
+    with_device(|d| unsafe { d.stream_pcm(bytes) })
 }
 pub fn stop() {
-    if let Some(d) = DEVICE.lock().as_mut() {
-        unsafe {
-            let _ = d.halt();
-        }
-    }
+    let _ = with_device(|d| unsafe { d.halt() });
 }
 pub fn poll() {
-    if let Some(d) = DEVICE.lock().as_mut() {
-        if d.stop_ms != 0 && pic_pit::uptime_ms() >= d.stop_ms {
-            unsafe {
-                let _ = d.halt();
-            }
+    let _ = with_device(|d| unsafe {
+        if d.stop_ms != 0
+            && (pic_pit::uptime_ms() >= d.stop_ms
+                || (d.stream_write.is_some() && d.queued_frames() == 0))
+        {
+            d.halt()?;
         }
-    }
+        Some(())
+    });
 }
 pub fn set_output(level: u8, balance: i8) -> Option<u16> {
-    let mut g = DEVICE.lock();
-    let d = g.as_mut()?;
-    d.level = level.min(100);
-    d.balance = balance.clamp(-100, 100);
-    Some(u16::from_le_bytes([d.level, d.balance as u8]))
+    with_device(|d| {
+        d.level = level.min(100);
+        d.balance = balance.clamp(-100, 100);
+        Some(u16::from_le_bytes([d.level, d.balance as u8]))
+    })
 }

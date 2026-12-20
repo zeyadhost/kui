@@ -22,6 +22,7 @@ pub(super) const HEIGHT: i32 = 446;
 pub(crate) enum Action {
     Scan,
     Select(usize),
+    Page(bool),
     Back,
     Reveal,
     Connect,
@@ -32,6 +33,7 @@ pub(super) struct Panel {
     rows: Vec<Row>,
     current: Option<Row>,
     selected: usize,
+    page_size: usize,
     details: bool,
     password: Zeroizing<Vec<u8>>,
     reveal: bool,
@@ -58,6 +60,7 @@ impl Panel {
             rows: Vec::new(),
             current: None,
             selected: 0,
+            page_size: 1,
             details: false,
             password: Zeroizing::new(Vec::with_capacity(63)),
             reveal: false,
@@ -73,9 +76,7 @@ impl Panel {
     fn update_scan(&mut self) {
         let (mut rows, current) = desktop::take_scan();
         if let Some(active) = &current {
-            rows.retain(|row| {
-                row.name != active.name || (row.channel <= 11) != (active.channel <= 11)
-            });
+            rows.retain(|row| row.identity != active.identity);
             self.status = "Connected. Open Start > Gateway setup to pair.";
         } else {
             self.status = if rows.is_empty() {
@@ -96,7 +97,7 @@ impl Panel {
     fn editable(&self) -> bool {
         self.details
             && self.current.is_none()
-            && !desktop::ended()
+            && !desktop::quarantined()
             && self
                 .rows
                 .get(self.selected)
@@ -104,7 +105,7 @@ impl Panel {
     }
 
     pub(super) fn open(&mut self) {
-        if self.current.is_none() && !desktop::ended() {
+        if self.current.is_none() && !desktop::quarantined() {
             self.action(Action::Scan);
         }
     }
@@ -129,22 +130,32 @@ impl Panel {
             return;
         }
         match action {
-            Action::Scan if !desktop::ended() && self.current.is_none() => {
+            Action::Scan if !desktop::quarantined() && self.current.is_none() => {
                 self.dismiss();
                 self.schedule(action, "Scanning 2.4 and 5 GHz...");
+            }
+            Action::Page(next) if !self.details => {
+                self.selected = if next {
+                    let n = self.rows().count();
+                    (self.selected + self.page_size).min(n.saturating_sub(1))
+                } else {
+                    self.selected.saturating_sub(self.page_size)
+                };
             }
             Action::Select(index) if self.rows().nth(index).is_some() => {
                 self.dismiss();
                 self.selected = index;
                 self.details = true;
                 self.status = if self.editable() {
-                    "Enter connects. F2 shows or hides the passphrase."
+                    "Enter joins this access point. F2 shows or hides."
                 } else if self.current.is_some() && index == 0 {
                     "Connected. Signal is from the joining scan."
-                } else if self.current.is_some() || desktop::ended() {
-                    "Restart to join another network."
+                } else if desktop::quarantined() {
+                    "Radio stop failed. Restart before scanning."
+                } else if self.current.is_some() {
+                    "Disconnect before joining another network."
                 } else {
-                    "Only compatible WPA2-PSK / CCMP networks can be joined."
+                    blocked_reason(self.rows[index].security)
                 };
             }
             Action::Back => {
@@ -203,6 +214,13 @@ impl Panel {
             return true;
         }
         match key {
+            KeyEvent::PageUp => self.action(Action::Page(false)),
+            KeyEvent::PageDown => self.action(Action::Page(true)),
+            KeyEvent::Home => self.selected = 0,
+            KeyEvent::End => {
+                let n = self.rows().count();
+                self.selected = n.saturating_sub(1);
+            }
             KeyEvent::Up => self.selected = self.selected.saturating_sub(1),
             KeyEvent::Down => {
                 let n = self.rows().count();
@@ -217,18 +235,34 @@ impl Panel {
         true
     }
 
-    fn offline(&mut self) {
+    fn offline(&mut self, message: &'static str) {
         self.dismiss();
         self.current = None;
+        drop(desktop::take_scan());
+        self.rows.clear();
         self.selected = 0;
         net::forget_wifi_lease();
-        self.status = "Disconnected. Restart to connect again.";
+        self.status = if desktop::quarantined() {
+            "Radio stop failed. Restart before scanning."
+        } else {
+            message
+        };
     }
 
-    pub(super) fn poll(&mut self, devices: &[PciDevice], active: bool) {
+    pub(super) fn poll(
+        &mut self,
+        devices: &[PciDevice],
+        active: bool,
+        console: &mut crate::gfx::boot_console::BootConsole,
+    ) {
+        if let Some(line) = desktop::take_chub() {
+            console.record(line);
+        }
+        if let Some(reason) = desktop::take_link_error() {
+            console.record(alloc::format!("wifi: Intel 8260 offline: {reason}"));
+        }
         if self.current.is_some() && !desktop::link_up() {
-            self.offline();
-            self.status = "Link lost or lease expired. Restart to reconnect.";
+            self.offline("Link lost or lease expired. Press R to scan again.");
         }
         if !active {
             if self.details {
@@ -244,19 +278,23 @@ impl Panel {
         let Some(job) = self.job.take() else {
             return;
         };
+        let log = &mut |line: &str| {
+            crate::serial_println!("{line}");
+            console.record(line.into());
+        };
         let result = match job {
             Action::Disconnect => {
                 desktop::shutdown();
-                self.offline();
+                self.offline("Disconnected. Press R to scan again.");
                 return;
             }
-            Action::Scan => desktop::request(devices, None),
+            Action::Scan => desktop::request(devices, None, log),
             Action::Connect if self.editable() => {
                 let Some(row) = self.rows.get(self.selected) else {
                     self.dismiss();
                     return;
                 };
-                let result = desktop::request(devices, Some((row, &mut self.password)));
+                let result = desktop::request(devices, Some((row, &mut self.password)), log);
                 self.password.zeroize();
                 crate::drivers::ps2::clear_boot_keys();
                 result
@@ -264,16 +302,22 @@ impl Panel {
             _ => return,
         };
         if let Err(reason) = result {
-            if matches!(job, Action::Scan) {
-                self.rows.clear();
-                self.selected = 0;
+            if desktop::quarantined() {
+                self.offline("Radio stop failed. Restart before scanning.");
+                return;
+            }
+            // Keep the last list on a scan error. A join always performs a
+            // fresh scan and rechecks the SSID and security before any TX.
+            if matches!(job, Action::Scan) && !self.rows.is_empty() {
+                self.status = "Scan failed. Showing previous results. F1 for details.";
+                return;
             }
             self.status = match reason {
                 "M3 MIC failed" => "WPA2 key check failed. Check the passphrase and retry.",
                 "M3 timeout" => "M3 timeout. Check the passphrase and signal, then retry.",
-                "DHCP OFFER timeout" | "DHCP ACK timeout" | "DHCP NAK" => {
-                    "No DHCP lease. Check the access point and try again."
-                }
+                "DHCP OFFER timeout" => "DHCP OFFER timeout. No matching offer. F1 for details.",
+                "DHCP ACK timeout" => "DHCP ACK timeout. Offer received, no ACK. F1 for details.",
+                "DHCP NAK" => "DHCP NAK. Server refused the lease. F1 for details.",
                 "matching response timeout" => "The access point did not answer. Scan again.",
                 _ => reason,
             };
@@ -282,7 +326,7 @@ impl Panel {
         self.dismiss();
         self.update_scan();
         if matches!(job, Action::Connect) {
-            if net::init(devices, &mut |s| crate::serial_println!("{s}")) {
+            if net::init(devices, log) {
                 crate::home::set_resolver(net::stats().dns);
             } else {
                 self.status = "Intel 8260 offline. The lease was not installed.";
@@ -292,6 +336,9 @@ impl Panel {
 }
 
 fn label(row: &Row) -> Zeroizing<String> {
+    if row.name.is_empty() {
+        return Zeroizing::new("Hidden network".into());
+    }
     // Treat untrusted bytes as local display data only.
     Zeroizing::new(
         row.name
@@ -303,9 +350,34 @@ fn label(row: &Row) -> Zeroizing<String> {
 }
 fn security(row: &Row) -> &'static str {
     match row.security {
+        Security::ListenOnly => "Listen only",
         Security::Open => "Open",
         Security::Locked => "Locked",
+        Security::Wpa2 if row.transition() => "WPA2/3",
         Security::Wpa2 => "WPA2-PSK",
+        Security::Hidden => "Hidden",
+        Security::Sae => "WPA3-SAE",
+        Security::PmfRequired => "PMF req.",
+        Security::Enterprise => "802.1X",
+        Security::Cipher => "Cipher",
+        Security::Mode => "Mode",
+        Security::InvalidRsn => "Bad RSN",
+    }
+}
+
+fn blocked_reason(security: Security) -> &'static str {
+    match security {
+        Security::Hidden => "Hidden name. A visible network is required to join.",
+        Security::ListenOnly => "Listen only. Transmission is restricted on this channel.",
+        Security::Sae => "WPA3-SAE is unsupported. WPA2-PSK is required.",
+        Security::PmfRequired => "Mandatory protected management frames are unsupported.",
+        Security::Enterprise => "Enterprise authentication (802.1X) is unsupported.",
+        Security::Cipher => "Unsupported cipher. CCMP is required for WPA2.",
+        Security::Mode => "Unsupported network mode or mandatory rates.",
+        Security::InvalidRsn => "Invalid or unsupported security information (RSN).",
+        Security::Open => "Open networks are unsupported. WPA2-PSK is required.",
+        Security::Locked => "No compatible WPA2-PSK security advertised.",
+        Security::Wpa2 => "Select a network to view details.",
     }
 }
 
@@ -346,26 +418,28 @@ impl Panel {
             );
             fb.draw_text_clipped(x + 98, y + 6, w - 98, &label(row), p.text, true);
             c.style.rule(fb, x, y + 40, w);
-            let band = if row.channel <= 11 {
-                "2.4 GHz"
-            } else {
-                "5 GHz"
-            };
+            let band = if !row.high() { "2.4 GHz" } else { "5 GHz" };
             let mut detail = |i, title: &str, value: &str| {
                 fb.draw_text_clipped(x, y + 56 + i * 29, 144, title, p.muted, false);
                 fb.draw_text_clipped(x + 150, y + 56 + i * 29, w - 150, value, p.text, true);
             };
-            detail(0, "Band / channel", &format!("{band}  /  {}", row.channel));
+            detail(
+                0,
+                "Band / channel",
+                &format!("{band}  /  {}", row.identity.channel),
+            );
             detail(1, "Signal", &format!("{} dBm", row.dbm));
             detail(
                 2,
                 "Security",
-                if row.security == Security::Wpa2 {
-                    "WPA2-PSK / CCMP"
-                } else {
-                    security(row)
-                },
+                row.authentication().unwrap_or_else(|| security(row)),
             );
+            if self.current.is_none() || self.selected != 0 {
+                detail(3, "Mgmt. frames", row.protection());
+                if row.security == Security::ListenOnly {
+                    detail(4, "Channel", "Listen only");
+                }
+            }
             if self.current.is_some() && self.selected == 0 {
                 let stats = net::stats();
                 detail(3, "IPv4", &net::format_ipv4(stats.ip));
@@ -425,10 +499,41 @@ impl Panel {
         } else {
             "Available networks"
         };
+        // Leave space for the status rule and, when connected, the section
+        // heading. Keep absolute row indices for both keyboard and pointer.
+        let reserve = if connected { 28 } else { 0 };
+        self.page_size = ((bottom - 26 - y - 39 - reserve) / 34).max(1) as usize;
+        let total = self.rows().count();
+        let first = self.selected / self.page_size * self.page_size;
+        let end = (first + self.page_size).min(total);
+        let paged = total > self.page_size;
+        if paged {
+            for (next, offset, text, key, enabled) in [
+                (false, 308, "<", "wifi-prev", first > 0),
+                (true, 168, ">", "wifi-next", end < total),
+            ] {
+                c.button(
+                    fb,
+                    Rect::new(x + w - offset, y, 36, 28),
+                    text,
+                    key,
+                    ButtonRole::Normal,
+                    (!busy && enabled).then_some(HitKind::Wifi(Action::Page(next))),
+                );
+            }
+            fb.draw_text_clipped(
+                x + w - 264,
+                y + 6,
+                90,
+                &format!("{}-{end} / {total}", first + 1),
+                p.text,
+                false,
+            );
+        }
         fb.draw_text_clipped(
             x,
             y + 6,
-            w - 140,
+            w - if paged { 316 } else { 140 },
             title,
             if connected { p.ok } else { p.text },
             true,
@@ -448,11 +553,11 @@ impl Panel {
             },
             "wifi-action",
             ButtonRole::Normal,
-            (!busy && !desktop::ended()).then_some(HitKind::Wifi(action)),
+            (!busy && !desktop::quarantined()).then_some(HitKind::Wifi(action)),
         );
         let mut top = y + 39;
-        for (index, row) in self.rows().enumerate() {
-            if index == 1 && connected {
+        for (index, row) in self.rows().enumerate().skip(first).take(self.page_size) {
+            if index == first.max(1) && connected {
                 fb.draw_text_clipped(
                     x,
                     top + 4,
@@ -499,7 +604,7 @@ impl Panel {
                 x + w - 140,
                 top + 8,
                 52,
-                &format!("ch {}", row.channel),
+                &format!("ch {}", row.identity.channel),
                 p.muted,
                 false,
             );

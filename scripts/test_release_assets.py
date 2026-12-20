@@ -4,13 +4,13 @@ import hashlib
 import io
 import json
 import os
-import zipfile
-from pathlib import Path
 import runpy
 import socket
 import subprocess
 import tempfile
 import unittest
+import zipfile
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 release = runpy.run_path(str(Path(__file__).with_name("release-assets.py")))
@@ -89,16 +89,16 @@ class BundleTests(unittest.TestCase):
     @patch("subprocess.check_output")
     def test_draft_identity_and_contents(self, output):
         tag, commit = "v0.0.0", "e" * 40
-        asset = dict(name="SHA256SUMS", id="one", state="uploaded", digest="sha256:abc")
-        data = dict(databaseId=123, tagName=tag, isDraft=True, assets=[asset])
+        asset = {"name": "SHA256SUMS", "id": "one", "state": "uploaded", "digest": "sha256:abc"}
+        data = {"databaseId": 123, "tagName": tag, "isDraft": True, "assets": [asset]}
         output.side_effect = [commit, json.dumps(data)]
         expected = {"SHA256SUMS": (10, "sha256:abc")}
         self.assertEqual(release["snapshot"](tag, True, expected, commit), (123, ["one"]))
         self.assertIn("repos/zeyadhost/kui/commits/refs/tags/v0.0.0", output.call_args_list[0][0][0])
         self.assertIn("github.com/zeyadhost/kui", output.call_args[0][0])
-        for changes in [dict(tagName="other"), dict(isDraft=False), dict(assets=[]),
-                        dict(assets=[dict(asset, size=11)]),
-                        dict(assets=[dict(asset, digest="sha256:changed")])]:
+        for changes in [{"tagName": "other"}, {"isDraft": False}, {"assets": []},
+                        {"assets": [dict(asset, size=11)]},
+                        {"assets": [dict(asset, digest="sha256:changed")]}]:
             output.side_effect = [commit, json.dumps({**data, **changes})]
             with self.assertRaises(SystemExit):
                 release["snapshot"](tag, True, expected, commit)
@@ -116,9 +116,9 @@ class BundleTests(unittest.TestCase):
             image = write_bundle(folder, tag, commit)
 
             def record(index):
-                assets = [dict(name=p.name, state="uploaded", id=f"{index}-{p.name}")
+                assets = [{"name": p.name, "state": "uploaded", "id": f"{index}-{p.name}"}
                           for p in folder.iterdir()]
-                return json.dumps(dict(databaseId=1, tagName=tag, isDraft=True, assets=assets))
+                return json.dumps({"databaseId": 1, "tagName": tag, "isDraft": True, "assets": assets})
 
             popen.side_effect = fake_download(folder)
             output.side_effect = [commit, record(1), commit, record(1)]
@@ -166,8 +166,8 @@ class BundleTests(unittest.TestCase):
                 write_bundle(staged, tag, commit)
                 # Valid ZIP and matching SHA256SUMS, but for another build.
                 write_bundle(replacement, tag, "d" * 40)
-                assets = [dict(name=p.name, state="uploaded", id=p.name) for p in staged.iterdir()]
-                record = json.dumps(dict(databaseId=1, tagName=tag, isDraft=draft, assets=assets))
+                assets = [{"name": p.name, "state": "uploaded", "id": p.name} for p in staged.iterdir()]
+                record = json.dumps({"databaseId": 1, "tagName": tag, "isDraft": draft, "assets": assets})
 
                 with patch("subprocess.run"), patch(
                     "subprocess.Popen", side_effect=fake_download(replacement)
@@ -211,11 +211,11 @@ class BundleTests(unittest.TestCase):
                 staged = Path(tmp) / tag
                 staged.mkdir()
                 write_bundle(staged, tag, commit)
-                assets = [dict(name=p.name, state="uploaded", id=p.name) for p in staged.iterdir()]
-                record = json.dumps(dict(databaseId=1, tagName=tag, isDraft=draft, assets=assets))
+                assets = [{"name": p.name, "state": "uploaded", "id": p.name} for p in staged.iterdir()]
+                record = json.dumps({"databaseId": 1, "tagName": tag, "isDraft": draft, "assets": assets})
                 previous = Path(tmp) / "previous"
 
-                def swap(args, **kwargs):
+                def swap(args, previous=previous, staged=staged, **kwargs):
                     if args[0] == "sha256sum":
                         if not previous.exists():
                             staged.rename(previous)

@@ -65,8 +65,99 @@ static int pty_checks(void) {
     return 0;
 }
 
+struct pollfd {
+    int fd;
+    short events;
+    short revents;
+};
+
+static long poll_one(long fd, long events) {
+    struct pollfd p = {(int)fd, (short)events, 0};
+    if (call(7, (long)&p, 1, 0) < 0)
+        return -1;
+    return p.revents;
+}
+
+// poll and select must mirror the states the reads report: a canonical
+// zero-byte EOF record and a peer hangup both wake a waiting reader.
+static int pty_poll_checks(void) {
+    int lock = 0, id = -1;
+    char buf[16];
+    long m = call(2, (long)"/dev/ptmx", 2 | 0x100, 0);
+    if (m < 0 || call(16, m, 0x80045430, (long)&id) || id < 0)
+        return 30;
+    if (call(16, m, 0x40045431, (long)&lock))
+        return 31;
+    long s = call(16, m, 0x5441, 2);
+    if (s < 0)
+        return 32;
+    if (poll_one(s, 1) != 0)
+        return 33;
+    // The EOF byte on empty input commits a zero-byte record. Nothing is
+    // queued, yet the read consumes the record at once, so poll must answer.
+    if (call(1, m, (long)"\4", 1) != 1)
+        return 34;
+    if ((poll_one(s, 1) & 1) == 0)
+        return 35;
+    if (call(0, s, (long)buf, 8) != 0 || poll_one(s, 1) != 0)
+        return 36;
+    // Canonical editing is not readable until the line is committed.
+    if (call(1, m, (long)"x", 1) != 1 || poll_one(s, 1) != 0)
+        return 37;
+    if (call(1, m, (long)"\n", 1) != 1 || (poll_one(s, 1) & 1) == 0)
+        return 38;
+    if (call(0, s, (long)buf, 8) != 2)
+        return 39;
+    // Closing the master reports input, error and hangup on the slave.
+    if (call(3, m, 0, 0))
+        return 40;
+    if ((poll_one(s, 1) & (1 | 8 | 16)) != (1 | 8 | 16))
+        return 41;
+    if (call(3, s, 0, 0))
+        return 42;
+    // Closing every slave hangs the master up without a readable bit.
+    m = call(2, (long)"/dev/ptmx", 2 | 0x100, 0);
+    if (m < 0 || call(16, m, 0x40045431, (long)&lock))
+        return 43;
+    s = call(16, m, 0x5441, 2);
+    if (s < 0 || call(3, s, 0, 0))
+        return 44;
+    long revents = poll_one(m, 1);
+    if ((revents & 16) == 0 || (revents & 1) != 0)
+        return 45;
+    if (call(3, m, 0, 0))
+        return 46;
+    // A poll asleep in the kernel wakes when the peer commits an EOF record.
+    m = call(2, (long)"/dev/ptmx", 2 | 0x100, 0);
+    if (m < 0 || call(16, m, 0x40045431, (long)&lock))
+        return 47;
+    s = call(16, m, 0x5441, 2);
+    if (s < 0)
+        return 48;
+    long child = call(57, 0, 0, 0);
+    if (child < 0)
+        return 49;
+    if (!child) {
+        long ts[] = {0, 200000000};
+        call(35, (long)ts, 0, 0);
+        call(1, m, (long)"\4", 1);
+        call(60, 0, 0, 0);
+    }
+    struct pollfd blocked = {(int)s, 1, 0};
+    if (call(7, (long)&blocked, 1, 5000) != 1 || (blocked.revents & 1) == 0)
+        return 50;
+    if (!wait_child(child, 0, 0))
+        return 51;
+    if (call(3, s, 0, 0) || call(3, m, 0, 0))
+        return 52;
+    return 0;
+}
+
 int program(long argc, char **argv) {
     int err = pty_checks();
+    if (err)
+        return err;
+    err = pty_poll_checks();
     if (err)
         return err;
     unsigned short size[4];

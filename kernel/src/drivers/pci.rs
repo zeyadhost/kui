@@ -2,6 +2,10 @@ use alloc::vec::Vec;
 
 use crate::arch::port::{inl, outl};
 
+// CF8 selects the target for the following CFC access on every CPU.
+// Lock one pair at a time, never a device's reset wait or a polling loop.
+static CONFIG: spin::Mutex<()> = spin::Mutex::new(());
+
 const PCI_CONFIG_ADDR: u16 = 0xCF8;
 const PCI_CONFIG_DATA: u16 = 0xCFC;
 
@@ -117,10 +121,13 @@ pub fn pci_read32(bus: u8, slot: u8, func: u8, offset: u8) -> u32 {
         | ((slot as u32) << 11)
         | ((func as u32) << 8)
         | ((offset as u32) & 0xFC);
-    unsafe {
-        outl(PCI_CONFIG_ADDR, addr);
-        inl(PCI_CONFIG_DATA)
-    }
+    crate::arch::gdt_idt::without_interrupts(|| {
+        let _guard = CONFIG.lock();
+        unsafe {
+            outl(PCI_CONFIG_ADDR, addr);
+            inl(PCI_CONFIG_DATA)
+        }
+    })
 }
 
 pub fn pci_write32(bus: u8, slot: u8, func: u8, offset: u8, val: u32) {
@@ -129,10 +136,13 @@ pub fn pci_write32(bus: u8, slot: u8, func: u8, offset: u8, val: u32) {
         | ((slot as u32) << 11)
         | ((func as u32) << 8)
         | ((offset as u32) & 0xFC);
-    unsafe {
-        outl(PCI_CONFIG_ADDR, addr);
-        outl(PCI_CONFIG_DATA, val);
-    }
+    crate::arch::gdt_idt::without_interrupts(|| {
+        let _guard = CONFIG.lock();
+        unsafe {
+            outl(PCI_CONFIG_ADDR, addr);
+            outl(PCI_CONFIG_DATA, val);
+        }
+    })
 }
 
 /// Follow configured PCI-to-PCI bridges, once per secondary bus. Devices on

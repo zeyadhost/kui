@@ -8,8 +8,10 @@ check: test build check-libretro
 	./build/test-desk-tools
 	cc -std=gnu11 -ffreestanding -Wall -Wextra -Werror kernel/src/monid/decode.c scripts/test-monid-lab.c -o build/test-monid-lab
 	./build/test-monid-lab
+	bash scripts/test-pty.sh
 	python3 bridge/test_viewer.py
 	python3 scripts/test_recover_home.py
+	python3 scripts/test-openui3d.py
 	python3 scripts/test_release_assets.py
 	python3 scripts/check-repo.py --self-test
 	python3 scripts/check-repo.py
@@ -86,9 +88,34 @@ check-kernel:
 	python3 scripts/check-kernel.py
 	python3 scripts/check-block.py
 
+.PHONY: check-wat
+check-wat: iso
+	python3 scripts/check-wat.py
+	python3 scripts/check-gateway.py --wat
+
 .PHONY: check-shell
 check-shell: iso
 	python3 scripts/check-shell.py
+
+.PHONY: check-python
+check-python: iso
+	python3 scripts/check-python.py
+
+.PHONY: check-doom
+check-doom: iso
+	python3 scripts/check-doom.py
+
+.PHONY: check-ssh
+check-ssh: iso
+	python3 scripts/check-ssh.py
+
+.PHONY: check-unix
+check-unix: iso
+	python3 scripts/check-unix.py
+
+.PHONY: check-emacs
+check-emacs: iso
+	python3 scripts/check-emacs.py
 
 .PHONY: check-hardware
 check-hardware: iso
@@ -105,9 +132,13 @@ check-dns: iso
 check-clock: iso
 	python3 scripts/check-clock.py
 
-.PHONY: check-print
+.PHONY: check-print check-print-ippeve
 check-print: iso
 	python3 scripts/check-print.py
+
+check-print-ippeve: iso
+	cargo build --locked -p openui-core --example openui-paper
+	python3 scripts/check-print-ippeve.py
 
 .PHONY: check-gateway check-gateway-live
 check-gateway: iso
@@ -169,6 +200,10 @@ check-package: iso
 .PHONY: check-gpu
 check-gpu: iso
 	python3 scripts/check-gpu.py
+
+.PHONY: check-openui-3d
+check-openui-3d: iso
+	python3 scripts/check-openui-3d.py
 
 .PHONY: check-power
 check-power: iso

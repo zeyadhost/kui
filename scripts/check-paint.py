@@ -1,9 +1,10 @@
 """Draw via the emulated mouse, save, and check the PPM in a new process."""
 import runpy
-from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 out = Path("build/paint-tests").resolve()
@@ -11,7 +12,7 @@ out.mkdir(exist_ok=True)
 
 
 def center(name):
-    raw = subprocess.check_output(["magick", str(snap(name)), "-crop", "80x80+600+320",
+    raw = subprocess.check_output([shutil.which("magick") or "convert", str(snap(name)), "-crop", "80x80+600+320",
                                    "+repage", "-depth", "8", "rgb:-"])
     colors = [raw[i:i+3] for i in range(0,len(raw),3)]
     paper = colors.count(bytes.fromhex("faf6e9"))
@@ -31,7 +32,7 @@ with tempfile.TemporaryDirectory() as tmp:
         time.sleep(.45)
         assert center("empty") == 0
         for down in (True, False):
-            rpc("input-send-event", events=[dict(type="btn", data=dict(button="left", down=down))])
+            rpc("input-send-event", events=[{"type": "btn", "data": {"button": "left", "down": down}}])
             time.sleep(.3)
         ink = center("drawn")
         assert ink > 12

@@ -11,7 +11,7 @@ use super::{
     Log, Outcome, Output, Timer,
 };
 use crate::{drivers::pci::PciDevice, mm::phys_to_virt};
-use alloc::{format, vec::Vec};
+use alloc::{format, vec, vec::Vec};
 use core::{
     ptr,
     sync::atomic::{fence, Ordering},
@@ -128,9 +128,18 @@ impl Radio {
             Ok(r & mask == value)
         })
     }
+    pub fn log_chub(&mut self, log: &mut Log) {
+        self.events.log_chub(log);
+    }
     pub fn report(&mut self, why: &str, log: &mut Log) {
         self.events.log_time_event(log);
+        if let Some((kind, reason)) = self.events.disconnect {
+            log(&format!("wifi: AP {kind} reason={reason}"));
+        }
         log(&format!("wifi: {}: {why}", self.stage));
+        if self.shutdown.failed() || !super::pci_reset::mapped(&self.dev) {
+            return; // A failed reset may have removed the MMIO mapping.
+        }
         if self.size != 0 {
             log(&format!(
                 "wifi: firmware dst={:08x} len={}",
@@ -150,24 +159,27 @@ impl Radio {
             self.read(LOAD)
         ));
         log(&format!(
-            "wifi: rx={}/{} wp={:x} idle={:08x} service={:08x} last={:04x}/{:08x} rx_len={} PCI={:08x}",
+            "wifi: rx={}/{} wp={:x} idle={:08x} service={:08x} last={:04x} rx_len={} PCI={:08x}",
             self.rx,
             self.closed(),
             self.read(RX_WRITE),
             self.read(0x1c44),
             self.read(0x1e20),
             self.events.last,
-            self.events.status,
             self.events.last_len,
             self.dev.read32(4)
         ));
     }
     // OpenBSD if_iwm.c iwm_apm_stop. Always revoke PCI mastering even
     // on a timeout. The caller quarantines DMA pages if stop fails.
-    pub fn stop(&mut self) -> core::result::Result<(), StopError> {
+    pub fn stop(&mut self, log: &mut Log) -> core::result::Result<(), StopError> {
+        super::pci_reset::trace(&self.dev, "pre-stop", log);
         let mut shutdown = core::mem::take(&mut self.shutdown);
         let result = shutdown.stop(
             || {
+                if !super::pci_reset::mapped(&self.dev) {
+                    return (Err("PCI state changed before stop"), u32::MAX);
+                }
                 self.write(MASK, 0);
                 self.set(RESET, 1 << 9);
                 let idle = self.wait(RESET, 1 << 8, 1 << 8, 100_000, "STOP_MASTER timeout");
@@ -175,17 +187,33 @@ impl Radio {
             },
             || {
                 // Write command only, leaving W1C status bits untouched.
-                self.dev.write32(4, 0x402);
+                if self.dev.read32(0) == 0x24f38086 {
+                    self.dev.write32(
+                        4,
+                        if super::pci_reset::mapped(&self.dev) {
+                            0x402
+                        } else {
+                            0x400
+                        },
+                    );
+                }
                 Readback {
                     command_status: self.dev.read32(4),
                     id: self.dev.read32(0),
                 }
             },
             || {
+                if !super::pci_reset::mapped(&self.dev) {
+                    return Err("PCI state changed before CSR reset".into());
+                }
+                let reset = self.read(RESET);
                 self.write(RESET, 0x80);
-                self.timer.delay(5000)?;
+                let delay = self.timer.delay(5000);
                 fence(Ordering::SeqCst);
-                Ok(())
+                let checked = super::pci_reset::after_stop(&self.dev, reset);
+                super::pci_reset::trace(&self.dev, "post-stop", log);
+                checked?;
+                delay.map_err(StopError::Contained)
             },
         );
         self.shutdown = shutdown;
@@ -204,8 +232,12 @@ impl Radio {
         self.set(0, 1 << 22);
         self.wait(0, 1 << 22, 1 << 22, 50_000, "NIC_READY timeout")?;
         self.set(0x88, 0x20);
+        let reset = self.read(RESET);
         self.write(RESET, 0x80);
         self.timer.delay(5000)?;
+        // Preparation also issues a CSR reset, before programming any rings.
+        // A failure here still takes the outer stop/containment path.
+        super::pci_reset::after_stop(&self.dev, reset).map_err(StopError::reason)?;
         self.write(MASK, 0);
         self.write(INT, u32::MAX);
         self.write(FH, u32::MAX);
@@ -262,11 +294,7 @@ impl Radio {
         self.write(MASK, FH_TX);
         self.write(0x5c, 2);
         self.write(0x5c, 2);
-        self.dev.write32(4, 0x406);
-        if self.dev.read32(4) & 0xffff != 0x406 {
-            return Err("PCI command");
-        }
-        Ok(())
+        super::pci_reset::enable_master(&self.dev)
     }
     fn healthy(&self) -> Result<()> {
         if self.read(INT) & 0x22000000 != 0 || self.read(FH) & 0x80000000 != 0 {
@@ -386,7 +414,7 @@ impl Radio {
         }
         if self.rx != closed as u8 {
             fence(Ordering::Acquire);
-            let mut data = Zeroizing::new([0; PAGE]);
+            let mut data = Zeroizing::new(vec![0u8; PAGE]);
             let page = self.mem(usize::from(self.rx) * PAGE);
             unsafe {
                 ptr::copy_nonoverlapping(page, data.as_mut_ptr(), PAGE);
@@ -412,7 +440,8 @@ impl Radio {
             self.write(FH, 0x40030000);
             self.write(INT, 0x90000009);
         }
-        Ok(())
+        // Retire a live station only after consuming the complete RX page.
+        self.events.check_policy()
     }
     fn command(&mut self, id: u16, data: &[u8]) -> Result<()> {
         let (bytes, tfd) = wire::command(id, self.tx, self.address(CMD), data)?;
@@ -425,6 +454,15 @@ impl Radio {
         self.write(0x460, u32::from(self.tx));
         self.receive(1_000_000, "command timeout", |e| e.pending.is_none())
     }
+    fn capture_reply(&mut self, id: u16, data: &[u8]) -> Result<()> {
+        self.events.expect_reply(id, self.tx)?;
+        self.command(id, data)
+    }
+    fn command_reply(&mut self, id: u16, data: &[u8]) -> Result<Vec<u8>> {
+        self.capture_reply(id, data)?;
+        self.events.reply.take().ok_or("missing command reply")
+    }
+
     fn boot(
         &mut self,
         image: &Image,
@@ -461,9 +499,9 @@ impl Radio {
         self.stage = "scheduler";
         self.scheduler(alive.scd)
     }
-    fn phy(&mut self, fw: &Firmware, image: &Image) -> Result<()> {
+    fn phy(&mut self, phy: u32, image: &Image) -> Result<()> {
         let mut payload = [0; 12];
-        payload[..4].copy_from_slice(&fw.phy.to_le_bytes());
+        payload[..4].copy_from_slice(&phy.to_le_bytes());
         payload[4..].copy_from_slice(image.calibration);
         self.command(0x6a, &payload)
     }
@@ -480,7 +518,7 @@ impl Radio {
         output: &mut Output,
     ) -> Result<Outcome> {
         let log = &mut |s: &str| output(s, None);
-        let (input, keys, scan_only, channel) = match operation {
+        let (input, keys, scan_only, selected) = match operation {
             super::Operation::Boot(mut session) => {
                 self.stage = "local WPA2 input";
                 let keys = session
@@ -492,12 +530,18 @@ impl Radio {
             #[cfg(feature = "lab-https")]
             super::Operation::Scan => (None, None, true, None),
             #[cfg(feature = "lab-https")]
-            super::Operation::Join(keys, channel) => (None, Some(keys), false, Some(channel)),
+            super::Operation::Join(keys, selected) => (None, Some(keys), false, Some(selected)),
         };
         self.boot(&fw.init, rev, l1, fw.phy, "INIT", log)?;
+        self.stage = "read NVM";
+        let board = super::regulatory::BoardProfile::read(fw.phy, log, |request| {
+            self.command_reply(0x88, request)
+        })?;
+        let phy =
+            (fw.phy & !0x00ff_0000) | (u32::from(board.tx) << 16) | (u32::from(board.rx) << 20);
         self.stage = "calibrate";
-        self.command(0x98, &3u32.to_le_bytes())?;
-        self.phy(fw, &fw.init)?;
+        self.command(0x98, &u32::from(board.tx).to_le_bytes())?;
+        self.phy(phy, &fw.init)?;
         self.receive(3_000_000, "INIT_COMPLETE timeout", |e| e.init_done)?;
         let mut db: Vec<_> = core::mem::take(&mut self.events.calibration);
         if db.is_empty() {
@@ -515,10 +559,11 @@ impl Radio {
         });
         log(&format!("wifi: INIT_COMPLETE {} PHY records", db.len()));
         self.stage = "stop INIT";
-        self.stop().map_err(StopError::reason)?;
+        self.stop(log).map_err(StopError::reason)?;
 
         self.rx = 0;
         self.tx = 0;
+        self.log_chub(log);
         self.events = Events::default();
         self.boot(&fw.runtime, rev, l1, fw.phy, "REGULAR", log)?;
         self.stage = "paging";
@@ -526,18 +571,41 @@ impl Radio {
         self.store(CSS + PAGE, fw.runtime.pages[1]);
         self.command(0x14f, &wire::paging(self.address(CSS)))?;
         self.stage = "runtime PHY";
-        self.command(0x98, &3u32.to_le_bytes())?;
+        self.command(0x98, &u32::from(board.tx).to_le_bytes())?;
         for row in db {
             self.command(0x6c, &row)?
         }
-        self.phy(fw, &fw.runtime)?;
+        self.phy(phy, &fw.runtime)?;
         self.command(0x9b, &[3, 0, 0, 0, 16, 0, 0, 0])?;
         self.stage = "DQA";
         self.command(0x500, &[0; 4])?;
         self.write(0x460, 0x100);
         self.command(0x1d, &wire::AUX_QUEUE)?;
         self.command(0x18, &wire::aux())?;
-        self.scan(output, keys, input, scan_only, channel)
+        self.stage = "channel policy";
+        if board.lar && !fw.supports_mcc() {
+            return Err("unsupported LAR firmware profile");
+        }
+        let plan = self.channel_plan(&board, log)?;
+        self.scan(output, keys, input, scan_only, selected, &board, plan)
+    }
+
+    fn channel_plan(
+        &mut self,
+        board: &super::regulatory::BoardProfile,
+        log: &mut Log,
+    ) -> Result<super::regulatory::ChannelPlan> {
+        let profile = if board.lar {
+            Some(self.command_reply(0xc8, &super::regulatory::mcc_request())?)
+        } else {
+            None
+        };
+        let plan = board.plan(
+            profile.as_deref(),
+            crate::boot_argument(b"wifi-indoor=confirmed"),
+        )?;
+        log(&format!("wifi: {}", plan.summary()));
+        Ok(plan)
     }
     fn scan(
         &mut self,
@@ -545,7 +613,9 @@ impl Radio {
         keys: Option<Credentials>,
         input: Option<&mut Session>,
         scan_only: bool,
-        channel: Option<u16>,
+        selected: Option<super::survey::Identity>,
+        board: &super::regulatory::BoardProfile,
+        mut plan: super::regulatory::ChannelPlan,
     ) -> Result<Outcome> {
         self.stage = "scan config";
         // OpenBSD if_iwm.c IWM_WFMP_MAC_ADDR_0/1 fallback byte order.
@@ -555,21 +625,25 @@ impl Radio {
         if a & 1 != 0 || mac == [0; 6] {
             return Err("no valid WFMP address");
         }
-        self.command(0x10c, &wire::config(mac))?;
+        self.command(0x10c, &wire::config(mac, &plan))?;
         if let Some(k) = &keys {
-            self.events.survey = super::survey::Survey::for_network(&k.ssid).on_channel(channel);
+            self.events.survey = super::survey::Survey::for_network(&k.ssid).select(selected);
         }
         for band in association::Band::ALL {
+            let channels: Vec<_> = plan.channels(band).collect();
+            if channels.is_empty() {
+                continue;
+            }
             self.stage = match band {
                 association::Band::Low => "2.4 GHz passive scan",
                 association::Band::High => "5 GHz passive scan",
             };
             output(
-                &format!("wifi: {} channels {:?}", self.stage, band.channels()),
+                &format!("wifi: {} channels {:?}", self.stage, channels),
                 None,
             );
-            self.events.begin_scan(band)?;
-            self.command(0x10d, &wire::scan(band))?;
+            self.events.begin_scan(band, &plan)?;
+            self.command(0x10d, &wire::scan(band, &plan))?;
             self.receive(5_000_000, "scan completion timeout", |e| e.complete)?;
         }
         #[cfg(feature = "lab-https")]
@@ -577,14 +651,40 @@ impl Radio {
             super::desktop::scanned(self.events.survey.snapshot());
         }
         if scan_only {
+            self.events.survey.report(output);
             return Ok(Outcome::Complete);
         }
         self.stage = "network selection";
-        let ap = core::mem::take(&mut self.events.survey).finish(output)?;
+        let mut ap = core::mem::take(&mut self.events.survey).finish(output)?;
         let log = &mut |s: &str| output(s, None);
+        // One deferred GET_CURRENT, outside RX and only on a join.
+        // Do not reuse the authorization cached when this beacon arrived.
+        if self.events.needs_profile() && board.lar {
+            self.stage = "pre-join MCC refresh";
+            self.log_chub(log);
+            log("wifi: refreshing MCC before join");
+            self.capture_reply(0xc8, &super::regulatory::mcc_request())?;
+            plan = self
+                .events
+                .finish_join_refresh(board, crate::boot_argument(b"wifi-indoor=confirmed"))?;
+            log(&format!("wifi: {}", plan.summary()));
+            self.log_chub(log);
+        }
+        self.events.arm_station(&mut ap, &plan)?;
+        let channel = plan
+            .get(ap.channel)
+            .filter(|c| c.may_join)
+            .ok_or("selected channel no longer permitted")?;
         log(&format!(
-            "wifi: scan complete, strongest channel={} RSSI={} dBm",
-            ap.channel, ap.dbm
+            "wifi: scan complete, selected channel={} RSSI={} dBm ({} GHz) 20 MHz limits={:?}",
+            ap.channel,
+            ap.dbm,
+            if ap.band == association::Band::High {
+                "5"
+            } else {
+                "2.4"
+            },
+            channel.tx_limit_source
         ));
         self.associate(mac, &ap, output, keys, input)
     }
@@ -599,7 +699,7 @@ impl Radio {
     }
 
     // OpenBSD iwm_auth, iwm_enable_txq and FreeBSD iwm_auth. One
-    // non-aggregating queue. The firmware never receives keys.
+    // non-aggregating queue. Install the data keys only after M4 TX.
     fn associate(
         &mut self,
         mac: [u8; 6],
@@ -653,12 +753,6 @@ impl Radio {
                 if crate::boot_argument(b"wifi-gateway=pair")
                     || crate::boot_argument(b"intel-wifi=desktop")
                 {
-                    if self.stage.starts_with("DHCP") {
-                        output(
-                            "wifi: no DHCP lease. Check the access point DHCP service.",
-                            None,
-                        );
-                    }
                     return Ok(Outcome::NetworkFailed(why));
                 }
                 return Err(why);
@@ -719,7 +813,7 @@ impl Radio {
                 }
             )),
         }
-        self.submit(slot, &tx);
+        self.submit(slot, &tx)?;
         // A matching reply can precede the firmware TX completion on the RX ring.
         self.receive(400_000, "TX completion timeout", |e| {
             e.exchange.as_ref().is_some_and(|x| x.tx.is_some())
@@ -757,7 +851,8 @@ impl Radio {
         Ok(reply.aid)
     }
 
-    fn submit(&self, slot: usize, tx: &association::Tx) {
+    fn submit(&self, slot: usize, tx: &association::Tx) -> Result<()> {
+        self.events.check_tx()?;
         let offset = FRAMES + slot * association::SLOT_BYTES;
         self.store(offset, &tx.cmd);
         let slot = self.events.queue_slot(slot as u8);
@@ -775,6 +870,7 @@ impl Radio {
             0x460,
             (u32::from(association::QUEUE) << 8) | u32::from((slot as u8).wrapping_add(1)),
         );
+        Ok(())
     }
 
     fn handshake(
@@ -805,7 +901,7 @@ impl Radio {
             log(&format!(
                 "wifi: EAPOL M{message} TX replay={count} MIC computed data={field}"
             ));
-            self.submit(usize::from(slot), &tx);
+            self.submit(usize::from(slot), &tx)?;
             self.receive(400_000, "EAPOL TX timeout", |e| {
                 e.keys.as_ref().is_some_and(|k| k.status.is_some())
             })?;
@@ -820,7 +916,7 @@ impl Radio {
                 return Err("EAPOL TX failed");
             }
         }
-        log("wifi: M3 verified, M4 transmitted");
+        log("wifi: M3 verified, M4 transmitted. AP acceptance not yet confirmed.");
         session.into_data_keys()
     }
 
@@ -848,28 +944,35 @@ impl Radio {
             self.stage = stage;
             // Never send key commands through setup payload diagnostics.
             self.command(0x17, &ccmp::install(&keys, group)[..])?;
-            log(&format!("wifi: {stage} installed"));
+            log(&format!("wifi: {stage} installed (command status=1)"));
         }
         self.stage = "multicast filter";
         self.command(0xd0, &ccmp::multicast(ap))?;
         self.events.data = Some(ccmp::Probe::new(ap, mac, xid, &keys));
-        for (slot, stage, timeout) in [
-            (4, "DHCP DISCOVER", "DHCP OFFER timeout"),
-            (5, "DHCP REQUEST", "DHCP ACK timeout"),
-        ] {
+        let start = self.timer.now();
+        ccmp::acquire(xid, |slot, stage, attempt, wait| {
             self.stage = stage;
+            log(&format!(
+                "wifi: {stage} {attempt}/2 wait={} ms",
+                wait / 1000
+            ));
             let offset = FRAMES + usize::from(slot) * association::SLOT_BYTES;
             let addr = self.address(offset);
-            let tx = self
-                .events
-                .data
-                .as_mut()
-                .ok_or("DHCP state")?
-                .transmit(ap, &keys, slot, addr)?;
-            if !self.events.session_active {
-                return Err("session ended before CCMP TX");
+            let data = self.events.data.as_mut().ok_or("DHCP state")?;
+            if stage == "DHCP DISCOVER" && attempt == 2 {
+                data.discover_secs =
+                    (self.timer.now().wrapping_sub(start) / self.timer.0 / 1_000_000) as u16;
             }
-            self.submit(usize::from(slot), &tx);
+            let tx = data.transmit(ap, &keys, slot, addr)?;
+            let reply_mode = if data.request_unicast {
+                "unicast"
+            } else {
+                "broadcast"
+            };
+            log(&format!(
+                "wifi: DHCP TX data ToDS CCMP pairwise keyid=0 UDP68->67 reply={reply_mode}"
+            ));
+            self.submit(usize::from(slot), &tx)?;
             drop(tx);
             self.receive(400_000, "CCMP TX timeout", |e| {
                 e.data.as_ref().is_some_and(|d| d.status.is_some())
@@ -884,15 +987,39 @@ impl Radio {
             if !matches!(code, 1 | 2) {
                 return Err("CCMP TX failed");
             }
-            self.receive(1_500_000, timeout, |e| {
+            let result = self.receive(wait, "DHCP wait elapsed", |e| {
                 e.data.as_ref().is_some_and(|d| d.reply.is_some())
-            })?;
-            let reply = self
-                .events
-                .data
-                .as_ref()
-                .and_then(|d| d.reply)
-                .ok_or("missing DHCP reply")?;
+            });
+            self.events.log_time_event(log);
+            let data = self.events.data.as_ref().ok_or("DHCP state")?;
+            let rx = &data.rx;
+            log(&format!(
+                "wifi: {stage} RX frames={} EAPOL={} CCMP={} IPv4={} UDP67->68={}",
+                rx.frames, rx.eapol, rx.verified, rx.ipv4, rx.replies
+            ));
+            let elapsed = self.timer.now().wrapping_sub(start) / self.timer.0 / 1000;
+            log(&format!(
+                "wifi: DHCP +{elapsed} ms drops PHY={} decrypt={} MIC={} PN={} IPv4={} UDP={} DHCP={}",
+                rx.missing_phy, rx.decrypt, rx.integrity, rx.replay, rx.ip_drop, rx.udp_drop, rx.dhcp_drop
+            ));
+            log(&format!(
+                "wifi: RX last FC={:04x} keyid={:?} QoS={} A-MSDU={} bad-IV={} pair-PN-drop={}",
+                rx.last_fc, rx.last_key_id, rx.qos, rx.amsdu, rx.bad_iv, rx.replay_pairwise
+            ));
+            log(&format!(
+                "wifi: verified pair={} group={} ARP={} IPv6={} other-IP={} other-UDP={}",
+                rx.pairwise,
+                rx.verified.saturating_sub(rx.pairwise),
+                rx.arp,
+                rx.ipv6,
+                rx.other_ip,
+                rx.other_udp
+            ));
+            if result == Err("DHCP wait elapsed") {
+                return Ok(None);
+            }
+            result?;
+            let reply = data.reply.ok_or("missing DHCP reply")?;
             match reply.msg_type {
                 super::ipv4::DHCP_OFFER => log("wifi: CCMP RX DHCP OFFER verified"),
                 super::ipv4::DHCP_ACK => {
@@ -901,9 +1028,10 @@ impl Radio {
                         "wifi: CCMP RX DHCP ACK verified, address {a}.{b}.{c}.{d}"
                     ));
                 }
-                _ => return Err("DHCP NAK"),
+                _ => log("wifi: CCMP RX DHCP NAK verified"),
             }
-        }
+            Ok(Some(reply.msg_type))
+        })?;
         #[cfg(feature = "lab-https")]
         if crate::wifi_desktop() {
             self.stage = "desktop handoff";
@@ -979,7 +1107,7 @@ impl super::https::Link for Station<'_> {
             .unwrap()
             .ethernet(self.ap, self.keys, addr, frame)?;
         deadline.elapsed_us(r.timer.now())?;
-        r.submit(slot, &tx);
+        r.submit(slot, &tx)?;
         drop(tx);
         let (wait, reason) = deadline.tx_wait(r.timer.now())?;
         r.receive(wait, reason, |e| e.data.as_ref().unwrap().status.is_some())?;
@@ -1022,7 +1150,7 @@ pub(super) struct Handoff {
 #[cfg(feature = "lab-https")]
 impl Handoff {
     pub(super) fn network(&self) -> super::survey::Row {
-        super::survey::Row::associated(self.ap.name(), self.ap.channel, self.ap.dbm)
+        super::survey::Row::associated(&self.ap)
     }
 }
 
@@ -1081,7 +1209,12 @@ impl super::desktop::Device for Connected {
         Ok(0)
     }
     fn stop(&mut self) -> core::result::Result<(), StopError> {
-        self.radio.stop()?;
+        self.radio.log_chub(&mut super::desktop::record_chub);
+        if let Some((kind, reason)) = self.radio.events.disconnect {
+            crate::serial_println!("wifi: desktop {kind} reason={reason}");
+        }
+        self.radio
+            .stop(&mut |line| crate::serial_println!("{line}"))?;
         crate::mm::pmm::free_contiguous(self.radio.dma as u64, PAGES);
         Ok(())
     }

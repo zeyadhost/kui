@@ -57,6 +57,71 @@ fn reject_packet_number_wrap_before_encoding() {
     assert_eq!(next_pn(MAX_PN), Err("CCMP PN exhausted"));
 }
 
+// RFC 2131 section 4.1. Randomize the first retransmission around four
+// seconds with bits from the random XID. One retry per phase, and only
+// after a confirmed TX with no reply. Never retry a NAK or transport error.
+pub fn acquire(
+    xid: u32,
+    mut exchange: impl FnMut(u8, &'static str, u8, u64) -> Result<Option<u8>>,
+) -> Result<()> {
+    let mut slot = 4;
+    for (stage, expected, timeout, noise) in [
+        (
+            "DHCP DISCOVER",
+            DHCP_OFFER,
+            "DHCP OFFER timeout",
+            xid as u16,
+        ),
+        (
+            "DHCP REQUEST",
+            DHCP_ACK,
+            "DHCP ACK timeout",
+            (xid >> 16) as u16,
+        ),
+    ] {
+        let wait = 3_000_000 + u64::from(noise) * 2_000_000 / 65535;
+        for attempt in 1..=2 {
+            let response = exchange(slot, stage, attempt, wait)?;
+            slot += 1;
+            match response {
+                Some(kind) if kind == expected => break,
+                Some(DHCP_NAK) => return Err("DHCP NAK"),
+                Some(_) => return Err("unexpected DHCP message"),
+                None if attempt == 2 => return Err(timeout),
+                None => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub struct DhcpRx {
+    pub frames: u32,
+    pub missing_phy: u32,
+    pub decrypt: u32,
+    pub integrity: u32,
+    pub replay: u32,
+    pub ip_drop: u32,
+    pub udp_drop: u32,
+    pub dhcp_drop: u32,
+    pub eapol: u32,
+    pub verified: u32,
+    pub pairwise: u32,
+    pub qos: u32,
+    pub amsdu: u32,
+    pub bad_iv: u32,
+    pub replay_pairwise: u32,
+    pub arp: u32,
+    pub ipv6: u32,
+    pub other_udp: u32,
+    pub other_ip: u32,
+    pub last_fc: u16,
+    pub last_key_id: Option<u8>,
+    pub ipv4: u32,
+    pub replies: u32,
+}
+
 pub struct Probe {
     ap: [u8; 6],
     local: [u8; 6],
@@ -71,6 +136,9 @@ pub struct Probe {
     online: bool,
     pub incoming: VecDeque<Vec<u8>>,
     offer: Option<DhcpMessage>,
+    pub rx: DhcpRx,
+    pub discover_secs: u16,
+    pub request_unicast: bool,
     pub status: Option<u8>,
     pub reply: Option<DhcpMessage>,
 }
@@ -90,6 +158,9 @@ impl Probe {
             online: false,
             incoming: VecDeque::new(),
             offer: None,
+            rx: DhcpRx::default(),
+            discover_secs: 0,
+            request_unicast: false,
             status: None,
             reply: None,
         }
@@ -97,35 +168,47 @@ impl Probe {
 
     // OpenBSD if_iwm.c iwm_tx and Linux fw/api/tx.h iwl_tx_cmd. Q5 TID 8
     // (non-QoS) to the AP. Even broadcast IP uses the pairwise key to the AP.
-    // Slots 4 and 5 start the fresh TK at PN 1 and 2. No slot wraps.
+    // Each transmission, including retries, consumes a fresh slot and PN.
     pub fn transmit(&mut self, ap: &Beacon, keys: &DataKeys, slot: u8, addr: u32) -> Result<Tx> {
-        if !(4..=5).contains(&slot)
+        if !(4..=7).contains(&slot)
             || self.online
             || Some(slot) != self.slot.checked_add(1)
             || ap.bssid != self.ap
+            || (slot != 4 && !matches!(self.status, Some(1 | 2)))
         {
             return Err("invalid CCMP TX order");
         }
-        let dhcp = match slot {
-            4 => ipv4::build_dhcp_discover(self.local, self.xid),
-            5 => {
-                let offer = self
-                    .reply
-                    .filter(|r| r.msg_type == DHCP_OFFER)
-                    .ok_or("missing DHCP offer")?;
-                if !matches!(self.status, Some(1 | 2)) {
-                    return Err("DISCOVER TX incomplete");
-                }
-                self.offer = Some(offer);
+        if let Some(reply) = self.reply {
+            if reply.msg_type != DHCP_OFFER || self.offer.is_some() {
+                return Err("CCMP probe finished");
+            }
+            self.offer = Some(reply);
+        }
+        let mut dhcp = match self.offer {
+            None => ipv4::build_dhcp_discover(self.local, self.xid),
+            Some(offer) => {
                 ipv4::build_dhcp_request(self.local, self.xid, offer.yiaddr, offer.server_id)
             }
-            _ => return Err("CCMP probe finished"),
         };
+        // REQUEST uses the same secs as the DISCOVER that elicited the offer.
+        dhcp[8..10].copy_from_slice(&self.discover_secs.to_be_bytes());
+        // RFC 2131 §4.1. We can receive unicast before installing an IP.
+        // Keep the proven broadcast first attempt. If it goes unanswered,
+        // request a pairwise reply on the existing retry, then retain the
+        // winning flags for REQUEST. The requests still go to broadcast.
+        if self.offer.is_none() {
+            self.request_unicast = self.tx_pn != 0;
+        }
+        if self.request_unicast {
+            dhcp[10..12].fill(0);
+        }
+        self.rx = DhcpRx::default();
         let udp = ipv4::build_udp([0; 4], BROADCAST, 68, 67, &dhcp);
         let ip = ipv4::build_ipv4([0; 4], BROADCAST, IP_PROTO_UDP, slot.into(), &udp);
         self.protect(ap, keys, slot, addr, &[255; 6], &[8, 0], &ip)
     }
 
+    #[cfg(test)]
     pub fn online(&self) -> bool {
         self.online
     }
@@ -135,7 +218,7 @@ impl Probe {
             .reply
             .filter(|r| r.msg_type == DHCP_ACK)
             .ok_or("missing DHCP ACK")?;
-        if self.slot != 5 || !matches!(self.status, Some(1 | 2)) || self.online {
+        if self.offer.is_none() || !matches!(self.status, Some(1 | 2)) || self.online {
             return Err("invalid link transition");
         }
         // Keep the one-shot HEAD and log modes on their original slot budget.
@@ -247,18 +330,24 @@ impl Probe {
 
     // Management frames have no CCMP payload on this WPA2 path. Only a
     // disassociation or deauthentication from this BSS ends the link.
-    pub fn disconnected(&self, data: &[u8], channel: u16) -> bool {
-        self.online
-            && self.channel == channel
-            && checked_frame(data).is_some_and(|f| {
-                f.len() >= 26
-                    && matches!(f[0], 0xa0 | 0xc0)
-                    && f[1] & 0xc7 == 0
-                    && f[22] & 15 == 0
-                    && (f[4..10] == self.local || f[4..10] == [255; 6])
-                    && f[10..16] == self.ap
-                    && f[16..22] == self.ap
-            })
+    pub fn disconnect_reason(&self, data: &[u8], channel: u16) -> Option<(&'static str, u16)> {
+        let f = checked_frame(data)?;
+        if self.channel == channel
+            && f.len() >= 26
+            && matches!(f[0], 0xa0 | 0xc0)
+            && f[1] & 0xc7 == 0
+            && f[22] & 15 == 0
+            && (f[4..10] == self.local || f[4..10] == [255; 6])
+            && f[10..16] == self.ap
+            && f[16..22] == self.ap
+        {
+            Some((
+                if f[0] == 0xc0 { "deauth" } else { "disassoc" },
+                u16::from_le_bytes([f[24], f[25]]),
+            ))
+        } else {
+            None
+        }
     }
 
     pub fn receive(&mut self, data: &[u8], channel: u16) {
@@ -295,11 +384,28 @@ impl Probe {
         if self.channel != channel || self.slot < 4 || self.reply.is_some() {
             return;
         }
-        if let Some(payload) = self
-            .open(data)
-            .and_then(|(_, llc)| llc.strip_prefix(&LLC_IP))
+        self.rx.frames = self.rx.frames.saturating_add(1);
+        if checked_frame(data)
+            .and_then(|f| super::wpa::key_body(f, &self.ap, &self.local))
+            .is_some()
         {
-            self.reply = self.parse_reply(payload);
+            self.rx.eapol = self.rx.eapol.saturating_add(1);
+        }
+        if let Some((mac, llc)) = self.open(data) {
+            if mac[..6] == self.local {
+                self.rx.pairwise = self.rx.pairwise.saturating_add(1);
+            }
+            self.rx.verified = self.rx.verified.saturating_add(1);
+            if let Some(payload) = llc.strip_prefix(&LLC_IP) {
+                self.rx.ipv4 = self.rx.ipv4.saturating_add(1);
+                self.reply = self.parse_reply(payload);
+            } else if llc.starts_with(&LLC_IP[..6]) {
+                match llc.get(6..8) {
+                    Some([8, 6]) => self.rx.arp = self.rx.arp.saturating_add(1),
+                    Some([0x86, 0xdd]) => self.rx.ipv6 = self.rx.ipv6.saturating_add(1),
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -309,31 +415,51 @@ impl Probe {
     fn open<'a>(&mut self, data: &'a [u8]) -> Option<([u8; 12], &'a [u8])> {
         let f = checked_frame(data)?;
         let status = word(data, 4 + f.len()).ok()?;
-        if status & 0xf40 != 0xa40
-            || f.len() < 32
-            || f[1] & !0x38 != 0x42
-            || f[10..16] != self.ap
-            || f[22] & 15 != 0
-        {
+        if f.len() < 32 || f[1] & !0x38 != 0x42 || f[10..16] != self.ap || f[22] & 15 != 0 {
             return None;
         }
-        let (off, tid) = match f[0] {
-            8 => (24, 0),
-            0x88 if f[24] & 0x80 == 0 => (26, usize::from(f[24] & 15)),
-            _ => return None,
-        };
         let group = f[4..10] == [255; 6];
         if !group && f[4..10] != self.local {
             return None;
         }
+        // Count only protected frames from this BSS addressed to us or broadcast.
+        // Never inspect the MSDU of a failed MIC or replay for diagnostics.
+        self.rx.last_fc = u16::from_le_bytes([f[0], f[1]]);
+        self.rx.last_key_id = None;
+        let (off, tid) = match f[0] {
+            8 => (24, 0),
+            0x88 => {
+                self.rx.qos = self.rx.qos.saturating_add(1);
+                if f[24] & 0x80 != 0 {
+                    self.rx.amsdu = self.rx.amsdu.saturating_add(1);
+                    return None;
+                }
+                (26, usize::from(f[24] & 15))
+            }
+            _ => return None,
+        };
+        if status & 0xf00 != 0xa00 {
+            self.rx.decrypt = self.rx.decrypt.saturating_add(1);
+            return None;
+        }
+        if status & 0x40 == 0 {
+            self.rx.integrity = self.rx.integrity.saturating_add(1);
+            return None;
+        }
         let iv = f.get(off..off + 8)?;
+        self.rx.last_key_id = Some(iv[3] >> 6);
         let id = if group { self.group_id } else { 0 };
         if iv[2] != 0 || iv[3] != (0x20 | id << 6) {
+            self.rx.bad_iv = self.rx.bad_iv.saturating_add(1);
             return None;
         }
         let pn = u64::from_le_bytes([iv[0], iv[1], iv[4], iv[5], iv[6], iv[7], 0, 0]);
         let last = &mut self.pn[usize::from(group)][tid];
         if pn <= *last {
+            self.rx.replay = self.rx.replay.saturating_add(1);
+            if !group {
+                self.rx.replay_pairwise = self.rx.replay_pairwise.saturating_add(1);
+            }
             return None;
         }
         *last = pn;
@@ -343,23 +469,43 @@ impl Probe {
         Some((mac, &f[off + 8..]))
     }
 
-    fn parse_reply(&self, ip: &[u8]) -> Option<DhcpMessage> {
-        let (h, udp) = ipv4::parse_ipv4(ip)?;
-        if h.protocol != IP_PROTO_UDP
-            || ip[6] & 0xbf != 0
-            || ip[7] != 0
-            || ipv4::checksum(&ip[..usize::from(h.ihl) * 4]) != 0
-        {
+    fn parse_reply(&mut self, ip: &[u8]) -> Option<DhcpMessage> {
+        let Some((h, udp)) = ipv4::parse_ipv4(ip) else {
+            self.rx.ip_drop = self.rx.ip_drop.saturating_add(1);
+            return None;
+        };
+        if h.protocol != IP_PROTO_UDP {
+            self.rx.other_ip = self.rx.other_ip.saturating_add(1);
             return None;
         }
-        let (u, b) = ipv4::parse_udp(udp)?;
-        if (u.src_port, u.dst_port) != (67, 68) || usize::from(u.length) != udp.len() {
+        if ip[6] & 0xbf != 0 || ip[7] != 0 || ipv4::checksum(&ip[..usize::from(h.ihl) * 4]) != 0 {
+            self.rx.ip_drop = self.rx.ip_drop.saturating_add(1);
             return None;
         }
+        let Some((u, b)) = ipv4::parse_udp(udp) else {
+            self.rx.udp_drop = self.rx.udp_drop.saturating_add(1);
+            return None;
+        };
+        if (u.src_port, u.dst_port) != (67, 68) {
+            self.rx.other_udp = self.rx.other_udp.saturating_add(1);
+            return None;
+        }
+        self.rx.replies = self.rx.replies.saturating_add(1);
         let sum = ipv4::pseudo_header_sum(h.src, h.dst, h.protocol, u.length);
-        if u.checksum != 0 && ipv4::checksum_finish(ipv4::checksum_partial(sum, udp)) != 0 {
+        if usize::from(u.length) != udp.len()
+            || (u.checksum != 0 && ipv4::checksum_finish(ipv4::checksum_partial(sum, udp)) != 0)
+        {
+            self.rx.udp_drop = self.rx.udp_drop.saturating_add(1);
             return None;
         }
+        let parsed = self.match_dhcp(h.dst, b);
+        if parsed.is_none() {
+            self.rx.dhcp_drop = self.rx.dhcp_drop.saturating_add(1);
+        }
+        parsed
+    }
+
+    fn match_dhcp(&self, dst: [u8; 4], b: &[u8]) -> Option<DhcpMessage> {
         let msg = ipv4::parse_dhcp(b)?;
         if b[1..3] != [1, 6]
             || b[28..34] != self.local
@@ -370,7 +516,7 @@ impl Probe {
             return None;
         }
         if msg.msg_type != DHCP_NAK
-            && (!unicast(msg.yiaddr) || (h.dst != BROADCAST && h.dst != msg.yiaddr))
+            && (!unicast(msg.yiaddr) || (dst != BROADCAST && dst != msg.yiaddr))
         {
             return None;
         }

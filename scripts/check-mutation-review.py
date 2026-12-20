@@ -1,5 +1,4 @@
 """Exercise native mutation review over the real serial stream and QMP input."""
-from pathlib import Path
 import re
 import runpy
 import shutil
@@ -7,6 +6,7 @@ import socket
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 out = Path("build/mutation-review").resolve()
@@ -58,11 +58,11 @@ def region(frame, x, y, w, h):
 
 def click(x, y):
     rpc("input-send-event", events=[
-        dict(type="abs", data=dict(axis="x", value=round(x * 32767 / 1279))),
-        dict(type="abs", data=dict(axis="y", value=round(y * 32767 / 719)))])
+        {"type": "abs", "data": {"axis": "x", "value": round(x * 32767 / 1279)}},
+        {"type": "abs", "data": {"axis": "y", "value": round(y * 32767 / 719)}}])
     time.sleep(.25)
     for down in (True, False):
-        rpc("input-send-event", events=[dict(type="btn", data=dict(button="left", down=down))])
+        rpc("input-send-event", events=[{"type": "btn", "data": {"button": "left", "down": down}}])
         time.sleep(.25)
 
 
