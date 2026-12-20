@@ -383,6 +383,8 @@ with tempfile.TemporaryDirectory() as tmp:
         # X session exit request. The session must stay visible while Emacs
         # decides, and only the separately confirmed force request tears it
         # down.
+        keys('f3')
+        time.sleep(.7)
         command(keys, 'echo dirty >/home/dirty.txt')
         command(keys, '/usr/local/bin/emacs --no-splash /home/dirty.txt')
         ready('emacs-dirty-frame', snap, need_text=False)
