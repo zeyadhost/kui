@@ -9,12 +9,25 @@ bash scripts/build-tools.sh
 # in several artifacts. Build in a fixed canonical root so independent
 # checkouts compile the same bytes instead of embedding the clone path.
 CANON=/tmp/kui-x11-build
+# The canonical path is fixed for byte-reproducible output, so it must never
+# be trusted blindly: every reused component has to be a directory (or our
+# own symlink) owned by the build account, or the build refuses to run.
 if [ -e "$CANON" ] && [ ! -O "$CANON" ]; then
     echo "error: $CANON exists and is not owned by this user; refusing to reuse it" >&2
     exit 1
 fi
 mkdir -p "$PWD/build/x11" "$CANON/bin" "$CANON/work"
 chmod 700 "$CANON" 2>/dev/null || true
+for part in "$CANON/bin" "$CANON/work"; do
+    if [ ! -O "$part" ] || [ ! -w "$part" ]; then
+        echo "error: $part is not owned and writable by this user" >&2
+        exit 1
+    fi
+done
+if [ -e "$CANON/sdk" ] && [ ! -L "$CANON/sdk" ]; then
+    echo "error: $CANON/sdk is not the expected symlink" >&2
+    exit 1
+fi
 ln -sfn "$PWD/build/tools/sdk" "$CANON/sdk"
 cat >"$CANON/bin/musl-gcc" <<'EOF'
 #!/bin/bash

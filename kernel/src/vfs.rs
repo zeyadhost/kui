@@ -44,6 +44,21 @@ pub struct UnixListener {
 
 static UNIX_BINDINGS: Mutex<Vec<(String, Weak<Mutex<UnixListener>>)>> = Mutex::new(Vec::new());
 
+pub const SOCK_TYPE: u32 = 0o140000;
+
+// Same owner/group/other shift logic as home::Node::check, applied to the
+// metadata tuple because socket nodes are never opened as file handles.
+fn mode_allows(mode: u32, node_uid: u32, node_gid: u32, uid: u32, bits: u32) -> bool {
+    let shift = if uid == node_uid {
+        6
+    } else if uid == node_gid {
+        3
+    } else {
+        0
+    };
+    uid == 0 || (mode >> shift) & bits == bits
+}
+
 fn unix_binding(path: &str) -> Option<Arc<Mutex<UnixListener>>> {
     let mut bindings = UNIX_BINDINGS.lock();
     bindings.retain(|(_, weak)| weak.strong_count() != 0);
@@ -344,6 +359,19 @@ impl Files {
             if bindings.iter().any(|(name, _)| name == path) {
                 return Err(-98);
             }
+            // Socket paths resolve through the guest filesystem like Linux:
+            // creating the node enforces search permission on every parent
+            // component and write permission on the containing directory.
+            // kui listeners are kernel-tracked, so a node with no live
+            // listener can never accept again; reclaim it like a retrying
+            // daemon would instead of stranding the path forever.
+            home::with(|fs| {
+                if fs.create(path, SOCK_TYPE | (0o777 & !self.mask), self.uid).is_err() {
+                    let _ = fs.remove(path, false, self.uid);
+                    fs.create(path, SOCK_TYPE | (0o777 & !self.mask), self.uid)?;
+                }
+                Ok::<(), i64>(())
+            })?;
             let listener = Arc::new(Mutex::new(UnixListener {
                 path: path.to_string(),
                 listening: false,
@@ -380,6 +408,22 @@ impl Files {
     ) -> Result<i64, i64> {
         if !matches!(self.get(fd)?, Descriptor::UnixNew) {
             return Err(-106);
+        }
+        // Connecting requires search permission on the path components
+        // (enforced inside stat) and write permission on the socket node,
+        // matching Linux. Permission failures propagate; anything else is
+        // the same refusal a missing listener gives.
+        match home::with(|fs| fs.stat(path, self.uid)) {
+            Err(-13) => return Err(-13),
+            Err(_) => return Err(-111),
+            Ok(meta) => {
+                if meta.1 & 0o170000 != SOCK_TYPE {
+                    return Err(-111);
+                }
+                if !mode_allows(meta.1, meta.2, meta.3, self.uid, 2) {
+                    return Err(-13);
+                }
+            }
         }
         let listener = unix_binding(path).ok_or(-111i64)?;
         let (server_read, client_write) = pipes.pair(false)?;

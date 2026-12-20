@@ -335,7 +335,7 @@ impl Tree {
             Ok(())
         }
     }
-    fn create(&mut self, p: &str, mode: u32, uid: u32) -> Result<usize> {
+    pub fn create(&mut self, p: &str, mode: u32, uid: u32) -> Result<usize> {
         if !writable(p) {
             return Err(-30);
         }

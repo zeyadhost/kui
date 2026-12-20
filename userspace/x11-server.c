@@ -1177,6 +1177,41 @@ static Window *pointer_event_target(Window *target, unsigned event_bit, unsigned
 
 static void close_x_session(void);
 
+/* Ask a client to close gracefully; returns 0 when the client does not
+   support WM_DELETE_WINDOW and can only be dropped. */
+static int send_wm_delete(Window *cw) {
+    uint32_t del=atom_wm_delete;
+    Prop *p=find_prop(cw,atom_wm_protocols);
+    int proto=0;
+    if (p) for (uint32_t i=0;i+4<=p->bytes;i+=4) if (ru32(p->data+i)==del) proto=1;
+    if (!proto) return 0;
+    uint8_t e[32]={0}; e[0]=33; e[1]=32; wi16(e+2,event_seq(cw)); wu32(e+4,cw->id); wu32(e+8,atom_wm_protocols);
+    wu32(e+12,del); wu32(e+16,server_time);
+    send_event(cw->owner,e);
+    return 1;
+}
+
+static int exit_requested;
+static uint64_t exit_deadline;
+/* Session exit is a graceful-close request first: Emacs and other
+   WM_DELETE-aware clients get their save prompt while the session stays
+   visible. Clients still connected after the grace are disconnected, and
+   a second exit request inside the grace is the explicit force confirm. */
+static void request_x_exit(void) {
+    if (exit_requested) { close_x_session(); return; }
+    int active=0;
+    for (int i=0;i<MAX_CLIENTS;i++) if (clients[i].active) active=1;
+    if (!active) { close_x_session(); return; }
+    exit_requested=1;
+    exit_deadline=present_clock_ms()+2000;
+    for (int i=0;i<MAX_WINDOWS;i++) {
+        Window *w=&windows[i];
+        if (w->used && w->owner>=0 && w->mapped && w->frame) send_wm_delete(w);
+    }
+    root_menu_open=0;
+    dirty=1;
+}
+
 static Window *enclosing_server_frame(Window *w) {
     while (w) {
         if (is_server_frame(w)) return w;
@@ -1193,7 +1228,7 @@ static void process_button_press(Window *target,int button) {
             && pointer_y>=root_menu_y && pointer_y<root_menu_y+ROOT_MENU_H;
         if (button==1 && inside) {
             int item=(pointer_y-root_menu_y)/ROOT_MENU_ITEM_H;
-            if (item==0) { close_x_session(); return; }
+            if (item==0) { request_x_exit(); return; }
             root_menu_open=0;
             dirty=1;
             return;
@@ -1229,15 +1264,7 @@ static void process_button_press(Window *target,int button) {
         if (mode==3) {
             Window *cw=window_at(f->clientwin);
             if (cw) {
-                uint32_t del=atom_wm_delete;
-                Prop *p=find_prop(cw,atom_wm_protocols);
-                int proto=0;
-                if (p) for (uint32_t i=0;i+4<=p->bytes;i+=4) if (ru32(p->data+i)==del) proto=1;
-                if (proto) {
-                    uint8_t e[32]={0}; e[0]=33; e[1]=32; wi16(e+2,event_seq(cw)); wu32(e+4,cw->id); wu32(e+8,atom_wm_protocols);
-                    wu32(e+12,del); wu32(e+16,server_time);
-                    send_event(cw->owner,e);
-                } else if (cw->owner>=0) close_client(cw->owner);
+                if (!send_wm_delete(cw) && cw->owner>=0) close_client(cw->owner);
             }
             return;
         }
@@ -1415,7 +1442,7 @@ static void process_raw_key(int key) {
     int press=(key&KUI_RAW_PRESSED)!=0;
     int code=scan_xkey(scan,(key&KUI_RAW_EXTENDED)!=0);
     if (!code) return;
-    if (press && scan==1 && (raw_modifier_state&CONTROL_MASK) && (raw_modifier_state&MOD1_MASK)) { close_x_session(); return; }
+    if (press && scan==1 && (raw_modifier_state&CONTROL_MASK) && (raw_modifier_state&MOD1_MASK)) { request_x_exit(); return; }
     Window *w=key_target();
     unsigned state=raw_modifier_state;
     send_key_input(w,press,code,state);
@@ -1777,6 +1804,7 @@ static void close_client(int i) {
 
 static void close_x_session(void) {
     for (int i=0;i<MAX_CLIENTS;i++) close_client(i);
+    exit_requested=0;
     root_menu_open=0;
     surface_open=0;
     dirty=0;
@@ -2851,6 +2879,11 @@ int main(int argc,char **argv) {
             }
         }
         for (int i=0;i<MAX_CLIENTS;i++) if (clients[i].active && clients[i].outpos<clients[i].outlen) flush_client(i);
+        if (exit_requested) {
+            int active=0;
+            for (int i=0;i<MAX_CLIENTS;i++) if (clients[i].active) active=1;
+            if (!active || present_clock_ms()>=exit_deadline) close_x_session();
+        }
         realize_pending_frames();
         poll_kui_input();
         if (repeat_code && present_clock_ms()>=repeat_due) {
