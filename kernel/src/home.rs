@@ -382,6 +382,12 @@ impl Tree {
                 if n.mode & !0o777 == SYMLINK {
                     return Err(-40);
                 }
+                // A unix socket node is not a file: opening one is ENXIO
+                // on Linux, so redirection or copy cannot silently treat
+                // it as empty or write bytes no listener ever sees.
+                if n.mode & 0o170000 == 0o140000 {
+                    return Err(-6);
+                }
                 if n.dir() && (access != 0 || flags & 512 != 0) {
                     return Err(-21);
                 }
