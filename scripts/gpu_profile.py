@@ -1,12 +1,12 @@
 """KUI_GPU_PROFILE=1 make check-gpu. Profile the two timed GLES scenes under KVM."""
-from collections import Counter
-from contextlib import contextmanager
 import os
-from pathlib import Path
 import re
 import struct
 import threading
 import time
+from collections import Counter
+from contextlib import contextmanager
+from pathlib import Path
 
 
 def cpu_ticks(pid):
@@ -17,7 +17,7 @@ def cpu_ticks(pid):
 def capture(renderer, out):
     @contextmanager
     def observe(vm, rpc, log):
-        marker = re.search(rb"^TRACE_PHYS (\d+) (\d+)$", log.read_bytes(), re.M)
+        marker = re.search(rb"^TRACE_PHYS (\d+) (\d+)$", log.read_bytes(), re.MULTILINE)
         if not marker:
             raise RuntimeError("Build the test ISO with KUI_GPU_PROFILE=1")
         address, size = map(int, marker.groups())

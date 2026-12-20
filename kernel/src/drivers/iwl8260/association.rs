@@ -3,11 +3,12 @@
 //! IEEE 802.11 management frame bodies, with API 36 command field offsets
 //! checked against OpenBSD if_iwmreg.h. All multibyte fields are little endian.
 use super::firmware::{word, Result};
+use super::regulatory::ChannelPlan;
 use super::wpa;
-use alloc::{format, vec::Vec};
+use alloc::{boxed::Box, format, vec, vec::Vec};
 use zeroize::Zeroizing;
 
-// One channel policy for the scan command, RX metadata and beacon parser.
+// Local channel subset. Membership alone never grants transmit permission.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Band {
     #[default]
@@ -19,7 +20,7 @@ impl Band {
 
     pub fn channels(self) -> &'static [u8] {
         match self {
-            Self::Low => &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            Self::Low => &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
             Self::High => &[36, 40, 44, 48, 149, 153, 157, 161, 165],
         }
     }
@@ -50,6 +51,9 @@ fn put(b: &mut [u8], at: usize, value: u32) {
 pub struct Beacon {
     pub bssid: [u8; 6],
     pub channel: u16,
+    pub band: Band,
+    tx_mask: u8,
+    rx_mask: u8,
     pub dbm: i16,
     ssid: Vec<u8>,
     pub rates: Vec<u8>,
@@ -132,8 +136,8 @@ fn ack_mask(basic: u8, mandatory: u8) -> u8 {
 // exclude association. Validate frame and channel before reporting reception.
 #[derive(Clone, Copy)]
 pub struct Advertisement<'a> {
-    frame: &'a [u8],
-    bssid: [u8; 6],
+    pub(super) frame: &'a [u8],
+    pub(super) bssid: [u8; 6],
     pub ssid: &'a [u8],
     channel: u16,
 }
@@ -156,7 +160,7 @@ pub fn advertisement(data: &[u8], channel: u16) -> Option<Advertisement<'_>> {
         let bytes = ies.get(2..2 + size)?;
         match ies[0] {
             0 => {
-                if ssid.is_some() || size > 32 || bytes.iter().all(|&b| b == 0) {
+                if ssid.is_some() || size > 32 {
                     return None;
                 }
                 ssid = Some(bytes);
@@ -181,15 +185,24 @@ pub fn advertisement(data: &[u8], channel: u16) -> Option<Advertisement<'_>> {
 
 #[cfg(test)]
 pub fn beacon(data: &[u8], (channel, dbm): (u16, i16)) -> Option<Beacon> {
-    advertisement(data, channel)?.eligible(dbm)
+    let mut ap = advertisement(data, channel)?.eligible(dbm)?;
+    ap.authorize(&ChannelPlan::fixture()).ok()?;
+    Some(ap)
 }
 
 impl Advertisement<'_> {
+    pub fn hidden(&self) -> bool {
+        self.ssid.iter().all(|&b| b == 0)
+    }
+
     pub fn private(&self) -> bool {
         self.frame[34] & 16 != 0
     }
 
     pub fn eligible(self, dbm: i16) -> Option<Beacon> {
+        if self.hidden() {
+            return None;
+        }
         let Self {
             frame: f,
             bssid,
@@ -218,11 +231,14 @@ impl Advertisement<'_> {
         })?;
         // Legacy 5 GHz management traffic uses OFDM only. Never
         // discard an unsupported *mandatory* rate to make an AP fit.
-        let supported = if Band::for_channel(channel)? == Band::High {
+        let band = Band::for_channel(channel)?;
+        let supported = if band == Band::High {
             if basic & 15 != 0 {
                 return None;
             }
-            supported & !15
+            // Advertise all eight local OFDM rates, retaining the AP basic
+            // flags. Management frames use the lowest advertised basic rate.
+            0xff0
         } else {
             supported
         };
@@ -238,6 +254,9 @@ impl Advertisement<'_> {
         Some(Beacon {
             bssid,
             channel,
+            band,
+            tx_mask: 0,
+            rx_mask: 0,
             dbm,
             ssid: ssid.to_vec(),
             rates,
@@ -256,6 +275,24 @@ impl Advertisement<'_> {
 }
 
 impl Beacon {
+    // A decoded beacon is evidence of reception only. Revalidate against
+    // the current scan plan before adding a PHY or preparing any TX.
+    pub fn authorize(&mut self, plan: &ChannelPlan) -> Result<()> {
+        self.tx_mask = 0;
+        self.rx_mask = 0;
+        let ch = plan.get(self.channel).ok_or("channel outside scan plan")?;
+        if !ch.may_join || ch.band != self.band || u16::from(ch.number) != self.channel {
+            return Err("channel not permitted for association");
+        }
+        if plan.tx == 0 || plan.rx == 0 || (plan.tx | plan.rx) & !7 != 0 {
+            return Err("invalid station antenna mask");
+        }
+        self.ht &= ch.ht20;
+        self.tx_mask = plan.tx;
+        self.rx_mask = plan.rx;
+        Ok(())
+    }
+
     pub fn rate(&self) -> u8 {
         RATES[self.rate_index]
     }
@@ -266,10 +303,14 @@ impl Beacon {
         let mut b = [0; 36];
         b[4] = 1;
         // OpenBSD if_iwmreg.h IWM_PHY_BAND_24=1 and IWM_PHY_BAND_5=0.
-        b[16] = u8::from(self.channel <= 11);
-        b[17] = self.channel as u8;
-        put(&mut b, 20, 3);
-        put(&mut b, 24, (3 << 1) | (1 << 10) | (1 << 12));
+        b[16] = u8::from(self.band == Band::Low);
+        b[17] = self.channel as u8; // width and control position stay zero (20 MHz)
+        put(&mut b, 20, u32::from(self.tx_mask));
+        put(
+            &mut b,
+            24,
+            (u32::from(self.rx_mask) << 1) | (1 << 10) | (1 << 12),
+        );
         b
     }
     pub fn mac(&self, local: [u8; 6]) -> [u8; 148] {
@@ -278,15 +319,14 @@ impl Beacon {
         b[8] = 5; // managed station
         b[16..22].copy_from_slice(&local);
         b[24..30].copy_from_slice(&self.bssid);
-        if self.channel <= 11 {
+        let ofdm = (self.basic >> 4) as u8;
+        if self.band == Band::Low {
             b[32] = ack_mask((self.basic & 15) as u8, 0x0f); // CCK
-        }
-        b[36] = ack_mask((self.basic >> 4) as u8, 0x15); // OFDM 6, 12, 24 Mb/s
-        b[44] = if self.channel <= 11 {
-            (self.caps & 0x20) as u8
+            b[36] = ack_mask(ofdm, 0x15);
+            b[44] = (self.caps & 0x20) as u8;
         } else {
-            0
-        };
+            b[36] = ofdm | 0x15; // OFDM ACK fallbacks 6, 12, 24 Mb/s
+        }
         b[48] = if self.caps & 0x400 != 0 { 16 } else { 0 };
         b[52] = 0x44; // group traffic and beacons while unassociated
         for (fifo, aifs) in [7, 3, 2, 2].into_iter().enumerate() {
@@ -366,7 +406,7 @@ impl Beacon {
             f.extend([0, 0, 1, 0, 0, 0]); // Open System, transaction 1, status 0
             return f;
         }
-        let mask = if self.channel <= 11 { 0x420 } else { 0x400 };
+        let mask = if self.band == Band::Low { 0x420 } else { 0x400 };
         f.extend((1 | (self.caps & mask) | if self.secured { 16 } else { 0 }).to_le_bytes());
         f.extend(10u16.to_le_bytes()); // listen interval in beacons
         f.extend([0, self.ssid.len() as u8]);
@@ -420,13 +460,19 @@ impl Beacon {
     }
 
     pub(super) fn descriptor(&self, frame: &[u8], slot: u8, timeout: u8, addr: u32) -> Result<Tx> {
+        if self.tx_mask == 0 {
+            return Err("station TX not authorized");
+        }
         addr.checked_add(59 + frame.len() as u32)
             .ok_or("TX beyond DMA32")?;
-        let mut cmd = [0; SLOT_BYTES];
+        let mut cmd = vec![0; SLOT_BYTES].into_boxed_slice();
         cmd[..4].copy_from_slice(&[0x1c, 0, slot, QUEUE]);
         cmd[4..6].copy_from_slice(&(frame.len() as u16).to_le_bytes());
         put(&mut cmd, 8, 0x3008); // ACK, BT disable, firmware sequence
-        let flags = (1 << 14) | if self.rate_index < 4 { 1 << 9 } else { 0 };
+
+        // IWM_RATE_MCS_ANT_POS selects a single chain for legacy SISO.
+        let antenna = self.tx_mask & self.tx_mask.wrapping_neg();
+        let flags = (u32::from(antenna) << 14) | if self.rate_index < 4 { 1 << 9 } else { 0 };
         put(&mut cmd, 16, flags | u32::from(PLCP[self.rate_index]));
         put(&mut cmd, 44, u32::MAX);
         put(&mut cmd, 48, addr + 12);
@@ -454,12 +500,12 @@ impl Beacon {
 
 impl Drop for Tx {
     fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.cmd);
+        zeroize::Zeroize::zeroize(&mut self.cmd[..]);
     }
 }
 pub const SLOT_BYTES: usize = 2048;
 pub struct Tx {
-    pub cmd: [u8; SLOT_BYTES],
+    pub cmd: Box<[u8]>,
     pub tfd: [u8; 128],
     pub count: [u8; 2],
 }
@@ -512,26 +558,6 @@ pub fn log_setup(id: u16, slot: u8, data: &[u8], log: &mut dyn FnMut(&str)) {
             data[33],
             u16::from_le_bytes([data[34], data[35]])
         ));
-        return;
-    }
-    let private = match id {
-        0x28 => 16..32, // local address and BSSID, including padding
-        0x18 => 8..16,  // station address and padding
-        0x08 | 0x2b | 0x1d => 0..0,
-        _ => return,
-    };
-    for (i, chunk) in data.chunks(16).enumerate() {
-        let offset = i * 16;
-        let mut line = format!("wifi: setup +{offset:03}:");
-        for (j, byte) in chunk.iter().enumerate() {
-            if private.contains(&(offset + j)) {
-                line.push_str(" **");
-            } else {
-                use core::fmt::Write;
-                let _ = write!(line, " {byte:02x}");
-            }
-        }
-        log(&line);
     }
 }
 
@@ -579,7 +605,8 @@ pub struct Exchange {
     step: Step,
     local: [u8; 6],
     peer: [u8; 6],
-    channel: u16,
+    pub(super) channel: u16,
+    band: Band,
     pub tx: Option<u8>,
     pub response: Option<Response>,
 }
@@ -590,6 +617,7 @@ impl Exchange {
             local,
             peer: ap.bssid,
             channel: ap.channel,
+            band: ap.band,
             tx: None,
             response: None,
         }
@@ -624,8 +652,13 @@ impl Exchange {
             }),
             Step::Assoc if f[0] == 0x10 => {
                 let status = half(f, 26).unwrap();
-                if status == 0 && parse_rates(&f[30..], |_, _| Some(())).is_none() {
-                    return;
+                if status == 0 {
+                    let Some((supported, basic)) = parse_rates(&f[30..], |_, _| Some(())) else {
+                        return;
+                    };
+                    if self.band == Band::High && (basic & 15 != 0 || supported & !15 == 0) {
+                        return;
+                    }
                 }
                 Some(Response {
                     status,
@@ -634,5 +667,77 @@ impl Exchange {
             }
             _ => None,
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ap40() -> Beacon {
+        let mut frame = alloc::vec![0; 36];
+        frame[34] = 0x21; // ESS, short preamble (must be ignored on 5 GHz)
+        frame.extend([1, 2, 0x8c, 18]);
+        Advertisement {
+            frame: &frame,
+            bssid: [2; 6],
+            ssid: b"x",
+            channel: 40,
+        }
+        .eligible(-50)
+        .unwrap()
+    }
+
+    #[test]
+    fn channel_40_siso_uses_authorized_chains_and_legacy_ofdm() {
+        let mut ap = ap40();
+        let mut plan = ChannelPlan::fixture();
+        plan.tx = 2;
+        plan.rx = 1;
+        ap.authorize(&plan).unwrap();
+        assert_eq!(ap.band, Band::High);
+        let phy = ap.phy();
+        assert_eq!(&phy[16..20], &[0, 40, 0, 0]);
+        assert_eq!(word(&phy, 20), Ok(2));
+        assert_eq!(word(&phy, 24), Ok(0x1402));
+        let mac = ap.mac([4; 6]);
+        assert_eq!((mac[32], mac[36], mac[44]), (0, 0x15, 0));
+        let tx = ap.tx([4; 6], Step::Assoc, 0x10000).unwrap();
+        assert_eq!(word(&tx.cmd, 16), Ok(0x800d));
+        let frame = ap.request([4; 6], Step::Assoc);
+        assert_eq!(frame[24] & 0x20, 0);
+        assert_eq!(&frame[31..], &[1, 8, 0x8c, 18, 24, 36, 48, 72, 96, 108]);
+    }
+
+    #[test]
+    fn high_band_assoc_rejects_basic_cck_even_after_an_ofdm_beacon() {
+        let ap = ap40();
+        let local = [4; 6];
+        let mut exchange = Exchange::new(Step::Assoc, local, &ap);
+        let mut data = alloc::vec![0; 4 + 30];
+        data[0] = 34;
+        data[4] = 0x10;
+        data[8..14].copy_from_slice(&local);
+        data[14..20].copy_from_slice(&ap.bssid);
+        data[20..26].copy_from_slice(&ap.bssid);
+        data[32] = 1;
+        data.extend([1, 2, 0x82, 0x8c, 3, 0, 0, 0]);
+        exchange.reply(&data, 40);
+        assert!(exchange.response.is_none());
+        data[36] = 18;
+        exchange.reply(&data, 40);
+        assert_eq!(exchange.response, Some(Response { status: 0, aid: 1 }));
+    }
+
+    #[test]
+    fn beacon_alone_and_failed_reauthorization_cannot_transmit() {
+        let mut ap = ap40();
+        let mut plan = ChannelPlan::fixture();
+        assert!(ap.tx([4; 6], Step::Auth, 0x10000).is_err());
+        ap.authorize(&plan).unwrap();
+        assert!(ap.tx([4; 6], Step::Auth, 0x10000).is_ok());
+        plan.rx = 0;
+        assert!(ap.authorize(&plan).is_err());
+        assert!(ap.tx([4; 6], Step::Auth, 0x10000).is_err());
     }
 }

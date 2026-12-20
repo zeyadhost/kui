@@ -1010,9 +1010,17 @@ impl KuiOs {
         let enabled = pcspeaker::is_enabled();
         let playing = pcspeaker::current_hz() > 0;
         let level = self.state.modules.len().min(4);
+        // On radio desktops the tray follows the adopted lease. COM1's
+        // bridge heartbeat is independent of Wi-Fi and Gateway pairing.
+        let linked = if crate::net::adapter_name() == "Intel 8260" {
+            let net = crate::net::stats();
+            net.link_up && net.dhcp_bound
+        } else {
+            self.ai_linked
+        };
         if self.chrome_style == ChromeStyle::Compact {
-            let link = if self.ai_linked { IconKind::LinkUp } else { IconKind::LinkDown };
-            icons::symbol_16(fb, x, y, link, if self.ai_linked { p.accent } else { p.muted });
+            let link = if linked { IconKind::LinkUp } else { IconKind::LinkDown };
+            icons::symbol_16(fb, x, y, link, if linked { p.accent } else { p.muted });
             if speaker.contains(mouse.x, mouse.y) {
                 let controls = ControlStyle::new(self.chrome_style, *p);
                 fb.fill_rect(speaker.x - 3, y - 4, 22, 24,
@@ -1025,7 +1033,7 @@ impl KuiOs {
                 fb.fill_rect(x + 46 + 3 * i, y + 16, 2, 2, p.accent);
             }
         } else {
-            icons::draw_tray_link(fb, x, y, self.ai_linked);
+            icons::draw_tray_link(fb, x, y, linked);
             icons::draw_tray_speaker(fb, speaker.x, y, enabled, playing);
             icons::draw_tray_meter(fb, x + 44, y, level);
             fb.fill_rect(x + 67, y, 1, 16, p.highlight);

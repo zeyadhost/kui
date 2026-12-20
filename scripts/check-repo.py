@@ -10,7 +10,6 @@ import unittest
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-
 PLAN_DIRS = {"plan", "plans", "files"}
 PLAN_FILES = {"plan.md", "plans.md"}
 PR_NOTE = re.compile(r"^pr[-_]?\d+(?:[-_].*)?\.(?:md|mdx|txt|png|jpe?g|webp)$")
@@ -22,9 +21,8 @@ BUILD_DIRS = {"build", "target", "limine", "__pycache__"}
 def artifact_paths(paths):
     for name in sorted(paths):
         *directories, filename = PurePosixPath(name.casefold()).parts
-        if any(part.lstrip(".") in PLAN_DIRS for part in directories):
-            yield name
-        elif filename in PLAN_FILES or PR_NOTE.fullmatch(filename):
+        if (any(part.lstrip(".") in PLAN_DIRS for part in directories)
+                or filename in PLAN_FILES or PR_NOTE.fullmatch(filename)):
             yield name
 
 

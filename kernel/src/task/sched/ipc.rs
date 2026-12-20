@@ -11,10 +11,10 @@ impl Scheduler {
         image: &UserImage,
     ) -> Result<i64, i64> {
         match frame.rax {
-            0 => pipes.read(end, frame.rdx as usize, |b| {
+            0 | 45 => pipes.read(end, frame.rdx as usize, |b| {
                 image.copy_to_user(frame.rsi, b).is_some()
             }),
-            1 => pipes.write(end, frame.rdx as usize, |b| {
+            1 | 44 => pipes.write(end, frame.rdx as usize, |b| {
                 image.copy_from_user(frame.rsi, b)
             }),
             _ => Err(vfs::EBADF),
@@ -125,7 +125,8 @@ impl Scheduler {
         let rsp = frame as *mut TrapFrame as u64;
         let image = self.tasks[self.current].image.as_ref().unwrap();
         let result = Self::transfer(&mut self.pipes, end, frame, image);
-        if result == Err(EAGAIN) && !self.pipes.nonblock(end) {
+        let dontwait = matches!(frame.rax, 44 | 45) && frame.r10 & 0x40 != 0;
+        if result == Err(EAGAIN) && !dontwait && !self.pipes.nonblock(end) {
             return self.switch(rsp, TaskState::Blocked(end));
         }
         frame.rax = abi(result);

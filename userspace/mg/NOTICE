@@ -1,0 +1,12 @@
+mg 7.3 is the portable OpenBSD mg editor from ibara/mg.
+It is not GNU Emacs.
+
+mg files are in the public domain unless their individual headers say
+otherwise; portability and bundled terminfo files carry ISC or BSD
+licenses in their own headers. The pinned upstream release archive is
+shipped in the ISO as userspace-source/mg-7.3.tar.gz so those notices
+travel with the source.
+
+userspace/mg/compat/sys/queue.h is the 4.4BSD queue header distributed
+under the BSD license in that file. userspace/mg/compat/sys/cdefs.h is
+a small kui compatibility header written for this port.

@@ -24,6 +24,22 @@ struct Active {
 }
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
 
+// After desktop handoff there is no synchronous panel log callback.
+// Retain one sanitized notice for the next desktop frame, even if minimized.
+static LINK_ERROR: Mutex<Option<&'static str>> = Mutex::new(None);
+pub(crate) fn take_link_error() -> Option<&'static str> {
+    without_interrupts(|| LINK_ERROR.lock().take())
+}
+
+static CHUB_LINE: Mutex<Option<String>> = Mutex::new(None);
+pub(super) fn record_chub(line: &str) {
+    crate::serial_println!("{line}");
+    *CHUB_LINE.lock() = Some(line.into());
+}
+pub(crate) fn take_chub() -> Option<String> {
+    without_interrupts(|| CHUB_LINE.lock().take())
+}
+
 pub(super) fn attach(mac: [u8; 6], lease: DhcpMessage, device: Box<dyn Device>) {
     // Only the boot CPU binds a device, during startup or a panel join.
     let mut slot = ACTIVE.lock();
@@ -42,10 +58,13 @@ pub(crate) fn link_up() -> bool {
 }
 
 fn retire(mut active: Active) {
-    retire_session();
+    // ACTIVE has already been taken. A successful stop zeros and frees
+    // the rings, then dropping Active erases the station keys. Only a
+    // quarantined arena forbids another manual association this boot.
     match active.device.stop() {
         Ok(()) => crate::serial_println!("wifi: desktop disconnected, DMA off"),
         Err(StopError::Contained(why)) => {
+            quarantine();
             crate::serial_println!("wifi: {why}, PCI master off, DMA arena retained")
         }
         Err(StopError::Unconfirmed(fault)) => halt(fault),
@@ -68,6 +87,7 @@ fn with_device<T>(op: impl FnOnce(&mut dyn Device) -> Result<T>) -> Option<T> {
         match op(slot.as_mut()?.device.as_mut()) {
             Ok(value) => Some(value),
             Err(why) => {
+                *LINK_ERROR.lock() = Some(why);
                 crate::serial_println!("wifi: Intel 8260 offline: {why}");
                 if let Some(active) = slot.take() {
                     retire(active);
@@ -85,16 +105,16 @@ pub(crate) fn recv(frame: &mut [u8]) -> Option<usize> {
     with_device(|d| d.recv(frame)).filter(|n| *n != 0)
 }
 
-static ENDED: AtomicBool = AtomicBool::new(false);
+static QUARANTINED: AtomicBool = AtomicBool::new(false);
 static SCAN: Mutex<Vec<Row>> = Mutex::new(Vec::new());
 static ASSOCIATED: Mutex<Option<Row>> = Mutex::new(None);
 
-pub(super) fn retire_session() {
-    ENDED.store(true, Ordering::Release);
+pub(super) fn quarantine() {
+    QUARANTINED.store(true, Ordering::Release);
 }
 
-pub(crate) fn ended() -> bool {
-    ENDED.load(Ordering::Acquire)
+pub(crate) fn quarantined() -> bool {
+    QUARANTINED.load(Ordering::Acquire)
 }
 
 pub(super) fn scanned(rows: Vec<Row>) {
@@ -131,8 +151,12 @@ pub(crate) fn available() -> bool {
 
 // A scan is a complete disposable firmware session. Start fresh for a join:
 // the device's timing data and the scan GP2 are stale after human input.
-pub(crate) fn request(devices: &[PciDevice], join: Option<(&Row, &mut [u8])>) -> Result<()> {
-    if !available() || ended() || link_up() {
+pub(crate) fn request(
+    devices: &[PciDevice],
+    join: Option<(&Row, &mut [u8])>,
+    log: &mut super::Log,
+) -> Result<()> {
+    if !available() || quarantined() || link_up() {
         return Err("Restart to begin a new Wi-Fi session");
     }
     if crate::home::with(|fs| Ok(fs.status() == "persistent")) != Ok(true) {
@@ -146,14 +170,18 @@ pub(crate) fn request(devices: &[PciDevice], join: Option<(&Row, &mut [u8])>) ->
             }
             Operation::Join(
                 super::prompt::credentials(row.name.clone(), password)?,
-                row.channel,
+                row.identity,
             )
         }
     };
-    execute(devices, operation)
+    let result = execute(devices, operation, log);
+    if let Err(why) = result {
+        log(&alloc::format!("wifi: panel stopped: {why}"));
+    }
+    result
 }
 
-fn execute(devices: &[PciDevice], operation: Operation) -> Result<()> {
+fn execute(devices: &[PciDevice], operation: Operation, log: &mut super::Log) -> Result<()> {
     let dev = devices
         .iter()
         .find(|p| (p.vendor_id, p.device_id, p.class_code, p.subclass) == (0x8086, 0x24f3, 2, 0x80))
@@ -161,7 +189,7 @@ fn execute(devices: &[PciDevice], operation: Operation) -> Result<()> {
     // Never forward the display-only network name or user input to serial.
     match super::attempt(dev, super::Timer::new()?, operation, &mut |line, _| {
         if !line.is_empty() {
-            crate::serial_println!("{line}");
+            log(line);
         }
     }) {
         Ok(Outcome::Complete) => Ok(()),

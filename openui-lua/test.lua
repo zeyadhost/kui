@@ -136,3 +136,6 @@ rejects("root=Column([root])", "budget-exceeded")
 local dag = 'a=Text("x")\nb=Column([a,a,a,a,a,a,a,a])\nc=Column([b,b,b,b,b,b,b,b])\n'
 rejects(dag.."d=Column([c,c,c,c,c,c,c,c])\nroot=Column([d,d,d,d])", "budget-exceeded")
 print("budgets passed  32768 bytes / 256 statements / depth 24 / 2048 nodes / 512 tokens, cycles and DAGs")
+-- The free-state samples live in samples_test.lua so their interactions get
+-- checked alongside the pinned framebuffer hashes above.
+dofile(dir .. "samples_test.lua")

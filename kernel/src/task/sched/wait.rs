@@ -94,7 +94,7 @@ impl Scheduler {
 
     pub(super) fn finish(&mut self, index: usize) {
         let task = &mut self.tasks[index];
-        gateway::finish(task.pid);
+        gateway::finish(task);
         crate::drivers::serial::release_radio(task.pid);
         task.state = TaskState::Exited;
         task.stopped = false;
@@ -116,13 +116,23 @@ impl Scheduler {
         if self.group_alive(group) {
             return;
         }
+        let parent = self
+            .tasks
+            .iter()
+            .find(|t| t.pid == group)
+            .map(|t| t.process.parent);
         // No init process in kui. Orphans are detached and reaped on exit.
         for t in &mut self.tasks {
             if t.process.parent == group {
                 t.process.parent = 0;
             }
         }
+        // Complete a waiting parent's wait4 before saving its return value
+        // for the signal handler. Reaping can clear the child's parent field.
         self.notify_parent(group);
+        if let Some(pid) = parent.filter(|&pid| pid != 0) {
+            self.child_exited(pid);
+        }
     }
 
     pub(super) fn job_control(&mut self, group: u32, signal: u8) {

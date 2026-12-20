@@ -1,11 +1,11 @@
 """Drive Wat with a real shell, an empty tagged home and no network or bridge."""
-from collections import Counter
-from pathlib import Path
 import runpy
 import shutil
 import subprocess
 import tempfile
 import time
+from collections import Counter
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 prepare = runpy.run_path("scripts/make-home.py")["prepare"]
@@ -49,17 +49,24 @@ def paper(path):
     return x, lines[-1] + 1
 
 
+def gray(path, geometry):
+    return subprocess.check_output([
+        shutil.which("magick") or "convert", path, "-crop", geometry,
+        "-colorspace", "Gray", "-depth", "8", "gray:-",
+    ])
+
+
 def click(offset):
     point(left + offset, bottom - 35)
 
 
 def point(x, y):
     rpc("input-send-event", events=[
-        dict(type="abs", data=dict(axis="x", value=round(x * 32767 / 1279))),
-        dict(type="abs", data=dict(axis="y", value=round(y * 32767 / 719)))])
+        {"type": "abs", "data": {"axis": "x", "value": round(x * 32767 / 1279)}},
+        {"type": "abs", "data": {"axis": "y", "value": round(y * 32767 / 719)}}])
     time.sleep(.2)
     for down in (True, False):
-        rpc("input-send-event", events=[dict(type="btn", data=dict(button="left", down=down))])
+        rpc("input-send-event", events=[{"type": "btn", "data": {"button": "left", "down": down}}])
         time.sleep(.2)
 
 
@@ -79,7 +86,7 @@ with tempfile.TemporaryDirectory() as folder:
     devices = ("-drive", f"file={disk},format=raw,if=none,id=home",
                "-device", "virtio-blk-pci,drive=home",
                "-device", "qemu-xhci,id=xhci", "-device", "usb-tablet,bus=xhci.0")
-    opts = dict(devices=devices, delay=.1, controls=True, captures=out)
+    opts = {"devices": devices, "delay": .1, "controls": True, "captures": out}
     with boot(temp, "repair", **opts) as (keys, snap, rpc):
         log = out / "repair.log"
         keys("f3")
@@ -106,7 +113,14 @@ with tempfile.TemporaryDirectory() as folder:
         wait(b"wat: review", 2)
         click(510)
         wait(b"wat: replay exit 0")
+        time.sleep(.08)
+        hop = out / "05-hop.png"
+        rpc("screendump", filename=str(hop), format="png")
+        time.sleep(.55)
         snap("05-fixed")
+        before = gray(hop, "660x420+310+145")
+        after = gray(out / "05-fixed.png", "660x420+310+145")
+        assert sum(abs(a - b) > 20 for a, b in zip(before, after)) > 200, "duck did not hop"
         click(265)
         wait(guide)
         snap("06-field-guide")
@@ -116,7 +130,7 @@ with tempfile.TemporaryDirectory() as folder:
         assert log.read_bytes().count(b"wat: approved") == 1
         assert log.read_bytes().count(b"wat: replay exit") == 1
     verify_home()
-    print("Failed cd, inert Enter, Cancel, approved mkdir and exact replay passed")
+    print("Failed cd, inert Enter, Cancel, approved mkdir, duck hop and exact replay passed")
 
     with boot(temp, "reboot", **opts) as (keys, snap, rpc):
         log = out / "reboot.log"

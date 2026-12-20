@@ -1,12 +1,12 @@
 """Exercise FAT32 volume discovery, long names, bounds and read-only imports."""
 import hashlib
-from pathlib import Path
 import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 rows = runpy.run_path("scripts/terminal-cells.py")["rows"]

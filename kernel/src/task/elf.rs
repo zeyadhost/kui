@@ -1,11 +1,12 @@
 //! ELF64 loader. Only the Ring-3 interpreter processes symbol and relocation tables.
 
 use super::user::{AddressSpace, PAGE_SIZE, STACK};
-use crate::mm::phys_to_virt;
+use crate::mm::{paging, phys_to_virt};
 
 pub(super) const MAX_ARGS: usize = 32;
 const MAX_HEADERS: usize = 32;
 const MAX_PAGES: u64 = 32768;
+const LINUX_STACK_PAGES: u64 = 2048;
 
 fn u16_at(input: &[u8], offset: usize) -> Option<u16> {
     Some(u16::from_le_bytes(
@@ -299,11 +300,11 @@ fn linux_stack(
     }
     // Reserve an 8 MiB lazily materialized main stack. Only the top page is
     // eager because it carries argv/env and the initial auxiliary vector.
-    for page in 1..2048 {
-        space.map_anonymous(STACK - page * PAGE_SIZE)?;
+    for page in 1..LINUX_STACK_PAGES {
+        paging::map_anonymous(space.cr3(), STACK - page * PAGE_SIZE, 3, false)?;
     }
     let stack = space.map_fresh(STACK, true, false)?;
-    let mut frame = [0; 1 + MAX_ARGS * 2 + 18];
+    let mut frame = [0; 1 + MAX_ARGS * 2 + 20];
     let mut offset = PAGE_SIZE;
     frame[0] = argv.len() as u64;
     for (start, strings) in [(argv.len() + 2, env), (1, argv)] {
@@ -337,6 +338,15 @@ fn linux_stack(
                 .copy_from_nonoverlapping(objects.as_ptr(), objects.len())
         };
         frame[len - 2..len].copy_from_slice(&[AT_KUI_OBJECTS, STACK + offset]);
+        len += 2;
+    }
+    let mut random = [0; 16];
+    if super::sched::fill_random(&mut random).is_ok() {
+        offset = offset.checked_sub(random.len() as u64)? & !7;
+        unsafe {
+            phys_to_virt(stack + offset).copy_from_nonoverlapping(random.as_ptr(), random.len())
+        };
+        frame[len - 2..len].copy_from_slice(&[25, STACK + offset]);
         len += 2;
     }
     let frame = &frame[..len];

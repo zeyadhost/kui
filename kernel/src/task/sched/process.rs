@@ -157,6 +157,9 @@ impl Process {
             itimer_real: None,
         }
     }
+    pub(super) fn has_pending(&self) -> bool {
+        self.pending & !self.mask != 0
+    }
     pub fn after_exec(&mut self) {
         *self.fp = fpu::State::reset();
         self.fp.restore();
@@ -379,6 +382,24 @@ fn read<const N: usize>(img: &UserImage, addr: u64) -> Result<[u8; N], i64> {
 fn put(img: &UserImage, addr: u64, bytes: &[u8]) -> Result<(), i64> {
     img.copy_to_user(addr, bytes).ok_or(EFAULT)
 }
+fn rlimit(resource: u64) -> Option<[u64; 2]> {
+    if resource > 15 {
+        return None;
+    }
+    let current = match resource {
+        3 => 8 * 1024 * 1024,
+        6 => 256,
+        7 => vfs::MAX_FDS as u64,
+        _ => u64::MAX,
+    };
+    let maximum = match resource {
+        6 => 256,
+        7 => vfs::MAX_FDS as u64,
+        _ => u64::MAX,
+    };
+    Some([current, maximum])
+}
+
 impl Scheduler {
     fn clone_task(&mut self, f: &TrapFrame) -> Result64 {
         let flags = if matches!(f.rax, 57 | 58) { 17 } else { f.rdi };
@@ -507,6 +528,11 @@ impl Scheduler {
                 u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap())
             });
             // Simple handlers use the Linux SA_RESTORER calling convention.
+            // SA_ONSTACK is safe to accept: without sigaltstack there is never
+            // an alternate stack, so the bit cannot change delivery. CPython
+            // sets it on every handler it installs. musl signal() sets
+            // SA_RESTART. Blocking calls still return EINTR in kui. SIGCHLD
+            // is sent only for exits (SA_NOCLDSTOP).
             if a[0] >= USER_END
                 || a[1] & !0xdc000007 != 0
                 || (a[0] > 1 && (a[2] == 0 || a[2] >= USER_END))
@@ -589,10 +615,12 @@ impl Scheduler {
                         || t.process.parent == sender.process.group)
             })
             .ok_or(-3i64)?;
-        self.signal_resolved(f, i, sig)
+        self.signal_one(f, i, sig)
     }
-
-    fn signal_resolved(&mut self, f: &mut TrapFrame, i: usize, sig: u64) -> Result<u64, i64> {
+    // Deliver sig to one thread-group leader, index already validated. Used by
+    // kill(2) after its permission check and by terminal-generated signals,
+    // which are authority in themselves (the foreground process owns the tty).
+    fn signal_one(&mut self, f: &mut TrapFrame, i: usize, sig: u64) -> Result<u64, i64> {
         let rsp = f as *mut _ as u64;
         let me = self.current;
         let t = &mut self.tasks[i];
@@ -645,14 +673,24 @@ impl Scheduler {
             }
             return Ok(rsp);
         }
+        Self::install_handler(t, (i == me).then_some(f), sig, action)?;
+        Ok(rsp)
+    }
+
+    fn install_handler(
+        t: &mut TaskSlot,
+        live: Option<&mut TrapFrame>,
+        sig: u64,
+        action: [u64; 4],
+    ) -> Result<(), i64> {
         if t.process.interrupted.len() >= 8 {
             return Err(-11);
         }
-        let dst = if i == me {
-            f
-        } else {
+        let current = live.is_some();
+        let dst = live.unwrap_or_else(|| {
+            // Only descheduled tasks have a stable saved frame.
             unsafe { &mut *(t.saved_rsp as *mut TrapFrame) }
-        };
+        });
         let sp = (dst.rsp.checked_sub(128 + 1024).ok_or(EFAULT)? & !15)
             .checked_sub(8)
             .ok_or(EFAULT)?;
@@ -667,12 +705,12 @@ impl Scheduler {
             dst.rdx = sp + 160;
             put(image, dst.rdx, &[0; 512])?;
         }
-        if i != me && t.state != TaskState::Ready {
+        if !current && t.state != TaskState::Ready {
             dst.rax = (-4i64) as u64;
             t.state = TaskState::Ready;
         }
         // Keep the original selectors, flags and register context kernel-owned.
-        if i == me {
+        if current {
             t.process.fp.save();
         }
         t.process
@@ -688,7 +726,57 @@ impl Scheduler {
         dst.rip = action[0];
         dst.rsp = sp;
         dst.rdi = sig;
-        Ok(rsp)
+        Ok(())
+    }
+
+    // A parent in select needs its handler to run even without a wait4.
+    // When it killed the child itself, its live syscall frame is still in use.
+    pub(super) fn child_exited(&mut self, parent: u32) {
+        const SIGCHLD: u64 = 17;
+        let Some((i, t)) = self
+            .tasks
+            .iter_mut()
+            .enumerate()
+            .find(|(_, t)| t.linux && t.pid == parent && t.state != TaskState::Exited)
+        else {
+            return;
+        };
+        let action = t
+            .process
+            .handlers
+            .lock()
+            .iter()
+            .find(|x| x.0 == SIGCHLD)
+            .map_or([0; 4], |x| x.1);
+        if action[0] <= 1 {
+            return;
+        }
+        let bit = 1 << (SIGCHLD - 1);
+        if i == self.current
+            || t.process.mask & bit != 0
+            || Self::install_handler(t, None, SIGCHLD, action).is_err()
+        {
+            t.process.pending |= bit;
+        }
+    }
+    // Line discipline signal (VINTR/VQUIT/VSUSP). The recipient set is the
+    // foreground process group recorded on the pty; delivery bypasses kill(2)
+    // permission checks exactly like a real terminal driver. One signal per
+    // thread group, targeting its leader.
+    pub(super) fn terminal_signal(&mut self, f: &mut TrapFrame, sid: u32, pgid: u32, sig: u8) {
+        let me = self.current;
+        let mut slot = 1;
+        while slot < self.tasks.len() {
+            let target = self.tasks[slot].process.group == self.tasks[slot].pid
+                && self.tasks[slot].linux
+                && self.tasks[slot].state != TaskState::Exited
+                && self.tasks[slot].process.sid == sid
+                && self.tasks[slot].process.pgid == pgid;
+            if target && slot != me {
+                let _ = self.signal_one(f, slot, sig as u64);
+            }
+            slot += 1;
+        }
     }
     pub(super) fn expire_timers(&mut self, f: &mut TrapFrame) -> Option<u64> {
         let mut deliveries: Vec<(usize, u8)> = Vec::new();
@@ -722,7 +810,7 @@ impl Scheduler {
             if self.tasks[i].state == TaskState::Exited {
                 continue;
             }
-            if let Ok(next) = self.signal_resolved(f, i, u64::from(sig)) {
+            if let Ok(next) = self.signal_one(f, i, u64::from(sig)) {
                 if i == self.current && next != f as *mut _ as u64 {
                     switched = Some(next);
                 }
@@ -733,7 +821,7 @@ impl Scheduler {
 
     // A mask change or handler return can unblock another signal. Preserve
     // the interrupted syscall result even if delivery installs a new frame.
-    fn deliver_pending(&mut self, f: &mut TrapFrame) -> u64 {
+    pub(super) fn deliver_pending(&mut self, f: &mut TrapFrame) -> u64 {
         let rsp = f as *mut _ as u64;
         let i = self.current;
         loop {
@@ -745,9 +833,8 @@ impl Scheduler {
             }
             let bit = pending.trailing_zeros();
             t.process.pending &= !(1u64 << bit);
-            let pid = t.pid;
             let result = f.rax;
-            match self.signal(f, pid as u64, bit as u64 + 1) {
+            match self.signal_one(f, i, bit as u64 + 1) {
                 Err(e) => return set_error(f, rsp, e),
                 Ok(next) if next != rsp => return next,
                 _ => {}
@@ -811,10 +898,6 @@ impl Scheduler {
                 f.rax = 0;
                 return Some(self.switch(rsp, TaskState::Ready));
             }
-            32 => self.duplicate(f.rdi, None, false),
-            33 => self.duplicate(f.rdi, Some(f.rsi), false),
-            292 if f.rdi == f.rsi || f.rdx & !0x80000 != 0 => Err(EINVAL),
-            292 => self.duplicate(f.rdi, Some(f.rsi), f.rdx != 0),
             53 => self.socketpair(f),
             56..=58 => self.clone_task(f),
             59 => match self.exec(f) {
@@ -875,6 +958,33 @@ impl Scheduler {
                 },
                 1 => Ok(self.wake_futex(i, f.rdi, f.rdx)),
                 _ => Err(-38),
+            },
+            97 => match rlimit(f.rdi) {
+                Some(values) => put(
+                    img,
+                    f.rsi,
+                    [values[0].to_le_bytes(), values[1].to_le_bytes()].as_flattened(),
+                )
+                .map(|_| 0),
+                None => Err(EINVAL),
+            },
+            302 if f.rdi != 0 && f.rdi != t.pid as u64 => Err(-3),
+            302 => match rlimit(f.rsi) {
+                None => Err(EINVAL),
+                Some(values) => {
+                    if f.rdx != 0 {
+                        Err(-1)
+                    } else if f.r10 != 0 {
+                        put(
+                            img,
+                            f.r10,
+                            [values[0].to_le_bytes(), values[1].to_le_bytes()].as_flattened(),
+                        )
+                        .map(|_| 0)
+                    } else {
+                        Ok(0)
+                    }
+                }
             },
             218 => {
                 p.clear_tid = f.rdi;
@@ -952,6 +1062,20 @@ impl Scheduler {
                     Ok(0)
                 }
             })(),
+            229 if matches!(f.rdi, 0 | 1 | 4 | 5 | 7) => {
+                let resolution = if matches!(f.rdi, 0 | 5) {
+                    [1u64, 0]
+                } else {
+                    [0, pic_pit::resolution_ns()]
+                };
+                put(
+                    img,
+                    f.rsi,
+                    [resolution[0].to_le_bytes(), resolution[1].to_le_bytes()].as_flattened(),
+                )
+                .map(|_| 0)
+            }
+
             228 if matches!(f.rdi, 1 | 4 | 7) => {
                 let ms = pic_pit::uptime_ms();
                 put(

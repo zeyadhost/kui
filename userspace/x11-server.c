@@ -148,9 +148,12 @@ static int host_kui_surface_flags(unsigned id,unsigned flags) { (void)id;(void)f
 #define CONTROL_MASK 4
 #define MOD1_MASK 8
 #define MOD4_MASK 64
-#define KUI_RAW_EVENT (1<<28)
-#define KUI_RAW_RELEASE (1<<30)
-#define KUI_RAW_EXTENDED (1<<29)
+#ifndef KUI_RAW_PRESSED
+#define KUI_RAW_PRESSED 0x200
+#endif
+#ifndef KUI_RAW_EXTENDED
+#define KUI_RAW_EXTENDED 0x100
+#endif
 #define MOD4_MASK 64
 
 static uint16_t ru16(const uint8_t *p) { return (uint16_t)(p[0] | p[1]<<8); }
@@ -1405,8 +1408,8 @@ static unsigned key_modifier_bit(int code) {
 }
 static uint8_t raw_keys_down[32];
 static void process_raw_key(int key) {
-    int scan=key&0xff;
-    int press=(key&KUI_RAW_RELEASE)==0;
+    int scan=key&0x7f;
+    int press=(key&KUI_RAW_PRESSED)!=0;
     int code=scan_xkey(scan,(key&KUI_RAW_EXTENDED)!=0);
     if (!code) return;
     if (press && scan==1 && (raw_modifier_state&CONTROL_MASK) && (raw_modifier_state&MOD1_MASK)) { close_x_session(); return; }
@@ -1423,7 +1426,7 @@ static void process_raw_key(int key) {
 }
 static void poll_kui_input(void) {
     kui_raw_input in;
-    static int have, ox, oy;
+    static int have, ox, oy, saw_raw;
     static unsigned ob;
     memset(&in,0,sizeof in);
     if (kui_poll_raw(0,&in)) return;
@@ -1455,14 +1458,12 @@ static void poll_kui_input(void) {
             process_button_release(target,button);
         }
     }
-    if (in.key) {
-        static int saw_raw;
-        if (in.key&KUI_RAW_EVENT) {
-            saw_raw=1;
-            process_raw_key(in.key);
-        } else if (!saw_raw) {
-            process_key(in.key);
-        }
+    if (in.raw_key) {
+        saw_raw=1;
+        process_raw_key(in.raw_key);
+    }
+    if (in.key && !saw_raw) {
+        process_key(in.key);
     }
     ox=in.x; oy=in.y; ob=in.buttons;
 }

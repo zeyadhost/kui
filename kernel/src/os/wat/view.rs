@@ -1,8 +1,9 @@
-//! Notebook colours adapted from Wat's styles.css (MIT, assets/Wat-LICENSE).
-//! Native framebuffer art. No font, SVG or icon dependencies.
+//! Notebook colours and typography adapted from Wat (MIT, assets/Wat-LICENSE).
+//! Native framebuffer art and atlases. No SVG or icon dependencies.
 use super::{Action, Fix, Page, Panel};
 use crate::{
-    gfx::{controls::ButtonRole, Framebuffer, Rect},
+    arch::pic_pit,
+    gfx::{controls::ButtonRole, typography::TextFace, Framebuffer, Rect},
     os::desktop::NativeControls,
     ui::renderer::HitKind,
 };
@@ -111,8 +112,28 @@ fn note(fb: &mut Framebuffer, x: i32, y: i32, w: i32, text: &str, color: u32) {
     }
 }
 
+fn hop_offset(elapsed_ms: u64) -> i32 {
+    const DURATION: u64 = 480;
+    const UP: u64 = 264;
+    const HEIGHT: i32 = 26;
+    if elapsed_ms >= DURATION {
+        0
+    } else if elapsed_ms < UP {
+        (HEIGHT * elapsed_ms as i32) / UP as i32
+    } else {
+        (HEIGHT * (DURATION - elapsed_ms) as i32) / (DURATION - UP) as i32
+    }
+}
+
 impl Panel {
     pub(in crate::os) fn draw(&self, fb: &mut Framebuffer, r: Rect, c: &mut NativeControls<'_>) {
+        let previous = fb.text_face();
+        fb.set_text_face(TextFace::Wat);
+        self.draw_body(fb, r, c);
+        fb.set_text_face(previous);
+    }
+
+    fn draw_body(&self, fb: &mut Framebuffer, r: Rect, c: &mut NativeControls<'_>) {
         let x = r.x + 24;
         let y = r.y;
         let width = r.w - 48;
@@ -122,22 +143,35 @@ impl Panel {
             fb.fill_rect(r.x, y + dy, r.w, 1, 0xe7ebef);
         }
         fb.fill_rect(x - 11, y, 1, r.h - 58, 0xefd6d0);
-        fb.fill_rect(x, y + 13, 78, 28, YELLOW);
-        fb.draw_line(x - 2, y + 14, x + 79, y + 11, YELLOW);
-        fb.draw_text_scaled(x + 7, y + 10, "wat?", INK, 2);
-        fb.draw_mono_text_clipped(x + 96, y + 19, 198, "TERMINAL  /  FIELD NOTES", MUTED, true);
+        fb.set_text_face(TextFace::WatTitle);
+        let logo_w = (fb.text_width("wat?", false) + 14).max(72);
+        fb.set_text_face(TextFace::Wat);
+        fb.fill_rect(x, y + 13, logo_w, 28, YELLOW);
+        fb.draw_line(x - 2, y + 14, x + logo_w + 1, y + 11, YELLOW);
+        fb.set_text_face(TextFace::WatTitle);
+        fb.draw_text_scaled(x + 7, y + 17, "wat?", INK, 1);
+        fb.set_text_face(TextFace::WatMono);
+        fb.draw_text_clipped(
+            x + logo_w + 18,
+            y + 19,
+            190,
+            "Field notes",
+            MUTED,
+            false,
+        );
         let source = if self.success {
-            format!("{}  /  Exit {} -> 0", self.source, self.facts.status)
+            format!("{} / exit {} -> 0", self.source, self.facts.status)
         } else {
-            format!("{}  /  Exit {}", self.source, self.facts.status)
+            format!("{} / exit {}", self.source, self.facts.status)
         };
         fb.draw_text(
-            x + width - fb.text_width(&source, true),
+            x + width - fb.text_width(&source, false),
             y + 19,
             &source,
             MUTED,
-            true,
+            false,
         );
+        fb.set_text_face(TextFace::Wat);
         let button = |fb: &mut Framebuffer,
                       c: &mut NativeControls<'_>,
                       dx,
@@ -161,21 +195,30 @@ impl Panel {
             c.style.palette = saved;
         };
         let heading = |fb: &mut Framebuffer, s: &str| {
-            fb.draw_text_scaled(x, y + 58, s, INK, 2);
-            fb.draw_line(x, y + 93, x + 145, y + 91, PEN);
-            fb.draw_line(x + 1, y + 94, x + 116, y + 93, PEN);
+            fb.set_text_face(TextFace::WatTitle);
+            let scale = fb.text_face().fitting_scale(s, width, 2);
+            let top = y + 58 + if scale == 2 { 0 } else { 14 };
+            fb.draw_text_scaled(x, top, s, INK, scale);
+            let end = (fb.text_width(s, false).saturating_mul(scale)).min(width);
+            fb.set_text_face(TextFace::Wat);
+            fb.draw_line(x, y + 102, x + end, y + 100, PEN);
+            fb.draw_line(x + 1, y + 103, x + (end - 20).max(40), y + 102, PEN);
         };
         match self.page {
             Page::Card => {
                 let title = if self.success {
-                    "That worked!"
+                    "Fixed"
                 } else if self.card.title.is_empty() {
-                    "Reading the failure..."
+                    "Reading the failure…"
                 } else {
                     &self.card.title
                 };
                 heading(fb, title);
-                duck(fb, x + width - 115, y + 103, self.success);
+                let lift = self
+                    .fixed_at
+                    .map(|at| hop_offset(pic_pit::uptime_ms().saturating_sub(at)))
+                    .unwrap_or(0);
+                duck(fb, x + width - 115, y + 103 - lift, self.success);
                 let cmd = if self.success && self.plan.fix == Fix::Correct {
                     self.plan.target.clone()
                 } else if self.plan.command.is_empty() {
@@ -185,6 +228,7 @@ impl Panel {
                 };
                 let accent = if self.success { GREEN } else { RED };
                 fb.fill_rect(x, y + 111, 3, 44, accent);
+                fb.set_text_face(TextFace::WatMono);
                 fb.draw_mono_text_clipped(
                     x + 12,
                     y + 112,
@@ -199,6 +243,7 @@ impl Panel {
                     self.facts.diagnostic
                 };
                 fb.draw_mono_text_clipped(x + 12, y + 135, width - 135, diagnostic, accent, false);
+                fb.set_text_face(TextFace::Wat);
                 let why = self.outcome.unwrap_or(&self.card.why);
                 note(fb, x, y + 177, width - 126, why, INK);
                 let prev = self.guide.as_ref().is_some_and(|g| match self.plan.fix {
@@ -208,13 +253,13 @@ impl Panel {
                     Fix::Explain => false,
                 });
                 let caption = if self.waiting {
-                    "DRAWING THE CARD..."
+                    "Drawing the card…"
                 } else if prev {
-                    "YOUR TURN NEXT TIME"
+                    "Your turn next time"
                 } else {
-                    "FIELD TIP"
+                    "Field tip"
                 };
-                fb.draw_mono_text_clipped(x, y + 247, width, caption, PEN, true);
+                fb.draw_text_clipped(x, y + 247, width, caption, PEN, true);
                 let practice = if prev && !self.waiting {
                     match self.plan.fix {
                         Fix::Create => Some(format!(
@@ -244,7 +289,7 @@ impl Panel {
                         c,
                         24,
                         146,
-                        "Back to Terminal",
+                        "Terminal",
                         "wat-close",
                         Some(Action::Close),
                         true,
@@ -277,9 +322,9 @@ impl Panel {
                     344,
                     174,
                     if self.requested {
-                        "Request facts"
+                        "What was sent"
                     } else {
-                        "Local facts"
+                        "What is sent"
                     },
                     "wat-sent",
                     Some(Action::Sent),
@@ -314,7 +359,9 @@ impl Panel {
                     &self.plan.command
                 };
                 fb.fill_rect(x, y + 139, 296, 23, 0xfff1b8);
+                fb.set_text_face(TextFace::WatMono);
                 fb.draw_mono_text_clipped(x + 4, y + 143, width - 10, first, INK, true);
+                fb.set_text_face(TextFace::Wat);
                 fb.draw_text(
                     x,
                     y + 184,
@@ -331,8 +378,10 @@ impl Panel {
                 } else {
                     &self.plan.command
                 };
+                fb.set_text_face(TextFace::WatMono);
                 fb.draw_mono_text_clipped(x, y + 210, width, &format!("$ {cmd}"), PEN, true);
-                note(fb,x,y+251,width,"On success, update the counter in /home/.wat-guide. No command text or folder names go into the guide.",MUTED);
+                fb.set_text_face(TextFace::Wat);
+                note(fb,x,y+251,width,"After it succeeds, Wat records only this repair type. No command text or folder names are kept.",MUTED);
                 button(
                     fb,
                     c,
@@ -361,6 +410,7 @@ impl Panel {
                         let top = y + 117 + i as i32 * 62;
                         fb.draw_text(x, top, title, INK, true);
                         fb.draw_text(x, top + 21, tip, MUTED, false);
+                        fb.set_text_face(TextFace::WatMono);
                         fb.draw_mono_text_clipped(
                             x + width - 108,
                             top,
@@ -369,23 +419,26 @@ impl Panel {
                             GREEN,
                             true,
                         );
+                        fb.set_text_face(TextFace::Wat);
                     }
                 } else {
-                    fb.draw_text(x, y + 122, "Guide unavailable.", RED, true);
+                    fb.draw_text(x, y + 122, "The field guide is unavailable.", RED, true);
                 }
             }
             Page::Sent => {
                 heading(
                     fb,
                     if self.requested {
-                        "Model request"
+                        "What was sent"
                     } else {
                         "Kept on this machine"
                     },
                 );
+                fb.set_text_face(TextFace::WatMono);
                 for (i, s) in self.facts.prompt(self.plan.fix).lines().enumerate() {
                     fb.draw_mono_text_clipped(x, y + 120 + i as i32 * 24, width, s, INK, false);
                 }
+                fb.set_text_face(TextFace::Wat);
                 note(fb,x,y+245,width,"Only these facts can accompany the fixed Wat instructions. Command arguments, paths, raw output and shell history stay here.",MUTED);
             }
         }

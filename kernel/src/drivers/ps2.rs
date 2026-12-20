@@ -10,6 +10,7 @@ pub const RAW_EXTENDED: i32 = 1 << 29;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyEvent {
     Char(char),
+    Control(u8),
     Backspace,
     Enter,
     Escape,
@@ -50,9 +51,10 @@ struct InputState {
     keys: [Option<KeyEvent>; 128],
     k_head: usize,
     k_tail: usize,
-    raw_keys: [i32; 128],
+    raw_keys: [u32; 128],
     raw_head: usize,
     raw_tail: usize,
+    raw_down: [bool; 512],
     // Some only during the lab prompt. Preserve the physical key state
     // across fields even when queued characters are scrubbed.
     #[cfg(feature = "wifi-probe")]
@@ -86,6 +88,7 @@ impl InputState {
             raw_keys: [0; 128],
             raw_head: 0,
             raw_tail: 0,
+            raw_down: [false; 512],
             #[cfg(feature = "wifi-probe")]
             boot_keys_down: None,
             shift: 0,
@@ -137,18 +140,27 @@ impl InputState {
         }
     }
 
-    fn push_raw_key(&mut self, scan: u8, extended: bool) {
-        let next = (self.raw_head + 1) % self.raw_keys.len();
-        if next != self.raw_tail {
-            self.raw_keys[self.raw_head] = i32::from(scan & 0x7f)
-                | RAW_EVENT
-                | if scan & 0x80 != 0 { RAW_RELEASE } else { 0 }
-                | if extended { RAW_EXTENDED } else { 0 };
-            self.raw_head = next;
+    // Surface clients receive PC set-1 scan codes: bit 8 marks an E0-prefixed
+    // key and bit 9 marks a press rather than a release. Typematic repeats are
+    // already represented by the held state and would only fill this queue.
+    fn push_raw_key(&mut self, code: u16, pressed: bool) {
+        let index = usize::from(code);
+        if code == 0 || self.raw_down[index] == pressed {
+            return;
         }
+        self.raw_down[index] = pressed;
+        let next = (self.raw_head + 1) % self.raw_keys.len();
+        if next == self.raw_tail {
+            // Resynchronize a stalled consumer with a release-all marker.
+            self.raw_tail = self.raw_head;
+            self.raw_keys[self.raw_head] = 0;
+        } else {
+            self.raw_keys[self.raw_head] = u32::from(code) | u32::from(pressed) << 9;
+        }
+        self.raw_head = next;
     }
 
-    fn pop_raw_key(&mut self) -> Option<i32> {
+    fn pop_raw_key(&mut self) -> Option<u32> {
         if self.raw_head == self.raw_tail {
             None
         } else {
@@ -315,7 +327,11 @@ fn keyboard_byte(scancode: u8) {
     }
 
     let extended = core::mem::take(&mut st.extended);
-    st.push_raw_key(scancode, extended);
+    st.push_raw_key(
+        (scancode & 0x7f) as u16 | if extended { 0x100 } else { 0 },
+        scancode & 0x80 == 0,
+    );
+
     if extended {
         if matches!(scancode & 0x7f, 0x5b | 0x5c) {
             let bit = 1 << ((scancode & 0x7f) - 0x5b);
@@ -404,13 +420,10 @@ fn keyboard_byte(scancode: u8) {
     }
 
     let ev = match scancode {
-        0x2c if st.ctrl != 0 => Some(KeyEvent::Char('\x1a')),
-        0x1f if st.ctrl != 0 => Some(KeyEvent::Char('\x13')),
-        0x10 if st.ctrl != 0 => Some(KeyEvent::Char('\x11')),
-        0x12 if st.ctrl != 0 => Some(KeyEvent::Char('\x05')),
         0x20 if st.ctrl != 0 => Some(KeyEvent::Eof),
         0x2E if st.ctrl != 0 => Some(KeyEvent::Interrupt),
         0x1E if st.ctrl != 0 => Some(KeyEvent::SelectAll),
+        0x39 if st.ctrl != 0 => Some(KeyEvent::Control(0)),
         0x01 => Some(KeyEvent::Escape),
         0x0E => Some(KeyEvent::Backspace),
         0x0F => Some(KeyEvent::Tab),
@@ -419,6 +432,10 @@ fn keyboard_byte(scancode: u8) {
         0x3C => Some(KeyEvent::F2),
         0x3D => Some(KeyEvent::F3),
         0x3F => Some(KeyEvent::F5),
+        sc if st.ctrl != 0 => match scancode_to_char(sc, false) {
+            Some(c) if c.is_ascii_lowercase() => Some(KeyEvent::Control(c as u8 & 0x1f)),
+            _ => None,
+        },
         _ => scancode_to_char(scancode, st.shift != 0).map(KeyEvent::Char),
     };
     if let Some(e) = ev {
@@ -495,7 +512,11 @@ pub fn clear_boot_keys() {
                 core::ptr::write_volatile(slot, None);
             }
         }
+        for slot in &mut input.raw_keys {
+            unsafe { core::ptr::write_volatile(slot, 0) };
+        }
         input.k_tail = input.k_head;
+        input.raw_tail = input.raw_head;
     });
 }
 
@@ -503,7 +524,7 @@ pub fn pop_key() -> Option<KeyEvent> {
     without_interrupts(|| INPUT.lock().pop_key())
 }
 
-pub fn pop_raw_key() -> Option<i32> {
+pub fn pop_raw_key() -> Option<u32> {
     without_interrupts(|| INPUT.lock().pop_raw_key())
 }
 
@@ -574,55 +595,62 @@ pub(super) fn super_tap() {
     without_interrupts(|| INPUT.lock().push_key(KeyEvent::Super));
 }
 
+pub(super) fn usb_raw_modifier(bit: u8, pressed: bool) {
+    let code = match bit {
+        0 => 0x1d,       // left control
+        1 => 0x2a,       // left shift
+        2 => 0x38,       // left alt
+        3 => 0x15b,      // left super
+        4 => 0x11d,      // right control
+        5 => 0x36,       // right shift
+        6 => 0x138,      // right alt
+        7 => 0x15c,      // right super
+        _ => return,
+    };
+    without_interrupts(|| INPUT.lock().push_raw_key(code, pressed));
+}
 
-fn usb_scan(usage: u8) -> Option<(u8, bool)> {
-    let scan = match usage {
+pub(super) fn usb_raw_key(usage: u8, pressed: bool) {
+    let code = match usage {
         0x04..=0x1d => [
             0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
             0x31, 0x18, 0x19, 0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c,
         ][usize::from(usage - 0x04)],
-        0x1e..=0x27 => usage - 0x1c,
+        0x1e..=0x27 => u16::from(usage - 0x1c),
         0x28 => 0x1c,
         0x29 => 0x01,
         0x2a => 0x0e,
         0x2b => 0x0f,
         0x2c => 0x39,
-        0x2d..=0x31 => [0x0c, 0x0d, 0x1a, 0x1b, 0x2b][usize::from(usage - 0x2d)],
-        0x33..=0x38 => [0x27, 0x28, 0x29, 0x33, 0x34, 0x35][usize::from(usage - 0x33)],
-        0x3a..=0x44 => usage + 1,
+        0x2d => 0x0c,
+        0x2e => 0x0d,
+        0x2f => 0x1a,
+        0x30 => 0x1b,
+        0x31 => 0x2b,
+        0x33 => 0x27,
+        0x34 => 0x28,
+        0x35 => 0x29,
+        0x36 => 0x33,
+        0x37 => 0x34,
+        0x38 => 0x35,
+        0x39 => 0x3a,
+        0x3a..=0x43 => u16::from(usage - 0x3a + 0x3b),
+        0x44 => 0x57,
         0x45 => 0x58,
-        0x49 => return Some((0x52, true)),
-        0x4a => return Some((0x47, true)),
-        0x4b => return Some((0x49, true)),
-        0x4c => return Some((0x53, true)),
-        0x4d => return Some((0x4f, true)),
-        0x4f => return Some((0x4d, true)),
-        0x50 => return Some((0x4b, true)),
-        0x51 => return Some((0x50, true)),
-        0x52 => return Some((0x48, true)),
-        0x58 => return Some((0x1c, true)),
-        0xe0 => 0x1d,
-        0xe1 => 0x2a,
-        0xe2 => 0x38,
-        0xe3 => return Some((0x5b, true)),
-        0xe4 => return Some((0x1d, true)),
-        0xe5 => 0x36,
-        0xe6 => return Some((0x38, true)),
-        0xe7 => return Some((0x5c, true)),
-        _ => return None,
+        0x49 => 0x152,
+        0x4a => 0x147,
+        0x4b => 0x149,
+        0x4c => 0x153,
+        0x4d => 0x14f,
+        0x4e => 0x151,
+        0x4f => 0x14d,
+        0x50 => 0x14b,
+        0x51 => 0x150,
+        0x52 => 0x148,
+        0x58 => 0x11c,
+        _ => return,
     };
-    Some((scan, false))
-}
-
-pub(super) fn usb_raw_key(usage: u8, down: bool) {
-    let Some((scan, extended)) = usb_scan(usage) else {
-        return;
-    };
-    without_interrupts(|| {
-        INPUT
-            .lock()
-            .push_raw_key(scan | if down { 0 } else { 0x80 }, extended)
-    });
+    without_interrupts(|| INPUT.lock().push_raw_key(code, pressed));
 }
 
 pub(super) fn usb_modifiers(modifiers: u8) {
@@ -640,13 +668,11 @@ pub(super) fn usb_key(usage: u8, modifiers: u8) {
     let key = match usage {
         0x4B => PageUp,
         0x4E => PageDown,
-        0x1d if modifiers & 0x11 != 0 => Char('\x1a'),
-        0x16 if modifiers & 0x11 != 0 => Char('\x13'),
-        0x14 if modifiers & 0x11 != 0 => Char('\x11'),
-        0x08 if modifiers & 0x11 != 0 => Char('\x05'),
         0x07 if modifiers & 0x11 != 0 => Eof,
         0x06 if modifiers & 0x11 != 0 => Interrupt,
         0x04 if modifiers & 0x11 != 0 => SelectAll,
+        0x2C if modifiers & 0x11 != 0 => Control(0),
+        0x04..=0x1D if modifiers & 0x11 != 0 => Control((b'a' + usage - 4) & 0x1f),
         0x04..=0x1D => Char(char::from(if shift { b'A' } else { b'a' } + usage - 4)),
         0x1E..=0x27 => Char(scancode_to_char(usage - 0x1C, shift).unwrap()),
         0x28 | 0x58 => Enter,

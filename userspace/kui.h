@@ -36,17 +36,34 @@ typedef struct { int32_t x, y, buttons, key, flags, press_x, press_y; } kui_wind
 static inline int kui_poll_window(unsigned id, kui_window_input *input) {
     return syscall(KUI_SURFACE, 6, input, id);
 }
+/* Raw keyboard events use PC set-1 scan codes. Bit 8 marks an E0-prefixed
+   key and bit 9 marks a press; a clear bit 9 is a release. */
+#define KUI_RAW_EXTENDED 0x100
+#define KUI_RAW_PRESSED 0x200
 typedef struct {
-    int32_t x, y, buttons, key, flags, press_x, press_y, modifiers, wheel;
-} kui_raw_input;
+    int32_t x, y, buttons, key, flags, press_x, press_y, raw_key, modifiers, wheel;
+} kui_window_raw_input;
+typedef kui_window_raw_input kui_raw_input;
+static inline int kui_poll_window_raw(unsigned id, kui_window_raw_input *input) {
+    return syscall(KUI_SURFACE, 7, input, id);
+}
 static inline int kui_poll_raw(unsigned id, kui_raw_input *input) {
     return syscall(KUI_SURFACE, 7, input, id);
+}
+/* Append signed 16-bit, 48 kHz stereo and return the queued frame count.
+   Pass zero frames to query the queue. At most one second may be pending. */
+static inline int kui_audio_stream(const int16_t *pcm, unsigned frames) {
+    return syscall(0x4b08, pcm, frames);
 }
 static inline int kui_close(unsigned id) {
     return syscall(KUI_SURFACE, 4, 0, id);
 }
 static inline int kui_viewport(unsigned id, int32_t size[2]) {
     return syscall(KUI_SURFACE, 5, size, id);
+}
+/* Set a short UTF-8 desktop/taskbar title for an existing surface. */
+static inline int kui_window_title(unsigned id, const char *title) {
+    return syscall(KUI_SURFACE, 8, title, id);
 }
 static inline int kui_title(unsigned id, const char *title) {
     return syscall(KUI_SURFACE, 8, title, id);

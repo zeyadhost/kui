@@ -11,7 +11,7 @@ use crate::arch::{
     gdt_idt::{self, TrapFrame},
     pic_pit,
 };
-use crate::mm::paging;
+use crate::mm::{allocator, paging, pmm};
 use crate::vfs::{
     self,
     pipe::{End, Pipes},
@@ -150,6 +150,7 @@ struct TaskSlot {
     stdin_offset: usize,
     exit_code: Option<u8>,
     fault: Option<u8>,
+    fault_detail: Option<(u64, u64, u64, u64)>,
 }
 
 impl TaskSlot {
@@ -338,6 +339,7 @@ impl Scheduler {
             stdin_offset: 0,
             exit_code: None,
             fault: None,
+            fault_detail: None,
         };
         if index == self.tasks.len() {
             self.tasks.push(task);
@@ -436,6 +438,7 @@ pub fn init() {
             stdin_offset: 0,
             exit_code: None,
             fault: None,
+            fault_detail: None,
         });
         gdt_idt::set_tss_rsp0(kernel_stack_top);
         LINUX_ABI.store(gdt_idt::init_syscall(), Ordering::Release);
@@ -718,7 +721,11 @@ pub(crate) fn kill_current_and_switch(frame_rsp: u64, vector: u8) -> u64 {
     let mut sched = SCHED.lock();
     sched.reap();
     let current = sched.current;
+    let frame = unsafe { &*(frame_rsp as *const TrapFrame) };
+    let cr2: u64;
+    unsafe { core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
     sched.tasks[current].fault = Some(vector);
+    sched.tasks[current].fault_detail = Some((frame.rip, frame.err_code, frame.rsp, cr2));
     let task = &sched.tasks[sched.current];
     if let Some(clock) = &task.stopwatch {
         sched.stopwatch_fault = Some(StopwatchFault {
@@ -792,6 +799,9 @@ pub(crate) fn on_linux_syscall(frame_rsp: u64) -> u64 {
         2 | 3 | 22 | 32 | 33 | 41 | 43 | 53 | 72 | 80 | 81 | 85 | 95 | 257 | 288 | 292 | 293
     ) {
         sched.share_files(current, nr);
+    }
+    if sched.current == current && rsp == frame_rsp && sched.tasks[current].process.has_pending() {
+        return sched.deliver_pending(unsafe { &mut *(rsp as *mut TrapFrame) });
     }
     rsp
 }
@@ -880,7 +890,8 @@ fn linux_dispatch(sched: &mut Scheduler, frame_rsp: u64) -> u64 {
             Ok(key.len() as i64)
         })),
         0x4b04 => abi(radio(task, frame)),
-        0x4b05 => abi(play_pcm(task, frame)),
+        0x4b05 => abi(play_pcm(task, frame, false)),
+        0x4b08 => abi(play_pcm(task, frame, true)),
         318 => abi(random_bytes(task.image.as_ref().unwrap(), frame)),
         7 | 23 | 270 | 271 => return sched.poll_call(frame),
         16 => (-25i64) as u64,
@@ -957,10 +968,13 @@ fn linux_dispatch(sched: &mut Scheduler, frame_rsp: u64) -> u64 {
     frame_rsp
 }
 
-fn play_pcm(task: &TaskSlot, f: &TrapFrame) -> Result<i64, i64> {
+fn play_pcm(task: &TaskSlot, f: &TrapFrame, stream: bool) -> Result<i64, i64> {
     let files = task.files.as_ref().ok_or(-1i64)?;
     if !files.local || files.uid != 1000 || files.granted().is_some() {
         return Err(-1);
+    }
+    if stream && f.rsi == 0 {
+        return crate::drivers::hda::stream_pcm(&[]).map(|n| n as i64).ok_or(-19);
     }
     if !(1..=48000).contains(&f.rsi) {
         return Err(vfs::EINVAL);
@@ -973,6 +987,9 @@ fn play_pcm(task: &TaskSlot, f: &TrapFrame) -> Result<i64, i64> {
         .copy_from_user(f.rdi, &mut data)
     {
         return Err(vfs::EFAULT);
+    }
+    if stream {
+        return crate::drivers::hda::stream_pcm(&data).map(|n| n as i64).ok_or(-19);
     }
     if !crate::drivers::hda::pcm(&data) {
         return Err(-19);
@@ -1010,7 +1027,7 @@ fn random_bytes(img: &UserImage, f: &TrapFrame) -> Result<i64, i64> {
     Ok(n as i64)
 }
 
-fn fill_random(bytes: &mut [u8]) -> Result<(), i64> {
+pub(crate) fn fill_random(bytes: &mut [u8]) -> Result<(), i64> {
     if core::arch::x86_64::__cpuid(1).ecx & (1 << 30) == 0 {
         return Err(-19);
     }

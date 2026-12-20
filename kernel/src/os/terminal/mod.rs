@@ -126,6 +126,7 @@ pub(super) struct Terminal {
 
     status: u8,
     wat: Wat,
+    autostart: Option<&'static str>,
 }
 
 impl Terminal {
@@ -151,6 +152,7 @@ impl Terminal {
 
             status: 0,
             wat: Wat::default(),
+            autostart: None,
         }
     }
     pub fn wat_epoch(&self) -> u64 {
@@ -212,6 +214,25 @@ impl Terminal {
                 self.history.pop_front();
             }
             self.history.push_back(line.into());
+        }
+    }
+
+    /// Queue a shell command exactly as if the user typed it. Keystrokes wait
+    /// in the same pending queue used while the shell is still starting.
+    pub fn type_text(&mut self, text: &str) {
+        for ch in text.chars() {
+            if self.pending.len() >= MAX_LINE {
+                break;
+            }
+            self.pending.push_back(if ch == '\n' { KeyEvent::Enter } else { KeyEvent::Char(ch) });
+        }
+    }
+
+    pub fn launch_command(&mut self, line: &'static str) {
+        if self.foreground().is_some() || !self.input.is_empty() || !self.pending.is_empty() {
+            self.print(DIM, "Terminal is busy. Finish the current command first.");
+        } else if self.shell.is_some() {
+            self.autostart = Some(line);
         }
     }
 
@@ -423,6 +444,18 @@ impl Terminal {
                 self.wat.finish(&self.last_line, &self.cwd, status);
             }
         }
+        // A newly opened shell may need several polls before its first read.
+        if let Some(line) = self.autostart {
+            if self.foreground().is_some() || !self.input.is_empty() || !self.pending.is_empty() {
+                self.autostart = None;
+            } else if self.reader == Some(shell)
+                && tty::submit(shell, Some(format!("{line}\n").as_bytes()))
+            {
+                self.autostart = None;
+                self.reader = None;
+                self.shell_line(line);
+            }
+        }
         self.scratch = bytes;
         false
     }
@@ -628,14 +661,14 @@ impl Terminal {
                 .unwrap_or(pid);
             if let Some(settings) = tty::settings(reader) {
                 if !settings.canonical()
-                    && (!settings.isig() || !matches!(key, Interrupt | Char('\x1a')))
+                    && (!settings.isig() || !matches!(key, Interrupt | Control(0x1a)))
                 {
                     if self.raw(reader, key) {
                         return false;
                     }
                 }
                 if settings.isig()
-                    && matches!(key, Interrupt | Char('\x1a'))
+                    && matches!(key, Interrupt | Control(0x1a))
                     && tty::foreground_signal(pid, if key == Interrupt { 2 } else { 20 })
                 {
                     self.reader = None;
@@ -644,7 +677,7 @@ impl Terminal {
                     self.print(DIM, if key == Interrupt { "^C" } else { "^Z" });
                     return false;
                 }
-                if key == Char('\x1a') && settings.isig() {
+                if key == Control(0x1a) && settings.isig() {
                     self.suspend_job();
                     return false;
                 }

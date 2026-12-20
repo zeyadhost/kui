@@ -128,9 +128,15 @@ fn dispatch(
                 "wat   explain the last failed command\n",
                 "ps   jobs   fg PID   bg PID   kill PID   sleep 5 &\n",
                 "cat /data/server.log | words    lines < /data/metrics.csv > /tmp/count\n",
+                "more FILE   q quit r rest   seq N   dd bs=N count=N   timeout SEC COMMAND\n",
+                "du -b PATH   df [-hkmb] [PATH]   free [-hkmb]   uptime   hostname\n",
+                "realpath PATH   which COMMAND   mktemp [-d] TEMPLATE   COMMAND --help\n",
+                "md5sum/sha1sum/cksum   base64 [-d]   nl   fold -w N   od -tx1\n",
+                "expand/unexpand   strings FILE   find PATH\n",
                 "login   files [DIR]   mount   umount /home   sync   guest COMMAND\nmount --bind SOURCE TARGET   recover /home/FILE /tmp/FILE\nrunas UID COMMAND   give UID PATH\n",
                 "tcc -static -o /home/hello /usr/src/hello.c   pkg install FILE NAME\n",
                 "paint   left draw   right erase   s save   q quit\n",
+                "emacs FILE   mg editor   C-x C-s save   C-x C-c quit   Esc x = M-x\n",
                 "edit FILE   Ctrl+S save   Ctrl+Q quit   Ctrl+Z suspend a job\n",
                 "Tab complete   Ctrl+D EOF   Ctrl+C interrupt   PgUp/PgDn scroll\n"
             )

@@ -18,7 +18,7 @@ In v0.2.0, the ISO grew from 5.35 MB to 28.30 MB. Of the 14.75 MB in `/userspace
 
 ## Run from source
 
-Install Rust, QEMU, xorriso, Python 3, GNU make, binutils, GCC, curl, tar, bzip2, flock and Git. OVMF is optional for UEFI. The first ISO build downloads checksum-pinned musl, BusyBox, TinyCC and glmark2 sources. Later builds reuse `build/tools` until `make clean`.
+Install Rust, QEMU, xorriso, Python 3, GNU make, binutils, GCC, curl, GNU tar, patch, xz, bzip2, flock and Git. OVMF is optional for UEFI. The first ISO build downloads checksum-pinned musl, BusyBox, TinyCC, glmark2, doomgeneric, Dropbear, mg, CPython and zlib sources plus the DOOM shareware archive. Later builds reuse `build/tools` and `build/doom/cache` until `make clean`.
 
 ```sh
 rustup target add x86_64-unknown-none
@@ -43,6 +43,36 @@ Choose **Start → Examples → Hardware**. Watch the heap graph fill in, then s
 Use `/widget`, `/widget memory` or `/widget output` in Run to show packets, free heap space or the audio device in the same taskbar slot. `/widget undo` restores the previous definition. **Start → Event Recorder** shows the last ten matching events with timestamps in seconds since boot.
 
 `make check-examples` boots the eleven menu choices in separate QEMU guests with disposable state disks. It saves the captures under `build/examples/`.
+
+### DOOM shareware
+
+Choose **Start → Apps → DOOM shareware** or type `doom` in an idle Terminal. Press **Esc**, choose **New Game → Knee-Deep in the Dead**, then select a difficulty. The native doomgeneric process renders at 320×200. The default Compact window displays it at 640×400.
+
+Quit through the menu or press **F10** and **Y** to return to Terminal. **Ctrl+C** stops the process immediately.
+
+| Input | Action |
+|---|---|
+| Arrow keys | Move forward/back and turn |
+| Ctrl | Fire |
+| Space | Open doors, use switches or restart after death |
+| Shift | Run while moving |
+| Alt + Left/Right, or `,` / `.` | Strafe |
+| 1–7 | Select weapon |
+| Tab | Automap |
+| Esc / Enter / Backspace | Menu open, select and back |
+| F10, then Y | Quit |
+| Mouse motion over the focused game client | Turn horizontally, move forward/back vertically |
+| Left / right / middle mouse button | Fire / strafe modifier / move forward |
+
+The pointer must stay inside the focused game window. There is no pointer capture or vertical mouse look. The game receives physical key presses and releases from PS/2 and USB keyboards.
+
+`make run` and `make demo` provide Intel HD Audio in QEMU. The game mixes sound effects at 48 kHz in stereo. There is no music synthesizer. Without a supported HD Audio device, play continues silently.
+
+The build verifies SHA-256 hashes for the [doomgeneric source](https://github.com/ozkl/doomgeneric/tree/e257a09527062bfb986b6e5e0780839b6cbd5b71), [Chocolate Doom's GPLv2-or-later checksum module](https://github.com/chocolate-doom/chocolate-doom/commit/4ffeb43fb33f5899f1aaf2b4bae484d2a3d71211), the Debian shareware archive and the extracted Episode 1 `doom1.wad`. The ISO includes that WAD, the patched GPL engine source, build instructions and separate notices under `/usr/share/doom/`. See [the distribution notes](assets/doom/README.txt) and [build script](scripts/build-doom.sh). No game data is tracked in Git.
+
+`make check-doom` boots the production ISO in QEMU, uses both launch paths and checks the menus, E1M1 status bar, movement, turning, strafing, running, keyboard and mouse fire, a door, normal quit and Ctrl+C. It validates recorded stereo PCM and saves screenshots and `doom.wav` under `build/doom-check/`. QEMU uses KVM when available. Force software emulation with `KUI_TCG=1 make check-doom`, which saves to `build/doom-check-tcg/`.
+
+On normal exit Terminal reports successful frame submissions per second of guest monotonic time, including menus. The game simulation runs at 35 ticks per second.
 
 ### Edit a running VM task
 
@@ -121,11 +151,13 @@ The [Lua host](openui-lua/run.lua) runs complete local OpenUI programs without R
 ```sh
 lua5.4 openui-lua/run.lua openui-lua/samples/practice.oui
 lua5.4 openui-lua/run.lua openui-lua/samples/reading.oui --ascii
+lua5.4 openui-lua/run.lua openui-lua/samples/pomodoro.oui
+lua5.4 openui-lua/run.lua openui-lua/samples/ledger.oui --ascii
 lua5.4 openui-lua/run.lua openui-lua/samples/practice.oui --surface > /tmp/practice.xrgb
 lua5.4 openui-lua/test.lua
 ```
 
-For **Ten flashcards**, use ten cards from your own deck. Mark each **Got it** or **Again** and set the misses aside. **Retry pile** counts just those cards in the next round. **Reading plan** calculates today's target from the page count, days left including today, and last page read. **Log today** advances to that target and subtracts one day. Both samples keep state only for the session.
+For **Ten flashcards**, use ten cards from your own deck. Mark each **Got it** or **Again** and set the misses aside. **Retry pile** counts just those cards in the next round. **Reading plan** calculates today's target from the page count, days left including today, and last page read. **Log today** advances to that target and subtracts one day. **Pomodoro** runs a 25-minute focus block: **Tick 5 min** advances the clock five minutes at a press, **Start** and **Pause** flip the status, **Lap** records the clock in the Block field and counts laps, and **Restart** clears the block. **Time ledger** adds 25-minute blocks, charges them at 20 or 60 per hour, and only moves **Running** minutes into **Settled** when you press **Keep**; **Discard** drops the running blocks. Every sample keeps state only for the session.
 
 For keyboard input in a POSIX terminal at least 49 columns by 16 rows, use this subshell to restore the terminal on exit. **Tab / Shift+Tab** or **Down / Up** moves focus. Type into a field, use **Backspace** to erase, **Enter** to activate, **Page Up / Page Down** to scroll and **Ctrl-Q** to quit.
 
@@ -249,7 +281,7 @@ Terminal shows the destination, `Checking printer...`, then the code and `Sendin
 
 The Ring-3 command sends IPP 2.0 over plain HTTP to `/ipp/print` on port 631. Use `IPv4:port` for another port. Use a trusted LAN only. Get-Printer-Attributes has eight seconds to confirm `image/pwg-raster`, `sgray_8`, 600×600 dpi PWG support and the selected medium. A missing capability stops the command before Print-Job. Submission has 30 seconds. There are no redirects or automatic retries. If the reply is lost, check the queue before resubmitting. There is no IPPS, authentication, discovery, arbitrary file, PDF or PostScript printing, scanner or printer administration.
 
-`make check-print` uses a local IPP fixture and QEMU. It checks all three full-page rasters, the job response and nine failure paths. The HP LaserJet M15w still needs a physical print over the 8260.
+`make check-print` uses a local IPP fixture and QEMU. It checks all three full-page rasters, the job response and nine failure paths. With the CUPS `ippeveprinter` utility installed, `make check-print-ippeve` submits one A4 job from the QEMU guest to a local IPP Everywhere emulator and byte-compares the spooled raster with the host reference. The HP LaserJet M15w still needs a physical print over the 8260.
 
 ### From the host (rung A)
 
@@ -272,7 +304,7 @@ uri=$(LC_ALL=C lpstat -v HP_LaserJet_M15w | awk '{print $NF}')
 ipptool -T 5 -tv "$uri" get-printer-attributes.test
 ```
 
-Choose **one** command below per sheet. The first uses the tool's IPP Print-Job client with curl for HTTP transport. The second sends the saved bytes independently with CUPS. Use the same media and code for a comparison. An accepted job ID means the printer received a job. Check the queue before retrying a timeout.
+Choose **one** command below per sheet. The first uses the tool's IPP Print-Job client with curl for HTTP transport. The second sends the saved bytes independently with CUPS. Use the same media and code for a comparison. An accepted job ID and state mean the printer received a job. Check the queue before retrying a timeout.
 
 ```sh
 "$paper" "$sample" --media letter --code KUI7V2PM --printer "$uri"
@@ -287,7 +319,28 @@ The native shell runs in Ring 3. It builds pipelines with `pipe`, `fork`, `dup2`
 
 Pipelines support up to 16 stages. Use `>` for replacement and `>>` for append. Ctrl+C interrupts a foreground job. Ctrl+D sends EOF on an empty line. Ctrl+Z suspends a job and `bg PID` resumes it. A background reader waits for `fg PID`. Programs can use canonical and raw input, PTY pairs, window size queries and a subset of VT control sequences.
 
+Choose **Start → Apps → Emacs (mg)** or run `emacs FILE` (or the `mg` alias) for mg 7.3, the portable OpenBSD Mg editor. It is not GNU Emacs and does not run elisp, but it keeps the core Emacs interface: multiple buffers, `C-x C-f` open, `C-x C-s` save, `C-x C-c` quit, `M-x` commands, movement, incremental search, mark, kill and yank. Meta uses Escape as a prefix: press Esc, then `x` for `M-x`. mg has no UTF-8 support, so treat Terminal editing as ASCII-oriented. Shell-command and subprocess features depend on kui's limited POSIX surface.
+
 Type `login` to enter an interactive BusyBox ash login shell in the current local account. It inherits `PATH=/bin:/home/bin`, supports shell scripts, pipelines, redirection and job control, and returns to the native prompt on `exit`. Try `sleep 30 &`, `jobs`, `fg`, Ctrl+Z, `fg` and Ctrl+C. The ash login mode does not authenticate users.
+
+### Unix command set
+
+In addition to the original shell, file and text tools, `/bin` includes the BusyBox applets `base64`, `cksum`, `dd`, `du`, `expand`, `fold`, `hostname`, `md5sum`, `mktemp`, `more`, `nl`, `od`, `realpath`, `seq`, `sha1sum`, `strings`, `unexpand` and `which`. They use the normal pipeline, redirection, file permission and exit-status rules. `COMMAND --help` prints the exact BusyBox options. Unsupported options and unsupported kernel operations exit nonzero with a usage or error message.
+
+`more FILE` is the interactive pager. Space shows the next page, Enter one line, `r` the rest and `q` quits. When output is not a terminal it copies input like `cat`. The pager reads keys through `/dev/tty`. In a desktop terminal window that device is a control descriptor routed to the window's input; in an SSH or PTY login session it opens the session's controlling terminal. Either form supports termios and window-size requests and intentionally rejects nonblocking opens. Programs without a terminal session cannot open it. `less` is not included because its poll-driven input loop does not match the terminal's blocked-reader input routing.
+
+`realpath` resolves `.`, `..` and symbolic links in the kui VFS. `which` searches `PATH` for executable entries. `hostname` prints the fixed node name `localhost`; setting a host name is unsupported. `mktemp` creates the file or directory it prints, normally below writable `/tmp`. `timeout SEC COMMAND` sends SIGTERM when the time expires and itself returns 124. Use `-s SIGNAL` for another signal and `-k SECS` to follow with SIGKILL. Decimal durations accept `s`, `m`, `h` and `d` suffixes.
+
+`df`, `free`, `timeout` and `uptime` are kui programs rather than BusyBox applets. `df`, `free` and `uptime` need kernel-backed counters, while `timeout` uses kui's direct-parent signal rules:
+
+| Command | Exact behavior and limits |
+| --- | --- |
+| `df [-hkmb] [PATH...]` | With no path, reports `/home` and `/tmp`. Sizes come from the kernel's byte-granular capacity accounting: up to 2 MiB scratch in RAM, and the active home slot size for persistent or RAM home. Only those writable namespaces have free-space accounting; other paths print `no free-space accounting` and set a nonzero status. `-k` (default), `-m`, `-b` and `-h` select units. Human units are rounded to integers. There is no filesystem type selection or inode listing. |
+| `free [-hkmb]` | Prints total, currently allocated and unallocated bytes in usable physical RAM, plus a zero swap row. kui has no swap and does not report Linux-style cache or shared-memory columns. Human units are rounded to integers. |
+| `uptime` | Prints time since boot and the number of live Linux tasks. It does not print load averages because the kernel does not calculate them. |
+| `timeout [-s SIGNAL] [-k SECS] SECS COMMAND...` | Runs the command and returns its status. If time expires, sends the signal (TERM by default; numeric and standard signal names are accepted), reaps the command and returns 124. `-k` follows with SIGKILL after another duration. Decimal durations accept `s`, `m`, `h` and `d` suffixes. Signals target the exec'd command process, not detached grandchildren. There is no `--preserve-status` or long-option form besides `--help`. |
+
+Useful validated forms include `printf abc | base64`, `printf abc | sha1sum`, `du -b FILE`, `seq 40 > /tmp/long`, `printf abc | dd bs=1 count=2`, `strings /bin/busybox`, and `printf '\ta\n' | expand | unexpand | od -An -tx1`. Scratch files count against `/tmp`; persistent files count against `/home`. `make check-unix` exercises the new commands in the real QEMU terminal, including pager input and an unsupported-option error.
 
 ### Ask Wat about a failed command
 
@@ -298,13 +351,19 @@ cd /home/sketch
 wat
 ```
 
-Wat opens a notebook over Terminal. Click **Review fix** to see the exact path and command. **Cancel** or **Esc** backs out. **Approve and run** creates the folder with mode `0700` and asks the same shell to run the original `cd` once. Click **Back to Terminal** and type `pwd` to check where you landed. Pressing Enter in the notebook never approves a repair.
+Wat opens a notebook over Terminal. Click **Review fix** to see the exact path and command. **Cancel** or **Esc** backs out. **Approve and run** creates the folder with mode `0700` and asks the same shell to run the original `cd` once. Click **Terminal** and type `pwd` to check where you landed. Pressing Enter in the notebook never approves a repair. On success the duck hops once.
 
 Wat can create one missing directory for a plain `cd` or `ls` under `/home` or `/tmp`, or retry that command if the directory already exists. It also recognizes a few misspelled built-ins. Try `pdw` followed by `wat`. Other failures get an explanation only. There is no general shell tool, file deletion, process control or Git integration. The **Field guide** counts successful fixes by kind in `/home/.wat-guide` and offers a tip next time. The counters survive a reboot with a persistent home.
 
-Typing `wat` uses a paired Gateway first, then a saved Nebius key if unpaired. A configured request can incur a provider charge. Without either, the window says **Sample / offline**. A failed or invalid reply also gets a labelled sample. **Request facts** shows the only failure details the model can receive — a command family, exit status, recognized diagnostic and permitted tool. Wat matches diagnostics against the last 512 bytes of foreground stderr. Raw output, arguments, paths, history and source stay local. The model can write a card and reference the permitted tool. Only kui supplies its arguments, rechecks the shell and target, and acts on a separate approval click.
+Typing `wat` uses a paired Gateway first, then a saved Nebius key if unpaired. A configured request can incur a provider charge. Without either, the window says **Sample / offline**. A failed or invalid reply also gets a labelled sample. **What is sent** shows the only failure details the model can receive — a command family, exit status, recognized diagnostic and Wat action. Wat matches diagnostics against the last 512 bytes of foreground stderr. Raw output, arguments, paths, history and source stay local. The model can write a card and reference the Wat action. Only kui supplies its arguments, rechecks the shell and target, and acts on a separate approval click.
 
-This native port adapts [ChloeVPin/Wat](https://github.com/ChloeVPin/Wat)'s guarded cards, field guide and paper palette ([MIT notice](assets/Wat-LICENSE)). The duck is drawn directly in kui's framebuffer. `make check-wat` exercises the shell, approval and reboot flow in QEMU and uses a local TLS fixture for streamed cards. Screenshots go to `build/wat/`.
+This native port adapts [ChloeVPin/Wat](https://github.com/ChloeVPin/Wat)'s guarded cards, field guide and paper palette ([MIT notice](assets/Wat-LICENSE)). It started from upstream `e30a457` (the v0.1.6 landing commit) and incorporates the applicable v0.1.7 copy and presentation changes: Wat never calls a command safe, headings and labels are calmer, the successful-fix duck hops once, and commands open on the same paper surface in Wat's own typography.
+
+The notebook uses **Shantell Sans** for prose and titles, **Geist Mono** for commands and facts, and Wat's drawn **Marks** for arrows and keyboard symbols. The title atlas applies Shantell's Informality axis at 40; interface text keeps it at zero. The pinned font files, OFL notices, MIT Marks notice, source metadata and [atlas builder](scripts/pack-wat-font.py) are under [assets/fonts/wat](assets/fonts/wat). Allo is used only by Wat's separate web landing page, not this panel, so it is not bundled or substituted for the notebook type.
+
+The v0.1.7 terminal selection, find bar, right-click menu and screen restore depend on an xterm-style scrollback surface with selectable cells, native context menus and persisted full-screen detection. kui's Terminal has no such surface, and this port does not type into the shell or keep terminal screens off-screen, so those features are intentionally not claimed here. The existing Wat flow remains a fixed failure projection and one explicitly approved repair.
+
+`make check-wat` exercises the shell, approval, success hop and reboot flow in QEMU and uses a local TLS fixture for streamed cards. Screenshots go to `build/wat/`.
 
 ### Local permissions
 
@@ -359,7 +418,7 @@ To inspect a home image offline, stop the VM and run `python3 scripts/recover-ho
 
 ### Build and install a program
 
-The bootloader supplies a read-only USTAR volume mounted at `/bin`. Its directory and executable files come from [pack-bin.py](scripts/pack-bin.py). BusyBox applets share one binary. To add your own compatible ELF programs without editing kernel code, put them in a directory and run `KUI_BIN_DIR=path/to/programs make run`. Names must be unique. The archive accepts up to 256 entries, 1 MiB per executable and 8 MiB total. For installation inside a running system, use `pkg` instead.
+The bootloader supplies a read-only USTAR volume mounted at `/bin`. Its directory and executable files come from [pack-bin.py](scripts/pack-bin.py). BusyBox applets share one binary. To add your own compatible ELF programs without editing kernel code, put them in a directory and run `KUI_BIN_DIR=path/to/programs make run`. Names must be unique. The archive accepts up to 256 entries, 8 MiB per executable and 12 MiB total. For installation inside a running system, use `pkg` instead.
 
 The SDK includes musl headers, startup objects and a static library. [scripts/kui-cc.sh](scripts/kui-cc.sh) builds the same ABI on the host. Local packages are single x86-64 ELF files stored in `/home/bin`. Only install programs you trust. They get the session's filesystem and network permissions. Built-in commands take precedence.
 
@@ -383,6 +442,33 @@ Local exec resolves additional shared libraries in `/home/lib`, including versio
 
 Rebuild the bundled browser with `tcc -static -o /tmp/files /usr/src/files.c` and run `/tmp/files /home`. The test image builds and runs this program from source.
 
+### Run Python 3 in Terminal
+
+`python3` is a genuine upstream CPython 3.11.18 interpreter, not a reimplementation or a Python subset. [build-python.sh](scripts/build-python.sh) downloads the official `Python-3.11.18.tar.xz` release and pins its SHA-256 to `9120e0a653868f6e3698d36cdd99e5a58903ec9469e448f21d98f7b16d8fa290`; the bundled zlib 1.3.1 source is pinned to `9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23`. The script builds a static x86-64 musl executable without AVX, links its core extension modules into the interpreter, strips it into `/bin/python3`, and compresses 811 upstream standard-library files into `/lib/python311.zip` for real `zipimport` loading. One unmodified landmark copy of `os.py` remains at `/lib/python3.11/os.py` because CPython needs it while constructing `sys.path`.
+
+Try `python3 -c "print(2**20)"`, then `python3` for the interactive REPL. Scripts can import modules and use persistent files:
+
+```sh
+cat > /home/demo.py
+import json, pathlib
+pathlib.Path('/home/data.json').write_text(json.dumps({'kui': True}))
+print(json.loads(pathlib.Path('/home/data.json').read_text()))
+```
+
+Press Ctrl+D on an empty line to finish the `cat` input, then run the script or a web server:
+
+```sh
+python3 /home/demo.py
+cd /home
+python3 -m http.server 8000
+```
+
+The packaged library covers the required core modules `sys`, `os`, `io`, `json`, `re`, `math`, `time` and `pathlib`. The [stdlib probe](userspace/python-matrix.py) also exercises compression archives, hashing including SHA-3 and BLAKE2, pickle, CSV, XML, plistlib, decimal and statistics, threads and queues, subprocess pipes, anonymous memory maps, IPv4 sockets, poll/select, zoneinfo, sysconfig, unicodedata and pyexpat. `asyncio` works with an explicit `selectors.PollSelector`; the default epoll selector is not implemented. The QEMU test separately verifies file persistence on a tagged home volume and serves `matrix.txt` and JSON through `python3 -m http.server` to the host.
+
+Known gaps are explicit rather than hidden: `ssl`/TLS, SQLite, ctypes/libffi, bzip2, lzma, readline, curses, Tkinter, IDLE, turtle, the test suite, `ensurepip` and pip are not shipped or have no backing native module. Dynamic `.so` Python extensions are unsupported because the interpreter is static. `epoll` and `pselect6` remain absent; `select` and `poll` cover regular and home files, pipes, PTYs, local socket pairs and IPv4 sockets within kui's ABI. Anonymous `mmap` is private or shared memory only, never executable, and there is no file-backed `mmap`. `zoneinfo` ships without a time-zone database. Python sockets inherit kui's IPv4-only network stack; AF_UNIX support is limited to anonymous `socketpair` channels, not filesystem-bound Unix sockets. The ISO carries the Python, zlib, Expat, libmpdec, BLAKE2 and SHA-3 license notices in `/userspace-source` together with the pinned build script.
+
+`make check-python` boots the production ISO, drives Terminal in QEMU, checks the exact version and imports, runs a script with exceptions and persistent file I/O, executes the stdlib probe, verifies a subprocess pipe and the REPL, fetches two files through a host-forwarded `http.server`, and finally reopens the home disk offline to verify both files. Captures, the serial log, `stdlib-matrix.txt` and machine-readable results are written under `build/python/`.
+
 ### Check a package before installation
 
 For a local package catalog use `pkg bundle INDEX SHA256 NAME` from the directory containing the binaries. Each line in INDEX is a filename, its SHA-256 and up to eight dependency names separated by spaces. The catalog has a 16 KiB limit and holds up to 64 entries. Obtain its digest independently.
@@ -405,9 +491,11 @@ Run `paint` for a userspace graphics example. Choose a color on the top strip, d
 
 The application submits a 256 × 144 XRGB8888 surface using [kui.h](userspace/kui.h). The kernel retains window state and scanout while `kui-wm` chooses the pointer target and visible regions. The guest includes the source at `/usr/src/paint.c`.
 
-Use `kui_window` with IDs 0 through 3 to present buffers up to 640 × 480. A new size replaces the old buffer. Use `kui_viewport` to track desktop resizing, `kui_input_for` for each window and `kui_close` to withdraw it. Run `paint check` to exercise the API.
+Use `kui_window` with IDs 0 through 3 to present buffers up to 640 × 480. A new size replaces the old buffer. Use `kui_viewport` to track desktop resizing, `kui_input_for` for each window, `kui_window_title` for a short desktop/taskbar title and `kui_close` to withdraw it. Run `paint check` to exercise the API.
 
 ### QEMU graphics
+
+Run `openui3d` for the native OpenUI 3D scene renderer. The default desk-fan scene combines repeated procedural blades, a clickable cage and motor, animated airflow particles, orbit controls, wireframe and exploded-view sliders. Press **N** for the heat-pump cutaway and primitive stress scene. The renderer is a fixed-memory CPU rasterizer written against `kui_window`; its bounded OpenUI scene dialect, backend hook and verification commands are documented in [docs/openui-3d.md](docs/openui-3d.md). Component concepts are adapted with attribution from the MIT-licensed `@openuidev/threejs-lang`, without a browser, Node, three.js or WebGL runtime.
 
 Run `glmark2` to draw the horse with client arrays and then a vertex buffer, or `horse` for an interactive rotating view. Try `glmark2 cat`, `glmark2 cube` or `glmark2 asteroid-low` for other models. This kui demo uses models from glmark2 2023.01 and its own rendering loop inspired by the build scene. The guest includes the model converter, sources and GPLv3 license.
 
@@ -455,6 +543,66 @@ Use `audio test` to play a stereo test signal on Intel HD Audio. `audio FILE` ac
 
 The experimental [I219-LM driver](kernel/src/drivers/i219/mod.rs) targets only Intel `8086:550a`. Physical link negotiation, DHCP and HTTPS on the Latitude 5450 still need a hardware test. Connect wired Ethernet before boot. Watch for `i219:` and `[net]` on the boot screen, then open System → Network and try **Ping Gateway**. Press F3 and run `resolve example.org` and `fetch https://example.org/`. If DHCP times out, the adapter stays unconfigured. Reboot with the cable connected to retry.
 
+### SSH into kui
+
+Dropbear 2026.95 is off at boot. Start it from Terminal (F3) to give a trusted
+public key a shell as `kui` (UID 1000). The [build](userspace/dropbear-localoptions.h)
+disables passwords, PAM, SFTP, agent, X11 and port forwarding. The guest needs
+RDRAND and a persistent home volume to keep its identity across boots.
+
+For a local QEMU session, use a fresh home disk and an Ed25519 client key.
+The example assumes the public half is `~/.ssh/client_key.pub`. Only that
+public file goes on the data image. Run the following commands on the host.
+
+```sh
+make iso
+python3 scripts/make-home.py build/ssh-home.img --mib 8
+python3 scripts/make-data.py build/ssh-data.iso --include "$HOME/.ssh/client_key.pub"
+qemu-system-x86_64 -cpu max -smp 2 -m 512M \
+  -drive file=build/kui.iso,if=none,id=boot,format=raw,media=cdrom,readonly=on \
+  -device ide-cd,drive=boot,bus=ide.1,unit=0,bootindex=1 \
+  -drive file=build/ssh-data.iso,if=none,id=data,format=raw,media=cdrom,readonly=on \
+  -device ide-cd,drive=data,bus=ide.0,unit=0,serial=kui-data \
+  -drive file=build/ssh-home.img,if=none,id=home,format=raw \
+  -device virtio-blk-pci,drive=home \
+  -netdev user,id=nic,restrict=on,hostfwd=tcp:127.0.0.1:2222-:22 \
+  -device virtio-net-pci,netdev=nic,disable-legacy=on
+```
+
+On a fresh disk, run the following once in kui Terminal. Record the fingerprint
+printed by `dropbearkey`. The redirection creates the authorized key list and
+will overwrite an existing list.
+
+```sh
+mkdir /home/.ssh
+chmod 700 /home/.ssh
+cat /data/client_key.pub > /home/.ssh/authorized_keys
+chmod 600 /home/.ssh/authorized_keys
+dropbearkey -t ed25519 -f /home/.ssh/dropbear_ed25519_host_key
+sync
+```
+
+Start the daemon in kui after each boot. Use the guest's actual IPv4 address
+if it differs from the QEMU default. Add `-F` for foreground logging.
+
+```sh
+dropbear -p 10.0.2.15:22 -r /home/.ssh/dropbear_ed25519_host_key
+```
+
+On the host, compare the first connection's fingerprint with the one from
+Terminal before accepting it. Use legacy SCP mode for file transfers.
+
+```sh
+ssh -i ~/.ssh/client_key -p 2222 kui@127.0.0.1
+scp -O -i ~/.ssh/client_key -P 2222 notes.txt kui@127.0.0.1:/home/notes.txt
+```
+
+Keep the forward on loopback. Each login has the same access as local
+`kui` programs, including access to the mode-0600 host key and the authorized
+key list. Protect the home image and its backups. This is a single-user
+development system with no privilege separation between logins. The build
+uses classical key exchange and current OpenSSH clients may warn about it.
+
 ### HTTPS and Wi-Fi
 
 Use `resolve example.org` to look up an IPv4 address or `fetch https://example.org/` to write a verified HTTP 200 response body to stdout. The client uses musl IPv4 lookup with the DHCP nameserver in `/etc/resolv.conf`. Supply `-r IPv4:port` for a direct DNS A query to a private resolver.
@@ -465,7 +613,7 @@ Jobs with a data grant cannot use the network. Responses need a content length o
 
 The SDK includes `esp_at.h` with station status, DNS and TCP functions. Use `resolve -w example.org` to query the station resolver. Local applications take turns owning the serial interface.
 
-An optional ESP32 with [ESP-AT](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/Wi-Fi_AT_Commands.html) on COM2 at 115200 8N1 can use a previously configured station profile. Use `fetch -w` for status, `fetch -w reconnect` to rejoin and `fetch -w https://example.org/` for HTTPS with module DNS and TCP. The radio must support [passive receive](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/TCP-IP_AT_Commands.html). Gateway also tries the station when the guest has no resolver file. kui has no native PCI or USB wireless network interface.
+An optional ESP32 with [ESP-AT](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/Wi-Fi_AT_Commands.html) on COM2 at 115200 8N1 can use a previously configured station profile. Use `fetch -w` for status, `fetch -w reconnect` to rejoin and `fetch -w https://example.org/` for HTTPS with module DNS and TCP. The radio must support [passive receive](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/TCP-IP_AT_Commands.html). Gateway also tries the station when the guest has no resolver file. The standard ISO has no native PCI or USB wireless network interface.
 
 `make check-dns` exercises musl getaddrinfo with DHCP and DNS on an isolated virtual link. `make check-https` runs a local DNS and TLS server with a temporary CA, checks name and trust rejection, then boots without a NIC to test the emulated serial adapter. The test requires OpenSSL and a guest CPU with RDRAND. Physical radio operation remains unverified.
 
@@ -475,7 +623,11 @@ On a Dell Latitude 5450 (`8086:24f3`, build `1065dd0`), the Intel 8260 completed
 
 **The lab entry now transmits.** Use a controlled radio environment where you have permission to test the strongest AP. `make wifi-probe` builds `build/kui-wifi.iso`. Select **kui (8260 probe)** to pass `intel-wifi=probe`. Only the opt-in kernel includes the [experiment](kernel/src/drivers/iwl8260/mod.rs).
 
-The lab probe passively scans channels 1–11 on 2.4 GHz, then 36, 40, 44, 48, 149, 153, 157, 161 and 165 on 5 GHz. Each pass waits up to five seconds for completion. A missing name only rules out hearing it during these passes. On 16 December, the [Latitude 5450](docs/evidence/2026-12-16-wifi-online-latitude.md) found the requested network on channel 40 and associated with it. Use only an access point and channels you are permitted to use.
+The 8260 reads its board configuration during INIT. On cards with location-aware regulatory support (LAR), it then asks the running firmware for the current channel profile. A missing or invalid required profile stops the scan. A CHUB notice appears in F1 and leaves passive scans running. On LAR cards, kui asks for the current profile once more before joining if a notice arrived during the query or scan. A valid reply covers notices received during that refresh. The driver logs matching repeats during station setup and checks the selected channel against the new permissions. A failed refresh or a restricted channel blocks the join. Once authentication starts, any new notice stops transmission until a fresh scan. kui never sets a country or overrides firmware power limits.
+
+The scan is passive. It covers permitted channels from 1–13 on 2.4 GHz (12 and 13 are listen-only) and 36, 40, 44, 48, 149, 153, 157, 161 and 165 on 5 GHz. Each nonempty pass gets up to five seconds. **Listen only** means kui can hear that channel but will not join. Joining requires a 20 MHz primary with active operation allowed by the board and any required firmware profile. DFS and radar channels are excluded. For indoor-only channels, add `wifi-indoor=confirmed` to the entry only when operating indoors. This flag cannot grant any other permission. Channel 14, DFS channels and 6 GHz are outside the scan. A short passive scan can also miss a beacon.
+
+On 16 December, the [Latitude 5450](docs/evidence/2026-12-16-wifi-online-latitude.md) found the requested network on channel 40 and associated with it. Use only an access point and channels you are permitted to use.
 
 With only `intel-wifi=probe`, the probe selects the strongest eligible infrastructure beacon with a visible SSID and compatible basic rates. It uses the lowest basic rate for Open System authentication, then sends an association request only after a successful local TX completion and a matching transaction 2 response with status zero. It stops after the response or a bounded failure. There is no second AP attempt.
 
@@ -536,9 +688,9 @@ Press **F2**, type the SSID (1–32 printable ASCII characters) and press **Ente
 
 You have three passphrase attempts in total. A mismatch discards both entries and asks again without transmitting. If the four-way exchange fails, including a missing message 3, kui first verifies DMA is off and releases the old buffers. If an attempt remains, press **F2** for one fresh exchange or **Esc** to stop. Enter the passphrase twice again. The SSID and any wrapped upload token carry over. The probe repeats the scan and association with a fresh nonce. Setup and shutdown failures never trigger a retry.
 
-In WPA2 mode, kui first matches the exact SSID across both passes, including spaces and case. It reports which bands heard the name, including incompatible beacons. It then selects the strongest matching infrastructure AP with compatible basic rates, valid beacon timing and WPA2-PSK with CCMP and no mandatory management frame protection. If the network is missing or none of its APs qualify, kui tells you which happened and stops before authentication. It never switches to a different name.
+At the lab WPA2 prompt, kui first matches the exact SSID across both passes, including spaces and case. It reports which bands heard the name, including incompatible beacons. It then selects the strongest matching infrastructure AP with compatible basic rates, valid beacon timing and WPA2-PSK with CCMP and no mandatory management frame protection. If the network is missing or none of its APs qualify, kui tells you which happened and stops before authentication. It never switches to a different name.
 
-The scan list shows up to eight rows with channel, RSSI and match status. A heard target always gets a row, even if eight neighbours are louder. The selected AP can be weaker than the strongest observation for its name. Network names stay on the local display. Redact them before sharing photos.
+The scan list holds up to 64 access points with channel, RSSI and match status. Selection runs independently of that limit. The selected AP can be weaker than the strongest observation for its name. Network names stay on the local display. Redact them before sharing photos.
 
 The probe uses RDRAND for a fresh station nonce. During the exchange it accepts only EAPOL-Key traffic from that AP to this station. It checks the replay counter, nonce and message 3 MIC, then verifies the wrapped RSN element and group key field. The prompt and handshake use temporary buffers that are wiped on drop.
 
@@ -560,7 +712,7 @@ If you see `[net] Intel 8260 offline`, press **F1** to read the last Wi-Fi stage
 
 The entry uses `intel-wifi=desktop wifi-wpa2=prompt home=desktop-usb`. It only accepts the image's two-partition USB layout and home marker. Custom entries with a separate tagged home can still use `intel-wifi=desktop wifi-wpa2=prompt`. The disposable probe keeps persistent storage offline. Mixing the two modes skips the radio.
 
-This mode supports one association and one lease. Lease expiry, a detected disconnect or a radio error takes the interface offline. Reboot to reconnect. There is no DHCP renewal, group rekey or roaming. Shutdown checks PCI bus mastering before freeing DMA pages. Unconfirmed containment halts the machine with the pages reserved.
+This mode supports one association and one lease at a time. Lease expiry, a detected disconnect or a radio error takes the interface offline. After a clean stop, open **Start → Wi-Fi** and press **R** to scan again. A failed stop with bus mastering off keeps the DMA pages reserved and requires a restart. There is no DHCP renewal, group rekey or roaming. Shutdown checks PCI bus mastering before freeing DMA pages. Unconfirmed containment halts the machine with the pages reserved.
 
 For offline verification, install the [Gateway test dependencies](#openui-gateway) and OVMF (set `OVMF_DIR` to the directory containing `OVMF_CODE.4m.fd` and `OVMF_VARS.4m.fd`). After `make iso` and `make desktop-usb`, run:
 
@@ -576,17 +728,24 @@ The USB test boots a copy of the production image without an 8260 and checks sto
 
 The Wi-Fi window opens and scans automatically. With the existing `wifi-wpa2=prompt` entry you can still use **F2** at boot, or cancel the early prompt with **Esc** and open **Start → Wi-Fi**. The disposable probe has no desktop connector.
 
-- Click a network or use **Up / Down** and **Enter** to see its band, channel, signal and security. **R** scans again while disconnected. The list shows up to eight names by signal, one row per name and band. Open and incompatible locked networks are view-only.
+- Click a network or use **Up / Down** and **Enter** to see its band, channel, signal and security. **R** scans again while disconnected. Use **Page Up / Page Down**, **Home / End** or the arrow buttons to browse up to 64 access points by signal. Hidden names get a placeholder. Details show why a row is view-only, including WPA3-SAE or required management frame protection. A transition network can join only through compatible WPA2-PSK/CCMP.
 - For WPA2-PSK with CCMP, type the passphrase once (8–63 printable US ASCII characters). **Show** or **F2** reveals it locally. **Enter** connects. **Esc** goes back and clears the field. Keep the window private.
-- The driver scans again for the selected name and channel before authentication. The desktop pauses during each bounded radio operation. A timeout waiting for M3 can mean a mistyped passphrase or a weak signal. A DHCP timeout means the station joined but got no lease. You can retry a failed join from the panel.
-- The connected row stays at the top. Select it for IPv4 and DNS. Signal and nearby networks reflect the scan at connection time. Open **Start → Gateway setup** to pair, then **Run** to ask. **Disconnect** stops the radio. Restart before joining again.
+- Different access points can share a name, even on the same channel. On **Connect**, kui scans again and requires a fresh beacon from the same AP on the selected band and channel. If it moved or is no longer eligible, scan again and choose a row. Check the channel in **F1** or in the connected row. If a scan fails, the window marks the previous list as stale. **Esc**, then **R** starts a fresh scan from the details view.
+- The desktop pauses while the radio works. An M3 timeout can mean a mistyped passphrase or a weak signal. M4 transmission alone cannot tell us whether the AP accepted it. **DHCP OFFER timeout** means no matching offer arrived. **DHCP ACK timeout** means an offer arrived but the server never confirmed the lease. **DHCP NAK** means the server explicitly refused it.
+- Press **F1**, then **End** to see the last attempt. The public lines also go to serial. The scan summary counts beacons, rejected frames, distinct BSS entries, hidden names and security types. A plus sign means the table filled up. Each DHCP attempt counts received frames on the channel, EAPOL-Key frames, verified CCMP frames, IPv4 payloads and candidate replies on UDP 67 → 68. Drop counters separate missing PHY data, decryption, integrity, replay and protocol checks. Only a verified reply matching the transaction advances the exchange.
+- The first DISCOVER requests a broadcast reply. After a confirmed transmission with no offer, the existing second DISCOVER requests a unicast reply. Both go to the broadcast address through the AP. REQUEST keeps the successful DISCOVER’s reply preference. F1 separates verified pairwise and group frames, ARP, IPv6 and unrelated UDP traffic. Group traffic alone cannot confirm authorization.
+- The connected row stays at the top. Select it for IPv4 and DNS. Signal and nearby networks reflect the scan at connection time. Open **Start → Gateway setup** to pair, then **Run** to ask. **D** or **Disconnect** stops the radio. After a clean stop press **R**, select a row and type the passphrase again. The old lease, resolver, sockets and keys do not carry over.
 
-After `make iso`, run `python3 scripts/check-gateway.py --desktop-panel` with the Gateway test dependencies. QEMU uses a separate tagged USB home, synthetic beacons and a simulated radio with a local Gateway. It saves redacted window captures in `build/wifi-panel/`. A real scan, join and Gateway reply from this panel still need a Latitude run.
+After `make iso`, run `python3 scripts/check-gateway.py --desktop-panel` with the Gateway test dependencies. QEMU uses a separate tagged USB home, synthetic beacons and a simulated radio with a local Gateway. It saves redacted window captures in `build/wifi-panel/`. The fixture reads synthetic board and region data, selects channel 40 at 20 MHz, changes both halves of the simulated PCI BAR across resets and exercises repeated scans after failed joins. It checks the tray icon through DHCP, disconnect and rejoin, then sends a Run request immediately after pairing. It also checks the F1 report when the client exits mid-request.
+
+On the Latitude, build `c0f14881` joined on channel 9, received a DHCP offer on the unicast retry and completed Gateway pairing. The first Run request stopped before a reply appeared. A real Gateway window over the 8260 still needs verification. A [previous lab boot](docs/evidence/2026-12-16-wifi-online-latitude.md) obtained a lease on 5 GHz channel 40.
+
+The desktop Wi-Fi icon follows the radio link and DHCP lease. Pairing saves a key. Each Run request starts a fresh Gateway client and HTTPS connection. If a request stops, press **F1**, then **End**. The `gateway:` rows show the last stage, client exit or fault, and network state when the desktop processed the event. Check for a nearby `wifi: Intel 8260 offline` line.
 
 **Pair and ask on an 8260 lab boot.** Use the kernel and modules from `make wifi-probe` in a separate **kui (8260 Gateway)** entry with `intel-wifi=probe wifi-wpa2=prompt wifi-gateway=pair`. Keep the other entries for regular use. This mode keeps home and the saved vault offline, rejects log export flags and uses a session key in RAM. It sends **one** fixed request for a six-word greeting to `google/gemini-4-neon-free` after phone approval. The Gateway account may be charged. Do not share or photograph the code.
 
 1. Press and release **F2**. Enter the exact SSID, passphrase and passphrase again. Press **Enter** after each hidden field. Each prompt waits 120 seconds. A passphrase typo can be corrected within three pairs of entries.
-2. Look for both firmware ALIVE lines, scan results (up to five seconds per band), association status 0, M3 MIC verified, M4 TX, both CCMP installs and a verified DHCP ACK with an address. M3 timeout can mean a wrong password or a lost reply. An OFFER or ACK timeout means no lease. Each DHCP receive waits 1.5 seconds.
+2. Look for both firmware ALIVE lines, scan results (up to five seconds per band), association status 0, M3 MIC verified, M4 TX, both CCMP installs and a verified DHCP ACK with an address. M3 timeout can mean a wrong password or a lost reply. An OFFER or ACK timeout means no lease. Each DHCP receive waits 3–5 seconds. After a confirmed transmission and a missing reply, kui retries that phase once. A NAK or transmission failure stops it immediately.
 3. Two independent DNS/TCP/TLS checks send anonymous `HEAD /v1/models` requests to `api.thesys.dev`. A 401 here proves HTTP connectivity. Each check and the separate relay publish have a 15-second limit. Check DNS, TCP refusal, or TLS and UTC at the step named. A rejected publication shows the HTTP status.
 4. After `publish HTTP 200`, open [kernelui.pages.dev/pair](https://kernelui.pages.dev/pair) on your phone. Enter the large eight-character code (`XXXX-XXXX`), select **Check code**, compare the code, then enter your Gateway key on the phone and select **Encrypt and send**. The guest polls at three-second intervals for up to five minutes from key creation. The code bypasses serial and F1 history. A relay 404 means the session is no longer available. A failed pre-prompt attempt can offer **F2** once after DMA stops. This starts a fresh association with the same SSID and asks for the passphrase twice again. **Esc** declines.
 5. Expect `TLS ready, prompt sent`, `prompt HTTP 200`, then `first model chunk received`. Allow up to 60 seconds for the model exchange. A prompt 401 indicates the credential was refused. An empty or cut-off reply and an unsupported statement have separate diagnostics. No model POST is retried. On success the radio stops, the desktop opens **Gateway reply**, and **F1** shows `first statement rendered, done`. Use **Up/Down** for history and **Esc** to return.
@@ -609,7 +768,7 @@ supervise /bin/echo recovered
 supervise /bin/dyncheck | uppercase
 ```
 
-`dyncheck` runs a position-independent executable linked against `libkui-demo.so`. The userspace interpreter `/lib/ld-kui.so` resolves symbols and applies eager x86-64 RELA relocations. The kernel maps up to seven named boot libraries and a total of 256 ELF pages including the interpreter.
+`dyncheck` runs a position-independent executable linked against `libkui-demo.so`. The userspace interpreter `/lib/ld-kui.so` resolves symbols and applies eager x86-64 RELA relocations. The kernel maps up to seven named boot libraries and a total of 4,096 ELF pages including the interpreter.
 
 The dynamic ABI supports freestanding programs. Static executables can use musl. The loader runs preinit, dependency constructors and executable constructors after relocation. The test resolves both versions of a function from the same DSO using GNU version requirements and definitions. Library TLS and lazy binding remain unsupported.
 
@@ -619,7 +778,7 @@ The dynamic ABI supports freestanding programs. Static executables can use musl.
 | --- | --- |
 | Processes | Copy-on-write fork, parent and thread IDs, wait for one or any child, nonblocking wait, exit status, group exit and orphan cleanup. Exec accepts a bundled program, a permitted local executable or the explicitly granted file, up to 32 arguments and 32 environment strings of 255 bytes each, subject to a shared 4 KiB initial stack frame. |
 | Scheduling | Timer preemption and bounded time slices weighted by nice value or batch/idle policy. Secondary CPUs run preemptible Ring-3 slices of Linux processes, threads and native workers using bounded work queues with stealing. Workers answer getpid, getppid and gettid from pinned task metadata. The boot CPU joins each batch before handling other calls and faults. |
-| Memory | Up to 16 MiB of anonymous memory per address space. Private pages allocate on first write. Shared pages survive fork. Anonymous mappings support protection changes and private pages support MADV_DONTNEED. A frame reserve protects kernel allocations. There is no swap. |
+| Memory | Up to 128 MiB of anonymous memory per address space. Private pages allocate on first write. Shared pages survive fork. Anonymous mappings support protection changes and private pages support MADV_DONTNEED. A frame reserve protects kernel allocations. There is no swap. |
 | Threads | The supported clone flags share memory and signal dispositions. Threads have separate stacks, FS-based TLS (including static ELF TLS initialization), x87 and SSE state, private futex wait/wake and clear-on-exit TIDs. musl pthread creation, joining, TLS, mutexes and shared descriptors are exercised in the guest. CLONE_FILES mutations propagate to sibling tables under the scheduler lock. On AVX-capable CPUs with standard XSAVE layout, context switches and signal returns also preserve the upper halves of YMM registers. AVX-512 and a full pthread runtime are unsupported. |
 | IPC | 64 descriptors per table, local scatter/gather I/O, reference-counted pipes, dup/dup2/dup3, per-descriptor close-on-exec, shared append and nonblocking status with fcntl, local stream, datagram and sequenced-packet socket pairs. Private System V queues support typed send/receive and removal. Each process can hold eight queues of up to 16 messages of 1 KiB each. |
 | Signals | Simple handlers with a userspace restorer, interruptible waits, default termination and ignore. Stop and continue work across process groups within a terminal job. Ordinary signals target the same thread group or direct children. Signal masks, pending queries and up to eight nested handlers are supported. Full POSIX signal frames remain unsupported. |
@@ -628,7 +787,12 @@ The dynamic ABI supports freestanding programs. Static executables can use musl.
 
 Run `make check` for the repository checks. See the [Contributor instructions](AGENTS.md) and [Teal workbench](DESIGN.md) for Compact controls and colour roles. Use `make icons` with librsvg and ImageMagick to regenerate icons. For the Compact font source and tool versions see [source.json](assets/fonts/compact-ui/source.json) and [pack-ui-font.py](scripts/pack-ui-font.py).
 
-`make check-shell` tests the Terminal in QEMU with ImageMagick 7. `make check-desktop` exercises Start, generated windows, Files and file viewers in QEMU.
+`make check-shell` tests the Terminal in QEMU with ImageMagick 7. `make check-python` tests native CPython, zipimport, persistent file I/O, subprocesses, select/poll, asyncio through the poll selector, sockets and `http.server` in the same environment. `make check-unix` exercises the expanded Unix command set, terminal pager input, capacity reporting and unsupported-option errors there too. `make check-emacs` verifies mg editing, saving, buffer switching and persistent `/home` recovery in QEMU. `make check-desktop` exercises Start, generated windows, Files and file viewers in QEMU. `make check-doom` proves interactive shareware DOOM gameplay, clean process exit and HD Audio PCM output in QEMU.
+
+`make check-ssh` needs OpenSSH `ssh`, `ssh-keygen` and `scp -O` on the host.
+It boots twice with temporary disks and keys, checks public-key rejection,
+command and interactive sessions, Ctrl-C and Ctrl-D, a binary SCP round trip,
+and the host key's mode and identity after reboot.
 
 Run `make check-boot` with OVMF installed to present the production ISO as a read-only USB drive to BIOS and UEFI guests. The test requires the desktop, all four CPUs, a USB keyboard and the tablet. It uses a temporary copy of the firmware variables. The ISO build installs both the optical and removable-media boot paths.
 
@@ -670,4 +834,4 @@ The probe build embeds the unmodified [Intel 8260 firmware](assets/firmware/iwl8
 
 The repository and ISO include the unmodified Intel Meteor Lake GuC 70.53.0 binary (320,320 bytes) under [Intel’s separate firmware license](assets/firmware/mtl/LICENSE.i915). The build checks the [pinned SHA-256](assets/firmware/mtl/source.json) and ships the notice and source metadata in `/firmware-source` alongside the binary in `/boot`.
 
-The ISO includes sources and license notices for BusyBox, musl and TinyCC in `/userspace-source` alongside the build and SDK packaging scripts.
+The ISO includes sources and license notices for BusyBox, musl, TinyCC, Dropbear and mg in `/userspace-source` alongside the build and SDK packaging scripts. It also carries the pinned Python build script and license notices for CPython, zlib, Expat, libmpdec, BLAKE2 and SHA-3. mg is the portable OpenBSD editor; its notice is `/userspace-source/mg/NOTICE` on the ISO.

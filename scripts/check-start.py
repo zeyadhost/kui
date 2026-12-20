@@ -1,10 +1,10 @@
 """Run make iso && python3 scripts/check-start.py. Inspect captures in build/start."""
-from pathlib import Path
 import runpy
 import shutil
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 from compact_pixels import colour, symbol
 
@@ -41,13 +41,13 @@ def menu(pixel, top):
 
 def move(x, y):
     rpc("input-send-event", events=[
-        dict(type="abs", data=dict(axis="x", value=round(x * 32767 / (width - 1)))),
-        dict(type="abs", data=dict(axis="y", value=round(y * 32767 / (height - 1))))])
+        {"type": "abs", "data": {"axis": "x", "value": round(x * 32767 / (width - 1))}},
+        {"type": "abs", "data": {"axis": "y", "value": round(y * 32767 / (height - 1))}}])
     time.sleep(.2)
 
 
 def button(down):
-    rpc("input-send-event", events=[dict(type="btn", data=dict(button="left", down=down))])
+    rpc("input-send-event", events=[{"type": "btn", "data": {"button": "left", "down": down}}])
     time.sleep(.2)
 
 

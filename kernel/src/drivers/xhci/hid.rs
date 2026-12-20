@@ -234,30 +234,39 @@ impl InputEndpoint {
                 self.super_held = super_held;
                 ps2::usb_modifiers(modifiers);
                 for bit in 0..8 {
-                    if modifiers & (1 << bit) != self.modifiers & (1 << bit) {
-                        ps2::usb_raw_key(0xe0 + bit, modifiers & (1 << bit) != 0);
+                    let mask = 1 << bit;
+                    if modifiers & mask != self.modifiers & mask {
+                        ps2::usb_raw_modifier(bit, modifiers & mask != 0);
                     }
                 }
                 self.modifiers = modifiers;
-                let rollover = keys.iter().any(|&key| (1..=3).contains(&key));
+
+                // HID reports the whole pressed set rather than transition
+                // events. Phantom rollover reports are treated as a release of
+                // every key so a game cannot keep moving after missed input.
+                let current = if keys.iter().any(|&key| (1..=3).contains(&key)) {
+                    [0; 6]
+                } else {
+                    keys
+                };
                 for &key in self.keys.iter().filter(|&&key| key != 0) {
-                    if rollover || !keys.contains(&key) {
+                    if !current.contains(&key) {
                         ps2::usb_raw_key(key, false);
                     }
                 }
-                if rollover {
-                    self.keys = [0; 6];
-                } else {
-                    for (index, &key) in keys.iter().enumerate() {
-                        if key != 0 && !self.keys.contains(&key) && !keys[..index].contains(&key) {
-                            ps2::usb_raw_key(key, true);
-                            if !super_held {
-                                ps2::usb_key(key, modifiers);
-                            }
+                for (index, &key) in current.iter().enumerate() {
+                    if key != 0
+                        && !self.keys.contains(&key)
+                        && !current[..index].contains(&key)
+                    {
+                        ps2::usb_raw_key(key, true);
+                        if !super_held {
+                            ps2::usb_key(key, modifiers);
+
                         }
                     }
-                    self.keys = keys;
                 }
+                self.keys = current;
             }
             _ => {}
         }

@@ -1,12 +1,12 @@
 """Exercise unmodified musl getaddrinfo over an isolated QEMU Unix socket."""
-from pathlib import Path
-import runpy
 import os
+import runpy
 import socket
 import struct
 import tempfile
 import threading
 import time
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 rows = runpy.run_path("scripts/terminal-cells.py")["rows"]

@@ -76,6 +76,7 @@ enum Action {
     Window(WindowKind),
     App(String),
     Prompt(&'static str),
+    Command(&'static str),
     RestartDesktop,
     Emacs,
 }
@@ -285,6 +286,16 @@ impl KuiOs {
                     })
                     .collect();
                 entries.push(Entry::new("Reddit search", Events, Window(WindowKind::Reddit)));
+                entries.push(Entry::new(
+                    "DOOM shareware",
+                    IconKind::App,
+                    Action::Command("doom"),
+                ));
+                entries.push(Entry::new(
+                    "Emacs (mg)",
+                    IconKind::App,
+                    Action::Command("emacs"),
+                ));
                 entries.extend(self.apps().into_iter().map(|app| {
                     let title = if compact && app == super::KERNEL_APP {
                         String::from("System")
@@ -354,6 +365,10 @@ impl KuiOs {
             Action::Window(kind) => self.open_shell(kind),
             Action::App(app) => self.open_app(&app),
             Action::Prompt(prompt) => self.send_prompt(prompt),
+            Action::Command(line) => {
+                self.open_shell(WindowKind::Terminal);
+                self.terminal.launch_command(line);
+            }
             Action::RestartDesktop => self.restart_shell(),
             Action::Emacs => {
                 crate::task::emacs_job();

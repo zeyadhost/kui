@@ -76,7 +76,15 @@ allocate:
     movb $7, 4194303(%rax)
     cmpb $7, 4194303(%rax)
     jne fail
-    map 268439552
+    # The arena grew for large static programs: 16 MiB must fit and work.
+    map 16777216
+    test %rax, %rax
+    js fail
+    movb $7, 16777215(%rax)
+    cmpb $7, 16777215(%rax)
+    jne fail
+    # Nothing as large as the whole arena fits beside these mappings.
+    map 268435456
     cmp $-12, %rax
     jne fail
     map 4096, 7

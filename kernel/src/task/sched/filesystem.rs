@@ -95,6 +95,52 @@ fn put(img: &UserImage, addr: u64, bytes: &[u8]) -> Result<i64> {
     img.copy_to_user(addr, bytes).ok_or(EFAULT)?;
     Ok(0)
 }
+fn sysinfo(img: &UserImage, addr: u64, procs: usize) -> Result<i64> {
+    let mut b = [0; 108];
+    let total_kb = allocator::total_ram_kb() as u64;
+    let (heap_used_kb, _) = allocator::heap_stats_kb();
+    let (frames_used, _) = pmm::stats();
+    let frame_kb = (frames_used * pmm::PAGE_SIZE / 1024) as u64;
+    let free_kb = total_kb.saturating_sub(heap_used_kb as u64 + frame_kb);
+    for (i, x) in [
+        (0, pic_pit::uptime_ms() / 1000),
+        (32, total_kb * 1024),
+        (40, free_kb * 1024),
+    ] {
+        b[i..i + 8].copy_from_slice(&x.to_le_bytes())
+    }
+    let procs = procs.min(u16::MAX as usize) as u16;
+    b[80..82].copy_from_slice(&procs.to_le_bytes());
+    b[104..108].copy_from_slice(&1u32.to_le_bytes());
+    put(img, addr, &b)
+}
+
+fn statfs_report(
+    img: &UserImage,
+    addr: u64,
+    namespace: u64,
+    (limit, free, files, ffree): (u64, u64, u64, u64),
+) -> Result<i64> {
+    // The writable namespaces enforce byte-granular rather than block-granular limits.
+    const FRAGMENT: u64 = 1;
+    let mut words = [0u64; 15];
+    words[0] = 0x4b554946;
+    words[1] = 4096;
+    words[2] = limit / FRAGMENT;
+    words[3] = free / FRAGMENT;
+    words[4] = words[3];
+    words[5] = files;
+    words[6] = ffree;
+    words[7] = namespace;
+    words[8] = 255;
+    words[9] = FRAGMENT;
+    let mut b = [0; 120];
+    for (i, word) in words.iter().enumerate() {
+        b[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes())
+    }
+    put(img, addr, &b)
+}
+
 fn stat(
     img: &UserImage,
     addr: u64,
@@ -119,7 +165,15 @@ fn stat(
     }
     put(img, addr, &b)
 }
+fn pts_stat(pty: &vfs::pty::Handle) -> home::Metadata {
+    let owner = pty.owner();
+    let ino = (1u64 << 63) | u64::from(pty.number());
+    (ino, 0o20600, owner, owner, 0, [0; 3], 1)
+}
 fn path_stat(files: &Files, p: &str) -> Result<home::Metadata> {
+    if let Some(pty) = files.pts(p) {
+        return Ok(pts_stat(pty));
+    }
     if let Some(file) = files
         .granted()
         .filter(|f| p.strip_prefix("/data/") == Some(f.name))
@@ -130,9 +184,15 @@ fn path_stat(files: &Files, p: &str) -> Result<home::Metadata> {
 }
 impl Scheduler {
     pub(super) fn filesystem(&mut self, f: &TrapFrame) -> Option<Result<i64>> {
+        let procs = self
+            .tasks
+            .iter()
+            .filter(|task| task.linux && task.state != TaskState::Exited)
+            .count();
         let t = &mut self.tasks[self.current];
         let files = t.files.as_mut()?;
         let img = t.image.as_ref()?;
+        let has_tty = t.tty.is_some();
         let (nr, a, b, c, d, e) = (f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8);
         let uid = files.uid;
         if nr == 105 {
@@ -153,6 +213,21 @@ impl Scheduler {
                 Err(-1)
             });
         }
+        if nr == 16 && b == 0x5421 {
+            // FIONBIO is how CPython sockets change blocking mode.
+            if !files.valid(a) {
+                return Some(Err(EBADF));
+            }
+            return Some((|| {
+                let mut raw = [0; 4];
+                if !img.copy_from_user(c, &mut raw) {
+                    return Err(EFAULT);
+                }
+                let current = files.flags(a, &self.pipes)?;
+                let nonblock = if i32::from_le_bytes(raw) != 0 { 0x800 } else { 0 };
+                files.set_flags(a, (current & !0x800) | nonblock, &mut self.pipes)
+            })());
+        }
         if nr == 72 {
             if !files.valid(a) {
                 return Some(Err(EBADF));
@@ -172,6 +247,14 @@ impl Scheduler {
                 _ => Err(EINVAL),
             });
         }
+        if matches!(nr, 32 | 33 | 292) {
+            // dup, dup2, dup3: descriptor table copies, valid for every kind.
+            return Some(if nr == 292 && (a == b || c & !0x80000 != 0) {
+                Err(EINVAL)
+            } else {
+                self.duplicate(a, (nr != 32).then_some(b), nr == 292 && c != 0)
+            });
+        }
         if matches!(nr, 2 | 257 | 85) {
             let (dir, ptr, flags, mode) = match nr {
                 2 => (-100i64 as u64, a, b, c),
@@ -189,15 +272,26 @@ impl Scheduler {
                     gateway::claim(t.pid)?;
                     return files.open_ai();
                 }
-                if let Some(n) = path
-                    .strip_prefix("/dev/pts/")
-                    .and_then(|s| s.parse::<u32>().ok())
-                {
-                    let master = (0..vfs::MAX_FDS as u64)
-                        .filter_map(|fd| files.pty(fd))
-                        .find(|h| h.is_master() && h.number() == n)
-                        .ok_or(-2i64)?;
-                    return files.attach_pty(master.peer(flags)?, flags);
+                if path == "/dev/tty" {
+                    // A login session gets its controlling PTY slave. A desktop
+                    // terminal task gets the control descriptor for its window.
+                    let slave = files
+                        .ptys()
+                        .find(|p| !p.is_master() && p.session() == Some(t.process.sid))
+                        .map(|p| p.open_slave(flags))
+                        .transpose()?;
+                    if let Some(slave) = slave {
+                        return files.attach_pty(slave, flags);
+                    }
+                    // A task that holds a login-session slave never falls back
+                    // to desktop input, even after setsid drops the association.
+                    if !has_tty || files.ptys().any(|p| !p.is_master()) {
+                        return Err(-6);
+                    }
+                    return files.attach_tty(flags);
+                }
+                if let Some(pty) = files.pts(&path) {
+                    return files.attach_pty(pty.open_slave(flags)?, flags);
                 }
                 files.open_path(&path, flags, mode as u32)
             })());
@@ -247,6 +341,9 @@ impl Scheduler {
                     let (dir, ptr, out) = if nr == 262 { (a, b, c) } else { (at, a, b) };
                     let name = string(img, ptr)?;
                     if name.is_empty() && nr == 262 && d & 4096 != 0 {
+                        if let Some(p) = files.pty(a).filter(|p| !p.is_master()) {
+                            return stat(img, out, pts_stat(&p));
+                        }
                         return stat(img, out, home::with(|fs| fs.metadata(get()?))?);
                     }
                     stat(
@@ -264,6 +361,8 @@ impl Scheduler {
                     }
                     if let Some(h) = &h {
                         stat(img, b, home::with(|fs| fs.metadata(h))?)
+                    } else if let Some(p) = files.pty(a).filter(|p| !p.is_master()) {
+                        stat(img, b, pts_stat(&p))
                     } else if let Some(file) = files.regular(a) {
                         stat(img, b, (43, 0o100444, 0, 0, file.bytes.len(), [0; 3], 1))
                     } else {
@@ -272,7 +371,7 @@ impl Scheduler {
                             b,
                             (
                                 a + 100,
-                                if files.stdio(a).is_some() {
+                                if files.stdio(a).is_some() || files.control_tty(a).is_some() {
                                     0o20666
                                 } else {
                                     0o10600
@@ -319,6 +418,19 @@ impl Scheduler {
                         raw[65 * i..65 * i + s.len()].copy_from_slice(s.as_bytes())
                     }
                     put(img, a, &raw)
+                }
+                99 => sysinfo(img, a, procs),
+                137 => {
+                    let p = path(at, a)?;
+                    let usage = home::with(|fs| fs.usage(&p, uid))?;
+                    statfs_report(img, b, if home::home(&p) { 1 } else { 2 }, usage)
+                }
+                138 => {
+                    let (p, usage) = home::with(|fs| {
+                        let p = fs.path(get()?)?;
+                        Ok((p.clone(), fs.usage_open(&p)?))
+                    })?;
+                    statfs_report(img, b, if home::home(&p) { 1 } else { 2 }, usage)
                 }
                 74 | 75 => {
                     get()?;
@@ -442,6 +554,18 @@ impl Scheduler {
                     if len == 0 {
                         return Err(EINVAL);
                     }
+                    // musl ttyname_r reads this link, then checks both inodes.
+                    if let Some(p) = name
+                        .strip_prefix("/proc/self/fd/")
+                        .and_then(|s| s.parse().ok())
+                        .and_then(|fd| files.pty(fd))
+                        .filter(|p| !p.is_master())
+                    {
+                        let target = alloc::format!("/dev/pts/{}", p.number());
+                        let n = target.len().min(len as usize);
+                        put(img, buf, &target.as_bytes()[..n])?;
+                        return Ok(n as i64);
+                    }
                     home::with(|fs| {
                         let target = fs.readlink(&name, uid)?;
                         let n = target.len().min(len as usize);
@@ -511,6 +635,11 @@ impl Scheduler {
                         90 => (path(at, a)?, b),
                         _ => (path(a, b)?, c),
                     };
+                    // devpts permissions stay private even when a login
+                    // service requests group or world write access.
+                    if files.pts(&p).is_some() {
+                        return Err(-30);
+                    }
                     home::with(|fs| {
                         fs.chmod(&p, mode as u32, uid)?;
                         fs.sync()
@@ -527,6 +656,16 @@ impl Scheduler {
                 115 => {
                     put(img, b, &uid.to_le_bytes())?;
                     Ok(1)
+                }
+                // musl seteuid/setegid use setresuid/setresgid when opening
+                // authorized_keys. All six IDs equal the task's single UID.
+                // A 32-bit -1 leaves a field unchanged. No transitions here.
+                117 | 119 => {
+                    if [a, b, c].iter().all(|&id| id as u32 == u32::MAX || id as u32 == uid) {
+                        Ok(0)
+                    } else {
+                        Err(-1)
+                    }
                 }
                 96 | 201 | 228 if nr != 228 || matches!(a, 0 | 5) => {
                     let ms = super::realtime_ms();

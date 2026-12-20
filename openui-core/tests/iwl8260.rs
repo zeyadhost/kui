@@ -5,6 +5,9 @@ mod association;
 mod ccmp;
 #[path = "../../kernel/src/drivers/iwl8260/firmware.rs"]
 mod firmware;
+#[path = "../../kernel/src/drivers/iwl8260/regulatory.rs"]
+mod regulatory;
+use regulatory::ChannelPlan;
 #[allow(dead_code)]
 #[path = "../../kernel/src/net/ipv4.rs"]
 mod ipv4;
@@ -54,13 +57,13 @@ fn fh_wrap_and_dma32_tfd() {
 }
 #[test]
 fn passive_v7_request_has_one_iteration_and_no_probe() {
-    let req = wire::scan(Band::Low);
+    let req = wire::scan(Band::Low, &ChannelPlan::fixture());
     assert_eq!(req.len(), 1684);
-    assert_eq!(req[45], 11);
+    assert_eq!(req[45], 13);
     assert_eq!(word(&req, 12), Ok(0x202c));
-    let cfg = wire::config([1; 6]);
-    assert_eq!(word(&cfg, 0).unwrap() >> 26, 20);
-    for i in 0..11 {
+    let cfg = wire::config([1; 6], &ChannelPlan::fixture());
+    assert_eq!(word(&cfg, 0).unwrap() >> 26, 22);
+    for i in 0..13 {
         assert_eq!(
             &req[48 + i * 8..56 + i * 8],
             &[0, 0, 0, 0, cfg[36 + i], 1, 0, 0]
@@ -68,15 +71,15 @@ fn passive_v7_request_has_one_iteration_and_no_probe() {
         assert_eq!(cfg[36 + i], 1 + i as u8);
     }
     assert_eq!(req[466], 1);
-    assert_eq!(req[136..].iter().filter(|v| **v != 0).count(), 1);
-    let high = wire::scan(Band::High);
+    assert_eq!(req[152..].iter().filter(|v| **v != 0).count(), 1);
+    let high = wire::scan(Band::High, &ChannelPlan::fixture());
     assert_eq!(high[45], 9);
     assert_eq!(&high[..45], &req[..45]);
     for (i, channel) in [36, 40, 44, 48, 149, 153, 157, 161, 165]
         .into_iter()
         .enumerate()
     {
-        assert_eq!(cfg[47 + i], channel);
+        assert_eq!(cfg[49 + i], channel);
         assert_eq!(
             &high[48 + 8 * i..56 + 8 * i],
             &[0, 0, 0, 0, channel, 1, 0, 0]
@@ -163,7 +166,7 @@ fn strongest_beacon_is_final_only_after_matching_scan_complete() {
     let weak = over_air(&advertisement(AP), 79);
     rx.page(&weak).unwrap();
     assert!(rx.survey.result.is_none());
-    rx.scanning = true;
+    rx.begin_scan(Band::Low, &ChannelPlan::fixture()).unwrap();
     rx.page(&packet(0xc1, &wrap(&advertisement(AP)))).unwrap();
     assert!(rx.survey.result.is_none());
     rx.page(&weak).unwrap();
@@ -190,7 +193,9 @@ fn strongest_beacon_is_final_only_after_matching_scan_complete() {
     let winner = rx.survey.result.unwrap();
     assert_eq!((winner.channel, winner.dbm, winner.bssid), (6, -44, other));
     let mut aborted = wire::Events::default();
-    aborted.scanning = true;
+    aborted
+        .begin_scan(Band::Low, &ChannelPlan::fixture())
+        .unwrap();
     done[6] = 2;
     assert!(aborted.page(&packet(0xf, &done)).is_err());
 }
@@ -520,7 +525,8 @@ fn setup_diagnostics_show_wire_values_and_hide_addresses() {
     });
     association::log_setup(0x18, 2, &ap.station(), &mut |s| lines.push(s.to_owned()));
     let output = lines.join("\n");
-    assert_eq!(output.matches("**").count(), 24);
+    assert_eq!(lines.len(), 2);
+    assert!(!output.contains("setup +"));
     assert!(!output.contains(" aa") && !output.contains(" bb"));
 }
 
@@ -638,7 +644,7 @@ fn recovered_disable_allows_regular_then_final_stop() {
         .unwrap();
         assert!(did_reset && reads.next().is_none());
     }
-    let result = stop.stop(|| (Ok(()), 0x300), || OFF, || Err("TSC stalled"));
+    let result = stop.stop(|| (Ok(()), 0x300), || OFF, || Err("TSC stalled".into()));
     assert_eq!(result, Err(StopError::Contained("TSC stalled")));
 }
 
@@ -867,9 +873,21 @@ fn retry_only_one_failed_handshake_after_clean_teardown() {
 fn local_hints_include_unlisted_names_and_never_enter_public_text() {
     let mut scan = survey::Survey::for_network(b"Z a!");
     for n in 0..9 {
-        scan.observe(&wrap(&lab_beacon(AP, &[b'a' + n])), 6, -20, 0);
+        scan.observe(
+            &wrap(&lab_beacon(AP, &[b'a' + n])),
+            6,
+            -20,
+            0,
+            &ChannelPlan::fixture(),
+        );
     }
-    scan.observe(&wrap(&lab_beacon(AP, b"abcde")), 6, -87, 0);
+    scan.observe(
+        &wrap(&lab_beacon(AP, b"abcde")),
+        6,
+        -87,
+        0,
+        &ChannelPlan::fixture(),
+    );
     let mut hint = String::new();
     let _ = scan.finish(&mut |line, name| {
         assert!(!line.contains("first=") && !line.contains("length="));
@@ -882,7 +900,13 @@ fn local_hints_include_unlisted_names_and_never_enter_public_text() {
         "length=4 first='Z' last='!' closest length minus requested=+1"
     );
     let mut plain = survey::Survey::default();
-    plain.observe(&wrap(&advertisement(AP)), 6, -40, 0);
+    plain.observe(
+        &wrap(&advertisement(AP)),
+        6,
+        -40,
+        0,
+        &ChannelPlan::fixture(),
+    );
     let mut row = false;
     plain
         .finish(&mut |line, name| {
@@ -912,7 +936,7 @@ fn lab_scan(
     frames: &[(Vec<u8>, u8)],
 ) -> (firmware::Result<association::Beacon>, Vec<(String, String)>) {
     let mut rx = wire::Events::default();
-    rx.scanning = true;
+    rx.begin_scan(Band::Low, &ChannelPlan::fixture()).unwrap();
     rx.survey = survey::Survey::for_network(name);
     for (frame, energy) in frames {
         rx.page(&over_air(frame, *energy)).unwrap();
@@ -979,7 +1003,7 @@ fn same_name_selects_strongest_eligible_bssid() {
     let b = lab_beacon(LOCAL, b"same");
     let (winner, lines) = lab_scan(b"same", &[(a.clone(), 65), (b, 42), (a, 70)]);
     assert_eq!(winner.unwrap().bssid, LOCAL);
-    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.iter().filter(|(_, name)| !name.is_empty()).count(), 2);
     assert!(lines[2].0.contains("RSSI=-42"));
     assert!(lines[1].0.contains("2.4 GHz only"));
 }
@@ -1009,28 +1033,41 @@ fn requested_ap_beyond_eight_names_still_wins_and_is_shown() {
     let mut frames: Vec<_> = (0..12)
         .map(|n| (lab_beacon([2, 0, 0, 0, 0, n], &[b'a' + n]), 20 + n))
         .collect();
-    frames.push((lab_beacon(AP, b"wanted"), 80));
+    frames.push((lab_beacon([2, 0, 0, 0, 0, 99], b"wanted"), 80));
     let (winner, lines) = lab_scan(b"wanted", &frames);
     assert_eq!(winner.unwrap().dbm, -80);
-    assert_eq!(lines.len(), 10);
-    assert!(lines[0].0.contains("limit 8"));
-    assert_eq!(lines[9].1, r#""wanted""#);
-    assert!(lines[9].0.contains("requested=yes"));
+    let names: Vec<_> = lines.iter().filter(|(_, name)| !name.is_empty()).collect();
+    assert_eq!(names.len(), 13);
+    assert_eq!(names[12].1, r#""wanted""#);
+    assert!(names[12].0.contains("requested=yes"));
 }
 
 #[test]
-fn hidden_off_channel_and_out_of_band_frames_are_neither_listed_nor_selected() {
+fn hidden_placeholder_is_not_selectable_and_off_channel_frames_are_ignored() {
     let mut scan = survey::Survey::for_network(b"wanted");
-    scan.observe(&wrap(&lab_beacon(AP, b"")), 6, -30, 0);
-    scan.observe(&wrap(&lab_beacon(AP, b"wanted")), 7, -40, 0);
+    scan.observe(
+        &wrap(&lab_beacon(AP, b"")),
+        6,
+        -30,
+        0,
+        &ChannelPlan::fixture(),
+    );
+    scan.observe(
+        &wrap(&lab_beacon(AP, b"wanted")),
+        7,
+        -40,
+        0,
+        &ChannelPlan::fixture(),
+    );
     let mut frame = lab_beacon(AP, b"wanted");
     // Remove the DS channel IE so only the receive channel can reject it.
     let pos = frame.len() - wpa::RSNE.len() - 6 - 3;
     assert_eq!(&frame[pos..pos + 3], &[3, 1, 6]);
     frame.drain(pos..pos + 3);
-    for channel in [0, 12, 35, 52, 144, 166, 292] {
-        scan.observe(&wrap(&frame), channel, -20, 0);
+    for channel in [0, 14, 35, 52, 144, 166, 292] {
+        scan.observe(&wrap(&frame), channel, -20, 0, &ChannelPlan::fixture());
     }
+    assert_eq!(scan.snapshot().len(), 1);
     let mut names = 0;
     let result =
         scan.finish(&mut |line, name| names += usize::from(!line.is_empty() && name.is_some()));
@@ -1092,15 +1129,15 @@ fn scan_passes_share_selection_but_reset_completion_and_filter_late_traffic() {
     for low_present in [false, true] {
         let mut rx = wire::Events::default();
         rx.survey = survey::Survey::for_network(b"test");
-        rx.begin_scan(Band::Low).unwrap();
-        assert!(rx.begin_scan(Band::High).is_err());
+        rx.begin_scan(Band::Low, &ChannelPlan::fixture()).unwrap();
+        assert!(rx.begin_scan(Band::High, &ChannelPlan::fixture()).is_err());
         rx.page(&high).unwrap();
         assert!(rx.survey.result.is_none());
         if low_present {
             rx.page(&low).unwrap();
         }
         rx.page(&packet(0xf, &done)).unwrap();
-        rx.begin_scan(Band::High).unwrap();
+        rx.begin_scan(Band::High, &ChannelPlan::fixture()).unwrap();
         assert!(!rx.complete);
         rx.page(&low).unwrap();
         rx.page(&high).unwrap();
@@ -1297,7 +1334,10 @@ fn lab_response_never_displays_arbitrary_headers_or_body() {
 fn lab_json_requires_a_complete_bounded_body() {
     for (wire, ok) in [
         ("Content-Length: 2\r\n\r\n{}", true),
-        ("Transfer-Encoding: chunked\r\n\r\n1\r\n{\r\n1\r\n}\r\n0\r\n\r\n", true),
+        (
+            "Transfer-Encoding: chunked\r\n\r\n1\r\n{\r\n1\r\n}\r\n0\r\n\r\n",
+            true,
+        ),
         ("Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n", false),
         ("Content-Length: 3\r\n\r\n{}", false),
         ("Content-Length: 3\r\n\r\n{} ", false),
@@ -1310,7 +1350,9 @@ fn lab_json_requires_a_complete_bounded_body() {
         let status = reply::json(|| input.next(), &mut buf, &mut used);
         assert_eq!(status, ok.then_some(200));
         assert_eq!(used, if ok { 2 } else { 0 });
-        if ok { assert_eq!(&buf, b"{}"); }
+        if ok {
+            assert_eq!(&buf, b"{}");
+        }
     }
 }
 
@@ -1435,17 +1477,23 @@ fn desktop_survey_distinguishes_open_locked_and_compatible_beacons() {
     use survey::Security;
     let mut scan = survey::Survey::default();
     let mut open = advertisement(AP);
-    let mut locked = open.clone();
+    let mut locked = advertisement(LOCAL);
     locked[34] |= 16;
     locked[39] = 1;
-    scan.observe(&wrap(&open), 6, -71, 1);
-    scan.observe(&wrap(&locked), 6, -57, 1);
-    scan.observe(&wrap(&lab_beacon(AP, &[4, 5])), 6, -41, 1);
+    scan.observe(&wrap(&open), 6, -71, 1, &ChannelPlan::fixture());
+    scan.observe(&wrap(&locked), 6, -57, 1, &ChannelPlan::fixture());
+    scan.observe(
+        &wrap(&lab_beacon([2, 3, 4, 5, 6, 7], &[4, 5])),
+        6,
+        -41,
+        1,
+        &ChannelPlan::fixture(),
+    );
     // An invalid FCS must not replace the real reading.
     open[38] = 9;
     let mut bad = wrap(&open);
     bad.truncate(bad.len() - 4);
-    scan.observe(&bad, 6, -20, 1);
+    scan.observe(&bad, 6, -20, 1, &ChannelPlan::fixture());
     let rows = scan.snapshot();
     assert_eq!(rows.len(), 3);
     assert!(rows[0].security == Security::Wpa2 && rows[0].dbm == -41);
@@ -1454,17 +1502,353 @@ fn desktop_survey_distinguishes_open_locked_and_compatible_beacons() {
 }
 
 #[test]
-fn desktop_join_requires_a_fresh_match_on_the_selected_channel() {
+fn desktop_join_requires_fresh_exact_bssid_band_and_channel() {
     let frame = lab_beacon(AP, &[1, 2, 3]);
     let mut other = frame.clone();
     let ds = other.windows(3).position(|ie| ie == [3, 1, 6]).unwrap();
     other[ds + 2] = 11;
-    let mut scan = survey::Survey::for_network(&[1, 2, 3]).on_channel(Some(6));
-    scan.observe(&wrap(&other), 11, -20, 2);
+    let mut scan = survey::Survey::for_network(&[1, 2, 3]).select(Some(survey::Identity {
+        band: Band::Low,
+        channel: 6,
+        bssid: AP,
+    }));
+    scan.observe(&wrap(&other), 11, -65, 2, &ChannelPlan::fixture());
+    scan.observe(
+        &wrap(&lab_beacon(LOCAL, &[1, 2, 3])),
+        6,
+        -20,
+        2,
+        &ChannelPlan::fixture(),
+    );
     assert!(scan.result.is_none());
-    scan.observe(&wrap(&frame), 6, -65, 3);
+    scan.observe(&wrap(&frame), 6, -65, 3, &ChannelPlan::fixture());
     let ap = scan.result.unwrap();
-    let joined = survey::Row::associated(ap.name(), ap.channel, ap.dbm);
+    let joined = survey::Row::associated(&ap);
     assert_eq!(joined.name.as_slice(), &[1, 2, 3]);
-    assert_eq!((joined.channel, joined.dbm, ap.gp2), (6, -65, 3));
+    assert_eq!((joined.identity.channel, joined.dbm, ap.gp2), (6, -65, 3));
+}
+
+#[test]
+fn lab_join_rechecks_both_bands_for_a_stronger_eligible_ap() {
+    let mut scan = survey::Survey::for_network(b"test");
+    scan.observe(
+        &wrap(&lab_beacon(LOCAL, b"test")),
+        6,
+        -70,
+        1,
+        &ChannelPlan::fixture(),
+    );
+    scan.observe(&wrap(&high_beacon(40)), 40, -51, 2, &ChannelPlan::fixture());
+    assert_eq!(scan.result.unwrap().channel, 40);
+}
+
+#[test]
+fn flr_delay_accepts_a_late_wakeup_but_rejects_a_stalled_counter() {
+    let mut reads = [0, 0, 99_999, 101_500].into_iter();
+    assert_eq!(timing::delay(100_000, 1, || reads.next().unwrap()), Ok(()));
+    assert!(reads.next().is_none());
+    assert_eq!(timing::delay(1, 1, || 0), Err("TSC stalled"));
+}
+
+#[test]
+fn q0_reply_only_captures_requested_slot_and_preserves_async_neighbors() {
+    let mut rx = wire::Events::default();
+    assert!(rx.expect_reply(0x17, 1).is_err());
+    rx.expect_reply(0x88, 7).unwrap();
+    rx.pending = Some((0x88, 7));
+    let response = |slot, data: &[u8]| {
+        let mut p = packet(0x88, data);
+        p[6] = slot;
+        p[7] = 0;
+        p
+    };
+    let mut page = response(6, &[99; 8]);
+    page.extend(packet(4, &[]));
+    page.extend(response(7, &[5; 8]));
+    page.extend(packet(0x6b, &[1, 0, 2, 0, 5, 6]));
+    rx.page(&page).unwrap();
+    assert!(rx.init_done && rx.pending.is_none());
+    assert_eq!(rx.reply.take().unwrap(), [5; 8]);
+    assert_eq!(rx.calibration.len(), 1);
+    rx.expect_reply(0x88, 8).unwrap();
+    rx.pending = Some((0x88, 8));
+    assert!(rx.page(&response(8, &[0; 2057])).is_err());
+    assert!(rx.reply.is_none());
+}
+
+#[test]
+fn phy_context_shared_only_within_authorized_pass_and_invalidated_on_change() {
+    let mut rx = wire::Events::default();
+    let plan = ChannelPlan::fixture();
+    rx.begin_scan(Band::Low, &plan).unwrap();
+    let mut first = over_air(&advertisement(AP), 50);
+    first[12..16].copy_from_slice(&123u32.to_le_bytes());
+    rx.page(&first).unwrap();
+    let bare = packet(0xc1, &wrap(&lab_beacon(LOCAL, b"two")));
+    rx.page(&bare).unwrap();
+    assert_eq!(rx.survey.snapshot().len(), 2);
+    assert_eq!(rx.survey.result.as_ref().unwrap().gp2, 123);
+    for ch in [40, 14, 0] {
+        let mut wrong = first[..128].to_vec();
+        wrong[30] = ch;
+        rx.page(&wrong).unwrap();
+        rx.page(&packet(0xc1, &wrap(&lab_beacon(AP, b"bad"))))
+            .unwrap();
+        assert_eq!(rx.survey.snapshot().len(), 2);
+    }
+    rx.page(&first).unwrap();
+    rx.page(&packet(0xc0, &first[8..8 + 67])).unwrap(); // decodable prefix, incomplete PHY
+    rx.page(&packet(0xc1, &wrap(&lab_beacon(AP, b"bad"))))
+        .unwrap();
+    assert_eq!(rx.survey.snapshot().len(), 2);
+    rx.page(&packet(0xc9, &[])).unwrap();
+    assert!(rx.scanning);
+}
+
+fn chub(group: u8) -> Vec<u8> {
+    let mut p = packet(0xc9, &[0x42, 0x41, 5, 0]);
+    p[5] = group;
+    p
+}
+
+#[test]
+fn chub_does_not_cancel_passive_scan_or_clear_its_phy() {
+    for group in [0, 1] {
+        let mut rx = wire::Events::default();
+        let notice = chub(group);
+        rx.page(&notice).unwrap();
+        rx.begin_scan(Band::Low, &ChannelPlan::fixture()).unwrap();
+        let frame = over_air(&advertisement(AP), 50);
+        rx.page(&frame[..128]).unwrap();
+        rx.page(&notice).unwrap();
+        rx.page(&frame[128..]).unwrap();
+        assert_eq!(rx.survey.result.as_ref().unwrap().bssid, AP);
+        let mut done = [0; 16];
+        done[6] = 1;
+        rx.page(&packet(0xf, &done)).unwrap();
+        rx.page(&notice).unwrap();
+        assert!(rx.complete && !rx.scanning);
+    }
+}
+
+#[test]
+fn chub_and_mcc_reply_share_a_page_in_either_order() {
+    for group in [0, 1] {
+        for first in [true, false] {
+            let mut rx = wire::Events::default();
+            rx.expect_reply(0xc8, 7).unwrap();
+            rx.pending = Some((0xc8, 7));
+            let mut response = packet(0xc8, &[0x23; 20]);
+            response[6..8].copy_from_slice(&[7, 0]);
+            let notice = chub(group);
+            let page = if first {
+                [notice, response]
+            } else {
+                [response, notice]
+            };
+            rx.page(&page.concat()).unwrap();
+            assert_eq!(rx.reply.take().unwrap(), [0x23; 20]);
+            assert!(rx.pending.is_none());
+            assert!(rx.needs_profile());
+            assert!(rx.check_policy().is_ok());
+            assert!(rx.check_tx().is_err());
+        }
+    }
+}
+
+fn lar_board() -> regulatory::BoardProfile {
+    regulatory::BoardProfile::read(0x00330000, &mut |_| {}, |cmd| {
+        let offset = u16::from_le_bytes([cmd[4], cmd[5]]) as usize;
+        let section = match cmd[2] {
+            1 => 0xe39u32.to_le_bytes().to_vec(),
+            3 => {
+                let mut flags = vec![0; 2576];
+                flags[..102].copy_from_slice(&0x109u16.to_le_bytes().repeat(51));
+                flags[2574] = 1;
+                flags
+            }
+            12 => vec![0, 0, 0, 0, 7, 0, 0, 0],
+            _ => unreachable!(),
+        };
+        let payload = &section[offset..section.len().min(offset + 2048)];
+        let mut r = vec![0; 8];
+        r[..2].copy_from_slice(&cmd[4..6]);
+        r[2..4].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+        r.extend_from_slice(payload);
+        Ok(r)
+    })
+    .unwrap()
+}
+
+// Latitude trace: two source-5 hints, straddling GET_CURRENT. The
+// firmware's actual grant is the source-7 world profile, not the hint.
+#[test]
+fn chub_prejoin_refresh_obeys_channel_8_even_with_trailing_notices() {
+    let board = lar_board();
+    let mut frame = advertisement(AP);
+    *frame.last_mut().unwrap() = 8;
+    for order in 0..3 {
+        for allowed in [true, false] {
+            let mut rx = wire::Events::default();
+            let mut ap = beacon(&wrap(&frame), (8, -58)).unwrap();
+            ap.authorize(&ChannelPlan::fixture()).unwrap();
+            let mut notice = packet(0xc9, &[0x47, 0x45, 5, 0]);
+            notice[3] = 0xb8;
+            rx.page(&notice).unwrap();
+            let mut lines = Vec::new();
+            rx.log_chub(&mut |s| lines.push(s.to_owned()));
+            assert!(rx.needs_profile());
+            rx.expect_reply(0xc8, 7).unwrap();
+            rx.pending = Some((0xc8, 7));
+            let mut profile = vec![0; 16 + 51 * 4];
+            profile[7] = 7;
+            profile[12] = 51;
+            let slot = 16 + 7 * 4;
+            let rule = if allowed { 0x109u32 } else { 1 };
+            profile[slot..slot + 4].copy_from_slice(&rule.to_le_bytes());
+            let mut reply = packet(0xc8, &profile);
+            reply[6..8].copy_from_slice(&[7, 0]);
+            match order {
+                0 => rx.page(&[notice.clone(), reply].concat()).unwrap(),
+                1 => rx.page(&[reply, notice.clone()].concat()).unwrap(),
+                _ => rx.page(&reply).unwrap(),
+            }
+            let plan = rx.finish_join_refresh(&board, false).unwrap();
+            if order == 2 {
+                rx.page(&notice).unwrap();
+            }
+            rx.log_chub(&mut |s| lines.push(s.to_owned()));
+            assert_eq!(
+                lines,
+                ["wifi: CHUB id=00c9 flags=b8000000 len=4 mcc=4547 source=5 n=1"; 2]
+            );
+            let result = rx.arm_station(&mut ap, &plan);
+            if !allowed {
+                assert_eq!(result, Err("channel not permitted for association"));
+                assert!(rx.check_tx().is_err());
+                assert!(ap.tx(LOCAL, Step::Auth, 0x1000).is_err());
+                continue;
+            }
+            result.unwrap();
+            rx.page(&notice).unwrap(); // same hint on a PHY setup page
+            rx.check_policy().unwrap();
+            rx.begin_exchange(Exchange::new(Step::Auth, LOCAL, &ap));
+            rx.check_tx().unwrap();
+            ap.tx(LOCAL, Step::Auth, 0x1000).unwrap();
+            rx.page(&notice).unwrap(); // no permanent exemption once auth starts
+            assert!(rx.check_tx().is_err());
+        }
+    }
+}
+
+#[test]
+fn chub_bad_refresh_or_changed_hint_never_arms_the_cached_plan() {
+    let board = lar_board();
+    for replacement in [chub(1), packet(0xc9, &[])] {
+        let mut rx = wire::Events::default();
+        let mut ap = beacon(&wrap(&high_beacon(40)), (40, -45)).unwrap();
+        let cached = ChannelPlan::fixture();
+        let hint = packet(0xc9, &[0x47, 0x45, 5, 0]);
+        rx.page(&hint).unwrap();
+        rx.expect_reply(0xc8, 3).unwrap();
+        rx.pending = Some((0xc8, 3));
+        assert!(rx.finish_join_refresh(&board, false).is_err());
+        let mut profile = vec![0; 16 + 16 * 4];
+        profile[12] = 16;
+        profile[16 + 15 * 4..].copy_from_slice(&0x109u32.to_le_bytes());
+        for status in [2, 0] {
+            profile[0] = status;
+            let mut reply = packet(0xc8, &profile);
+            reply[6..8].copy_from_slice(&[3, 0]);
+            rx.page(&reply).unwrap();
+            let result = rx.finish_join_refresh(&board, false);
+            if status == 2 {
+                assert!(result.is_err());
+                assert!(rx.needs_profile());
+                assert!(rx.arm_station(&mut ap, &cached).is_err());
+                rx.expect_reply(0xc8, 3).unwrap();
+                rx.pending = Some((0xc8, 3));
+            } else {
+                rx.arm_station(&mut ap, &result.unwrap()).unwrap();
+                rx.page(&replacement).unwrap();
+                rx.page(&hint).unwrap(); // cannot clear an intervening change
+                assert!(rx.check_policy().is_err());
+                assert!(rx.check_tx().is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn chub_logs_only_bounded_metadata_and_never_grants_tx() {
+    let mut rx = wire::Events::default();
+    let mut msg = chub(1);
+    msg[3] = 0x40;
+    rx.page(&msg).unwrap();
+    rx.page(&msg).unwrap();
+    let mut lines = Vec::new();
+    rx.log_chub(&mut |s| lines.push(s.to_owned()));
+    rx.log_chub(&mut |s| lines.push(s.to_owned()));
+    assert_eq!(
+        lines,
+        ["wifi: CHUB id=01c9 flags=40000000 len=4 mcc=4142 source=5 n=2"]
+    );
+    assert!(rx.needs_profile());
+    for data in [&[][..], &[0x41, 0x42], b"unexpected payload"] {
+        rx.page(&packet(0xc9, data)).unwrap();
+        rx.log_chub(&mut |s| {
+            assert_eq!(
+                s,
+                format!(
+                    "wifi: CHUB id=00c9 flags=00000000 len={} mcc=? source=? n=1",
+                    data.len()
+                )
+            )
+        });
+    }
+    let plan = ChannelPlan::fixture();
+    let mut ap = beacon(&wrap(&high_beacon(40)), (40, -45)).unwrap();
+    assert!(rx.arm_station(&mut ap, &plan).is_err());
+
+    // A new query supersedes older hints. Its reply still must be consumed
+    // and the chosen primary re-authorized against the validated plan.
+    rx.expect_reply(0xc8, 1).unwrap();
+    rx.pending = Some((0xc8, 1));
+    assert!(rx.arm_station(&mut ap, &plan).is_err());
+    let board = lar_board();
+    let mut profile = vec![0; 16 + 16 * 4];
+    profile[4..6].copy_from_slice(b"00");
+    profile[12] = 16;
+    profile[16 + 15 * 4] = 1; // channel 40 is now listen-only
+    let mut reply = packet(0xc8, &profile);
+    reply[6..8].copy_from_slice(&[1, 0]);
+    rx.page(&reply).unwrap();
+    assert!(rx.arm_station(&mut ap, &plan).is_err());
+    let restricted = rx.finish_join_refresh(&board, false).unwrap();
+    assert!(!restricted.get(40).unwrap().may_join);
+    assert!(rx.arm_station(&mut ap, &restricted).is_err());
+    assert!(rx.check_tx().is_err());
+    profile[16 + 15 * 4..].copy_from_slice(&0x109u32.to_le_bytes());
+    let allowed = board.plan(Some(&profile), false).unwrap();
+    rx.arm_station(&mut ap, &allowed).unwrap();
+    rx.check_tx().unwrap();
+    rx.page(&chub(0)).unwrap();
+    assert!(rx.check_tx().is_err());
+    assert!(rx.check_policy().is_err());
+    assert!(rx.expect_reply(0xc8, 2).is_err());
+}
+
+#[test]
+fn selected_high_band_row_cannot_redirect_to_stronger_same_name() {
+    let plan = ChannelPlan::fixture();
+    let mut survey = survey::Survey::default();
+    survey.observe(&wrap(&high_beacon(40)), 40, -72, 1, &plan);
+    let exact = survey.snapshot()[0].identity;
+    let mut join = survey::Survey::for_network(b"test").select(Some(exact));
+    join.observe(&wrap(&lab_beacon(LOCAL, b"test")), 6, -20, 2, &plan);
+    join.observe(&wrap(&high_beacon(149)), 149, -21, 3, &plan);
+    assert!(join.result.is_none());
+    join.observe(&wrap(&high_beacon(40)), 40, -73, 4, &plan);
+    let ap = join.finish(&mut |_, _| {}).unwrap();
+    assert_eq!((ap.channel, ap.band, ap.gp2), (40, Band::High, 4));
 }

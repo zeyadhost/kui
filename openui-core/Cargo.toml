@@ -23,6 +23,14 @@ spin = "0.9"
 name = "framebuffer"
 path = "../tests/framebuffer.rs"
 
+[[test]]
+name = "bin_volume"
+path = "../tests/bin_volume.rs"
+
 [[example]]
 name = "openui-paper"
+test = true
+
+[[example]]
+name = "openui-check"
 test = true
