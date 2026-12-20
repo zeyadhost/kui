@@ -2,7 +2,7 @@
 use alloc::sync::Arc;
 use core::arch::{asm, global_asm, x86_64::__cpuid};
 use core::mem::size_of;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::AtomicU64;
 use core::ptr::{addr_of, copy_nonoverlapping};
 
 use crate::arch::gdt_idt::{TrapFrame, USER_CS, USER_SS};
