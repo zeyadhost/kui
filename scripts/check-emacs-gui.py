@@ -378,4 +378,33 @@ with tempfile.TemporaryDirectory() as tmp:
         time.sleep(.3)
         keys('ctrl+c')
         time.sleep(4)
+
+        # The review-finding scenario end to end: a dirty Emacs buffer and an
+        # X session exit request. The session must stay visible while Emacs
+        # decides, and only the separately confirmed force request tears it
+        # down.
+        command(keys, 'echo dirty >/home/dirty.txt')
+        command(keys, '/usr/local/bin/emacs --no-splash /home/dirty.txt')
+        ready('emacs-dirty-frame', snap, need_text=False)
+        keys('z')
+        time.sleep(1)
+        keys('ctrl+alt+esc')
+        time.sleep(3)
+        pending = snap('emacs-exit-pending')
+        checker = lambda r, g, b: (r, g, b) in ((0x27, 0x32, 0x40), (0x22, 0x2c, 0x38))
+        pending_root = xt.count_box(pending, (700, 40, 1200, 650), checker)
+        assert pending_root > 1000, ('exit request closed the session while Emacs had unsaved edits', pending_root)
+        # Emacs answered the delete request with its save prompt in the
+        # minibuffer instead of dying: dark prompt text on the bottom line.
+        time.sleep(2)
+        prompted = snap('emacs-exit-save-prompt')
+        minibuf = xt.dark_count(prompted, (25, 665, 670, 690))
+        assert minibuf > 10, ('Emacs did not surface a prompt after the graceful close request', minibuf)
+        # Answer "n" to the save prompts so Emacs can finish on its own, or
+        # force the session down with the second exit request either way.
+        keys('ctrl+alt+esc')
+        time.sleep(3)
+        forced = snap('emacs-exit-forced')
+        forced_root = xt.count_box(forced, (700, 40, 1200, 650), checker)
+        assert forced_root < 1000, ('force-confirmed exit did not close the X session', forced_root)
 print('GNU Emacs GUI QEMU checks passed')

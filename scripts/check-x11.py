@@ -109,9 +109,25 @@ with tempfile.TemporaryDirectory() as tmp:
         assert panel > 3000 and menu_text > 20, ('X root menu did not render', panel, menu_text)
         xt.button(rpc, True)
         xt.button(rpc, False)
-        # Exit is a graceful close now: the session stays up while clients
-        # finish, and stragglers are disconnected at a two second grace.
-        time.sleep(4)
+        # The first Exit X11 request is graceful only: supporting clients get
+        # WM_DELETE_WINDOW and the session stays visible until every client
+        # finishes. xdemo does not implement the delete protocol, so the
+        # checkerboard root must still be here.
+        time.sleep(2)
+        pending = snap('x11-exit-pending')
+        checker_pending = xt.count_box(pending, (700, 40, 1200, 650), lambda r, g, b: (r, g, b) in ((0x27, 0x32, 0x40), (0x22, 0x2c, 0x38)))
+        assert checker_pending > 1000, ('graceful exit request closed the session with live clients', checker_pending)
+        # Forced disconnection is the separately confirmed action: a second
+        # exit request through the relabeled root-menu item.
+        xt.button(rpc, True, 'right')
+        xt.button(rpc, False, 'right')
+        time.sleep(.8)
+        force_menu = snap('x11-forcemenu')
+        force_panel = xt.count_box(force_menu, (900, 400, 1132, 454), lambda r, g, b: r > 210 and g > 210 and b > 210)
+        assert force_panel > 3000, ('X root menu did not reopen for the force confirm', force_panel)
+        xt.button(rpc, True)
+        xt.button(rpc, False)
+        time.sleep(2)
         exited = snap('x11-exit')
         checker = xt.count_box(exited, (700, 40, 1200, 650), lambda r, g, b: (r, g, b) in ((0x27, 0x32, 0x40), (0x22, 0x2c, 0x38)))
         assert checker < 1000, ('X11 server did not exit back to the kui desktop', checker)

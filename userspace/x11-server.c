@@ -1192,18 +1192,17 @@ static int send_wm_delete(Window *cw) {
 }
 
 static int exit_requested;
-static uint64_t exit_deadline;
 /* Session exit is a graceful-close request first: Emacs and other
    WM_DELETE-aware clients get their save prompt while the session stays
-   visible. Clients still connected after the grace are disconnected, and
-   a second exit request inside the grace is the explicit force confirm. */
+   visible, and the session only ends once every client has finished.
+   There is no timeout — forced disconnection is the explicit second
+   exit request, which the root menu relabels as a force action. */
 static void request_x_exit(void) {
     if (exit_requested) { close_x_session(); return; }
     int active=0;
     for (int i=0;i<MAX_CLIENTS;i++) if (clients[i].active) active=1;
     if (!active) { close_x_session(); return; }
     exit_requested=1;
-    exit_deadline=present_clock_ms()+2000;
     for (int i=0;i<MAX_WINDOWS;i++) {
         Window *w=&windows[i];
         if (w->used && w->owner>=0 && w->mapped && w->frame) send_wm_delete(w);
@@ -1641,7 +1640,8 @@ static void draw_root_menu(void) {
     fill_rect(&t,&gc,x,y,ROOT_MENU_W,ROOT_MENU_H,0xe6e6e6);
     draw_rect(&t,&gc,x,y,ROOT_MENU_W,ROOT_MENU_H);
     draw_line(&t,&gc,x,y+ROOT_MENU_ITEM_H,x+ROOT_MENU_W-1,y+ROOT_MENU_ITEM_H);
-    draw_text(&t,&gc,x+10,y+18,(const uint8_t*)"Exit X11   Ctrl+Alt+Esc",23,0);
+    if (exit_requested) draw_text(&t,&gc,x+10,y+18,(const uint8_t*)"Force X11 exit now",18,0);
+    else draw_text(&t,&gc,x+10,y+18,(const uint8_t*)"Exit X11   Ctrl+Alt+Esc",23,0);
     draw_text(&t,&gc,x+10,y+44,(const uint8_t*)"Close menu",10,0);
 }
 
@@ -2882,7 +2882,7 @@ int main(int argc,char **argv) {
         if (exit_requested) {
             int active=0;
             for (int i=0;i<MAX_CLIENTS;i++) if (clients[i].active) active=1;
-            if (!active || present_clock_ms()>=exit_deadline) close_x_session();
+            if (!active) close_x_session();
         }
         realize_pending_frames();
         poll_kui_input();
