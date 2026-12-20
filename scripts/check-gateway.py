@@ -787,13 +787,13 @@ def provision_tls():
     client = Path("userspace/gateway.c")
     if desktop_wifi:
         src = client.read_text()
-        marker = '    int ok = 0;\n    if (!n) {'
+        marker = '    if (!frame("KUI_BEGIN"))\n        return 0;'
         assert src.count(marker) == 1
         client = temp/"gateway.c"
-        client.write_text(src.replace(marker, """
+        client.write_text(src.replace(marker, marker + """
     if (!strcmp(prompt, "fixture stop")) _exit(42);
     if (!strcmp(prompt, "fixture fault")) __builtin_trap();
-""" + marker))
+"""))
     subprocess.run(["build/tools/sdk/bin/musl-gcc", "-Iuserspace", "-Os", "-march=x86-64", "-mno-avx", "-static",
                     "-fno-pie", "-no-pie", "-Wl,-z,separate-code", "-Ibuild/tools/bearssl-0.6/inc", "-Ibuild",
                     f"-DGATEWAY_FIXTURE={tcp.getsockname()[1]}", f'-DFIXTURE_DNS="10.0.2.2:{udp.getsockname()[1]}"',
@@ -990,8 +990,6 @@ meter_partial = threading.Event()
 meter_resume = threading.Event()
 procs_partial = threading.Event()
 procs_resume = threading.Event()
-
-
 partial = threading.Event()
 
 
@@ -1033,7 +1031,6 @@ def test_wat():
     for forbidden in (b"localonly", b"wat: approved", b"KUI_PROMPT:", b"FsWrite", b"injected"):
         assert forbidden not in log.read_bytes()
     print("Wat rendered a partial card over local TLS, accepted the complete graph and refused a late FsWrite")
-
 
 
 def check_render(cmd):
