@@ -615,12 +615,12 @@ impl Scheduler {
                         || t.process.parent == sender.process.group)
             })
             .ok_or(-3i64)?;
-        self.signal_one(f, i, sig)
+        self.signal_one(f, i, sig, true)
     }
     // Deliver sig to one thread-group leader, index already validated. Used by
     // kill(2) after its permission check and by terminal-generated signals,
     // which are authority in themselves (the foreground process owns the tty).
-    fn signal_one(&mut self, f: &mut TrapFrame, i: usize, sig: u64) -> Result<u64, i64> {
+    fn signal_one(&mut self, f: &mut TrapFrame, i: usize, sig: u64, answer: bool) -> Result<u64, i64> {
         let rsp = f as *mut _ as u64;
         let me = self.current;
         let t = &mut self.tasks[i];
@@ -631,7 +631,12 @@ impl Scheduler {
             .iter()
             .find(|x| x.0 == sig)
             .map_or([0; 4], |x| x.1);
-        f.rax = 0;
+        // Only kill(2) answers a syscall with zero. Timer expiry, terminal
+        // signals and pending delivery interrupt whichever frame is live;
+        // zeroing its rax would corrupt the program mid-instruction stream.
+        if answer {
+            f.rax = 0;
+        }
         if sig != 0 && t.process.mask & (1 << (sig - 1)) != 0 {
             if action[0] != 1 {
                 t.process.pending |= 1 << (sig - 1);
@@ -701,21 +706,26 @@ impl Scheduler {
             put(image, siginfo, &[0; 128])?;
             put(image, siginfo, &(sig as u32).to_le_bytes())?;
             put(image, siginfo + 8, &(-4i32).to_le_bytes())?;
-            dst.rsi = siginfo;
-            dst.rdx = sp + 160;
-            put(image, dst.rdx, &[0; 512])?;
+            put(image, sp + 160, &[0; 512])?;
         }
         if !current && t.state != TaskState::Ready {
             dst.rax = (-4i64) as u64;
             t.state = TaskState::Ready;
         }
         // Keep the original selectors, flags and register context kernel-owned.
+        // The interrupted copy is taken before the handler arguments replace
+        // rsi/rdx, or sigreturn would restore those instead of the program's
+        // own registers.
         if current {
             t.process.fp.save();
         }
         t.process
             .interrupted
             .push((*dst, t.process.fp.clone(), t.process.mask));
+        if action[1] & 4 != 0 {
+            dst.rsi = sp + 16;
+            dst.rdx = sp + 160;
+        }
         t.process.mask |= action[3] & !((1 << 8) | (1 << 18));
         if action[1] & 0x40000000 == 0 {
             t.process.mask |= 1 << (sig - 1);
@@ -773,7 +783,7 @@ impl Scheduler {
                 && self.tasks[slot].process.sid == sid
                 && self.tasks[slot].process.pgid == pgid;
             if target && slot != me {
-                let _ = self.signal_one(f, slot, sig as u64);
+                let _ = self.signal_one(f, slot, sig as u64, false);
             }
             slot += 1;
         }
@@ -810,7 +820,7 @@ impl Scheduler {
             if self.tasks[i].state == TaskState::Exited {
                 continue;
             }
-            if let Ok(next) = self.signal_one(f, i, u64::from(sig)) {
+            if let Ok(next) = self.signal_one(f, i, u64::from(sig), false) {
                 if i == self.current && next != f as *mut _ as u64 {
                     switched = Some(next);
                 }
@@ -834,7 +844,7 @@ impl Scheduler {
             let bit = pending.trailing_zeros();
             t.process.pending &= !(1u64 << bit);
             let result = f.rax;
-            match self.signal_one(f, i, bit as u64 + 1) {
+            match self.signal_one(f, i, bit as u64 + 1, false) {
                 Err(e) => return set_error(f, rsp, e),
                 Ok(next) if next != rsp => return next,
                 _ => {}
