@@ -513,8 +513,11 @@ impl Files {
             Descriptor::UnixNew => 0,
             Descriptor::TimerFd(t) => {
                 let state = t.state.lock();
+                #[cfg(target_os = "none")]
                 let expired = state.deadline != 0
                     && crate::arch::pic_pit::uptime_ms() >= state.deadline;
+                #[cfg(not(target_os = "none"))]
+                let expired = false;
                 if state.unread != 0 || expired {
                     events & 1
                 } else {
