@@ -1140,7 +1140,7 @@ static void resize_client_events(Window *w,int nw,int nh,int notify) {
     if (!w || nw<1||nh<1||nw>SW*2||nh>SH*2) return;
     int ow=w->w, oh=w->h;
     w->w=(uint16_t)nw; w->h=(uint16_t)nh;
-    resize_pixels(w,ow,oh);
+    if (resize_pixels(w,ow,oh)) { w->w=(uint16_t)ow; w->h=(uint16_t)oh; return; }
     update_frame_size(w);
     if (notify) {
         send_configure(w);
@@ -1409,8 +1409,7 @@ static unsigned key_modifier_bit(int code) {
 }
 static uint8_t raw_keys_down[32];
 static int repeat_code;
-static unsigned repeat_state;
-static uint32_t repeat_due;
+static uint64_t repeat_due;
 static void process_raw_key(int key) {
     int scan=key&0x7f;
     int press=(key&KUI_RAW_PRESSED)!=0;
@@ -1430,8 +1429,7 @@ static void process_raw_key(int key) {
     if (press) {
         if (!bit) {
             repeat_code=code;
-            repeat_state=state;
-            repeat_due=server_time+400;
+            repeat_due=present_clock_ms()+400;
         }
     } else if (code==repeat_code) {
         repeat_code=0;
@@ -1966,8 +1964,8 @@ static void handle_window_request(Client *c,uint8_t op,uint8_t data,const uint8_
             }
         }
         if (resized) {
-            resize_pixels(w,ow,oh);
-            if (w->frame) update_frame_size(w);
+            if (resize_pixels(w,ow,oh)) { w->w=(uint16_t)ow; w->h=(uint16_t)oh; resized=0; }
+            if (resized && w->frame) update_frame_size(w);
             send_configure(w);
             send_expose(w,0,0,w->w,w->h,0);
         } else send_configure(w);
@@ -2844,9 +2842,9 @@ int main(int argc,char **argv) {
         for (int i=0;i<MAX_CLIENTS;i++) if (clients[i].active && clients[i].outpos<clients[i].outlen) flush_client(i);
         realize_pending_frames();
         poll_kui_input();
-        if (repeat_code && server_time>=repeat_due) {
-            send_key_input(key_target(),1,repeat_code,repeat_state);
-            repeat_due=server_time+30;
+        if (repeat_code && present_clock_ms()>=repeat_due) {
+            send_key_input(key_target(),1,repeat_code,raw_modifier_state);
+            repeat_due=present_clock_ms()+30;
         }
         poll_surface_viewport();
         if (dirty) present_screen();
