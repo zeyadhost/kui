@@ -4,12 +4,50 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
+Type `/pulse` in Run to watch kui schedule a task in its bytecode VM. Approve the module and task, then switch from 2 Hz to 10 Hz. The window shows how many calls have run and how many timer ticks elapsed between them. Pause the task and the counter holds still. You can try this offline on the standard ISO. (`53fb561`, [#66](https://github.com/zeyadhost/kui/pull/66))
+
 ### Added
 
-- Update the native Wat notebook to upstream v0.1.7's calmer copy and successful-fix duck hop, and render it in Wat's own Shantell Sans, Geist Mono and Marks symbol fonts rather than kui's Terminal face. The port does not claim Wat's selection, find, right-click or session-restore features, which require a selectable xterm-style buffer and native menu surface.
-- Run upstream CPython 3.11.18 as `python3` in Terminal. The pinned static musl build loads a compressed standard-library zip, supports scripts, persistent file I/O, subprocesses, threads, poll/select, IPv4 sockets and `http.server`, and records its remaining native-module gaps explicitly. `make check-python` verifies the interpreter through QEMU Terminal automation and offline home recovery.
-- In Run, `/weather` compares a seven-day forecast against your rain and temperature limits. `/help` looks up a compiler diagnostic on Stack Overflow and lets you request answers separately. `/issues` shortlists public GitHub issues and pull requests for a Markdown worklist in `/home` after approval.
-- The three windows share the Reddit and Terminal Monid budget. Each purchase checks the fixed price first. Browsing cached results is free. Offline samples are labelled. QEMU covers these tools with a local TLS fixture. Live provider responses remain unverified.
+- Type `wat` after a failed Terminal command. For a missing directory under `/home` or `/tmp`, Wat can show the exact path, ask for approval, create the folder and retry the command once. Paths and raw output stay local. Without a configured model, Wat labels the sample explanation. (`7cc26c3`, [#73](https://github.com/zeyadhost/kui/pull/73))
+- Run CPython 3.11.18 with `python3`. Scripts can work with files, launch subprocesses, use threads and serve HTTP over IPv4. The compressed standard library omits some modules, including `ssl` and `sqlite3`. There’s no pip. (`c9b711f`, [#84](https://github.com/zeyadhost/kui/pull/84))
+- Edit files in Terminal with `mg` or `emacs`. Both start OpenBSD mg 7.3, which supports multiple buffers, incremental search and Emacs key bindings. (`2ed6c4d`, [#78](https://github.com/zeyadhost/kui/pull/78))
+- Page through a file with `more`, limit a command’s runtime with `timeout` and read kernel counters with `df`, `free` and `uptime`. The expanded BusyBox set includes `du`, `mktemp`, `realpath` and `seq`. (`809629b`, [#79](https://github.com/zeyadhost/kui/pull/79))
+- Start Dropbear 2026.95 to open an SSH shell or copy files with SCP. It accepts public keys only and stays off at boot. (`358d67d`, [#83](https://github.com/zeyadhost/kui/pull/83))
+- Run `openui3d` to orbit a desk fan, pull its parts apart and inspect a heat pump. The guest renders these scenes on the CPU. (`ac2ee15`, [#86](https://github.com/zeyadhost/kui/pull/86))
+- Choose **Start → Apps → DOOM shareware** or run `doom` to play Episode 1. The native port supports keyboard and mouse input and stereo sound effects on supported HD Audio devices. (`d01e125`, [#87](https://github.com/zeyadhost/kui/pull/87))
+- On the host, [OpenUI mode for GNU Emacs](openui-emacs/README.md) highlights and indents `.oui` files. It calls the repository tools for validation, terminal rendering and PNG previews. (`31967e2`, [#81](https://github.com/zeyadhost/kui/pull/81))
+- The Lua host has two more samples. Advance Pomodoro in five-minute steps or use Time ledger to keep or discard blocks of work. (`ce49a53`, [#75](https://github.com/zeyadhost/kui/pull/75))
+- Open **Start → Apps → Reddit search** or type `/reddit` in Run. Each search checks Monid's $0.001880 quote before sending one paid request. Browse up to 25 posts without another call. (`2bc8d67`, [#65](https://github.com/zeyadhost/kui/pull/65))
+- In Run, `/weather` picks the driest day in a seven-day forecast within your rain and temperature limits. Type a compiler diagnostic into `/help` to search Stack Overflow, then choose whether to pay for answers. In `/issues`, shortlist public GitHub issues and pull requests and approve a save to `/home/worklist.md`. ([`944b0c7`](https://github.com/zeyadhost/kui/commit/944b0c7de4934e25a0ea127a75a8f50d43e3387d), [#69](https://github.com/zeyadhost/kui/pull/69))
+- The three new tools share a $0.01 Monid budget per boot with Reddit search and Terminal. They check the fixed price before each purchase and let you browse cached results for free. Offline examples carry a **Sample** label. In QEMU/KVM, all three windows displayed live results from Monid. The four charges matched the quotes and totalled $0.001400. ([#69](https://github.com/zeyadhost/kui/pull/69))
+- Use `/keys` in Run to save, replace or forget a Monid or Nebius Token Factory key. The masked dialog opens with an empty field. The root-only files need a persistent `/home` and are unencrypted on disk. (`94d5a7f`, [#62](https://github.com/zeyadhost/kui/pull/62))
+- In an unpaired guest with a saved Nebius key, Run sends prompts directly to `deepseek-ai/DeepSeek-V4.1-Flash-1017`. The host bridge also accepts a separate Nebius profile for the global or US North endpoint. (`94d5a7f`, [#62](https://github.com/zeyadhost/kui/pull/62), `a7513ff`, [#64](https://github.com/zeyadhost/kui/pull/64))
+- Press **F3** and run `print 192.0.2.40 a4` with your printer's IPv4 address and paper size. The guest checks the printer's capabilities and sends one 600 dpi practice receipt with an eight-character code over IPP. QEMU tests cover Letter, A4 and A5. A physical HP LaserJet M15w print from the Latitude 5450 over Wi-Fi remains unverified. (`53c7e84`, [#67](https://github.com/zeyadhost/kui/pull/67))
+- `make desktop-usb` builds a UEFI stick image for the Intel 8260 desktop with a tagged 4 MiB home partition. QEMU/KVM fixtures cover boot and Gateway pairing. They also check that the key fingerprint survives a reboot. We haven’t verified boot or pairing from this image on the Latitude 5450. (`1359489`, [#59](https://github.com/zeyadhost/kui/pull/59))
+- **Start → Wi-Fi** shows signal strength and security. QEMU/KVM fixtures use a simulated 8260 to scan, join a WPA2 network and check IPv4 and DNS details. The v0.4.0 desktop join, pairing and a complete Gateway reply on the Latitude 5450 remain unverified. (`f8b444e`, [#60](https://github.com/zeyadhost/kui/pull/60))
+- A dedicated GPT partition on a 512-byte-sector NVMe drive can hold `/home`. kui checks both partition tables, rejects ambiguous or overlapping layouts and rechecks the volume marker and bounds before each write batch. Whole-drive homes still work. (`1e6a46d`, [#61](https://github.com/zeyadhost/kui/pull/61))
+
+### Changed
+
+- Wat’s notebook adopts the v0.1.7 wording and uses Shantell Sans for prose, Geist Mono for commands and Marks for symbols. The duck hops once after a successful fix. Terminal selection, find, context menus and session restore remain outside the port. (`f140979`, [#88](https://github.com/zeyadhost/kui/pull/88))
+- The Intel 8260 checks board and firmware limits before joining a 20 MHz channel. A fresh scan must find the exact access point you chose. If the first DHCP discovery times out after a confirmed send, the retry requests a unicast reply. (`e2cf7e7`, [#71](https://github.com/zeyadhost/kui/pull/71))
+- Browse up to 64 access points and see why a WPA3-only network is unavailable. After a clean disconnect, press **R** to rescan and enter the passphrase again. The old sockets and lease are retired. A failed shutdown still requires a restart. (`493f6ba`, [#72](https://github.com/zeyadhost/kui/pull/72))
+- OpenUI windows can inspect one VM task with `sys.task` or list tasks with `sys.tasks`. You can review a request to pause a task, resume it or change its rate. Discarding a request cancels the rest of its action list. (`53fb561`, [#66](https://github.com/zeyadhost/kui/pull/66))
+- The offline guest and demo bridge share the desktop examples. Hardware plots heap use, Synth compares notes with concert A and Plasma lets you pause two traces. The libretro sample scores ten attempts at a drill. The Lua samples track flashcard retries and daily reading targets. (`8d4c571`, [#63](https://github.com/zeyadhost/kui/pull/63))
+- The shared prompt shows how to refresh dashboard readings once a second and connect a text field to a named mutation. It asks for a plain window unless the user requests a kernel change. (`a7513ff`, [#64](https://github.com/zeyadhost/kui/pull/64))
+
+### Fixed
+
+- The 8260 driver restores both halves of the PCI address after reset and checks that DMA has stopped before reusing memory. **F1** distinguishes a missing DHCP offer from an ACK timeout or a refusal. (`8bf1003`, [#70](https://github.com/zeyadhost/kui/pull/70))
+- Repeated regulatory notifications during a successful refresh no longer block an allowed join. The tray follows the lease, and **F1** shows where a Gateway request stopped. The 8260 transmit and poll buffers moved off the task’s kernel stack. (`493f6ba`, [#72](https://github.com/zeyadhost/kui/pull/72))
+- The host paper tool now rejects malformed IPP replies and reports the job state alongside its ID. `make check-print-ippeve` compares the guest’s A4 raster with the host reference using a local IPP Everywhere emulator. (`5969b9a`, [#76](https://github.com/zeyadhost/kui/pull/76))
+- Build scripts clean up incomplete downloads and preserve compiler arguments. Python test callbacks now capture the intended loop values. (`0a9816e`, [#74](https://github.com/zeyadhost/kui/pull/74))
+- OpenUI actions could stop a task or change the system timer without asking. Both `@Run` and `@Syscall` now require fresh approval for every scheduler or timer edit. Replacing the task or its module invalidates a pending review. (`53fb561`, [#66](https://github.com/zeyadhost/kui/pull/66))
+- The default `monid` search and `make monid-smoke` request only the receipt with `output=omit`. A large result list could previously hide the charge by exceeding the client's reply limit. (`94d5a7f`, [#62](https://github.com/zeyadhost/kui/pull/62))
+- Demo edits use the installed revision of an app or widget, so the next edit can follow one you already accepted. (`8d4c571`, [#63](https://github.com/zeyadhost/kui/pull/63))
+- The guest now waits up to 120 seconds per idle read for the first Nebius response chunk. Later reads keep the 60-second timeout. The guest never repeats the POST automatically. (`a7513ff`, [#64](https://github.com/zeyadhost/kui/pull/64))
 
 ## [0.3.0] - 2026-12-17
 
@@ -155,7 +193,8 @@ The boot ISO grew from 5.35 MB to 28.30 MB. The sources, licenses and build inpu
 - Compact tables keep descenders visible. Text fields align the caret, selection, and horizontal scrolling with the displayed glyphs.
 - In Compact Run, Enter submits and Esc cancels. Keyboard focus is distinct from the default action, and the resize grip and separate action targets remain usable in narrow windows.
 
-[Unreleased]: https://github.com/zeyadhost/kui/compare/v0.3.0...main
+[Unreleased]: https://github.com/zeyadhost/kui/compare/v0.4.0...main
+[0.4.0]: https://github.com/zeyadhost/kui/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/zeyadhost/kui/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/zeyadhost/kui/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/zeyadhost/kui/compare/v0.1.0...v0.2.0

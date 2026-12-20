@@ -8,17 +8,27 @@
 
 kui is an experimental x86-64 Rust kernel with a framebuffer desktop. It reads OpenUI Lang, draws the controls and connects them to kernel data.
 
-[Release v0.3.0](https://github.com/zeyadhost/kui/releases/tag/v0.3.0) · [Download the x86-64 ISO for BIOS and UEFI](https://github.com/zeyadhost/kui/releases/download/v0.3.0/kui-v0.3.0-x86_64.iso) · [SHA256SUMS](https://github.com/zeyadhost/kui/releases/download/v0.3.0/SHA256SUMS)
+[Release v0.4.0](https://github.com/zeyadhost/kui/releases/tag/v0.4.0) · [Download the x86-64 ISO for BIOS and UEFI](https://github.com/zeyadhost/kui/releases/download/v0.4.0/kui-v0.4.0-x86_64.iso) · [SHA256SUMS](https://github.com/zeyadhost/kui/releases/download/v0.4.0/SHA256SUMS)
 
-Save the ISO and `SHA256SUMS` in the same directory. Run `sha256sum -c --ignore-missing SHA256SUMS` there and look for `kui-v0.3.0-x86_64.iso: OK` before booting. Limine starts Compact by default. You can also choose Classic.
+Save the ISO and `SHA256SUMS` in the same directory. Run `sha256sum -c --ignore-missing SHA256SUMS` there and look for `kui-v0.4.0-x86_64.iso: OK` before booting. Limine starts Compact by default. You can also choose Classic.
 
-The ISO includes Gateway pairing and the `monid` Terminal command. For the [Intel 8260 lab](#intel-8260-probe-and-experimental-desktop-mode), build a separate image with `make wifi-probe`.
+## Try v0.4.0
+
+Open **Start → Run** and type [`/pulse`](#edit-a-running-vm-task). Review the task, start it, then switch from 2 Hz to 10 Hz. You can watch the interval shrink offline. The [changelog](CHANGELOG.md#040---2026-12-20) covers all 25 pull requests merged since v0.3.0.
+
+- Press **F3** and try `cd /home/sketch` with a folder that doesn't exist. Type [`wat`](#ask-wat-about-a-failed-command) to review a fix. Wat's v0.1.7 notebook uses Shantell Sans, Geist Mono and drawn Marks symbols. You choose whether to create the directory and retry.
+- Try [`python3`](#run-python-3-in-terminal), edit a file with `mg`, or pipe `seq 100` into [`more`](#unix-command-set). [SSH and SCP](#ssh-into-kui) use public keys and stay off until you start Dropbear.
+- Run [`openui3d`](docs/openui-3d.md) to take apart the desk fan, or start [DOOM shareware](#doom-shareware). On the host, [OpenUI mode for GNU Emacs](openui-emacs/README.md) can preview a window. Try the updated [libretro drill](#run-a-window-in-a-libretro-frontend) or the [Lua Pomodoro and Time ledger samples](#openui-in-lua-54).
+- In Run, [`/keys`](#save-a-monid-or-nebius-key) sets up direct DeepSeek requests through Nebius or Monid's [Reddit search](#search-reddit-with-monid), [weather planner, compiler help and issue desk](#plan-a-day-look-up-a-compiler-error-or-triage-a-repository). Requests can spend credit.
+- The standard ISO includes [Gateway pairing](#openui-gateway) and [receipt printing](#print-a-session-receipt). [Intel 8260 Wi-Fi](#intel-8260-probe-and-experimental-desktop-mode) needs a separate build and tagged home. Use `make desktop-usb` for the UEFI stick or `make wifi-probe` for a custom desktop entry with a tagged NVMe partition. The Wi-Fi window lists up to 64 access points and checks the selected channel against board and firmware limits. **F1** shows where DHCP stopped. After a clean disconnect, press **R** to rescan and enter the passphrase again.
+
+For this build, desktop Wi-Fi and Gateway checks use QEMU/KVM with a simulated radio and a local relay. Printing tests use a local IPP fixture or emulator. The Latitude 5450 still needs a physical Wi-Fi join, a complete Gateway reply and a print on the HP LaserJet M15w.
 
 In v0.2.0, the ISO grew from 5.35 MB to 28.30 MB. Of the 14.75 MB in `/userspace-source`, 9.37 MB is the glmark2 archive with the models. The SDK adds 3.92 MB, the program archive 1.45 MB and Intel firmware 0.32 MB.
 
 ## Run from source
 
-Install Rust, QEMU, xorriso, Python 3, GNU make, binutils, GCC, curl, GNU tar, patch, xz, bzip2, flock and Git. OVMF is optional for UEFI. The first ISO build downloads checksum-pinned musl, BusyBox, TinyCC, glmark2, doomgeneric, Dropbear, mg, CPython and zlib sources plus the DOOM shareware archive. Later builds reuse `build/tools` and `build/doom/cache` until `make clean`.
+Install Rust, QEMU, xorriso, Python 3, GNU make, binutils, GCC, curl, GNU tar, patch, xz, bzip2, flock and Git. OVMF is optional for UEFI. The first ISO build downloads checksum-pinned musl, BusyBox, TinyCC, glmark2, doomgeneric, Dropbear, mg, CPython and zlib sources plus the DOOM shareware archive. Later builds reuse `build/tools` and `build/doom/cache` until `make clean`. If a tool download fails, the build script removes its partial file before the next attempt.
 
 ```sh
 rustup target add x86_64-unknown-none
@@ -76,7 +86,7 @@ On normal exit Terminal reports successful frame submissions per second of guest
 
 ### Edit a running VM task
 
-Build from source and type `/pulse` in Run. This local [OpenUI program](bridge/examples/pulse.oui) works offline. Press **Right** to review the second change, then **Enter** to load the interval module and schedule the pulse task. **Esc** discards both. The module measures elapsed timer ticks between calls. The desktop samples its result once a second.
+Type `/pulse` in Run. This local [OpenUI program](bridge/examples/pulse.oui) works offline. Press **Right** to review the second change, then **Enter** to load the interval module and schedule the pulse task. **Esc** discards both. The module measures elapsed timer ticks between calls. The desktop samples its result once a second.
 
 [![Pulse asking for permission to pause a running VM task in QEMU](assets/pulse/review.png)](assets/pulse/fast.png)
 
@@ -191,8 +201,8 @@ Open **Start → Run**, type `/keys` and press Enter. Wait for **API keys** befo
 
 This requires a persistent tagged home. The files `/home/.kui-keys/monid` and `/home/.kui-keys/nebius` are root-owned, mode `0600`, in a `0700` directory. **The disk is unencrypted.** Anyone with the image can recover secrets, including older snapshots after replacement or deletion. Keep it private. Forgetting a key does not revoke it.
 
-- Open **Start → Apps → Reddit search** or type `/reddit` in Run to use the saved Monid key. The Terminal command `monid` prints a receipt. The separate Wi-Fi lab meter still uses its boot vault.
-- With no paired Gateway, Run sends the prompt and kernel context directly from kui to `https://api.tokenfactory.nebius.com/v1/chat/completions` using `deepseek-ai/DeepSeek-V4.1-Flash-1017`. This can spend credit. The guest needs network access and the account must support that model. After sending the request, kui waits up to 120 seconds per idle read until the first response chunk and 60 seconds thereafter. It never retries the POST automatically. The phone pairing page and `gateway ask` still target the OpenUI Gateway.
+- Open **Start → Apps → Reddit search** or type `/reddit` in Run. The same saved Monid key works with `/weather`, `/help` and `/issues`. The Terminal command `monid` prints a receipt. The separate Wi-Fi lab meter still uses its boot vault.
+- With a saved Nebius key and no paired Gateway, Run sends the prompt and kernel context directly from kui to `https://api.tokenfactory.nebius.com/v1/chat/completions` using `deepseek-ai/DeepSeek-V4.1-Flash-1017`. This can spend credit. The guest needs network access and the account must support that model. After sending the request, kui waits up to 120 seconds per idle read until the first response chunk and 60 seconds thereafter. It never retries the POST automatically. The phone pairing page and `gateway ask` still target the OpenUI Gateway.
 - To use a **host** key instead, boot an unpaired guest without a saved Nebius key. Set `OPENUI_API_KEY` on the host and run `make run`, or use `make iso` then `./scripts/run.sh --nebius`. The latter reads `~/.config/kui/nebius.env`, a regular file owned by you with mode `0600`. Give it three unquoted `NAME=value` lines for `OPENUI_API_KEY`, `OPENUI_BASE_URL` (`https://api.tokenfactory.nebius.com/v1` or `https://api.tokenfactory.us-north1.nebius.com/v1`) and `OPENUI_MODEL`. The bridge appends `/chat/completions`. Neither path copies keys between guest and host.
 
 `make check-provider-keys` uses temporary credentials and local TLS servers to test masking, file permissions, reboot persistence and both guest clients in QEMU. It checks the direct Nebius model and the [dashboard example](bridge/examples/dashboard.oui) embedded in the shared prompt. It makes no paid requests. To test a slow first reply, run `python3 scripts/check-gateway.py --provider-keys --slow-first-chunk` after building the ISO. The local server waits 65 seconds before responding.
@@ -227,7 +237,9 @@ Each window reads up to seven results from memory through a private OpenUI query
 
 The client checks the fixed USD price before each purchase and sets `maxCost` to that exact amount. A price change or metered quote stops at inspection. A missing saved key or exhausted boot budget stops before network access. The window separates the verified price from the reported charge and labels missing billing. Failures show **Sample** and a reason. Closing a window leaves its job running up to the 45-second deadline. There are no automatic retries. Check Monid runs after a timeout.
 
-`make check-monid-tools` uses a local TLS fixture in QEMU and saves frames under `build/monid-tools/`. These four endpoints still need a live check through Monid.
+`make check-monid-tools` uses a local TLS fixture in QEMU and saves frames under `build/monid-tools/`. The fixture makes no paid calls.
+
+On 18 December 2026 we also ran all four requests against live Monid from QEMU/KVM. `/weather` showed seven days for Cairo. In `/help`, `implicit declaration` brought up seven questions. We chose Stack Overflow question 8440816 and saw seven answer excerpts, including the accepted answer. `/issues` showed seven items from `rust-lang/rust`, with separate labels for issues and pull requests. Each reported charge matched the quote above, for a total of $0.001400.
 
 ## Search Reddit with Monid
 
@@ -281,7 +293,7 @@ Terminal shows the destination, `Checking printer...`, then the code and `Sendin
 
 The Ring-3 command sends IPP 2.0 over plain HTTP to `/ipp/print` on port 631. Use `IPv4:port` for another port. Use a trusted LAN only. Get-Printer-Attributes has eight seconds to confirm `image/pwg-raster`, `sgray_8`, 600×600 dpi PWG support and the selected medium. A missing capability stops the command before Print-Job. Submission has 30 seconds. There are no redirects or automatic retries. If the reply is lost, check the queue before resubmitting. There is no IPPS, authentication, discovery, arbitrary file, PDF or PostScript printing, scanner or printer administration.
 
-`make check-print` uses a local IPP fixture and QEMU. It checks all three full-page rasters, the job response and nine failure paths. With the CUPS `ippeveprinter` utility installed, `make check-print-ippeve` submits one A4 job from the QEMU guest to a local IPP Everywhere emulator and byte-compares the spooled raster with the host reference. The HP LaserJet M15w still needs a physical print over the 8260.
+`make check-print` uses a local IPP fixture and QEMU. It checks all three full-page rasters, the job response and nine failure paths. With the CUPS `ippeveprinter` utility installed, `make check-print-ippeve` submits one A4 job from the QEMU guest to a local IPP Everywhere emulator and byte-compares the spooled raster with the host reference. A physical print from the Latitude 5450 to the HP LaserJet M15w over the 8260 remains unverified.
 
 ### From the host (rung A)
 
@@ -613,9 +625,9 @@ Jobs with a data grant cannot use the network. Responses need a content length o
 
 The SDK includes `esp_at.h` with station status, DNS and TCP functions. Use `resolve -w example.org` to query the station resolver. Local applications take turns owning the serial interface.
 
-An optional ESP32 with [ESP-AT](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/Wi-Fi_AT_Commands.html) on COM2 at 115200 8N1 can use a previously configured station profile. Use `fetch -w` for status, `fetch -w reconnect` to rejoin and `fetch -w https://example.org/` for HTTPS with module DNS and TCP. The radio must support [passive receive](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/TCP-IP_AT_Commands.html). Gateway also tries the station when the guest has no resolver file. The standard ISO has no native PCI or USB wireless network interface.
+An optional ESP32 with [ESP-AT](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/Wi-Fi_AT_Commands.html) on COM2 at 115200 8N1 can use a previously configured station profile. Use `fetch -w` for status, `fetch -w reconnect` to rejoin and `fetch -w https://example.org/` for HTTPS with module DNS and TCP. The radio must support [passive receive](https://docs.espressif.com/projects/esp-at/en/latest/esp32/AT_Command_Set/TCP-IP_AT_Commands.html). Gateway tries the station when the guest has no readable resolver file, except when the Intel 8260 is selected. The standard ISO omits the native Intel 8260 driver. See the separate builds below for desktop Wi-Fi.
 
-`make check-dns` exercises musl getaddrinfo with DHCP and DNS on an isolated virtual link. `make check-https` runs a local DNS and TLS server with a temporary CA, checks name and trust rejection, then boots without a NIC to test the emulated serial adapter. The test requires OpenSSL and a guest CPU with RDRAND. Physical radio operation remains unverified.
+`make check-dns` exercises musl getaddrinfo with DHCP and DNS on an isolated virtual link. `make check-https` runs a local DNS and TLS server with a temporary CA, checks name and trust rejection, then boots without a NIC to test the emulated serial adapter. The test requires OpenSSL and a guest CPU with RDRAND. This test does not exercise a physical ESP32.
 
 ### Intel 8260 probe and experimental desktop mode
 
@@ -700,7 +712,7 @@ The [host tests](openui-core/tests/iwl8260.rs) use synthetic frames. On a [Latit
 
 On the Latitude 5450, build `8da3ff7` [received a DHCP ACK](assets/probe/latitude-5450-8260-dhcp.txt) from a phone hotspot over CCMP and stopped with DMA off. This proves the lab exchange on that pairing. The probe releases the radio before desktop startup.
 
-**Pair over desktop Wi-Fi on the Latitude 5450 (experimental).** This path still needs a real Gateway reply on the Latitude. It keeps the 8260 running with DMA active and a writable home. The standard release ISO does not include this entry.
+**Pair over desktop Wi-Fi on the Latitude 5450 (experimental).** Boot, Wi-Fi join, pairing and a complete Gateway reply from this image remain unverified on the Latitude. It keeps the 8260 running with DMA active and a writable home. The standard release ISO does not include this entry.
 
 1. Install the [build dependencies](#run-from-source) plus `sfdisk`, `dosfstools` and `mtools`. Run `make desktop-usb`. It builds the Wi-Fi kernel with the Intel firmware, packs the userspace modules and uses [make-home.py](scripts/make-home.py) to create a blank tagged 4 MiB home in partition 2. The builder refuses to overwrite an existing image. Move the old image aside before rebuilding.
 2. In GNOME Disks, select a spare USB stick with 512-byte sectors. Use **Restore Disk Image** to write `build/kui-8260-desktop.img` to the **whole stick**. This erases its contents. Leave the second partition unformatted if another OS asks. Eject the stick, unplug Ethernet and connect only this stick directly to the Latitude. Press **F12** at power-on and choose the UEFI USB device. Select **kui (8260 desktop)** or wait five seconds. Leave the stick in until shutdown.
@@ -738,7 +750,7 @@ The Wi-Fi window opens and scans automatically. With the existing `wifi-wpa2=pro
 
 After `make iso`, run `python3 scripts/check-gateway.py --desktop-panel` with the Gateway test dependencies. QEMU uses a separate tagged USB home, synthetic beacons and a simulated radio with a local Gateway. It saves redacted window captures in `build/wifi-panel/`. The fixture reads synthetic board and region data, selects channel 40 at 20 MHz, changes both halves of the simulated PCI BAR across resets and exercises repeated scans after failed joins. It checks the tray icon through DHCP, disconnect and rejoin, then sends a Run request immediately after pairing. It also checks the F1 report when the client exits mid-request.
 
-On the Latitude, build `c0f14881` joined on channel 9, received a DHCP offer on the unicast retry and completed Gateway pairing. The first Run request stopped before a reply appeared. A real Gateway window over the 8260 still needs verification. A [previous lab boot](docs/evidence/2026-12-16-wifi-online-latitude.md) obtained a lease on 5 GHz channel 40.
+The v0.4.0 desktop path still needs a Latitude 5450 test from Wi-Fi join through pairing to a complete Gateway reply. An earlier build (`c0f14881`) reached pairing on channel 9 but stopped before the first reply. A [previous lab boot](docs/evidence/2026-12-16-wifi-online-latitude.md) obtained a lease on 5 GHz channel 40.
 
 The desktop Wi-Fi icon follows the radio link and DHCP lease. Pairing saves a key. Each Run request starts a fresh Gateway client and HTTPS connection. If a request stops, press **F1**, then **End**. The `gateway:` rows show the last stage, client exit or fault, and network state when the desktop processed the event. Check for a nearby `wifi: Intel 8260 offline` line.
 
