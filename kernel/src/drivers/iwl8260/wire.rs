@@ -3,7 +3,7 @@
 //! layout crosses the device boundary. Numbers below are wire offsets.
 use super::association::{self, Band, Beacon, Exchange};
 use super::firmware::{word, Result};
-use super::regulatory::ChannelPlan;
+use super::regulatory::{BoardProfile, ChannelPlan};
 use super::{survey::Survey, wpa};
 use alloc::{format, vec::Vec};
 use zeroize::Zeroizing;
@@ -190,6 +190,16 @@ struct Chub {
     count: u32,
 }
 
+// The log can be drained independently of the decision to refresh.
+// A CHUB identity is only for matching duplicates, never a channel grant.
+#[derive(Default)]
+enum PolicyHint {
+    #[default]
+    Clear,
+    Pending(Option<(u16, u8)>),
+    Refreshed((u16, u8)),
+}
+
 // FreeBSD if_iwm.c iwm_handle_rxb, OpenBSD if_iwmreg.h iwm_rx_packet.
 // A completed page may contain several 64-byte-aligned notifications.
 // Keep asynchronous events even if they arrive beside a command response.
@@ -209,7 +219,7 @@ pub struct Events {
     pub data: Option<super::ccmp::Probe>,
     plan: Option<ChannelPlan>,
     chub: Option<Chub>,
-    policy_dirty: bool,
+    hint: PolicyHint,
     tx_armed: bool,
     primary: Option<u16>,
     epoch: u32,
@@ -237,14 +247,8 @@ impl Events {
         if self.pending.is_some() || self.capture.is_some() || self.reply.is_some() {
             return Err("command still pending");
         }
-        // Only a query issued AFTER the notice can supersede it. A notice
-        // alongside its reply remains pending, regardless of packet order.
-        // The caller must validate the reply before arming the station.
-        if id == 0xc8 {
-            if self.tx_armed {
-                return Err("cannot refresh an active station");
-            }
-            self.policy_dirty = false;
+        if id == 0xc8 && self.tx_armed {
+            return Err("cannot refresh an active station");
         }
         self.capture = Some((id, slot, limit));
         Ok(())
@@ -264,11 +268,28 @@ impl Events {
     }
 
     pub fn needs_profile(&self) -> bool {
-        self.policy_dirty
+        matches!(self.hint, PolicyHint::Pending(_))
+    }
+
+    // Consume the matched Q0 reply only after the entire RX page. A valid
+    // GET_CURRENT covers the burst of hints received through that page.
+    // Do not clear a pending refresh on submission, timeout or bad policy.
+    pub fn finish_join_refresh(
+        &mut self,
+        board: &BoardProfile,
+        indoor: bool,
+    ) -> Result<ChannelPlan> {
+        let reply = self.reply.take().ok_or("missing MCC refresh reply")?;
+        let plan = board.plan(Some(&reply), indoor)?;
+        self.hint = match self.hint {
+            PolicyHint::Pending(Some(fields)) => PolicyHint::Refreshed(fields),
+            _ => PolicyHint::Clear,
+        };
+        Ok(plan)
     }
 
     pub fn arm_station(&mut self, ap: &mut Beacon, plan: &ChannelPlan) -> Result<()> {
-        if self.policy_dirty || self.capture.is_some() || self.reply.is_some() {
+        if self.needs_profile() || self.capture.is_some() || self.reply.is_some() {
             return Err("MCC profile unsettled. Rescan before joining.");
         }
         ap.authorize(plan)?;
@@ -284,7 +305,7 @@ impl Events {
     }
 
     pub fn check_policy(&self) -> Result<()> {
-        if self.tx_armed && self.policy_dirty {
+        if self.tx_armed && self.needs_profile() {
             return Err("MCC update during connection. Rescan before joining.");
         }
         Ok(())
@@ -397,6 +418,11 @@ impl Events {
     }
 
     pub fn begin_exchange(&mut self, exchange: Exchange) {
+        // Only coalesce a delayed duplicate during pre-auth PHY/MAC setup.
+        // From the first auth TX onwards even an identical hint stops TX.
+        if matches!(self.hint, PolicyHint::Refreshed(_)) {
+            self.hint = PolicyHint::Clear;
+        }
         self.begin_station(exchange.channel);
         self.exchange_frames = 0;
         self.exchange = Some(exchange);
@@ -567,17 +593,18 @@ impl Events {
                     0xc9 | 0x1c9 => {
                         // A hint, never a channel grant. Finish this page
                         // (including Q0 replies) and all passive scan passes.
-                        self.policy_dirty = true;
+                        let fields = match data {
+                            [lo, hi, source, _] => Some((u16::from_le_bytes([*lo, *hi]), *source)),
+                            _ => None,
+                        };
+                        if !matches!(self.hint, PolicyHint::Refreshed(id) if Some(id) == fields) {
+                            self.hint = PolicyHint::Pending(fields);
+                        }
                         self.chub = Some(Chub {
                             id,
                             flags: raw & !0x3fff,
                             len: data.len(),
-                            fields: match data {
-                                [lo, hi, source, _] => {
-                                    Some((u16::from_le_bytes([*lo, *hi]), *source))
-                                }
-                                _ => None,
-                            },
+                            fields,
                             count: self.chub.as_ref().map_or(1, |n| n.count.saturating_add(1)),
                         });
                     }

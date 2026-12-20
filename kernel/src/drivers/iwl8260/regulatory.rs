@@ -268,7 +268,10 @@ impl BoardProfile {
             let permitted = board & local;
             let restricted = board | local;
             let may_listen = permitted & VALID != 0;
+            // Expand passive discovery only. Never originate on 12/13,
+            // even on boards that report the active bit for these slots.
             let may_join = may_listen
+                && !matches!(number, 12 | 13)
                 && permitted & (ACTIVE | WIDTH_20) == (ACTIVE | WIDTH_20)
                 && restricted & (RADAR | DFS) == 0
                 && (indoor || restricted & INDOOR == 0);
@@ -569,14 +572,21 @@ mod tests {
         survey.observe(&frame, 40, -58, 0, &plan);
         assert!(survey.result.is_none());
         assert!(survey.snapshot()[0].security == super::super::survey::Security::ListenOnly);
-        // A weaker joinable beacon on the same band wins the visible row.
+        // Keep both rows. Only the weaker permitted AP can win selection.
         let allowed = super::super::wrap(&super::super::high_beacon(153));
         survey.observe(&allowed, 153, -72, 0, &plan);
         survey.observe(&frame, 40, -40, 0, &plan);
-        assert_eq!(survey.snapshot()[0].identity.channel, 153);
+        let rows = survey.snapshot();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].identity.channel, 40);
+        assert_eq!(rows[1].identity.channel, 153);
         assert_eq!(survey.result.unwrap().channel, 153);
         assert!(!plan.get(48).unwrap().may_listen);
-        for n in [12, 14, 52, 144, 169, 181, 257] {
+        for n in [12, 13] {
+            let c = plan.get(n).unwrap();
+            assert!(c.may_listen && !c.may_join && !c.ht20);
+        }
+        for n in [14, 52, 144, 169, 181, 257] {
             assert!(plan.get(n).is_none());
         }
         let c = plan.get(153).unwrap();

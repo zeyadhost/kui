@@ -438,6 +438,34 @@ fn dhcp_counts_filtered_frames_and_stops_on_disconnect_before_lease() {
 }
 
 #[test]
+fn disconnect_requires_this_ap_receiver_and_primary() {
+    for (kind, label) in [(0xa0, "disassoc"), (0xc0, "deauth")] {
+        let (_, _, mut events) = desktop_ack(Some([255, 255, 255, 0]));
+        events.data.as_mut().unwrap().start_desktop().unwrap();
+        let mut f = [0; 26];
+        f[0] = kind;
+        f[4..10].copy_from_slice(&LOCAL);
+        f[10..16].copy_from_slice(&AP);
+        f[16..22].copy_from_slice(&AP);
+        f[24..26].copy_from_slice(&8u16.to_le_bytes());
+        for at in [4, 10, 16] {
+            let mut other = f;
+            other[at + 5] ^= 0x10;
+            events.page(&over_air(&other, 40)).unwrap();
+        }
+        let mut other = over_air(&f, 40);
+        other[30] = 11;
+        events.page(&other).unwrap();
+        assert!(events.disconnect.is_none());
+        assert_eq!(
+            events.page(&over_air(&f, 40)),
+            Err("AP disconnected station")
+        );
+        assert_eq!(events.disconnect, Some((label, 8)));
+    }
+}
+
+#[test]
 fn silent_broadcast_retry_requests_unicast_and_survives_time_end() {
     let (ap, k, mut e) = setup();
     e.pending = Some((0x29, 29));
@@ -546,4 +574,22 @@ fn busy_group_traffic_does_not_establish_ap_authorization_or_hide_unicast() {
         (d.rx.pairwise, d.rx.last_fc, d.rx.last_key_id),
         (1, 0x4288, Some(0))
     );
+}
+
+#[test]
+fn tx_descriptor_stays_compact_on_stack() {
+    assert!(core::mem::size_of::<association::Tx>() <= 256);
+    assert!(core::mem::size_of::<Result<association::Tx, &'static str>>() <= 256);
+    let (ap, k, mut e) = desktop_ack(Some([255, 255, 255, 0]));
+    let p = e.data.as_mut().unwrap();
+    p.start_desktop().unwrap();
+    let mut frame = vec![0u8; 60];
+    frame[..6].copy_from_slice(&AP);
+    frame[6..12].copy_from_slice(&LOCAL);
+    frame[12..14].copy_from_slice(&[8, 0]);
+    let tx = p.ethernet(&ap, &k, 0x4000, &frame).unwrap();
+    assert_eq!(tx.cmd.len(), association::SLOT_BYTES);
+    assert_eq!(tx.cmd[21], 2);
+    assert_eq!(&tx.cmd[24..40], &*k.pair);
+    drop(tx);
 }

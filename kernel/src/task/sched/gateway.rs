@@ -3,9 +3,29 @@
 use super::*;
 use crate::home;
 
+pub enum Exit {
+    Code(u8),
+    Signal(u8),
+    Fault(u8),
+    Killed,
+}
+
+impl core::fmt::Display for Exit {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Code(n) => write!(f, "exit {n}"),
+            Self::Signal(n) => write!(f, "signal {n}"),
+            Self::Fault(n) => write!(f, "CPU fault {n}"),
+            Self::Killed => f.write_str("task killed"),
+        }
+    }
+}
+
 struct Channel {
     pid: Option<u32>,
     queue: VecDeque<String>,
+    exit: Option<Exit>,
+    fault_detail: Option<(u64, u64, u64, u64)>,
     // Private Wat streams must never enter the general desktop evaluator.
     wat: bool,
     cards: VecDeque<String>,
@@ -15,20 +35,34 @@ struct Channel {
 static CHANNEL: Mutex<Channel> = Mutex::new(Channel {
     pid: None,
     queue: VecDeque::new(),
+    exit: None,
+    fault_detail: None,
     wat: false,
     cards: VecDeque::new(),
     pairing: false,
     cancelled: false,
 });
 
-pub fn take() -> VecDeque<String> {
-    gdt_idt::without_interrupts(|| core::mem::take(&mut CHANNEL.lock().queue))
+// Keep ownership through the final drain. An old pairing exit must never
+// terminate a Run submitted between process exit and the next desktop tick.
+pub fn take() -> (VecDeque<String>, Option<Exit>, Option<(u64, u64, u64, u64)>) {
+    gdt_idt::without_interrupts(|| {
+        let mut ch = CHANNEL.lock();
+        (
+            core::mem::take(&mut ch.queue),
+            ch.exit.take(),
+            ch.fault_detail.take(),
+        )
+    })
 }
 pub fn take_cards() -> VecDeque<String> {
     gdt_idt::without_interrupts(|| core::mem::take(&mut CHANNEL.lock().cards))
 }
 pub fn busy() -> bool {
-    gdt_idt::without_interrupts(|| CHANNEL.lock().pid.is_some())
+    gdt_idt::without_interrupts(|| {
+        let ch = CHANNEL.lock();
+        ch.pid.is_some() || ch.exit.is_some()
+    })
 }
 pub fn cancel_setup() {
     gdt_idt::without_interrupts(|| {
@@ -38,20 +72,26 @@ pub fn cancel_setup() {
 }
 pub(super) fn claim(pid: u32) -> Result<(), i64> {
     let mut ch = CHANNEL.lock();
-    if ch.pid.is_some_and(|p| p != pid) {
+    if ch.exit.is_some() || ch.pid.is_some_and(|p| p != pid) {
         return Err(-16);
     }
     ch.pid = Some(pid);
     Ok(())
 }
-pub(super) fn finish(pid: u32) {
+pub(super) fn finish(task: &TaskSlot) {
     let mut ch = CHANNEL.lock();
-    if ch.pid == Some(pid) {
+    if ch.pid == Some(task.pid) {
         if ch.wat {
             ch.cards.push_back(String::from("EXIT"));
             ch.wat = false;
         } else {
-            ch.queue.push_back(String::from("EXIT"));
+            ch.exit = Some(match (task.fault, task.process.signal, task.exit_code) {
+                (Some(vector), _, _) => Exit::Fault(vector),
+                (_, signal, _) if signal != 0 => Exit::Signal(signal),
+                (_, _, Some(code)) => Exit::Code(code),
+                _ => Exit::Killed,
+            });
+            ch.fault_detail = task.fault_detail;
         }
         ch.pid = None;
         ch.pairing = false;
@@ -72,7 +112,7 @@ pub fn launch(cmd: &str, input: Vec<u8>) -> bool {
         let wat = matches!(cmd, "wat" | "wat-nebius");
         let unavailable = {
             let ch = CHANNEL.lock();
-            ch.pid.is_some() || (wat && !ch.cards.is_empty())
+            ch.pid.is_some() || ch.exit.is_some() || (wat && !ch.cards.is_empty())
         };
         if unavailable {
             return false;
@@ -125,7 +165,9 @@ pub(super) fn io(pid: u32, img: &UserImage, f: &TrapFrame) -> Result<i64, i64> {
         }
         let mut ch = CHANNEL.lock();
         let queue = if ch.wat { &mut ch.cards } else { &mut ch.queue };
-        if queue.len() >= 64 {
+        // Preserve room for one error and END under statement backpressure.
+        let limit = if line == "KUI_END" { 64 } else if line.starts_with("KUI_ERR:") { 63 } else { 62 };
+        if queue.len() >= limit {
             return Err(-11);
         }
         queue.push_back(String::from(line));

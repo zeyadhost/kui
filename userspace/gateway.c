@@ -22,6 +22,9 @@ static void select_route(void) {
     route = adapter[0] ? adapter : "Unavailable";
 }
 static int frame(const char *s) {
+    // Wat accepts only its private card protocol, never Gateway telemetry.
+    if (wat && (!strncmp(s, "STAGE:", 6) || !strncmp(s, "HTTP:", 5)))
+        return 1;
     char buf[4097];
     size_t len = strlen(s);
     if (len >= sizeof buf || strpbrk(s, "\r\n"))
@@ -130,15 +133,20 @@ static int post(const char *path, const char *json, const char *key) {
     select_route();
     int radio = strcmp(adapter, "Intel 8260") && !server && access("/etc/resolv.conf", R_OK) != 0;
     failure = NULL;
+    read_timed_out = 0;
     // Try the selected transport first. Link state can change during DNS,
     // and an explicit resolver does not need the DHCP nameserver.
+    if (key) frame("STAGE:DNS/TCP");
     const char *err = connect_tls(host, port, server, root, radio);
     if (radio && err != no_radio)
         route = "ESP-AT COM2";
     if (err) {
+        if (key && err == dns_failure) frame("STAGE:DNS");
+        if (key && err == tcp_failure) frame("STAGE:TCP");
         failure = network_error(err, server != NULL);
         goto end;
     }
+    if (key) frame("STAGE:TLS");
     int n = snprintf(headers, sizeof headers,
                      "POST %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: kui-gateway/1\r\n"
                      "Content-Type: application/json\r\nAccept: %s\r\n%s%s%s"
@@ -156,18 +164,28 @@ static int post(const char *path, const char *json, const char *key) {
         // original handshake and inter-chunk timeouts and never replay a POST.
         if (key && nebius)
             read_timeout = NEBIUS_FIRST_CHUNK_MS;
+        if (key) frame("STAGE:connected");
         status = response(key ? stream_chunk : collect);
+        if (key && !status && read_timed_out) frame("STAGE:reply timeout");
+        if (key && status >= 100 && status <= 599) {
+            char result[16];
+            snprintf(result, sizeof result, "HTTP:%d", status);
+            frame(result);
+        }
         if (status == 400 && !key && relay_skew())
             failure = "Clock skew. Correct UTC in System > Clock.";
         else if (!status)
-            failure = "Incomplete HTTPS reply. Retry the connection.";
+            failure = read_timed_out ? "Timed out waiting for HTTPS reply."
+                                     : "Incomplete HTTPS reply. Retry the connection.";
     }
 end:
+    if (key) frame("STAGE:closing");
     if (fd >= 0)
         close(fd);
     if (radio && !err)
         wifi_close();
     fd = -1;
+    if (key) frame("STAGE:wiping");
     wipe(headers, sizeof headers);
     wipe(der, sizeof der);
     wipe(buffer, sizeof buffer);
@@ -416,6 +434,7 @@ static int ask(const char *prompt, const char *ctx, int n) {
                (wat || (append("Current kui kernel state: ") && escape(ctx) && append("\\nUser request: "))) &&
                escape(prompt) && append("\"}]}")) {
         int status = post("/v1/chat/completions", request, (char *)plain);
+        frame("STAGE:finish");
         ok = status == 200 && finish_stream();
         if (!ok && !failure) {
             static char why[80];
@@ -425,6 +444,7 @@ static int ask(const char *prompt, const char *ctx, int n) {
         }
     }
     if (!ok) {
+        if (n > 0) frame("STAGE:error");
         if (failure)
             fprintf(stderr, "gateway: %s via %s\n", failure, route);
         char line[144];
@@ -432,6 +452,7 @@ static int ask(const char *prompt, const char *ctx, int n) {
                  failure ? failure : "Gateway request failed or incomplete");
         frame(line);
     }
+    if (n > 0) frame("STAGE:end");
     return frame("KUI_END") && ok;
 }
 int main(int argc, char **argv) {
@@ -450,6 +471,7 @@ int main(int argc, char **argv) {
         puts("Wat requires a desktop failure snapshot.");
         return 1;
     }
+    frame(!strcmp(argv[1], "pair") ? "STAGE:pairing" : "STAGE:credentials");
     select_route();
     int ok = 0;
     if (!strcmp(argv[1], "forget") && argc == 2) {
@@ -472,13 +494,27 @@ int main(int argc, char **argv) {
             ok = ask(argv[2], "", n);
         else if (wat || nebius || (!strcmp(argv[1], "desktop") && argc == 2)) {
             static char input[16385];
-            size_t len = fread(input, 1, sizeof input - 1, stdin);
+            frame("STAGE:input");
+            size_t len = 0;
+            while (len < sizeof input - 1) {
+                ssize_t nr = read(STDIN_FILENO, input + len, sizeof input - 1 - len);
+                if (nr < 0 && errno == EINTR)
+                    continue;
+                if (nr <= 0) {
+                    if (nr < 0) len = 0;
+                    break;
+                }
+                len += (size_t)nr;
+            }
             char *ctx = memchr(input, '\n', len);
             if (wat) {
                 ok = ask(input, "", n);
             } else if (ctx) {
                 *ctx++ = 0;
                 ok = ask(input, ctx, n);
+            } else {
+                frame("KUI_ERR:Gateway input missing or unreadable");
+                frame("KUI_END");
             }
         } else if (n < 0)
             notice("Vault unavailable or damaged");

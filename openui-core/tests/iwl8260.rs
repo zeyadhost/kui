@@ -59,11 +59,11 @@ fn fh_wrap_and_dma32_tfd() {
 fn passive_v7_request_has_one_iteration_and_no_probe() {
     let req = wire::scan(Band::Low, &ChannelPlan::fixture());
     assert_eq!(req.len(), 1684);
-    assert_eq!(req[45], 11);
+    assert_eq!(req[45], 13);
     assert_eq!(word(&req, 12), Ok(0x202c));
     let cfg = wire::config([1; 6], &ChannelPlan::fixture());
-    assert_eq!(word(&cfg, 0).unwrap() >> 26, 20);
-    for i in 0..11 {
+    assert_eq!(word(&cfg, 0).unwrap() >> 26, 22);
+    for i in 0..13 {
         assert_eq!(
             &req[48 + i * 8..56 + i * 8],
             &[0, 0, 0, 0, cfg[36 + i], 1, 0, 0]
@@ -71,7 +71,7 @@ fn passive_v7_request_has_one_iteration_and_no_probe() {
         assert_eq!(cfg[36 + i], 1 + i as u8);
     }
     assert_eq!(req[466], 1);
-    assert_eq!(req[136..].iter().filter(|v| **v != 0).count(), 1);
+    assert_eq!(req[152..].iter().filter(|v| **v != 0).count(), 1);
     let high = wire::scan(Band::High, &ChannelPlan::fixture());
     assert_eq!(high[45], 9);
     assert_eq!(&high[..45], &req[..45]);
@@ -79,7 +79,7 @@ fn passive_v7_request_has_one_iteration_and_no_probe() {
         .into_iter()
         .enumerate()
     {
-        assert_eq!(cfg[47 + i], channel);
+        assert_eq!(cfg[49 + i], channel);
         assert_eq!(
             &high[48 + 8 * i..56 + 8 * i],
             &[0, 0, 0, 0, channel, 1, 0, 0]
@@ -1003,7 +1003,7 @@ fn same_name_selects_strongest_eligible_bssid() {
     let b = lab_beacon(LOCAL, b"same");
     let (winner, lines) = lab_scan(b"same", &[(a.clone(), 65), (b, 42), (a, 70)]);
     assert_eq!(winner.unwrap().bssid, LOCAL);
-    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.iter().filter(|(_, name)| !name.is_empty()).count(), 2);
     assert!(lines[2].0.contains("RSSI=-42"));
     assert!(lines[1].0.contains("2.4 GHz only"));
 }
@@ -1033,17 +1033,17 @@ fn requested_ap_beyond_eight_names_still_wins_and_is_shown() {
     let mut frames: Vec<_> = (0..12)
         .map(|n| (lab_beacon([2, 0, 0, 0, 0, n], &[b'a' + n]), 20 + n))
         .collect();
-    frames.push((lab_beacon(AP, b"wanted"), 80));
+    frames.push((lab_beacon([2, 0, 0, 0, 0, 99], b"wanted"), 80));
     let (winner, lines) = lab_scan(b"wanted", &frames);
     assert_eq!(winner.unwrap().dbm, -80);
-    assert_eq!(lines.len(), 10);
-    assert!(lines[0].0.contains("limit 8"));
-    assert_eq!(lines[9].1, r#""wanted""#);
-    assert!(lines[9].0.contains("requested=yes"));
+    let names: Vec<_> = lines.iter().filter(|(_, name)| !name.is_empty()).collect();
+    assert_eq!(names.len(), 13);
+    assert_eq!(names[12].1, r#""wanted""#);
+    assert!(names[12].0.contains("requested=yes"));
 }
 
 #[test]
-fn hidden_off_channel_and_out_of_band_frames_are_neither_listed_nor_selected() {
+fn hidden_placeholder_is_not_selectable_and_off_channel_frames_are_ignored() {
     let mut scan = survey::Survey::for_network(b"wanted");
     scan.observe(
         &wrap(&lab_beacon(AP, b"")),
@@ -1064,9 +1064,10 @@ fn hidden_off_channel_and_out_of_band_frames_are_neither_listed_nor_selected() {
     let pos = frame.len() - wpa::RSNE.len() - 6 - 3;
     assert_eq!(&frame[pos..pos + 3], &[3, 1, 6]);
     frame.drain(pos..pos + 3);
-    for channel in [0, 12, 35, 52, 144, 166, 292] {
+    for channel in [0, 14, 35, 52, 144, 166, 292] {
         scan.observe(&wrap(&frame), channel, -20, 0, &ChannelPlan::fixture());
     }
+    assert_eq!(scan.snapshot().len(), 1);
     let mut names = 0;
     let result =
         scan.finish(&mut |line, name| names += usize::from(!line.is_empty() && name.is_some()));
@@ -1476,13 +1477,13 @@ fn desktop_survey_distinguishes_open_locked_and_compatible_beacons() {
     use survey::Security;
     let mut scan = survey::Survey::default();
     let mut open = advertisement(AP);
-    let mut locked = open.clone();
+    let mut locked = advertisement(LOCAL);
     locked[34] |= 16;
     locked[39] = 1;
     scan.observe(&wrap(&open), 6, -71, 1, &ChannelPlan::fixture());
     scan.observe(&wrap(&locked), 6, -57, 1, &ChannelPlan::fixture());
     scan.observe(
-        &wrap(&lab_beacon(AP, &[4, 5])),
+        &wrap(&lab_beacon([2, 3, 4, 5, 6, 7], &[4, 5])),
         6,
         -41,
         1,
@@ -1587,7 +1588,7 @@ fn phy_context_shared_only_within_authorized_pass_and_invalidated_on_change() {
     rx.page(&bare).unwrap();
     assert_eq!(rx.survey.snapshot().len(), 2);
     assert_eq!(rx.survey.result.as_ref().unwrap().gp2, 123);
-    for ch in [40, 12, 0] {
+    for ch in [40, 14, 0] {
         let mut wrong = first[..128].to_vec();
         wrong[30] = ch;
         rx.page(&wrong).unwrap();
@@ -1655,6 +1656,129 @@ fn chub_and_mcc_reply_share_a_page_in_either_order() {
     }
 }
 
+fn lar_board() -> regulatory::BoardProfile {
+    regulatory::BoardProfile::read(0x00330000, &mut |_| {}, |cmd| {
+        let offset = u16::from_le_bytes([cmd[4], cmd[5]]) as usize;
+        let section = match cmd[2] {
+            1 => 0xe39u32.to_le_bytes().to_vec(),
+            3 => {
+                let mut flags = vec![0; 2576];
+                flags[..102].copy_from_slice(&0x109u16.to_le_bytes().repeat(51));
+                flags[2574] = 1;
+                flags
+            }
+            12 => vec![0, 0, 0, 0, 7, 0, 0, 0],
+            _ => unreachable!(),
+        };
+        let payload = &section[offset..section.len().min(offset + 2048)];
+        let mut r = vec![0; 8];
+        r[..2].copy_from_slice(&cmd[4..6]);
+        r[2..4].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+        r.extend_from_slice(payload);
+        Ok(r)
+    })
+    .unwrap()
+}
+
+// Latitude trace: two source-5 hints, straddling GET_CURRENT. The
+// firmware's actual grant is the source-7 world profile, not the hint.
+#[test]
+fn chub_prejoin_refresh_obeys_channel_8_even_with_trailing_notices() {
+    let board = lar_board();
+    let mut frame = advertisement(AP);
+    *frame.last_mut().unwrap() = 8;
+    for order in 0..3 {
+        for allowed in [true, false] {
+            let mut rx = wire::Events::default();
+            let mut ap = beacon(&wrap(&frame), (8, -58)).unwrap();
+            ap.authorize(&ChannelPlan::fixture()).unwrap();
+            let mut notice = packet(0xc9, &[0x47, 0x45, 5, 0]);
+            notice[3] = 0xb8;
+            rx.page(&notice).unwrap();
+            let mut lines = Vec::new();
+            rx.log_chub(&mut |s| lines.push(s.to_owned()));
+            assert!(rx.needs_profile());
+            rx.expect_reply(0xc8, 7).unwrap();
+            rx.pending = Some((0xc8, 7));
+            let mut profile = vec![0; 16 + 51 * 4];
+            profile[7] = 7;
+            profile[12] = 51;
+            let slot = 16 + 7 * 4;
+            let rule = if allowed { 0x109u32 } else { 1 };
+            profile[slot..slot + 4].copy_from_slice(&rule.to_le_bytes());
+            let mut reply = packet(0xc8, &profile);
+            reply[6..8].copy_from_slice(&[7, 0]);
+            match order {
+                0 => rx.page(&[notice.clone(), reply].concat()).unwrap(),
+                1 => rx.page(&[reply, notice.clone()].concat()).unwrap(),
+                _ => rx.page(&reply).unwrap(),
+            }
+            let plan = rx.finish_join_refresh(&board, false).unwrap();
+            if order == 2 {
+                rx.page(&notice).unwrap();
+            }
+            rx.log_chub(&mut |s| lines.push(s.to_owned()));
+            assert_eq!(
+                lines,
+                ["wifi: CHUB id=00c9 flags=b8000000 len=4 mcc=4547 source=5 n=1"; 2]
+            );
+            let result = rx.arm_station(&mut ap, &plan);
+            if !allowed {
+                assert_eq!(result, Err("channel not permitted for association"));
+                assert!(rx.check_tx().is_err());
+                assert!(ap.tx(LOCAL, Step::Auth, 0x1000).is_err());
+                continue;
+            }
+            result.unwrap();
+            rx.page(&notice).unwrap(); // same hint on a PHY setup page
+            rx.check_policy().unwrap();
+            rx.begin_exchange(Exchange::new(Step::Auth, LOCAL, &ap));
+            rx.check_tx().unwrap();
+            ap.tx(LOCAL, Step::Auth, 0x1000).unwrap();
+            rx.page(&notice).unwrap(); // no permanent exemption once auth starts
+            assert!(rx.check_tx().is_err());
+        }
+    }
+}
+
+#[test]
+fn chub_bad_refresh_or_changed_hint_never_arms_the_cached_plan() {
+    let board = lar_board();
+    for replacement in [chub(1), packet(0xc9, &[])] {
+        let mut rx = wire::Events::default();
+        let mut ap = beacon(&wrap(&high_beacon(40)), (40, -45)).unwrap();
+        let cached = ChannelPlan::fixture();
+        let hint = packet(0xc9, &[0x47, 0x45, 5, 0]);
+        rx.page(&hint).unwrap();
+        rx.expect_reply(0xc8, 3).unwrap();
+        rx.pending = Some((0xc8, 3));
+        assert!(rx.finish_join_refresh(&board, false).is_err());
+        let mut profile = vec![0; 16 + 16 * 4];
+        profile[12] = 16;
+        profile[16 + 15 * 4..].copy_from_slice(&0x109u32.to_le_bytes());
+        for status in [2, 0] {
+            profile[0] = status;
+            let mut reply = packet(0xc8, &profile);
+            reply[6..8].copy_from_slice(&[3, 0]);
+            rx.page(&reply).unwrap();
+            let result = rx.finish_join_refresh(&board, false);
+            if status == 2 {
+                assert!(result.is_err());
+                assert!(rx.needs_profile());
+                assert!(rx.arm_station(&mut ap, &cached).is_err());
+                rx.expect_reply(0xc8, 3).unwrap();
+                rx.pending = Some((0xc8, 3));
+            } else {
+                rx.arm_station(&mut ap, &result.unwrap()).unwrap();
+                rx.page(&replacement).unwrap();
+                rx.page(&hint).unwrap(); // cannot clear an intervening change
+                assert!(rx.check_policy().is_err());
+                assert!(rx.check_tx().is_err());
+            }
+        }
+    }
+}
+
 #[test]
 fn chub_logs_only_bounded_metadata_and_never_grants_tx() {
     let mut rx = wire::Events::default();
@@ -1691,27 +1815,7 @@ fn chub_logs_only_bounded_metadata_and_never_grants_tx() {
     rx.expect_reply(0xc8, 1).unwrap();
     rx.pending = Some((0xc8, 1));
     assert!(rx.arm_station(&mut ap, &plan).is_err());
-    let board = regulatory::BoardProfile::read(0x00330000, &mut |_| {}, |cmd| {
-        let offset = u16::from_le_bytes([cmd[4], cmd[5]]) as usize;
-        let section = match cmd[2] {
-            1 => 0xe39u32.to_le_bytes().to_vec(),
-            3 => {
-                let mut flags = vec![0; 2576];
-                flags[..102].copy_from_slice(&0x109u16.to_le_bytes().repeat(51));
-                flags[2574] = 1;
-                flags
-            }
-            12 => vec![0, 0, 0, 0, 7, 0, 0, 0],
-            _ => unreachable!(),
-        };
-        let payload = &section[offset..section.len().min(offset + 2048)];
-        let mut r = vec![0; 8];
-        r[..2].copy_from_slice(&cmd[4..6]);
-        r[2..4].copy_from_slice(&(payload.len() as u16).to_le_bytes());
-        r.extend_from_slice(payload);
-        Ok(r)
-    })
-    .unwrap();
+    let board = lar_board();
     let mut profile = vec![0; 16 + 16 * 4];
     profile[4..6].copy_from_slice(b"00");
     profile[12] = 16;
@@ -1720,7 +1824,7 @@ fn chub_logs_only_bounded_metadata_and_never_grants_tx() {
     reply[6..8].copy_from_slice(&[1, 0]);
     rx.page(&reply).unwrap();
     assert!(rx.arm_station(&mut ap, &plan).is_err());
-    let restricted = board.plan(rx.reply.take().as_deref(), false).unwrap();
+    let restricted = rx.finish_join_refresh(&board, false).unwrap();
     assert!(!restricted.get(40).unwrap().may_join);
     assert!(rx.arm_station(&mut ap, &restricted).is_err());
     assert!(rx.check_tx().is_err());

@@ -131,6 +131,7 @@ struct TaskSlot {
     stdin_offset: usize,
     exit_code: Option<u8>,
     fault: Option<u8>,
+    fault_detail: Option<(u64, u64, u64, u64)>,
 }
 
 impl TaskSlot {
@@ -299,6 +300,7 @@ impl Scheduler {
             stdin_offset: 0,
             exit_code: None,
             fault: None,
+            fault_detail: None,
         };
         if index == self.tasks.len() {
             self.tasks.push(task);
@@ -397,6 +399,7 @@ pub fn init() {
             stdin_offset: 0,
             exit_code: None,
             fault: None,
+            fault_detail: None,
         });
         gdt_idt::set_tss_rsp0(kernel_stack_top);
         LINUX_ABI.store(gdt_idt::init_syscall(), Ordering::Release);
@@ -666,7 +669,11 @@ pub(crate) fn kill_current_and_switch(frame_rsp: u64, vector: u8) -> u64 {
     let mut sched = SCHED.lock();
     sched.reap();
     let current = sched.current;
+    let frame = unsafe { &*(frame_rsp as *const TrapFrame) };
+    let cr2: u64;
+    unsafe { core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
     sched.tasks[current].fault = Some(vector);
+    sched.tasks[current].fault_detail = Some((frame.rip, frame.err_code, frame.rsp, cr2));
     let task = &sched.tasks[sched.current];
     if let Some(clock) = &task.stopwatch {
         sched.stopwatch_fault = Some(StopwatchFault {

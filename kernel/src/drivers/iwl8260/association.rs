@@ -5,7 +5,7 @@
 use super::firmware::{word, Result};
 use super::regulatory::ChannelPlan;
 use super::wpa;
-use alloc::{format, vec::Vec};
+use alloc::{boxed::Box, format, vec, vec::Vec};
 use zeroize::Zeroizing;
 
 // Local channel subset. Membership alone never grants transmit permission.
@@ -20,7 +20,7 @@ impl Band {
 
     pub fn channels(self) -> &'static [u8] {
         match self {
-            Self::Low => &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            Self::Low => &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
             Self::High => &[36, 40, 44, 48, 149, 153, 157, 161, 165],
         }
     }
@@ -136,7 +136,7 @@ fn ack_mask(basic: u8, mandatory: u8) -> u8 {
 // exclude association. Validate frame and channel before reporting reception.
 #[derive(Clone, Copy)]
 pub struct Advertisement<'a> {
-    frame: &'a [u8],
+    pub(super) frame: &'a [u8],
     pub(super) bssid: [u8; 6],
     pub ssid: &'a [u8],
     channel: u16,
@@ -160,7 +160,7 @@ pub fn advertisement(data: &[u8], channel: u16) -> Option<Advertisement<'_>> {
         let bytes = ies.get(2..2 + size)?;
         match ies[0] {
             0 => {
-                if ssid.is_some() || size > 32 || bytes.iter().all(|&b| b == 0) {
+                if ssid.is_some() || size > 32 {
                     return None;
                 }
                 ssid = Some(bytes);
@@ -191,11 +191,18 @@ pub fn beacon(data: &[u8], (channel, dbm): (u16, i16)) -> Option<Beacon> {
 }
 
 impl Advertisement<'_> {
+    pub fn hidden(&self) -> bool {
+        self.ssid.iter().all(|&b| b == 0)
+    }
+
     pub fn private(&self) -> bool {
         self.frame[34] & 16 != 0
     }
 
     pub fn eligible(self, dbm: i16) -> Option<Beacon> {
+        if self.hidden() {
+            return None;
+        }
         let Self {
             frame: f,
             bssid,
@@ -458,7 +465,7 @@ impl Beacon {
         }
         addr.checked_add(59 + frame.len() as u32)
             .ok_or("TX beyond DMA32")?;
-        let mut cmd = [0; SLOT_BYTES];
+        let mut cmd = vec![0; SLOT_BYTES].into_boxed_slice();
         cmd[..4].copy_from_slice(&[0x1c, 0, slot, QUEUE]);
         cmd[4..6].copy_from_slice(&(frame.len() as u16).to_le_bytes());
         put(&mut cmd, 8, 0x3008); // ACK, BT disable, firmware sequence
@@ -493,12 +500,12 @@ impl Beacon {
 
 impl Drop for Tx {
     fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.cmd);
+        zeroize::Zeroize::zeroize(&mut self.cmd[..]);
     }
 }
 pub const SLOT_BYTES: usize = 2048;
 pub struct Tx {
-    pub cmd: [u8; SLOT_BYTES],
+    pub cmd: Box<[u8]>,
     pub tfd: [u8; 128],
     pub count: [u8; 2],
 }

@@ -159,7 +159,7 @@ fn attempt(
         Err(StopError::Contained(why)) => {
             log(&format!("wifi: stop failed: {why}"));
             #[cfg(feature = "lab-https")]
-            desktop::retire_session();
+            desktop::quarantine();
             return Err("PCI master off, DMA arena retained".into());
         }
         Err(fault) => return Err(fault),
