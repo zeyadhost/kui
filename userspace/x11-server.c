@@ -1423,8 +1423,19 @@ static void process_raw_key(int key) {
     else raw_keys_down[code/8]&=~(1u<<(code%8));
     unsigned bit=key_modifier_bit(code);
     if (bit) {
-        if (press) raw_modifier_state|=bit;
-        else raw_modifier_state&=~bit;
+        if (press) {
+            raw_modifier_state|=bit;
+        } else {
+            /* Left and right variants share one bit; only clear it once no
+               key feeding it is still held. */
+            static const int modcodes[]={50,62,37,105,64,108,133,134};
+            int still=0;
+            for (int i=0;i<8;i++)
+                if (key_modifier_bit(modcodes[i])==bit
+                    && (raw_keys_down[modcodes[i]/8]>>(modcodes[i]%8))&1)
+                    still=1;
+            if (!still) raw_modifier_state&=~bit;
+        }
     }
     if (press) {
         if (!bit) {
