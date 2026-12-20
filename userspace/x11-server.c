@@ -1138,8 +1138,9 @@ static int frame_part(Window *f,int x,int y,int *mode) {
 }
 static void resize_client_events(Window *w,int nw,int nh,int notify) {
     if (!w || nw<1||nh<1||nw>SW*2||nh>SH*2) return;
+    int ow=w->w, oh=w->h;
     w->w=(uint16_t)nw; w->h=(uint16_t)nh;
-    alloc_pixels(w);
+    resize_pixels(w,ow,oh);
     update_frame_size(w);
     if (notify) {
         send_configure(w);
@@ -1224,7 +1225,7 @@ static void process_button_press(Window *target,int button) {
             }
         }
     }
-    if (f && (mode==2 || frame_part(f,pointer_x,pointer_y,&mode))) {
+    if (button==1 && f && (mode==2 || frame_part(f,pointer_x,pointer_y,&mode))) {
         if (mode==3) {
             Window *cw=window_at(f->clientwin);
             if (cw) {
@@ -1233,7 +1234,7 @@ static void process_button_press(Window *target,int button) {
                 int proto=0;
                 if (p) for (uint32_t i=0;i+4<=p->bytes;i+=4) if (ru32(p->data+i)==del) proto=1;
                 if (proto) {
-                    uint8_t e[32]={0}; e[0]=33; wi16(e+2,event_seq(cw)); wu32(e+4,cw->id); wu32(e+8,atom_wm_protocols);
+                    uint8_t e[32]={0}; e[0]=33; e[1]=32; wi16(e+2,event_seq(cw)); wu32(e+4,cw->id); wu32(e+8,atom_wm_protocols);
                     wu32(e+12,del); wu32(e+16,server_time);
                     send_event(cw->owner,e);
                 } else if (cw->owner>=0) close_client(cw->owner);
@@ -1407,6 +1408,9 @@ static unsigned key_modifier_bit(int code) {
     return 0;
 }
 static uint8_t raw_keys_down[32];
+static int repeat_code;
+static unsigned repeat_state;
+static uint32_t repeat_due;
 static void process_raw_key(int key) {
     int scan=key&0x7f;
     int press=(key&KUI_RAW_PRESSED)!=0;
@@ -1422,6 +1426,15 @@ static void process_raw_key(int key) {
     if (bit) {
         if (press) raw_modifier_state|=bit;
         else raw_modifier_state&=~bit;
+    }
+    if (press) {
+        if (!bit) {
+            repeat_code=code;
+            repeat_state=state;
+            repeat_due=server_time+400;
+        }
+    } else if (code==repeat_code) {
+        repeat_code=0;
     }
 }
 static void poll_kui_input(void) {
@@ -1855,6 +1868,10 @@ static void handle_window_request(Client *c,uint8_t op,uint8_t data,const uint8_
     case 7: { /* ReparentWindow */
         Window *w=window_at(ru32(r+4)), *p=window_at(ru32(r+8));
         if (!w||!p||w->id==ROOT_ID) { send_error(c,w?3:3,op,0,ru32(r+4)); return; }
+        int cyclic=(p==w);
+        for (Window *a=window_at(p->parent); a && a->id!=ROOT_ID && !cyclic; a=window_at(a->parent))
+            if (a==w) cyclic=1;
+        if (cyclic) { send_error(c,3,op,0,ru32(r+8)); return; }
         w->parent=p->id; w->x=rs16(r+12); w->y=rs16(r+14); send_reparent(w); dirty=1;
         break;
     }
@@ -2016,7 +2033,9 @@ static void handle_window_request(Client *c,uint8_t op,uint8_t data,const uint8_
         uint32_t atom=ru32(r+8),type=ru32(r+12),count=ru32(r+20);
         uint8_t format=r[16];
         if (format!=8&&format!=16&&format!=32) { send_error(c,2,op,0,format); return; }
-        uint32_t bytes=count*(format/8);
+        uint64_t wide=(uint64_t)count*(format/8);
+        if (wide>1u<<20) { send_error(c,16,op,0,atom); return; }
+        uint32_t bytes=(uint32_t)wide;
         if (n<24+pad4(bytes)) { send_error(c,16,op,0,atom); return; }
         if (change_prop(w,atom,type,format,data,r+24,bytes)) send_error(c,11,op,0,atom);
         break;
@@ -2825,6 +2844,10 @@ int main(int argc,char **argv) {
         for (int i=0;i<MAX_CLIENTS;i++) if (clients[i].active && clients[i].outpos<clients[i].outlen) flush_client(i);
         realize_pending_frames();
         poll_kui_input();
+        if (repeat_code && server_time>=repeat_due) {
+            send_key_input(key_target(),1,repeat_code,repeat_state);
+            repeat_due=server_time+30;
+        }
         poll_surface_viewport();
         if (dirty) present_screen();
     }
