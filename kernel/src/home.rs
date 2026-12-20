@@ -81,7 +81,10 @@ impl Node {
         self.asset.unwrap_or(&self.data)
     }
     fn dir(&self) -> bool {
-        self.mode & DIR != 0
+        // Compare the type bits exactly: a unix socket node is
+        // 0o140000, which includes the 0o40000 bit numerically but is
+        // not a directory for unlink/rebind or open purposes.
+        self.mode & 0o170000 == DIR
     }
     fn check(&self, uid: u32, bits: u32) -> Result<()> {
         let shift = if uid == self.uid {
