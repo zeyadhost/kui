@@ -109,7 +109,9 @@ with tempfile.TemporaryDirectory() as tmp:
         assert panel > 3000 and menu_text > 20, ('X root menu did not render', panel, menu_text)
         xt.button(rpc, True)
         xt.button(rpc, False)
-        time.sleep(2)
+        # Exit is a graceful close now: the session stays up while clients
+        # finish, and stragglers are disconnected at a two second grace.
+        time.sleep(4)
         exited = snap('x11-exit')
         checker = xt.count_box(exited, (700, 40, 1200, 650), lambda r, g, b: (r, g, b) in ((0x27, 0x32, 0x40), (0x22, 0x2c, 0x38)))
         assert checker < 1000, ('X11 server did not exit back to the kui desktop', checker)
