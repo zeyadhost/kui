@@ -68,13 +68,10 @@ impl TaskSlot {
                 let bytes = w * h * 4;
                 let mut data = Vec::new();
                 data.try_reserve_exact(bytes).map_err(|_| -12i64)?;
-                let dst = unsafe {
-                    core::slice::from_raw_parts_mut(data.as_mut_ptr(), bytes)
-                };
-                if !image.copy_from_user(f.rsi, dst) {
+                data.resize(bytes, 0);
+                if !image.copy_from_user(f.rsi, &mut data) {
                     return Err(vfs::EFAULT);
                 }
-                unsafe { data.set_len(bytes) };
                 let pixels = Arc::new(data);
                 if let Some(surface) = slot {
                     surface.size = size;
