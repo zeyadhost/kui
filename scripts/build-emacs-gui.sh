@@ -9,7 +9,12 @@ bash scripts/build-tools.sh
 # in several artifacts. Build in a fixed canonical root so independent
 # checkouts compile the same bytes instead of embedding the clone path.
 CANON=/tmp/kui-x11-build
+if [ -e "$CANON" ] && [ ! -O "$CANON" ]; then
+    echo "error: $CANON exists and is not owned by this user; refusing to reuse it" >&2
+    exit 1
+fi
 mkdir -p "$PWD/build/x11" "$CANON/bin" "$CANON/work"
+chmod 700 "$CANON" 2>/dev/null || true
 ln -sfn "$PWD/build/tools/sdk" "$CANON/sdk"
 cat >"$CANON/bin/musl-gcc" <<'EOF'
 #!/bin/bash
