@@ -686,3 +686,55 @@ fn boot_console_wraps_local_rows_and_preserves_public_redactions() {
     expected.draw_text(8, 72, "[redacted]", 0xc0c0c0, false);
     assert_eq!(&screen.back[24 * 256..], &expected.back[24 * 256..]);
 }
+
+#[test]
+fn wat_atlases_use_the_notebook_fonts_and_fit_their_twenty_pixel_line() {
+    fn render(face: TextFace, text: &str, bold: bool, scale: i32) -> Vec<u32> {
+        let mut fb = fb();
+        fb.back.fill(0);
+        fb.set_text_face(face);
+        if scale == 1 {
+            fb.draw_text(8, 20, text, 0xffffff, bold);
+        } else {
+            fb.draw_text_scaled(8, 20, text, 0xffffff, scale);
+        }
+        fb.back
+    }
+
+    for face in [TextFace::Wat, TextFace::WatTitle, TextFace::WatMono] {
+        assert_eq!(face.line_height(), 20);
+        for bold in [false, true] {
+            let image = render(face, "wat → ✓", bold, 1);
+            assert!(image[..(20 * 256) as usize].iter().all(|p| *p == 0));
+            assert!(image[((20 + face.line_height()) * 256) as usize..]
+                .iter()
+                .all(|p| *p == 0));
+            assert!(image.iter().any(|p| *p != 0));
+        }
+        assert_ne!(render(face, "wat?", false, 1), render(TextFace::Terminal, "wat?", false, 1));
+    }
+    assert_ne!(
+        render(TextFace::WatMono, "cd /home/sketch", true, 1),
+        render(TextFace::Terminal, "cd /home/sketch", true, 1)
+    );
+    assert_eq!(
+        TextFace::WatTitle.advance('w', false),
+        TextFace::WatTitle.advance('w', true)
+    );
+    let scaled = render(TextFace::WatTitle, "Fixed", false, 2);
+    assert!(scaled[..(20 * 256) as usize].iter().all(|p| *p == 0));
+    assert!(scaled[((20 + 2 * TextFace::WatTitle.line_height()) * 256) as usize..]
+        .iter()
+        .all(|p| *p == 0));
+}
+
+#[test]
+fn wat_proportional_title_falls_back_to_one_x_when_needed() {
+    let title = "Command arguments were unexpected";
+    let face = TextFace::WatTitle;
+    let measured = face.measure(title, false);
+    assert!(measured > 300 && measured * 2 > 600);
+    assert_eq!(face.fitting_scale(title, 600, 2), 1);
+    assert_eq!(face.fitting_scale("Fixed", 600, 2), 2);
+    assert!(face.measure(title, false) <= 600);
+}

@@ -1,10 +1,10 @@
 """Check graphical file controls and verify their effects from the native shell."""
-from pathlib import Path
 import runpy
 import shutil
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 rows = runpy.run_path("scripts/terminal-cells.py")["rows"]
@@ -25,13 +25,13 @@ def pixel(frame, x, y, expected):
 
 def move(x, y):
     rpc("input-send-event", events=[
-        dict(type="abs", data=dict(axis="x", value=(left+x)*32767//1279)),
-        dict(type="abs", data=dict(axis="y", value=(top+y)*32767//719))])
+        {"type": "abs", "data": {"axis": "x", "value": (left+x)*32767//1279}},
+        {"type": "abs", "data": {"axis": "y", "value": (top+y)*32767//719}}])
     time.sleep(.2)
 
 
 def button(down):
-    rpc("input-send-event", events=[dict(type="btn", data=dict(button="left", down=down))])
+    rpc("input-send-event", events=[{"type": "btn", "data": {"button": "left", "down": down}}])
     time.sleep(.2)
 
 

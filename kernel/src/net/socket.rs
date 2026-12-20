@@ -79,7 +79,7 @@ pub fn open(stream: bool, nonblock: bool) -> Result<Handle, i64> {
     list.push(Arc::downgrade(&h));
     Ok(h)
 }
-pub fn bind(handle: &Handle, addr: Address) -> Result<i64, i64> {
+pub fn bind(handle: &Handle, addr: Address, uid: u32) -> Result<i64, i64> {
     if addr.ip != [0; 4] && addr.ip != local_ip() {
         return Err(-99);
     }
@@ -91,7 +91,10 @@ pub fn bind(handle: &Handle, addr: Address) -> Result<i64, i64> {
     if addr.port == 0 {
         return Ok(0);
     }
-    if addr.port < 1024 || (49152..61000).contains(&addr.port) {
+    // Only the local kui account can serve SSH. Keep all other low ports
+    // and the kernel's ephemeral range reserved.
+    let ssh = uid == 1000 && sock.stream && addr.port == 22;
+    if (addr.port < 1024 && !ssh) || (49152..61000).contains(&addr.port) {
         return Err(-13);
     }
     if !available(&list, addr.port, sock.stream, Some(handle)) {

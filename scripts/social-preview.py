@@ -1,9 +1,9 @@
 """Render the kui social preview with Pillow and Chrome (override with CHROME)."""
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 
 from PIL import Image, PngImagePlugin
 

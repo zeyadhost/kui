@@ -58,9 +58,39 @@ fn put_addr(img: &UserImage, ptr: u64, len: u64, addr: Address) -> Result<(), i6
     put(img, ptr, len, &bytes)?;
     img.copy_to_user(len, &16u32.to_le_bytes()).ok_or(EFAULT)
 }
+fn task_terminal_stdin(task: &TaskSlot) -> Option<usize> {
+    task.tty
+        .as_ref()
+        .filter(|tty| tty.binding.input)
+        .map(|_| task.stdin.len() - task.stdin_offset)
+}
+
+// Terminal stdin is a blocking interactive input, while a background Linux
+// program's finite stdin behaves like a byte stream that reaches EOF. Keep
+// interactive input not-ready until bytes are queued and preserve EOF polling
+// for non-terminal input, including descriptors duplicated away from fd zero.
+fn poll_fd(
+    files: &Files,
+    fd: u64,
+    events: i16,
+    pipes: &Pipes,
+    terminal_stdin: Option<usize>,
+) -> Result<i16, i64> {
+    if files.stdio(fd) == Some(0) {
+        return Ok(if terminal_stdin == Some(0) { 0 } else { events & 1 });
+    }
+    files.poll(fd, events, pipes)
+}
+
 // Linux pollfd is eight bytes. Negative descriptors are ignored, as in
-// musl's parallel DNS query loop. Sleep via the normal network pump.
-fn poll_fds(img: &UserImage, files: &Files, f: &TrapFrame) -> Result<i64, i64> {
+// musl's parallel DNS query loop. Sleep and recheck through the normal pump.
+fn poll_fds(
+    img: &UserImage,
+    files: &Files,
+    pipes: &Pipes,
+    terminal_stdin: Option<usize>,
+    f: &TrapFrame,
+) -> Result<i64, i64> {
     if f.rsi > 256 {
         return Err(EINVAL);
     }
@@ -75,19 +105,105 @@ fn poll_fds(img: &UserImage, files: &Files, f: &TrapFrame) -> Result<i64, i64> {
         let events = i16::from_le_bytes([b[4], b[5]]);
         let status = if fd < 0 {
             0
-        } else if let Some(h) = files.inet(fd as u64) {
-            h.lock().poll(events)
-        } else if files.local_handle(fd as u64).is_some() {
-            events & 5
-        } else if !files.valid(fd as u64) {
-            32
         } else {
-            return Err(-95);
+            poll_fd(files, fd as u64, events, pipes, terminal_stdin).unwrap_or(32)
         };
         img.copy_to_user(p + 6, &status.to_le_bytes())
             .ok_or(EFAULT)?;
         if status != 0 {
             ready += 1;
+        }
+    }
+    Ok(ready)
+}
+
+type FdBits = [u8; 128];
+fn fd_bits(img: &UserImage, ptr: u64, len: usize) -> Result<FdBits, i64> {
+    let mut bits = [0; 128];
+    if ptr != 0 && len != 0 && !img.copy_from_user(ptr, &mut bits[..len]) {
+        return Err(EFAULT);
+    }
+    Ok(bits)
+}
+fn bit(bits: &FdBits, fd: u64) -> bool {
+    bits[(fd / 8) as usize] & (1 << (fd % 8)) != 0
+}
+fn set_bit(bits: &mut FdBits, fd: u64) {
+    bits[(fd / 8) as usize] |= 1 << (fd % 8);
+}
+fn select_timeout(img: &UserImage, f: &TrapFrame) -> Result<Option<u64>, i64> {
+    if f.r8 == 0 {
+        return Ok(None);
+    }
+    let mut b = [0; 16];
+    if !img.copy_from_user(f.r8, &mut b) {
+        return Err(EFAULT);
+    }
+    let secs = i64::from_le_bytes(b[..8].try_into().unwrap());
+    let usecs = i64::from_le_bytes(b[8..].try_into().unwrap());
+    if secs < 0 || !(0..1_000_000).contains(&usecs) {
+        return Err(EINVAL);
+    }
+    Ok(Some(
+        (secs as u64)
+            .saturating_mul(1000)
+            .saturating_add((usecs as u64).saturating_add(999) / 1000),
+    ))
+}
+// x86-64 select bitmaps use the same little-endian bit order as Linux.
+// Input sets are only overwritten when the syscall is about to return;
+// a descheduled waiter can therefore re-read them unchanged.
+fn select_fds(
+    img: &UserImage,
+    files: &Files,
+    pipes: &Pipes,
+    terminal_stdin: Option<usize>,
+    f: &TrapFrame,
+    expired: bool,
+) -> Result<i64, i64> {
+    if f.rdi > 1024 {
+        return Err(EINVAL);
+    }
+    let len = f.rdi.div_ceil(64) as usize * 8;
+    let read_in = fd_bits(img, f.rsi, len)?;
+    let write_in = fd_bits(img, f.rdx, len)?;
+    let error_in = fd_bits(img, f.r10, len)?;
+    let mut read_out = [0; 128];
+    let mut write_out = [0; 128];
+    let mut error_out = [0; 128];
+    let mut ready = 0;
+    for fd in 0..f.rdi {
+        let want_read = bit(&read_in, fd);
+        let want_write = bit(&write_in, fd);
+        let want_error = bit(&error_in, fd);
+        if !want_read && !want_write && !want_error {
+            continue;
+        }
+        let events = i16::from(want_read) | i16::from(want_write) << 2 | i16::from(want_error) << 1;
+        let status = poll_fd(files, fd, events, pipes, terminal_stdin)?;
+        let hangup = status & (8 | 16) != 0;
+        if want_read && (status & 1 != 0 || hangup) {
+            set_bit(&mut read_out, fd);
+            ready += 1;
+        }
+        if want_write && (status & 4 != 0 || hangup) {
+            set_bit(&mut write_out, fd);
+            ready += 1;
+        }
+        if want_error && status & 2 != 0 {
+            set_bit(&mut error_out, fd);
+            ready += 1;
+        }
+    }
+    if len > 0 && (ready != 0 || expired) {
+        if f.rsi != 0 {
+            img.copy_to_user(f.rsi, &read_out[..len]).ok_or(EFAULT)?;
+        }
+        if f.rdx != 0 {
+            img.copy_to_user(f.rdx, &write_out[..len]).ok_or(EFAULT)?;
+        }
+        if f.r10 != 0 {
+            img.copy_to_user(f.r10, &error_out[..len]).ok_or(EFAULT)?;
         }
     }
     Ok(ready)
@@ -101,7 +217,7 @@ fn transfer(
     retry: bool,
 ) -> Result<i64, i64> {
     if f.rax == 49 {
-        return socket::bind(h, address(img, f.rsi, f.rdx)?);
+        return socket::bind(h, address(img, f.rsi, f.rdx)?, files.uid);
     }
     if matches!(f.rax, 43 | 288) {
         let flags = if f.rax == 288 { f.r10 } else { 0 };
@@ -152,6 +268,22 @@ fn transfer(
                 }
                 img.copy_to_user(f.rsi, data).ok_or(EFAULT)
             })
+        }
+        54 => {
+            // setsockopt: kui sockets have no send buffers to tune, no Nagle
+            // and no reuse-address state. Accepting and ignoring keeps POSIX
+            // servers (Dropbear sets SO_REUSEADDR/TCP_NODELAY) portable
+            // without weakening the bind-time collision checks.
+            if !matches!((f.rsi, f.rdx), (1, 2) | (6, 1)) {
+                return Err(-92);
+            }
+            if f.r8 < 4 {
+                return Err(EINVAL);
+            }
+            if !img.copy_from_user(f.r10, &mut [0; 4]) {
+                return Err(EFAULT);
+            }
+            Ok(0)
         }
         47 => {
             // One scatter element and an optional sockaddr_in.
@@ -211,9 +343,17 @@ fn transfer(
 impl Scheduler {
     pub(super) fn inet_call(&mut self, f: &mut TrapFrame) -> Option<u64> {
         let rsp = f as *mut _ as u64;
-        let task = &mut self.tasks[self.current];
         if f.rax == 7 {
-            let result = poll_fds(task.image.as_ref()?, task.files.as_ref()?, f);
+            let result = {
+                let task = &self.tasks[self.current];
+                poll_fds(
+                    task.image.as_ref()?,
+                    task.files.as_ref()?,
+                    &self.pipes,
+                    task_terminal_stdin(task),
+                    f,
+                )
+            };
             let timeout = f.rdx as i32;
             if result == Ok(0) && timeout != 0 {
                 let until = if timeout < 0 {
@@ -226,9 +366,54 @@ impl Scheduler {
             f.rax = abi(result);
             return Some(rsp);
         }
+        if f.rax == 23 {
+            let task = &self.tasks[self.current];
+            let img = task.image.as_ref()?;
+            let timeout = match select_timeout(img, f) {
+                Ok(value) => value,
+                Err(error) => return Some(set_error(f, rsp, error)),
+            };
+            let result = select_fds(
+                img,
+                task.files.as_ref()?,
+                &self.pipes,
+                task_terminal_stdin(task),
+                f,
+                timeout == Some(0),
+            );
+            if result == Ok(0) && timeout != Some(0) {
+                let until = timeout.map_or(u64::MAX, |ms| pic_pit::uptime_ms().saturating_add(ms));
+                return Some(self.switch(rsp, TaskState::Inet(until)));
+            }
+            f.rax = abi(result);
+            return Some(rsp);
+        }
+        let task = &mut self.tasks[self.current];
         if f.rax == 41 {
             f.rax = abi(open(task.files.as_mut()?, f));
             return Some(rsp);
+        }
+        if matches!(f.rax, 44 | 45) {
+            let end = task
+                .files
+                .as_ref()
+                .map(|files| files.endpoints(f.rdi))
+                .and_then(|[read, write]| {
+                    if read.is_some() && write.is_some() {
+                        if f.rax == 44 { write } else { read }
+                    } else {
+                        None
+                    }
+                });
+            if let Some(end) = end {
+                // Pipe-backed socketpair ends transfer over the pipe pair.
+                // MSG_NOSIGNAL is a no-op: kui reports EPIPE without ever
+                // raising SIGPIPE, so the bit cannot change behavior.
+                if f.r10 & !(DONTWAIT | 0x4000) != 0 || f.r8 != 0 || f.r9 != 0 {
+                    return Some(set_error(f, rsp, -95));
+                }
+                return Some(self.pipe_io(f, end));
+            }
         }
         if !matches!(f.rax, 0 | 1 | 42..=52 | 54 | 55 | 288) {
             return None;
@@ -251,17 +436,21 @@ pub fn poll_inet() {
         socket::service();
         let now = pic_pit::uptime_ms();
         let mut sched = SCHED.lock();
+        let sched = &mut *sched;
         for task in &mut sched.tasks {
             let TaskState::Inet(deadline) = task.state else {
                 continue;
             };
             let f = unsafe { &mut *(task.saved_rsp as *mut TrapFrame) };
-            if f.rax == 7 {
-                let result = poll_fds(
-                    task.image.as_ref().unwrap(),
-                    task.files.as_ref().unwrap(),
-                    f,
-                );
+            if matches!(f.rax, 7 | 23) {
+                let img = task.image.as_ref().unwrap();
+                let files = task.files.as_ref().unwrap();
+                let terminal_stdin = task_terminal_stdin(task);
+                let result = if f.rax == 7 {
+                    poll_fds(img, files, &sched.pipes, terminal_stdin, f)
+                } else {
+                    select_fds(img, files, &sched.pipes, terminal_stdin, f, now >= deadline)
+                };
                 if result == Ok(0) && now < deadline {
                     continue;
                 }

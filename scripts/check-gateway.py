@@ -1,10 +1,7 @@
 """Guest pairing with disposable credentials only. --live uses the deployed relay."""
 import base64
-from hashlib import sha256
-from email.utils import formatdate
 import json
 import os
-from pathlib import Path
 import re
 import runpy
 import secrets
@@ -20,9 +17,15 @@ import time
 import urllib.error
 import urllib.request
 import zlib
+from email.utils import formatdate
+from hashlib import sha256
+from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import (
+    X25519PrivateKey,
+    X25519PublicKey,
+)
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
@@ -30,7 +33,8 @@ live = "--live" in sys.argv
 desktop_usb = "--desktop-usb" in sys.argv
 panel = "--desktop-panel" in sys.argv
 desktop_wifi = "--desktop-wifi" in sys.argv or desktop_usb or panel
-provider_keys = "--provider-keys" in sys.argv
+wat = "--wat" in sys.argv
+provider_keys = "--provider-keys" in sys.argv or wat
 # Optional regression for an idle first read longer than the normal 60 s stream wait.
 first_chunk_delay = 65 if "--slow-first-chunk" in sys.argv else 0
 if first_chunk_delay and not provider_keys:
@@ -69,7 +73,7 @@ def phone(code, encoded):
                info=b"kui-openui-key-v1").derive(shared)
     iv = os.urandom(12)
     ct = AESGCM(key).encrypt(iv, secret, code.encode())
-    return dict(eph=encode(eph.public_key().public_bytes_raw()), nonce=encode(iv), ct=encode(ct))
+    return {"eph": encode(eph.public_key().public_bytes_raw()), "nonce": encode(iv), "ct": encode(ct)}
 
 
 def relay(action, status, **params):
@@ -92,13 +96,13 @@ def live_vector():
     pub = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
     code = "6069S5G3"
     exp = int(time.time()) + 120
-    blob = dict(eph="3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08",
-                nonce="AAECAwQFBgcICQoL", ct="GTvDGDaa6UKLHF2lgIgCJ3vGtBzcK5dDG04P6nqPj9WnxQ")
+    blob = {"eph": "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08",
+            "nonce": "AAECAwQFBgcICQoL", "ct": "GTvDGDaa6UKLHF2lgIgCJ3vGtBzcK5dDG04P6nqPj9WnxQ"}
     relay("publish", 400, code=code, pub=pub, exp=exp+700)
     relay("publish", 400, code="00000000", pub=pub, exp=exp)
-    session = dict(code=code, pub=pub, exp=exp)
+    session = {"code": code, "pub": pub, "exp": exp}
     token = relay("publish", 200, **session)["token"]
-    owner = dict(code=code, token=token)
+    owner = {"code": code, "token": token}
     try:
         relay("publish", 409, **session)
         relay("fetch", 404, code=code, token=encode(os.urandom(32)))
@@ -108,7 +112,7 @@ def live_vector():
         relay("seal", 409, code=code, **blob)
         assert relay("fetch", 200, **owner) == blob
         relay("fetch", 404, **owner)
-    except Exception:
+    except Exception:  # noqa: BLE001 # release the pairing code on any failure, then re-raise
         try:
             relay("cancel", 204, **owner)
         finally:
@@ -144,7 +148,8 @@ def setup_menu():
 def advance_utc_during_pairing():
     # Start > Apps > System > Clock. A local RTC at UTC-01:00 moves
     # guest UTC forward an hour, well beyond the five-minute expiry.
-    keys("meta_l", "down", "ret", "up", "up", "ret")
+    # From the first app, wrap past Back and OpenUI 3D to System.
+    keys("meta_l", "down", "ret", "up", "up", "up", "ret")
     keys("tab", "left", "tab", "ret", "tab", "tab", "tab", "tab", "ret")
     read_clock = runpy.run_path("scripts/check-clock.py")["clock_rows"]
     # The settings commit can span several frames on a USB home.
@@ -167,7 +172,7 @@ def guest_pair():
             polling.clear()
             try:
                 path = snap("setup-" + state)
-                def row(y, width):
+                def row(y, width, path=path):
                     return subprocess.check_output([shutil.which("magick") or "convert", path,
                         "-crop", f"{width}x18+389+{y}", "-depth", "8", "gray:-"])
                 # The tip of the software pointer reaches y=378 at x=640.
@@ -560,11 +565,11 @@ def panel_input():
     tablet = ("-device", "usb-tablet,bus=xhci.0")
     def click(x, y):
         rpc("input-send-event", events=[
-            dict(type="abs", data=dict(axis="x", value=round(x * 32767 / 1279))),
-            dict(type="abs", data=dict(axis="y", value=round(y * 32767 / 719)))])
+            {"type": "abs", "data": {"axis": "x", "value": round(x * 32767 / 1279)}},
+            {"type": "abs", "data": {"axis": "y", "value": round(y * 32767 / 719)}}])
         time.sleep(.25)
         for down in (True, False):
-            rpc("input-send-event", events=[dict(type="btn", data=dict(button="left", down=down))])
+            rpc("input-send-event", events=[{"type": "btn", "data": {"button": "left", "down": down}}])
             time.sleep(.25)
 
     with boot(temp, "pointer", boot_iso=image, devices=devices+tablet, delay=.085,
@@ -812,7 +817,7 @@ def provision_tls():
         if desktop_wifi:
             actions.extend(["meter", "processes"])
         actions += ["dns", "ask", "desktop"]
-        for action in (["desktop"] if provider_keys else actions):
+        for action in (["wat", "forged"] if wat else ["desktop"] if provider_keys else actions):
             query, address = udp.recvfrom(1024)
             dns_name = b"\x03api\x0ctokenfactory\x06nebius\x03com" if provider_keys else b"\x02ok\x04test"
             assert query[12:] == dns_name + b"\x00\x00\x01\x00\x01"
@@ -851,7 +856,7 @@ def provision_tls():
                     channel.sendall(b"HTTP/1.1 400 Bad Request\r\nDate: "+date+b"\r\nContent-Length: 0\r\n\r\n")
                     req.close()
                     continue
-                if action in ("ask", "desktop", "meter", "processes"):
+                if action in ("ask", "desktop", "meter", "processes", "wat", "forged"):
                     assert path == b"/v1/chat/completions"
                     if not secrets.compare_digest(headers[b"authorization"], b"Bearer " + secret):
                         raise AssertionError("incorrect bearer")
@@ -860,11 +865,28 @@ def provision_tls():
                         assert data["model"] == "deepseek-ai/DeepSeek-V4.1-Flash-1017"
                     prompt = data["messages"][0]["content"]
                     assert data["stream"] and "OpenUI Lang" in prompt
-                    assert prompt == runpy.run_path("bridge/bridge.py")["SYSTEM_PROMPT"]
-                    assert Path("bridge/examples/dashboard.oui").read_text(encoding="utf-8") in prompt
-                    question = ("make a network meter" if action == "meter" else
-                                "show me what is running" if action == "processes" else "test window")
-                    assert data["messages"][1]["content"].endswith("User request: " + question)
+                    if wat:
+                        assert "Wat OpenUI Lang" in prompt
+                        assert len(data["messages"]) == 2
+                        assert data["messages"][1] == {"role": "user", "content": (
+                            "Command family: cd\nExit: 1\nDiagnostic: No such directory or permission denied\n"
+                            "Wat action: mkdir_and_rerun")}
+                        chunks = ['root = Screen([card])\ncard = FixCard("A missing directory",',
+                                  '"The parent exists, but there is no child yet.", [tip], [button])\n',
+                                  'tip = Text("Make the directory before entering it.")\n',
+                                  'change = Mutation("mkdir_and_rerun")\n',
+                                  'button = ActionButton(@Run(change))\n']
+                        if action == "forged":
+                            chunks.append('attack = FsWrite("/home/injected", "forbidden")\n')
+                    else:
+                        assert prompt == runpy.run_path("bridge/bridge.py")["SYSTEM_PROMPT"]
+                        assert Path("bridge/examples/dashboard.oui").read_text(encoding="utf-8") in prompt
+                        question = ("make a network meter" if action == "meter" else
+                                    "show me what is running" if action == "processes" else "test window")
+                        assert data["messages"][1]["content"].endswith("User request: " + question)
+                        chunks = ['root = Window("Sta', 'tus", 440, 280, [ok, warn])\n',
+                                  'ok = Callout("success", "Saved", "Stored on disk.")\n',
+                                  'warn = Callout("warning", "Low space", "Remove a saved tool.")']
                     if first_chunk_delay:
                         print(f"Holding first reply for {first_chunk_delay}s", flush=True)
                         time.sleep(first_chunk_delay)
@@ -903,12 +925,14 @@ def provision_tls():
                         send_part(tail)
                     else:
                         stream = b": comment\r\n\r\n"
-                        for chunk in ['root = Window("Sta', 'tus", 440, 280, [ok, warn])\n',
-                                      'ok = Callout("success", "Saved", "Stored on disk.")\n',
-                                      'warn = Callout("warning", "Low space", "Remove a saved tool.")']:
-                            if action != "ask":
+                        for chunk in chunks:
+                            if action == "desktop":
                                 chunk = chunk.replace('"warning"', '"error"')
                             stream += sse_chunk(chunk)
+                            if wat and chunk.startswith('"The parent'):
+                                send_part(stream)
+                                stream = b""
+                                assert partial.wait(12), "No intermediate card"
                         stream += b"data: [DONE]\n\n"
                         send_part(stream)
                     channel.sendall(b"0\r\n\r\n")
@@ -968,6 +992,50 @@ procs_partial = threading.Event()
 procs_resume = threading.Event()
 
 
+partial = threading.Event()
+
+
+def test_wat():
+    out = Path("build/wat")
+    out.mkdir(exist_ok=True)
+    log = temp / "request.log"
+
+    def stage(marker):
+        for _ in range(120):
+            if marker in log.read_bytes():
+                return
+            time.sleep(.08)
+        raise AssertionError("Wat did not reach " + marker.decode())
+
+    def capture(name):
+        time.sleep(.3)
+        path = snap(name)
+        shutil.copyfile(path, out / path.name)
+        return path.read_bytes()
+
+    keys("f3")
+    time.sleep(.4)
+    type_line("cd /home/localonly")
+    type_line("wat")
+    stage(b"wat: drawing model card")
+    first = capture("wat-streaming")
+    assert b"wat: guarded model card ready" not in log.read_bytes()
+    partial.set()
+    stage(b"wat: guarded model card ready")
+    assert first != capture("wat-model")
+    keys("esc")
+    type_line("cd /home/localonly")
+    type_line("wat")
+    stage(b"wat: sample ready")
+    capture("wat-guard-refusal")
+    assert served.wait(3)
+    assert log.read_bytes().count(b"wat: guarded model card ready") == 1
+    for forbidden in (b"localonly", b"wat: approved", b"KUI_PROMPT:", b"FsWrite", b"injected"):
+        assert forbidden not in log.read_bytes()
+    print("Wat rendered a partial card over local TLS, accepted the complete graph and refused a late FsWrite")
+
+
+
 def check_render(cmd):
     until = time.monotonic() + first_chunk_delay + 24
     while time.monotonic() < until:
@@ -975,7 +1043,7 @@ def check_render(cmd):
         pixels = subprocess.check_output([shutil.which("magick") or "convert", str(path), "-depth", "8", "rgb:-"])
         # Same rendered semantic bars as check-generated.py. Auto-placement
         # changes the origin between terminal and native Run submissions.
-        def bars(colour):
+        def bars(colour, pixels=pixels):
             rgb = bytes.fromhex(colour)*3
             return sum(pixels[i:i+9] == rgb and pixels[i+3840*32:i+3840*32+9] == rgb
                        for i in (m.start() for m in re.finditer(re.escape(rgb), pixels)))
@@ -1087,7 +1155,12 @@ if __name__ == "__main__":
             editor["verify_disk"](disk, "nebius", secret)
             with boot(temp, "request", boot_iso=image, devices=devices, delay=.105,
                       captures=temp) as (keys, snap):
-                test_ask()
+                if wat:
+                    test_wat()
+                else:
+                    test_ask()
+            if wat:
+                assert all(bad not in disk.read_bytes() for bad in (b"localonly", b"injected", b"A missing directory"))
             assert all(secret not in log.read_bytes() for log in temp.glob("*.log"))
             sys.exit(0)
         if panel:
@@ -1101,9 +1174,9 @@ if __name__ == "__main__":
             live_vector()
         elif not desktop_wifi:
             pairing_errors()
-        medium = dict(boot_iso=image)
+        medium = {"boot_iso": image}
         if desktop_usb:
-            medium = dict(boot_usb=image, boot_input=desktop_input)
+            medium = {"boot_usb": image, "boot_input": desktop_input}
             devices = devices[4:]
             before = image.read_bytes()
         for label, test in [("first", guest_pair), ("again", guest_check)]:

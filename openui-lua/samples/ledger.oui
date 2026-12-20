@@ -1,0 +1,27 @@
+$spent = 0
+$settled = 0
+$rate = 20
+$label = ""
+quarter = 25
+blocks = $spent / quarter
+running = blocks * quarter
+charge = @Round(running * $rate / 60)
+total = $settled + charge
+title = $label == "" ? "Session" : $label
+root = Window("Time ledger", 48, 14, [
+  TextField("Label", $label),
+  Row([Stat("Settled", $settled + " min"), Stat("Running", running + " min")]),
+  Progress(title, blocks, 12),
+  Text("Total " + total + " min at " + $rate + " per hour", "accent"),
+  Buttons([
+    Button("Add 25 min", Action([@Set($spent, $spent + quarter), @Set($label, $label == "" ? "Session" : $label)]), "primary"),
+    Button("Keep", Action([@Set($settled, $settled + charge), @Set($spent, 0), @Set($label, "")])),
+    Button("Discard", Action([@Set($spent, 0), @Set($label, "")]))
+  ]),
+  Buttons([
+    Button("Rate 20", Action([@Set($rate, 20)])),
+    Button("Rate 60", Action([@Set($rate, 60)])),
+    Button("Reset all", Action([@Reset($spent, $settled, $rate, $label)]))
+  ]),
+  Text($spent == 0 ? "Add a block, then Keep to settle it or Discard to drop it." : "Keep settles every running block at the current rate.", "muted")
+])

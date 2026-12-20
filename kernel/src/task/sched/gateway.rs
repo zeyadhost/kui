@@ -26,6 +26,9 @@ struct Channel {
     queue: VecDeque<String>,
     exit: Option<Exit>,
     fault_detail: Option<(u64, u64, u64, u64)>,
+    // Private Wat streams must never enter the general desktop evaluator.
+    wat: bool,
+    cards: VecDeque<String>,
     pairing: bool,
     cancelled: bool,
 }
@@ -34,6 +37,8 @@ static CHANNEL: Mutex<Channel> = Mutex::new(Channel {
     queue: VecDeque::new(),
     exit: None,
     fault_detail: None,
+    wat: false,
+    cards: VecDeque::new(),
     pairing: false,
     cancelled: false,
 });
@@ -49,6 +54,9 @@ pub fn take() -> (VecDeque<String>, Option<Exit>, Option<(u64, u64, u64, u64)>) 
             ch.fault_detail.take(),
         )
     })
+}
+pub fn take_cards() -> VecDeque<String> {
+    gdt_idt::without_interrupts(|| core::mem::take(&mut CHANNEL.lock().cards))
 }
 pub fn busy() -> bool {
     gdt_idt::without_interrupts(|| {
@@ -73,13 +81,18 @@ pub(super) fn claim(pid: u32) -> Result<(), i64> {
 pub(super) fn finish(task: &TaskSlot) {
     let mut ch = CHANNEL.lock();
     if ch.pid == Some(task.pid) {
-        ch.exit = Some(match (task.fault, task.process.signal, task.exit_code) {
-            (Some(vector), _, _) => Exit::Fault(vector),
-            (_, signal, _) if signal != 0 => Exit::Signal(signal),
-            (_, _, Some(code)) => Exit::Code(code),
-            _ => Exit::Killed,
-        });
-        ch.fault_detail = task.fault_detail;
+        if ch.wat {
+            ch.cards.push_back(String::from("EXIT"));
+            ch.wat = false;
+        } else {
+            ch.exit = Some(match (task.fault, task.process.signal, task.exit_code) {
+                (Some(vector), _, _) => Exit::Fault(vector),
+                (_, signal, _) if signal != 0 => Exit::Signal(signal),
+                (_, _, Some(code)) => Exit::Code(code),
+                _ => Exit::Killed,
+            });
+            ch.fault_detail = task.fault_detail;
+        }
         ch.pid = None;
         ch.pairing = false;
         ch.cancelled = false;
@@ -96,7 +109,12 @@ pub fn launch(cmd: &str, input: Vec<u8>) -> bool {
     };
     gdt_idt::without_interrupts(|| {
         let mut sched = SCHED.lock();
-        if busy() {
+        let wat = matches!(cmd, "wat" | "wat-nebius");
+        let unavailable = {
+            let ch = CHANNEL.lock();
+            ch.pid.is_some() || ch.exit.is_some() || (wat && !ch.cards.is_empty())
+        };
+        if unavailable {
             return false;
         }
         let Some(pid) = sched.spawn(
@@ -112,7 +130,7 @@ pub fn launch(cmd: &str, input: Vec<u8>) -> bool {
         let mut f = Files::new(None);
         f.local = true;
         f.gateway = true;
-        if cmd == "nebius" {
+        if matches!(cmd, "nebius" | "wat-nebius") {
             f.provider = Some(home::Provider::Nebius);
         }
         t.files = Some(f);
@@ -120,6 +138,7 @@ pub fn launch(cmd: &str, input: Vec<u8>) -> bool {
         t.stdin = input;
         let mut ch = CHANNEL.lock();
         ch.pid = Some(pid);
+        ch.wat = wat;
         ch.pairing = cmd == "pair";
         true
     })
@@ -145,12 +164,13 @@ pub(super) fn io(pid: u32, img: &UserImage, f: &TrapFrame) -> Result<i64, i64> {
             return Err(-22);
         }
         let mut ch = CHANNEL.lock();
+        let queue = if ch.wat { &mut ch.cards } else { &mut ch.queue };
         // Preserve room for one error and END under statement backpressure.
         let limit = if line == "KUI_END" { 64 } else if line.starts_with("KUI_ERR:") { 63 } else { 62 };
-        if ch.queue.len() >= limit {
+        if queue.len() >= limit {
             return Err(-11);
         }
-        ch.queue.push_back(String::from(line));
+        queue.push_back(String::from(line));
         return Ok(n as i64);
     }
     // ioctl(LOAD/STORE) copies at most a 32-byte wrapping key and one
@@ -209,6 +229,8 @@ pub(super) fn io(pid: u32, img: &UserImage, f: &TrapFrame) -> Result<i64, i64> {
             result.map(|_| 0)
         }
         0x4b15 => Ok(i64::from(CHANNEL.lock().cancelled)),
+        // Only launch() can mark this PID's channel as a Wat session.
+        0x4b18 => Ok(i64::from(CHANNEL.lock().wat)),
         // NET_INTERFACE returns only a fixed driver label, never MAC or SSID.
         0x4b17 => {
             let name = crate::net::gateway_interface().as_bytes();

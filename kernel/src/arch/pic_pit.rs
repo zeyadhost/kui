@@ -174,6 +174,10 @@ pub fn timer_hz() -> u32 {
     TIMER_HZ.load(Ordering::Relaxed)
 }
 
+pub fn resolution_ns() -> u64 {
+    PERIOD_NS.load(Ordering::Relaxed).max(1)
+}
+
 pub fn timer_driver() -> &'static str {
     if LAPIC_TIMER.get().is_some() {
         "lapic-timer"

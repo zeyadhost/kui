@@ -20,6 +20,7 @@ pub mod value;
 pub mod viewer;
 pub mod vm;
 pub mod widgets;
+pub mod wat;
 
 pub use ast::{ActionExpr, BinaryOp, Expr, Program, Statement, UnaryOp};
 pub use eval::{EvalResult, KernelHost, KernelMutation, Runtime, UiNode};

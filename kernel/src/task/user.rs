@@ -152,6 +152,10 @@ fn enable_nx() -> bool {
 pub(super) struct AddressSpace(u64);
 
 impl AddressSpace {
+    pub(super) fn cr3(&self) -> u64 {
+        self.0
+    }
+
     pub(super) fn map_fresh(&self, virt: u64, writable: bool, executable: bool) -> Option<u64> {
         let phys = pmm::alloc_user_frame()?;
         if paging::map_user_page(self.0, virt, phys, writable, executable) {

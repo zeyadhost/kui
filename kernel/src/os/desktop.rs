@@ -79,7 +79,7 @@ fn window_icon(style: ChromeStyle, kind: WindowKind, title: &str, name: Option<&
         WindowKind::Power(_) => IconKind::Power,
         #[cfg(feature = "lab-https")]
         WindowKind::Wifi => IconKind::Watch,
-        WindowKind::Desk(_) | WindowKind::Reddit => IconKind::Events,
+        WindowKind::Wat | WindowKind::Desk(_) | WindowKind::Reddit => IconKind::Events,
         WindowKind::Gateway => IconKind::Gateway,
         WindowKind::ControlPreview => IconKind::Computer,
         WindowKind::OpenUi | WindowKind::AppPreview => match app_icon(title) {
@@ -218,7 +218,7 @@ impl KuiOs {
         pointed: bool,
     ) -> WindowView {
         // Do not let a palette supplied by the same reply hide native consent.
-        let trusted = self.shell.windows[index].review.is_some() || matches!(self.shell.windows[index].kind, WindowKind::Reddit | WindowKind::Desk(_));
+        let trusted = self.shell.windows[index].review.is_some() || matches!(self.shell.windows[index].kind, WindowKind::Wat | WindowKind::Reddit | WindowKind::Desk(_));
         #[cfg(feature = "lab-https")]
         let trusted = trusted || self.shell.windows[index].kind == WindowKind::Wifi;
         let base = if trusted {
@@ -247,7 +247,7 @@ impl KuiOs {
                 WindowKind::Surface(_) | WindowKind::Terminal | WindowKind::Files | WindowKind::Viewer(_) => WindowFooter::ResizeOnly,
                 #[cfg(feature = "lab-https")]
                 WindowKind::Wifi => WindowFooter::None,
-                WindowKind::About | WindowKind::Desk(_) | WindowKind::Reddit => WindowFooter::None,
+                WindowKind::About | WindowKind::Wat | WindowKind::Desk(_) | WindowKind::Reddit => WindowFooter::None,
                 WindowKind::Run | WindowKind::Power(_) | WindowKind::Gateway
                     if controls.is_compact() => WindowFooter::ResizeOnly,
                 _ => WindowFooter::Status,
@@ -295,6 +295,9 @@ impl KuiOs {
                     let panel = Rect::new(chrome.body.x, chrome.body.y + chrome.body.h - h, chrome.body.w, h);
                     native.review(fb, panel, review);
                 }
+            }
+            WindowKind::Wat => {
+                if let Some(panel) = &self.wat { panel.draw(fb, chrome.body, &mut native); }
             }
             WindowKind::Reddit => self.reddit.draw(fb, chrome.body, &mut native, active),
             WindowKind::Gateway => self.draw_gateway_setup(fb, chrome.body, &mut native),

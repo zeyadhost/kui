@@ -144,7 +144,7 @@ fn run() -> Result<(), String> {
         println!("Wrote {output} ({} bytes)", bytes.len());
     } else {
         let job = ipp::submit(&output, media, &bytes)?;
-        println!("IPP accepted job {job}");
+        println!("IPP accepted job {}: {}", job.id, job.state);
     }
     println!(
         "{}x{} at 600 dpi, session {code}",

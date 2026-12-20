@@ -4,10 +4,11 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import struct
+from pathlib import Path
 
-from PIL import Image, ImageFont, features, __version__ as pillow_version
+from PIL import Image, ImageFont, features
+from PIL import __version__ as pillow_version
 
 SIZE = 13
 BASELINE = 12
