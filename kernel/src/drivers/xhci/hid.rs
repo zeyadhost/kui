@@ -174,6 +174,7 @@ struct InputEndpoint {
     ring: Ring,
     pending: u64,
     buttons: u8,
+    has_wheel: bool,
     keys: [u8; 6],
     modifiers: u8,
     super_held: bool,
@@ -208,7 +209,12 @@ impl InputEndpoint {
                 let axis = |i| {
                     u16::from_le_bytes([read_volatile(data.add(i)), read_volatile(data.add(i + 1))])
                 };
-                ps2::usb_absolute(axis(1), axis(3));
+                let wheel = if self.has_wheel && length >= 6 {
+                    read_volatile(data.add(5)) as i8
+                } else {
+                    0
+                };
+                ps2::usb_absolute(axis(1), axis(3), wheel);
             },
             DeviceKind::Mouse if length >= 3 => unsafe {
                 self.buttons = read_volatile(data) & 7;
@@ -498,7 +504,7 @@ impl XhciState {
         let mut last_index = 1;
         for spec in endpoints {
             let ring = Ring::new()?;
-            if matches!(spec.kind, DeviceKind::Tablet) {
+            let has_wheel = if matches!(spec.kind, DeviceKind::Tablet) {
                 // Only accept this absolute-pointer report layout. Avoid
                 // putting non-boot HID interfaces into keyboard mode.
                 let Some(report) =
@@ -507,18 +513,29 @@ impl XhciState {
                     continue;
                 };
                 let axes=b"\x09\x30\x09\x31\x15\x00\x26\xff\x7f\x35\x00\x46\xff\x7f\x75\x10\x95\x02\x81\x02";
-                if !report.starts_with(b"\x05\x01\x09\x02\xa1\x01")
-                    || !report.windows(axes.len()).any(|s| s == axes)
-                    || report.contains(&0x85)
+                let Some(axes_pos) = report.windows(axes.len()).position(|s| s == axes) else {
+                    continue;
+                };
+                if !report.starts_with(b"\x05\x01\x09\x02\xa1\x01") || report.contains(&0x85) {
+                    continue;
+                }
+                let tail = &report[axes_pos + axes.len()..];
+                let tail = tail.strip_prefix(b"\x05\x01").unwrap_or(tail);
+                tail.strip_prefix(b"\x09\x38\x15\x81\x25\x7f")
+                    .map(|rest| rest.strip_prefix(b"\x35\x00\x45\x00").unwrap_or(rest))
+                    .is_some_and(|rest| {
+                        rest.starts_with(b"\x75\x08\x95\x01\x81\x06")
+                            || rest.starts_with(b"\x95\x01\x75\x08\x81\x06")
+                    })
+            } else {
+                if self
+                    .control(device, [0x21, 0x0B, 0, 0, spec.interface, 0, 0, 0])
+                    .is_none()
                 {
                     continue;
                 }
-            } else if self
-                .control(device, [0x21, 0x0B, 0, 0, spec.interface, 0, 0, 0])
-                .is_none()
-            {
-                continue;
-            }
+                false
+            };
             self.make_endpoint_context(device, spec.index, &ring, spec.packet, spec.interval);
             add_flags |= 1u32 << spec.index;
             last_index = last_index.max(spec.index);
@@ -527,6 +544,7 @@ impl XhciState {
                 ring,
                 pending: 0,
                 buttons: 0,
+                has_wheel,
                 keys: [0; 6],
                 modifiers: 0,
                 super_held: false,

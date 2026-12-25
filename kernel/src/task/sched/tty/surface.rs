@@ -20,6 +20,7 @@ pub struct Input {
 pub(super) struct Surface {
     pixels: Arc<Vec<u8>>,
     input: Input,
+    wheel: i32,
     themed: bool,
     raw_input: bool,
     keys: alloc::collections::VecDeque<i32>,
@@ -87,6 +88,7 @@ impl TaskSlot {
                             press: [-1, -1],
                             wheel: 0,
                         },
+                        wheel: 0,
                         themed: false,
                         raw_input: false,
                         keys: alloc::collections::VecDeque::new(),
@@ -133,30 +135,36 @@ impl TaskSlot {
                 let key = surface.keys.front().copied().unwrap_or(0);
                 let raw_key = surface.raw_keys.front().copied().unwrap_or(0) as i32;
                 let modifiers = i32::from(crate::drivers::ps2::modifiers());
-                let bytes = [
-                    x,
-                    y,
-                    buttons,
-                    key,
-                    surface.input.flags,
-                    px,
-                    py,
-                    raw_key,
-                    modifiers,
-                    surface.input.wheel,
-                ]
-                .map(i32::to_le_bytes);
-                let words = match f.rdi {
-                    6 => 7,
-                    7 => 10,
-                    _ => 4,
+                let wheel = surface.wheel;
+                let words: &[i32] = match f.rdi {
+                    6 => &[x, y, buttons, key, surface.input.flags, px, py, wheel],
+                    7 => &[
+                        x,
+                        y,
+                        buttons,
+                        key,
+                        surface.input.flags,
+                        px,
+                        py,
+                        raw_key,
+                        modifiers,
+                        wheel,
+                    ],
+                    _ => &[x, y, buttons, key],
                 };
+                let mut bytes = [0u8; 40];
+                for (i, w) in words.iter().enumerate() {
+                    bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+                }
                 image
-                    .copy_to_user(f.rsi, bytes[..words].as_flattened())
+                    .copy_to_user(f.rsi, &bytes[..words.len() * 4])
                     .ok_or(vfs::EFAULT)?;
                 surface.themed |= f.rdi >= 6;
                 surface.raw_input |= f.rdi == 7;
                 surface.keys.pop_front();
+                if f.rdi >= 6 {
+                    surface.wheel = 0;
+                }
                 if f.rdi == 7 {
                     surface.raw_keys.pop_front();
                 }
@@ -219,7 +227,13 @@ pub fn frame(
     with_task(pid, |t| {
         let s = t.tty.as_mut()?.surfaces.get_mut(id as usize)?.as_mut()?;
         s.viewport = viewport;
-        s.input = input(s.size, s.themed);
+        let next = input(s.size, s.themed);
+        if next.flags & FOCUSED != 0 {
+            s.wheel = s.wheel.saturating_add(next.wheel).clamp(-64, 64);
+        } else {
+            s.wheel = 0;
+        }
+        s.input = next;
         Some(s.pixels.clone())
     })?
 }
@@ -274,6 +288,7 @@ impl Surface {
             }
         }
         self.input.pointer = [-1, -1, 0];
+        self.wheel = 0;
     }
 }
 

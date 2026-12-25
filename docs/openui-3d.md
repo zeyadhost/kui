@@ -13,7 +13,7 @@ openui3d --check /path/to/scene.oui /tmp/frame.ppm
 openui3d --backend cpu
 ```
 
-With no file, the app loads `/usr/share/openui3d/desk-fan.oui`, `heat-pump.oui`, and `primitives.oui`. **N** switches scenes. **Tab** moves keyboard focus through overlay controls; **Enter** activates the focused control and the arrow keys adjust sliders or choices while focus is active. Drag or use the arrow keys to orbit, **+** and **-** zoom, **Space** pauses, **W** toggles wireframe when the scene exports `$wire`, **R** resets the view, and **Esc** or **Q** exits. Clickable parts highlight and run their `onClick` action.
+With no file, the app loads `/usr/share/openui3d/desk-fan.oui`, `heat-pump.oui`, and `primitives.oui`. **N** switches scenes. **Tab** moves keyboard focus through overlay controls; **Enter** activates the focused control and the arrow keys adjust sliders or choices while focus is active. Drag or use the arrow keys to orbit, scroll the mouse wheel or press **+** and **-** to zoom, **Space** pauses, **W** toggles wireframe when the scene exports `$wire`, **R** resets the view, and **Esc** or **Q** exits. Clickable parts highlight and run their `onClick` action.
 
 `--check` is the deterministic validation path. It parses and renders without opening a kui window, prints statement/triangle/object/control counts, and can write a binary PPM reference frame.
 
@@ -64,7 +64,7 @@ Useful options include `rotate` in degrees, `scale`, `hidden`, `pulse`, `outline
 
 ## Renderer
 
-The CPU path includes a perspective orbit camera, transform hierarchy, procedural mesh generation, near-plane clipping, backface culling, a floating-point depth buffer, perspective-correct Gouraud interpolation, two-light diffuse shading, specular highlights, transparent blending, wireframe rendering, screen-space picking for hover/click, animated flow particles, viewport-constrained labels, HUD, and overlay hit testing. The current kui surface input API has no wheel channel, so zoom is keyboard-driven rather than wheel-driven. Mesh and pixel storage use fixed preallocated arenas; the animation loop does not allocate per frame. Interactive rendering is paced at 60 FPS for capture; the HUD shows `presented/headroom FPS triangles`, where headroom is estimated from measured CPU render cycles rather than claimed as a guaranteed uncapped frame rate. The desktop window title is synchronized as `OpenUI 3D — scene` through the kui surface title ABI.
+The CPU path includes a perspective orbit camera, transform hierarchy, procedural mesh generation, near-plane clipping, backface culling, a floating-point depth buffer, perspective-correct Gouraud interpolation, two-light diffuse shading, specular highlights, transparent blending, wireframe rendering, screen-space picking for hover/click, animated flow particles, viewport-constrained labels, HUD, and overlay hit testing. Zoom responds to both mouse-wheel deltas delivered through `kui_poll_window` and the **+** / **-** keys. Mesh and pixel storage use fixed preallocated arenas; the animation loop does not allocate per frame. Interactive rendering is paced at 60 FPS for capture; the HUD shows `presented/headroom FPS triangles`, where headroom is estimated from measured CPU render cycles rather than claimed as a guaranteed uncapped frame rate. The desktop window title is synchronized as `OpenUI 3D — scene` through the kui surface title ABI.
 
 Current simplifications are deliberate: shadows are represented by scene composition and dark contact-colored geometry rather than a shadow map, text uses kui's 8 × 16 bitmap font, `Select`/`Tabs` cycle choices on click rather than opening a popup, and transparent surfaces use a single unsorted pass. Triangle storage is capped at 24,576 triangles per frame and overflows are reported by `--check`.
 
@@ -75,4 +75,4 @@ python3 scripts/test-openui3d.py       # host parser/reference checks
 make check-openui-3d                    # final ISO, QEMU interaction and framebuffer checks
 ```
 
-The QEMU test launches from Terminal, captures animation, orbit, slider, toggle, part-click, scene-switch and clean-exit evidence under `build/openui-3d/`.
+The QEMU test launches from Terminal, captures animation, orbit, mouse-wheel zoom, slider, toggle, part-click, scene-switch and clean-exit evidence under `build/openui-3d/`.

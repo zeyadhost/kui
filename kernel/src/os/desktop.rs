@@ -214,6 +214,7 @@ impl KuiOs {
         fb: &mut Framebuffer,
         index: usize,
         mouse: MouseState,
+        wheel: i32,
         active: bool,
         pointed: bool,
     ) -> WindowView {
@@ -327,6 +328,7 @@ impl KuiOs {
                     press: self.shell.pressed
                         .filter(|(window, _, _)| *window == id && mouse.left)
                         .map(|(_, x, y)| (x, y)),
+                    wheel: if active && self.shell.menu.is_none() { wheel } else { 0 },
                 },
             ),
             WindowKind::Terminal => self.terminal.draw(fb, chrome.body, active && self.shell.menu.is_none(), controls.is_compact()),

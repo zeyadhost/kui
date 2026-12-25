@@ -2138,6 +2138,7 @@ impl KuiOs {
     pub fn render_and_interact(&mut self, fb: &mut Framebuffer) {
         if self.boot_console.visible() {
             self.shell.prev_left = ps2::mouse_state().left;
+            let _ = ps2::take_wheel();
             self.boot_console.render(fb);
             return;
         }
@@ -2146,6 +2147,7 @@ impl KuiOs {
             ChromeStyle::Compact => TextFace::Compact,
         });
         let mouse = ps2::mouse_state();
+        let wheel = i32::from(ps2::take_wheel());
         let down = mouse.left && !self.shell.prev_left;
         let up = !mouse.left && self.shell.prev_left;
         self.shell.prev_left = mouse.left;
@@ -2220,6 +2222,7 @@ impl KuiOs {
                 fb,
                 i,
                 mouse,
+                wheel,
                 active == Some(id),
                 desktop_input && target == Some(id),
             );

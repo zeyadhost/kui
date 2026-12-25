@@ -483,10 +483,12 @@ fn mouse_byte(byte: u8) {
         st.mouse.right = (flags & 0x02) != 0;
         st.mouse.middle = (flags & 0x04) != 0;
         if st.mouse_len == 4 {
-            let magnitude = (st.mouse_pkt[3] & 7) as i8;
-            if magnitude != 0 {
-                let delta = if st.mouse_pkt[3] & 8 != 0 { -magnitude } else { magnitude };
-                st.wheel = st.wheel.saturating_add(delta);
+            // IntelliMouse Z-axis is 4-bit two's complement (-8..+7) where
+            // negative is wheel-up and positive is wheel-down; negate so both
+            // PS/2 and USB HID report +up / -down.
+            let raw = ((st.mouse_pkt[3] as i8) << 4) >> 4;
+            if raw != 0 {
+                st.wheel = st.wheel.saturating_add(-raw);
             }
         }
     }
@@ -555,12 +557,13 @@ pub fn take_wheel() -> i8 {
     without_interrupts(|| core::mem::replace(&mut INPUT.lock().wheel, 0))
 }
 
-pub(super) fn usb_absolute(x:u16,y:u16){
-    without_interrupts(||{
-        let mut input=INPUT.lock();
-        input.mouse.x=(i32::from(x.min(32767))*input.max_x+16383)/32767;
-        input.mouse.y=(i32::from(y.min(32767))*input.max_y+16383)/32767;
-        input.mouse_fraction=(0,0);
+pub(super) fn usb_absolute(x: u16, y: u16, wheel: i8) {
+    without_interrupts(|| {
+        let mut input = INPUT.lock();
+        input.mouse.x = (i32::from(x.min(32767)) * input.max_x + 16383) / 32767;
+        input.mouse.y = (i32::from(y.min(32767)) * input.max_y + 16383) / 32767;
+        input.mouse_fraction = (0, 0);
+        input.wheel = input.wheel.saturating_add(wheel);
     });
 }
 

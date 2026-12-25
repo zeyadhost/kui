@@ -69,6 +69,26 @@ def drag(rpc, x, y, dx, dy):
     button(rpc, False)
 
 
+def wheel(rpc, direction, steps=1):
+    for _ in range(steps):
+        rpc("input-send-event", events=[dict(type="btn", data=dict(button=direction, down=True))])
+        time.sleep(.05)
+        rpc("input-send-event", events=[dict(type="btn", data=dict(button=direction, down=False))])
+        time.sleep(.05)
+
+
+def foreground_pixels(rgb):
+    # Count bright scene pixels in the left 3D viewport (excluding HUD/cards).
+    count = 0
+    for y in range(28, 240):
+        row = y * 480 * 3
+        for x in range(16, 300):
+            i = row + x * 3
+            if rgb[i] + rgb[i + 1] + rgb[i + 2] > 180:
+                count += 1
+    return count
+
+
 def terminal_text(snap, name):
     return "\n".join(rows(snap(name)))
 
@@ -90,6 +110,25 @@ with tempfile.TemporaryDirectory() as tmp:
         time.sleep(.35)
         orbited = crop(snap("03-orbit"))
         assert changed(second, orbited) > 1800, "mouse drag did not orbit the scene"
+
+        # Pause animation so mouse-wheel zoom changes are isolated from rotor spin.
+        keys("spc")
+        time.sleep(.25)
+        before_wheel = crop(snap("03b-paused-before-wheel"))
+        wheel(rpc, "wheel-up", 5)
+        time.sleep(.35)
+        zoomed_in = crop(snap("03c-wheel-zoom-in"))
+        assert changed(before_wheel, zoomed_in) > 2500, "mouse wheel-up did not zoom in"
+        wheel(rpc, "wheel-down", 8)
+        time.sleep(.35)
+        zoomed_out = crop(snap("03d-wheel-zoom-out"))
+        assert changed(zoomed_in, zoomed_out) > 2500, "mouse wheel-down did not zoom out"
+        assert foreground_pixels(zoomed_in) > foreground_pixels(zoomed_out) + 1200, (
+            f"wheel direction mismatch: in={foreground_pixels(zoomed_in)} out={foreground_pixels(zoomed_out)}"
+        )
+        keys("spc")
+        time.sleep(.2)
+        orbited = zoomed_out
 
         # The second slider is Explode assembly. Dragging near the right side
         # visibly separates the desk-fan groups through the scene program binding.
@@ -141,4 +180,4 @@ with tempfile.TemporaryDirectory() as tmp:
         time.sleep(.5)
         terminal_text(snap, "11-returned")
 
-print("OpenUI 3D QEMU launch, animation, orbit, controls, picking, keyboard focus, scenes, launcher and clean exit passed")
+print("OpenUI 3D QEMU launch, animation, orbit, wheel zoom, controls, picking, keyboard focus, scenes, launcher and clean exit passed")

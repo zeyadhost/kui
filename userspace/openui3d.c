@@ -964,6 +964,14 @@ static void handle_input(O3App *app,kui_window_input *in) {
         if(app->pitch>84)app->pitch=84;
         if(app->pitch<-84)app->pitch=-84;
     }
+    if(in->wheel) {
+        int steps=in->wheel;
+        if(steps>12)steps=12;
+        if(steps<-12)steps=-12;
+        while(steps>0){app->distance=fmaxf(.65f,app->distance*.9f);steps--;}
+        while(steps<0){app->distance=fminf(5.2f,app->distance*1.1f);steps++;}
+        app->user_zoom=1;
+    }
     if(x>=0&&y>=0) {
         int pressed=down&&!app->mouse_down;
         int released=!down&&app->mouse_down;
@@ -1019,7 +1027,7 @@ static void draw_hud(O3App *app) {
     snprintf(buf,sizeof buf,"%.0f/%.0f FPS %dT",app->fps,app->headroom,app->rr.tri_count);
     text_clip(app,176,4,buf,0x9fc3d5,17);
     rect(app,0,O3H-18,O3W,18,0x081018,.7f);
-    text_clip(app,7,O3H-16,"drag orbit  +/- zoom  tab focus/enter  space pause  W wire  N scene  Esc quit",0x89a8b8,59);
+    text_clip(app,7,O3H-16,"drag orbit  wheel/+/- zoom  tab/enter  space  W wire  N/Esc",0x89a8b8,59);
 }
 
 static void render_once(O3App *app) {

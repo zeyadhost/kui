@@ -29,10 +29,11 @@ static inline int kui_input_for(unsigned id, kui_input *input) {
 }
 /* Opt in to themed margins and a desktop-aware poll. Press coordinates
    are the left button's origin while held, or negative outside this client.
+   Wheel deltas are accumulated signed detents (+up, -down) since the last poll.
    KUI_TEAL identifies the default Compact theme. */
 #define KUI_TEAL 1
 #define KUI_FOCUSED 2
-typedef struct { int32_t x, y, buttons, key, flags, press_x, press_y; } kui_window_input;
+typedef struct { int32_t x, y, buttons, key, flags, press_x, press_y, wheel; } kui_window_input;
 static inline int kui_poll_window(unsigned id, kui_window_input *input) {
     return syscall(KUI_SURFACE, 6, input, id);
 }

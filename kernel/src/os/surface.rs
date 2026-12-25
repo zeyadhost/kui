@@ -91,6 +91,7 @@ pub(super) struct ClientState {
     pub focused: bool,
     pub pointer: Option<MouseState>,
     pub press: Option<(i32, i32)>,
+    pub wheel: i32,
 }
 
 pub(super) fn paint(fb: &mut Framebuffer, id: surface::Id, r: Rect, state: ClientState) {
@@ -136,7 +137,7 @@ pub(super) fn paint(fb: &mut Framebuffer, id: surface::Id, r: Rect, state: Clien
             press,
             flags: state.teal.is_some() as i32 * surface::TEAL
                 | state.focused as i32 * surface::FOCUSED,
-            wheel: if state.focused { i32::from(crate::drivers::ps2::take_wheel()) } else { 0 },
+            wheel: if state.focused { state.wheel } else { 0 },
         }
     }) else {
         return;
