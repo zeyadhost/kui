@@ -215,6 +215,7 @@ impl InputEndpoint {
                 ps2::usb_mouse_motion(
                     read_volatile(data.add(1)) as i8,
                     read_volatile(data.add(2)) as i8,
+                    if length >= 4 { read_volatile(data.add(3)) as i8 } else { 0 },
                 );
             },
             DeviceKind::Keyboard if length >= 8 => {
@@ -231,7 +232,7 @@ impl InputEndpoint {
                     ps2::super_tap();
                 }
                 self.super_held = super_held;
-
+                ps2::usb_modifiers(modifiers);
                 for bit in 0..8 {
                     let mask = 1 << bit;
                     if modifiers & mask != self.modifiers & mask {
@@ -261,6 +262,7 @@ impl InputEndpoint {
                         ps2::usb_raw_key(key, true);
                         if !super_held {
                             ps2::usb_key(key, modifiers);
+
                         }
                     }
                 }

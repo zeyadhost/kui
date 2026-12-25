@@ -668,8 +668,9 @@ impl Scheduler {
                     }
                 }
                 96 | 201 | 228 if nr != 228 || matches!(a, 0 | 5) => {
-                    let secs = crate::drivers::rtc::unix_seconds().ok_or(-5i64)?;
-                    let pair = [secs.to_le_bytes(), 0u64.to_le_bytes()];
+                    let ms = super::realtime_ms();
+                    let secs = ms / 1000;
+                    let pair = [secs.to_le_bytes(), ((ms % 1000) * 1_000_000).to_le_bytes()];
                     if nr == 201 {
                         if a != 0 {
                             put(img, a, &pair[0])?;

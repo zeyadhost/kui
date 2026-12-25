@@ -29,13 +29,14 @@ pub fn now() -> i64 {
 }
 #[cfg(not(test))]
 use crate::drivers::block;
-use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec};
+use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use spin::Mutex;
 
 const DIR: u32 = 0o40000;
 const FILE: u32 = 0o100000;
-const MAX_NODES: usize = 1024;
+const MAX_NODES: usize = 8192;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const RAM_LIMIT: usize = 2 * 1024 * 1024;
 pub type Result<T> = core::result::Result<T, i64>;
@@ -80,7 +81,10 @@ impl Node {
         self.asset.unwrap_or(&self.data)
     }
     fn dir(&self) -> bool {
-        self.mode & DIR != 0
+        // Compare the type bits exactly: a unix socket node is
+        // 0o140000, which includes the 0o40000 bit numerically but is
+        // not a directory for unlink/rebind or open purposes.
+        self.mode & 0o170000 == DIR
     }
     fn check(&self, uid: u32, bits: u32) -> Result<()> {
         let shift = if uid == self.uid {
@@ -101,6 +105,10 @@ impl Node {
 pub struct Tree {
     bindings: Vec<(String, String)>,
     nodes: Vec<Node>,
+    // Positive lookup cache. Entries are validated before use because
+    // writable-tree removals and renames can make an index stale.
+    index_cache: RefCell<BTreeMap<String, usize>>,
+    handle_cache: RefCell<BTreeMap<u64, usize>>,
     next: u64,
     generation: u64,
     legacy_slot: Option<usize>,
@@ -167,6 +175,8 @@ impl Tree {
         let mut fs = Self {
             bindings: Vec::new(),
             nodes: Vec::new(),
+            index_cache: RefCell::new(BTreeMap::new()),
+            handle_cache: RefCell::new(BTreeMap::new()),
             next: 1,
             generation: 0,
             legacy_slot: None,
@@ -213,7 +223,12 @@ impl Tree {
             lease: Arc::new(()),
         });
         self.next += 1;
-        self.nodes.len() - 1
+        let i = self.nodes.len() - 1;
+        if !p.is_empty() {
+            self.index_cache.borrow_mut().insert(p.into(), i);
+            self.handle_cache.borrow_mut().insert(self.nodes[i].id, i);
+        }
+        i
     }
     // Boot files borrow immutable module bytes. Multiple BusyBox applets can
     // point to the same executable without copying it into the writable heap.
@@ -253,11 +268,12 @@ impl Tree {
             let plen = u16::from_le_bytes(hdr[..2].try_into().unwrap()) as usize;
             let size = u32::from_le_bytes(hdr[2..].try_into().unwrap()) as usize;
             let p = core::str::from_utf8(b.get(6..6 + plen).ok_or(-5i64)?).map_err(|_| -5i64)?;
-            if !p.starts_with("/usr/") || self.nodes.len() > 1024 {
+            if !p.starts_with("/usr/") || self.nodes.len() >= MAX_NODES {
                 return Err(-5);
             }
             let data = b.get(6 + plen..6 + plen + size).ok_or(-5i64)?;
-            self.publish(p, Some(data), FILE | 0o444)?;
+            let mode = if data.starts_with(b"\x7fELF") { 0o555 } else { 0o444 };
+            self.publish(p, Some(data), FILE | mode)?;
             b = &b[6 + plen + size..];
         }
         Ok(())
@@ -266,13 +282,35 @@ impl Tree {
         if !self.mounted && home(p) {
             return Err(-19);
         }
-        self.nodes
+        if p.is_empty() {
+            return Err(-2);
+        }
+        if let Some(&i) = self.index_cache.borrow().get(p) {
+            if self
+                .nodes
+                .get(i)
+                .is_some_and(|n| n.path == p || n.aliases.iter().any(|a| a == p))
+            {
+                return Ok(i);
+            }
+        }
+        let i = self
+            .nodes
             .iter()
-            .position(|n| !p.is_empty() && (n.path == p || n.aliases.iter().any(|a| a == p)))
-            .ok_or(-2)
+            .position(|n| n.path == p || n.aliases.iter().any(|a| a == p))
+            .ok_or(-2)?;
+        self.index_cache.borrow_mut().insert(p.into(), i);
+        Ok(i)
     }
     fn index(&self, h: &Handle) -> Result<usize> {
-        self.nodes.iter().position(|n| n.id == h.id).ok_or(-9)
+        if let Some(&i) = self.handle_cache.borrow().get(&h.id) {
+            if self.nodes.get(i).is_some_and(|n| n.id == h.id) {
+                return Ok(i);
+            }
+        }
+        let i = self.nodes.iter().position(|n| n.id == h.id).ok_or(-9)?;
+        self.handle_cache.borrow_mut().insert(h.id, i);
+        Ok(i)
     }
     fn traverse(&self, path: &str, uid: u32) -> Result<()> {
         let mut p = parent(path);
@@ -300,7 +338,7 @@ impl Tree {
             Ok(())
         }
     }
-    fn create(&mut self, p: &str, mode: u32, uid: u32) -> Result<usize> {
+    pub fn create(&mut self, p: &str, mode: u32, uid: u32) -> Result<usize> {
         if !writable(p) {
             return Err(-30);
         }
@@ -343,6 +381,12 @@ impl Tree {
                 let n = &self.nodes[i];
                 if n.mode & !0o777 == SYMLINK {
                     return Err(-40);
+                }
+                // A unix socket node is not a file: opening one is ENXIO
+                // on Linux, so redirection or copy cannot silently treat
+                // it as empty or write bytes no listener ever sees.
+                if n.mode & 0o170000 == 0o140000 {
+                    return Err(-6);
                 }
                 if n.dir() && (access != 0 || flags & 512 != 0) {
                     return Err(-21);
@@ -816,9 +860,11 @@ pub fn init() {
             }
         }
     }
-    if let Some(b) = crate::boot_asset(b"sdk.bin") {
-        if tree.sdk(b).is_err() {
-            crate::serial_println!("[sdk] invalid archive")
+    for name in [b"sdk.bin" as &[u8], b"emacs.bin"] {
+        if let Some(b) = crate::boot_asset(name) {
+            if tree.sdk(b).is_err() {
+                crate::serial_println!("[sdk] invalid archive")
+            }
         }
     }
     if let Some(bin) = crate::boot_asset(b"bin.tar").and_then(crate::bin_volume::mount) {

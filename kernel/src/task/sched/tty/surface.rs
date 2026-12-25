@@ -10,10 +10,12 @@ const BYTES: usize = WIDTH * HEIGHT * 4;
 // The extended poll appends desktop state to the original four input words.
 pub const TEAL: i32 = 1;
 pub const FOCUSED: i32 = 2;
+pub const BORDERLESS: u32 = 1;
 pub struct Input {
     pub pointer: [i32; 3],
     pub flags: i32,
     pub press: [i32; 2],
+    pub wheel: i32,
 }
 pub(super) struct Surface {
     pixels: Arc<Vec<u8>>,
@@ -23,6 +25,8 @@ pub(super) struct Surface {
     keys: alloc::collections::VecDeque<i32>,
     raw_keys: alloc::collections::VecDeque<u32>,
     raw_down: [u64; 8],
+    raise_requested: bool,
+    window_flags: u32,
     size: [usize; 2],
     viewport: [i32; 2],
     title: String,
@@ -35,6 +39,17 @@ impl TaskSlot {
         }
         let image = self.image.as_ref().ok_or(vfs::EFAULT)?;
         let id = if f.rdi < 2 { 0 } else { f.rdx as usize };
+        if id >= 4 {
+            return Err(vfs::EINVAL);
+        }
+        if f.rdi == 10 {
+            tty.surface_flags[id] = f.rsi as u32;
+            if let Some(surface) = tty.surfaces.get_mut(id).and_then(Option::as_mut) {
+                surface.window_flags = f.rsi as u32;
+            }
+            return Ok(0);
+        }
+        let pending_flags = tty.surface_flags.get(id).copied().unwrap_or(0);
         let slot = tty.surfaces.get_mut(id).ok_or(vfs::EINVAL)?;
         match f.rdi {
             0 | 2 => {
@@ -44,8 +59,8 @@ impl TaskSlot {
                     [f.r10 as usize, f.r8 as usize]
                 };
                 let [w, h] = size;
-                if !(1..=640).contains(&w)
-                    || !(1..=480).contains(&h)
+                if !(1..=1920).contains(&w)
+                    || !(1..=1080).contains(&h)
                     || (f.rdi == 0 && f.rdx != BYTES as u64)
                 {
                     return Err(vfs::EINVAL);
@@ -70,12 +85,15 @@ impl TaskSlot {
                             pointer: [-1, -1, 0],
                             flags: 0,
                             press: [-1, -1],
+                            wheel: 0,
                         },
                         themed: false,
                         raw_input: false,
                         keys: alloc::collections::VecDeque::new(),
                         raw_keys: alloc::collections::VecDeque::new(),
                         raw_down: [0; 8],
+                        raise_requested: false,
+                        window_flags: pending_flags,
                         title: String::new(),
                     });
                 }
@@ -105,17 +123,32 @@ impl TaskSlot {
                 }
                 slot.as_mut().ok_or(-19i64)?.title = title;
             }
+            9 => {
+                slot.as_mut().ok_or(-19i64)?.raise_requested = true;
+            }
             1 | 3 | 6 | 7 => {
                 let surface = slot.as_mut().ok_or(-19i64)?;
                 let [x, y, buttons] = surface.input.pointer;
                 let [px, py] = surface.input.press;
                 let key = surface.keys.front().copied().unwrap_or(0);
                 let raw_key = surface.raw_keys.front().copied().unwrap_or(0) as i32;
-                let bytes = [x, y, buttons, key, surface.input.flags, px, py, raw_key]
-                    .map(i32::to_le_bytes);
+                let modifiers = i32::from(crate::drivers::ps2::modifiers());
+                let bytes = [
+                    x,
+                    y,
+                    buttons,
+                    key,
+                    surface.input.flags,
+                    px,
+                    py,
+                    raw_key,
+                    modifiers,
+                    surface.input.wheel,
+                ]
+                .map(i32::to_le_bytes);
                 let words = match f.rdi {
                     6 => 7,
-                    7 => 8,
+                    7 => 10,
                     _ => 4,
                 };
                 image
@@ -134,7 +167,7 @@ impl TaskSlot {
     }
 }
 pub type Id = (u32, u8);
-pub fn windows() -> Vec<(Id, String, bool, [usize; 2])> {
+pub fn windows() -> Vec<(Id, String, bool, [usize; 2], String)> {
     gdt_idt::without_interrupts(|| {
         let sched = SCHED.lock();
         let mut windows = Vec::new();
@@ -148,7 +181,7 @@ pub fn windows() -> Vec<(Id, String, bool, [usize; 2])> {
                         } else {
                             t.name.clone()
                         };
-                        windows.push(((t.pid, i as u8), title, custom, surface.size));
+                        windows.push(((t.pid, i as u8), title, custom, surface.size, t.name.clone()));
                     }
                 }
             }
@@ -156,6 +189,28 @@ pub fn windows() -> Vec<(Id, String, bool, [usize; 2])> {
         windows
     })
 }
+pub fn take_raise((pid, id): Id) -> bool {
+    with_task(pid, |t| {
+        t.tty
+            .as_mut()
+            .and_then(|tty| tty.surfaces.get_mut(id as usize))
+            .and_then(Option::as_mut)
+            .is_some_and(|surface| core::mem::take(&mut surface.raise_requested))
+    }) == Some(true)
+}
+
+pub fn window_flags((pid, id): Id) -> u32 {
+    with_task(pid, |t| {
+        t.tty.as_ref().map_or(0, |tty| {
+            tty.surfaces
+                .get(id as usize)
+                .and_then(Option::as_ref)
+                .map_or_else(|| tty.surface_flags.get(id as usize).copied().unwrap_or(0), |surface| surface.window_flags)
+        })
+    })
+    .unwrap_or(0)
+}
+
 pub fn frame(
     (pid, id): Id,
     viewport: [i32; 2],

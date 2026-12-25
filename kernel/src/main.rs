@@ -121,6 +121,7 @@ fn checked_boot_asset(name: &[u8]) -> Result<Option<&'static [u8]>, ()> {
     };
     let len = usize::try_from(file.size()).map_err(|_| ())?;
     let max_mib = match name {
+        b"emacs.bin" => 128,
         b"sdk.bin" => 12, // Includes read-only application data and sources.
         b"bin.tar" => 12,
         b"python311.zip" => 8,
@@ -375,6 +376,10 @@ pub extern "C" fn _start() -> ! {
     #[cfg(feature = "gpu-profile")]
     gpu_profile::init();
     task::init();
+    // The allocator stress test in selftest builds assumes a quiescent kernel;
+    // a concurrently booting display server would show up as a false leak.
+    #[cfg(not(feature = "selftest"))]
+    task::sched::xserver_job();
     #[cfg(feature = "selftest")]
     selftest::run(desktop.data.unwrap());
     let mut last_frame_tick = pic_pit::ticks();

@@ -12,7 +12,7 @@ pub use sched::{stopwatch_command, stopwatch_snapshot, stop_stopwatch};
 pub use sched::{resume_stopwatch, take_stopwatch_fault, test_stopwatch_fault};
 #[cfg(feature="selftest")]
 pub use sched::spawn_job;
-pub use sched::{take_job, Stage};
+pub use sched::{emacs_job, take_job, Stage};
 pub use sched::{run_pipeline, run_linux_with_file, run_linux, linux_snapshot, LINUX_INPUT_BYTES};
 
 const SYS_WRITE: u64 = 1;

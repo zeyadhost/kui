@@ -76,7 +76,7 @@ int main(int argc, char **argv) {
         kui_input event;
         if (kui_present(frame) || kui_window(1, frame[0], 120, 72) ||
             kui_window(1, frame[0], 180, 90) || kui_input_for(1,&event) ||
-            !kui_window(4, frame[0], 1, 1) || !kui_window(2,frame[0],641,1)) return 1;
+            !kui_window(4, frame[0], 1, 1) || !kui_window(2,frame[0],1921,1)) return 1;
         for (int i=0; i<100; i++) {
             if (kui_viewport(1,size)) return 1;
             if (size[0]>0 && size[1]>0) break;

@@ -21,6 +21,106 @@ impl Scheduler {
         }
     }
 
+
+    fn iov(img: &UserImage, at: u64) -> Result<(u64, u64), i64> {
+        let mut raw = [0; 16];
+        if !img.copy_from_user(at, &mut raw) {
+            return Err(vfs::EFAULT);
+        }
+        Ok((
+            u64::from_le_bytes(raw[..8].try_into().unwrap()),
+            u64::from_le_bytes(raw[8..].try_into().unwrap()),
+        ))
+    }
+
+    fn vectored_len(img: &UserImage, frame: &TrapFrame) -> Result<u64, i64> {
+        if frame.rdx > 1024 {
+            return Err(vfs::EINVAL);
+        }
+        let mut total = 0u64;
+        for i in 0..frame.rdx {
+            let (_, len) = Self::iov(img, frame.rsi.checked_add(i * 16).ok_or(vfs::EFAULT)?)?;
+            total = total.checked_add(len).ok_or(vfs::EINVAL)?;
+            if total > 64 * 1024 * 1024 {
+                return Err(vfs::EINVAL);
+            }
+        }
+        Ok(total)
+    }
+
+    fn fill_from_iov(img: &UserImage, frame: &TrapFrame, mut dst: &mut [u8]) -> bool {
+        let mut done = 0usize;
+        for i in 0..frame.rdx {
+            if done == dst.len() {
+                return true;
+            }
+            let Ok((mut ptr, mut left)) = Self::iov(img, frame.rsi + i * 16) else {
+                return false;
+            };
+            while left != 0 && done < dst.len() {
+                let n = (left as usize).min(dst.len() - done);
+                if !img.copy_from_user(ptr, &mut dst[done..done + n]) {
+                    return false;
+                }
+                done += n;
+                ptr += n as u64;
+                left -= n as u64;
+            }
+        }
+        done == dst.len()
+    }
+
+    fn drain_to_iov(img: &UserImage, frame: &TrapFrame, mut src: &[u8]) -> bool {
+        let mut done = 0usize;
+        for i in 0..frame.rdx {
+            if done == src.len() {
+                return true;
+            }
+            let Ok((mut ptr, mut left)) = Self::iov(img, frame.rsi + i * 16) else {
+                return false;
+            };
+            while left != 0 && done < src.len() {
+                let n = (left as usize).min(src.len() - done);
+                if img.copy_to_user(ptr, &src[done..done + n]).is_none() {
+                    return false;
+                }
+                done += n;
+                ptr += n as u64;
+                left -= n as u64;
+            }
+        }
+        done == src.len()
+    }
+
+    fn transfer_vectored(
+        pipes: &mut Pipes,
+        end: End,
+        frame: &TrapFrame,
+        image: &UserImage,
+    ) -> Result<i64, i64> {
+        let total = Self::vectored_len(image, frame)? as usize;
+        match frame.rax {
+            19 => pipes.read(end, total, |b| Self::drain_to_iov(image, frame, b)),
+            20 => pipes.write(end, total, |b| Self::fill_from_iov(image, frame, b)),
+            _ => Err(vfs::EBADF),
+        }
+    }
+
+    pub(super) fn vectored_pipe_io(&mut self, frame: &mut TrapFrame, end: End) -> u64 {
+        let rsp = frame as *mut TrapFrame as u64;
+        let image = self.tasks[self.current].image.as_ref().unwrap();
+        let result = Self::transfer_vectored(&mut self.pipes, end, frame, image);
+        if result == Err(EAGAIN) && !self.pipes.nonblock(end) {
+            return self.switch(rsp, TaskState::Blocked(end));
+        }
+        frame.rax = abi(result);
+        if result.is_ok() {
+            self.wake_peer(end);
+        }
+        self.wake_polls();
+        rsp
+    }
+
     pub(super) fn pipe_io(&mut self, frame: &mut TrapFrame, end: End) -> u64 {
         let rsp = frame as *mut TrapFrame as u64;
         let image = self.tasks[self.current].image.as_ref().unwrap();
@@ -34,6 +134,7 @@ impl Scheduler {
         if result.is_ok() {
             self.wake_peer(end);
         }
+        self.wake_polls();
         rsp
     }
 
@@ -48,7 +149,12 @@ impl Scheduler {
             // The blocked task owns this saved frame on its private kernel
             // stack. Copy via its page tables, never the running task's CR3.
             let frame = unsafe { &mut *(task.saved_rsp as *mut TrapFrame) };
-            let result = Self::transfer(&mut self.pipes, end, frame, task.image.as_ref().unwrap());
+            let image = task.image.as_ref().unwrap();
+            let result = if matches!(frame.rax, 19 | 20) {
+                Self::transfer_vectored(&mut self.pipes, end, frame, image)
+            } else {
+                Self::transfer(&mut self.pipes, end, frame, image)
+            };
             if result != Err(EAGAIN) {
                 frame.rax = abi(result);
                 task.state = TaskState::Ready;
@@ -59,6 +165,7 @@ impl Scheduler {
     pub(super) fn disconnect(&mut self, end: End) {
         self.pipes.close(end);
         self.wake_peer(end);
+        self.wake_polls();
     }
 
     pub(super) fn close_fd(&mut self, fd: u64) -> Result<i64, i64> {
@@ -298,6 +405,77 @@ fn launch(
             return None;
         }
         Some(pids)
+    })
+}
+
+
+/// Boot the display server without attaching it to a terminal or making its
+/// output part of the shell job protocol. The server itself stays invisible
+/// until the first X client connects.
+pub fn xserver_job() -> Option<u32> {
+    if !LINUX_ABI.load(Ordering::Acquire) {
+        return None;
+    }
+    let alloc::borrow::Cow::Borrowed(bytes) =
+        crate::home::with(|fs| fs.executable("/bin/xserver", 1000)).ok()?
+    else {
+        return None;
+    };
+    let mut files = Files::new(None);
+    files.local = true;
+    files.uid = 1000;
+    gdt_idt::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        let pid = sched.spawn(
+            "xserver",
+            Program::Linux {
+                bytes,
+                argv: &["/bin/xserver"],
+            },
+        )?;
+        let task = sched.tasks.iter_mut().find(|t| t.pid == pid)?;
+        task.files = Some(files);
+        task.tty = Some(tty::Endpoint::new(tty::Binding {
+            shell: false,
+            size: [0, 0, 0, 0],
+            input: false,
+            output: false,
+        }));
+        task.private_output = true;
+        Some(pid)
+    })
+}
+
+/// Launch GNU Emacs as a desktop client of the already running X server.
+pub fn emacs_job() -> Option<u32> {
+    if !LINUX_ABI.load(Ordering::Acquire) {
+        return None;
+    }
+    let image = crate::home::with(|fs| fs.executable("/usr/local/bin/emacs", 1000)).ok()?;
+    let mut files = Files::new(None);
+    files.local = true;
+    files.cwd = alloc::string::String::from("/home");
+    files.uid = 1000;
+    gdt_idt::without_interrupts(|| {
+        let mut sched = SCHED.lock();
+        let pid = sched.spawn_env(
+            "emacs",
+            Program::Linux {
+                bytes: &image,
+                argv: &["/usr/local/bin/emacs", "--no-splash"],
+            },
+            &[
+                "PATH=/bin:/home/bin:/usr/local/bin",
+                "HOME=/home",
+                "TERM=xterm",
+                "DISPLAY=:0",
+                "SHELL=/bin/ash",
+            ],
+        )?;
+        let task = sched.tasks.iter_mut().find(|t| t.pid == pid)?;
+        task.files = Some(files);
+        task.private_output = true;
+        Some(pid)
     })
 }
 

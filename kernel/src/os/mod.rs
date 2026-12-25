@@ -1669,13 +1669,19 @@ impl KuiOs {
         }
         // A raw client already received the physical transitions. Keep
         // desktop escape routes available without forwarding a second copy.
-        if let Some((pid, _)) = self.raw_target {
+        if self.raw_target.is_some() {
             match key {
-                KeyEvent::Interrupt => { crate::task::kill_user(pid); }
-                KeyEvent::Super => self.toggle_start(),
-                _ => {}
+                KeyEvent::Super => {
+                    self.toggle_start();
+                    return;
+                }
+                // Desktop navigation stays live so the user can always leave
+                // a fullscreen raw-input session: Ctrl+C is an ordinary key
+                // combination for X clients (and Emacs's C-c prefix), not a
+                // kill switch.
+                KeyEvent::F1 | KeyEvent::F2 | KeyEvent::F3 | KeyEvent::F5 => {}
+                _ => return,
             }
-            return;
         }
         if key == KeyEvent::F1 {
             self.boot_console.navigate(Navigation::Open);
@@ -1715,9 +1721,14 @@ impl KuiOs {
                 KeyEvent::Escape=>Some(27),KeyEvent::Enter=>Some(13),KeyEvent::Tab=>Some(9),
                 KeyEvent::Up=>Some(0x101),KeyEvent::Down=>Some(0x102),
                 KeyEvent::Left=>Some(0x103),KeyEvent::Right=>Some(0x104),
+                KeyEvent::Home=>Some(0x105),KeyEvent::End=>Some(0x106),
+                KeyEvent::Delete=>Some(0x107),KeyEvent::PageUp=>Some(0x108),
+                KeyEvent::PageDown=>Some(0x109),
                 KeyEvent::Backspace=>Some(8),
                 KeyEvent::Char(c)=>Some(c as i32),
-                KeyEvent::Interrupt=>{crate::task::kill_user(pid.0);return},
+                KeyEvent::SelectAll=>Some(1),
+                KeyEvent::Interrupt=>Some(3),
+                KeyEvent::Eof=>Some(4),
                 _=>None,
             };
             if let Some(code)=code {crate::task::sched::tty::surface::key(pid,code);return}

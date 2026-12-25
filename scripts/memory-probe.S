@@ -69,7 +69,7 @@ allocate:
     jne fail
     cmpb $3, 8192(%rbx)
     jne fail
-    # Span a page-table boundary, then check the 128 MiB process limit.
+    # Span a page-table boundary, then check the 256 MiB process limit.
     map 4194304
     test %rax, %rax
     js fail
@@ -83,9 +83,14 @@ allocate:
     movb $7, 16777215(%rax)
     cmpb $7, 16777215(%rax)
     jne fail
-    # Nothing as large as the whole arena fits beside these mappings.
-    map 134217728
+    # The arena is 65536 pages: one page past the cap is ENOMEM, and a
+    # whole-arena map cannot fit beside these mappings (first-fit hole
+    # search failure is EINVAL in kui's mmap contract).
+    map 268439552
     cmp $-12, %rax
+    jne fail
+    map 268435456
+    cmp $-22, %rax
     jne fail
     map 4096, 7
     cmp $-22, %rax

@@ -8,11 +8,17 @@ const DONTWAIT: u64 = 0x40;
 const AGAIN: i64 = -11;
 
 fn open(files: &mut Files, f: &TrapFrame) -> Result<i64, i64> {
-    if f.rdi != 2 {
-        return Err(-97);
-    }
     if !files.local || files.granted().is_some() {
         return Err(-1);
+    }
+    if f.rdi == 1 {
+        if f.rsi & !(NONBLOCK | 0x80000) != 1 || f.rdx != 0 {
+            return Err(if f.rdx == 0 { EINVAL } else { -93 });
+        }
+        return files.attach_unix(f.rsi);
+    }
+    if f.rdi != 2 {
+        return Err(-97);
     }
     let stream = match f.rsi & !(NONBLOCK | 0x80000) {
         1 => true,
@@ -23,6 +29,46 @@ fn open(files: &mut Files, f: &TrapFrame) -> Result<i64, i64> {
         return Err(-93);
     }
     files.attach_inet(socket::open(stream, f.rsi & NONBLOCK != 0)?, f.rsi)
+}
+
+fn unix_address(img: &UserImage, ptr: u64, len: u64) -> Result<String, i64> {
+    if !(3..=110).contains(&len) {
+        return Err(EINVAL);
+    }
+    let mut bytes = [0; 110];
+    if !img.copy_from_user(ptr, &mut bytes[..len as usize]) {
+        return Err(EFAULT);
+    }
+    if bytes[..2] != [1, 0] {
+        return Err(-97);
+    }
+    // Linux clients try the abstract namespace first. kui sockets are
+    // filesystem-scoped, so report no listener and let libxcb fall back to
+    // /tmp/.X11-unix/XN exactly as it does on a host without an abstract X socket.
+    if bytes[2] == 0 {
+        return Err(-111);
+    }
+    let path = &bytes[2..len as usize];
+    let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+    let path = core::str::from_utf8(&path[..end]).map_err(|_| EINVAL)?;
+    if path.is_empty() {
+        return Err(EINVAL);
+    }
+    Ok(String::from(path))
+}
+
+fn put_unix_addr(img: &UserImage, ptr: u64, len: u64, path: Option<&str>) -> Result<(), i64> {
+    let mut bytes = [0u8; 110];
+    bytes[0] = 1;
+    let mut n = 2;
+    if let Some(path) = path {
+        let raw = path.as_bytes();
+        bytes[2..2 + raw.len()].copy_from_slice(raw);
+        n += raw.len() + 1;
+    }
+    put(img, ptr, len, &bytes[..n])?;
+    img.copy_to_user(len, &(n as u32).to_le_bytes()).ok_or(EFAULT)?;
+    Ok(())
 }
 fn address(img: &UserImage, ptr: u64, len: u64) -> Result<Address, i64> {
     if len < 16 {
@@ -91,6 +137,7 @@ fn poll_fds(
     terminal_stdin: Option<usize>,
     f: &TrapFrame,
 ) -> Result<i64, i64> {
+
     if f.rsi > 256 {
         return Err(EINVAL);
     }
@@ -105,8 +152,11 @@ fn poll_fds(
         let events = i16::from_le_bytes([b[4], b[5]]);
         let status = if fd < 0 {
             0
+
+
         } else {
             poll_fd(files, fd as u64, events, pipes, terminal_stdin).unwrap_or(32)
+
         };
         img.copy_to_user(p + 6, &status.to_le_bytes())
             .ok_or(EFAULT)?;
@@ -354,6 +404,7 @@ impl Scheduler {
                     f,
                 )
             };
+
             let timeout = f.rdx as i32;
             if result == Ok(0) && timeout != 0 {
                 let until = if timeout < 0 {
@@ -418,6 +469,109 @@ impl Scheduler {
         if !matches!(f.rax, 0 | 1 | 42..=52 | 54 | 55 | 288) {
             return None;
         }
+        let is_unix = task.files.as_ref().is_some_and(|files| {
+            files.unix_new(f.rdi)
+                || files.unix_listener(f.rdi).is_some()
+                || files.stream_socket(f.rdi).is_some()
+        });
+        if is_unix {
+            let result = match f.rax {
+                0 | 1 | 44 | 45 => {
+                    let Some((r, w)) = task.files.as_ref().and_then(|files| files.stream_socket(f.rdi)) else {
+                        return {
+                            f.rax = (-9i64) as u64;
+                            Some(rsp)
+                        };
+                    };
+                    let write = matches!(f.rax, 1 | 44);
+                    f.rax = if write { 1 } else { 0 };
+                    return Some(self.pipe_io(f, if write { w } else { r }));
+                }
+                49 => {
+                    let path = unix_address(task.image.as_ref()?, f.rsi, f.rdx);
+                    path.and_then(|path| match task.files.as_mut() {
+                        Some(files) => files.unix_bind(f.rdi, &path),
+                        None => Err(-9),
+                    })
+                }
+                50 => task.files.as_mut()?.unix_listen(f.rdi, f.rsi),
+                42 => {
+                    let path = unix_address(task.image.as_ref()?, f.rsi, f.rdx);
+                    match path {
+                        Ok(path) => task
+                            .files
+                            .as_mut()?
+                            .unix_connect(f.rdi, &path, &mut self.pipes),
+                        Err(error) => Err(error),
+                    }
+                }
+                43 | 288 => {
+                    let flags = if f.rax == 288 { f.r10 } else { 0 };
+                    if flags & !(NONBLOCK | 0x80000) != 0 {
+                        Err(EINVAL)
+                    } else {
+                        task.files.as_mut()?.unix_accept(f.rdi, flags, &mut self.pipes)
+                    }
+                }
+                47 => {
+                    let mut msg = [0; 56];
+                    if !task.image.as_ref()?.copy_from_user(f.rsi, &mut msg) {
+                        Err(EFAULT)
+                    } else {
+                        let at = |i: usize| u64::from_le_bytes(msg[i..i + 8].try_into().unwrap());
+                        if at(24) != 1 || f.rdx & !DONTWAIT != 0 {
+                            Err(-95)
+                        } else {
+                            let mut io = [0; 16];
+                            if !task.image.as_ref()?.copy_from_user(at(16), &mut io) {
+                                Err(EFAULT)
+                            } else {
+                                let msghdr = f.rsi;
+                                let Some((r, _w)) = task.files.as_ref().and_then(|files| files.stream_socket(f.rdi)) else {
+                                    return {
+                                        f.rax = (-9i64) as u64;
+                                        Some(rsp)
+                                    };
+                                };
+                                // No ancillary data exists on kui Unix sockets. Clear the
+                                // kernel-owned output fields before the transfer; unlike the
+                                // input buffer, these must change even when zero bytes are read.
+                                if task.image.as_ref()?.copy_to_user(msghdr + 40, &0u64.to_le_bytes()).is_none()
+                                    || task.image.as_ref()?.copy_to_user(msghdr + 48, &0u32.to_le_bytes()).is_none()
+                                {
+                                    Err(EFAULT)
+                                } else {
+                                f.rsi = u64::from_le_bytes(io[..8].try_into().unwrap());
+                                f.rdx = u64::from_le_bytes(io[8..].try_into().unwrap());
+                                f.rax = 0;
+                                return Some(self.pipe_io(f, r));
+                                }
+                            }
+                        }
+                    }
+                }
+                48 => Ok(0),
+                51 | 52 => {
+                    let listener = task.files.as_ref()?.unix_listener(f.rdi);
+                    let path = listener.as_ref().map(|h| h.lock().path.clone());
+                    put_unix_addr(task.image.as_ref()?, f.rsi, f.rdx, path.as_deref()).map(|_| 0)
+                }
+                55 => {
+                    let value: i32 = match f.rdx {
+                        3 => 1,
+                        4 => 0,
+                        _ => return {
+                            f.rax = (-92i64) as u64;
+                            Some(rsp)
+                        },
+                    };
+                    put(task.image.as_ref()?, f.r10, f.r8, &value.to_le_bytes()).map(|_| 0)
+                }
+                _ => Err(-95),
+            };
+            f.rax = abi(result);
+            return Some(rsp);
+        }
         let h = task.files.as_ref()?.inet(f.rdi)?;
         let result = transfer(task.image.as_ref()?, task.files.as_mut()?, &h, f, false);
         if result == Err(AGAIN)
@@ -437,6 +591,7 @@ pub fn poll_inet() {
         let now = pic_pit::uptime_ms();
         let mut sched = SCHED.lock();
         let sched = &mut *sched;
+
         for task in &mut sched.tasks {
             let TaskState::Inet(deadline) = task.state else {
                 continue;
@@ -451,6 +606,7 @@ pub fn poll_inet() {
                 } else {
                     select_fds(img, files, &sched.pipes, terminal_stdin, f, now >= deadline)
                 };
+
                 if result == Ok(0) && now < deadline {
                     continue;
                 }

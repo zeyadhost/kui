@@ -29,6 +29,7 @@ mod inet;
 mod ipc;
 pub use inet::poll_inet;
 mod parallel;
+mod poll;
 mod process;
 #[cfg(feature = "selftest")]
 pub use parallel::{check_ap_fault, linux_worker_count, probe_batch, worker_count};
@@ -43,7 +44,7 @@ use process::Process;
 pub mod tty;
 #[cfg(feature = "selftest")]
 pub use ipc::spawn_job;
-pub use ipc::{monid_job, run_pipeline, spawn_terminal, take_job, JobOutput, Stage};
+pub use ipc::{emacs_job, monid_job, run_pipeline, spawn_terminal, take_job, xserver_job, JobOutput, Stage};
 
 // Bound interrupt-time round-robin scans. Grow storage only in spawn context.
 const MAX_TASKS: usize = 256;
@@ -52,6 +53,22 @@ const MAX_WRITE: usize = 128;
 const LINUX_CAPTURE_BYTES: usize = 1024;
 pub const LINUX_INPUT_BYTES: usize = 180;
 const STOPWATCH_QUEUE: usize = 8;
+
+static REALTIME_BASE_SEC: AtomicU64 = AtomicU64::new(0);
+static REALTIME_BASE_UPTIME: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn realtime_ms() -> u64 {
+    let now = pic_pit::uptime_ms();
+    if REALTIME_BASE_SEC.load(Ordering::Relaxed) == 0 {
+        if let Some(sec) = crate::drivers::rtc::unix_seconds() {
+            REALTIME_BASE_UPTIME.store(now, Ordering::Relaxed);
+            REALTIME_BASE_SEC.store(sec, Ordering::Relaxed);
+        }
+    }
+    let sec = REALTIME_BASE_SEC.load(Ordering::Relaxed);
+    let up = REALTIME_BASE_UPTIME.load(Ordering::Relaxed);
+    sec.saturating_mul(1000).saturating_add(now.saturating_sub(up))
+}
 
 struct Stopwatch {
     pending: VecDeque<u8>,
@@ -74,6 +91,7 @@ enum TaskState {
     Display,
     Gpu,
     Blocked(End),
+    Poll(u64),
     TtyRead,
     TtyWrite,
     Request,
@@ -98,7 +116,8 @@ impl TaskState {
             | Self::Message(_)
             | Self::Futex(_)
             | Self::Waiting
-            | Self::Blocked(_) => "blocked",
+            | Self::Blocked(_)
+            | Self::Poll(_) => "blocked",
             Self::Sleeping(_) => "sleeping",
             Self::Exited => "exited",
         }
@@ -138,6 +157,22 @@ impl TaskSlot {
     fn read_fd(&mut self, fd: u64, ptr: u64, count: u64) -> Result<i64, i64> {
         let mut input = &self.stdin[self.stdin_offset..];
         let image = self.image.as_ref().ok_or(vfs::EFAULT)?;
+        if let Some(timer) = self.files.as_ref().and_then(|files| files.timerfd(fd)) {
+            if count < 8 {
+                return Err(vfs::EINVAL);
+            }
+            process::timerfd_refresh(&timer);
+            let mut state = timer.state.lock();
+            if state.unread == 0 {
+                return Err(-11);
+            }
+            let expirations = core::mem::take(&mut state.unread);
+            drop(state);
+            return image
+                .copy_to_user(ptr, &expirations.to_le_bytes())
+                .map(|_| 8)
+                .ok_or(vfs::EFAULT);
+        }
         let n = self
             .files
             .as_mut()
@@ -226,11 +261,15 @@ static LINUX_ABI: AtomicBool = AtomicBool::new(false);
 
 impl Scheduler {
     fn spawn(&mut self, name: &str, program: Program<'_>) -> Option<u32> {
+        self.spawn_env(name, program, &[])
+    }
+
+    fn spawn_env(&mut self, name: &str, program: Program<'_>, env: &[&str]) -> Option<u32> {
         self.reap();
         let linux = matches!(program, Program::Linux { .. });
         let stopwatch = matches!(program, Program::Stopwatch);
         let bounded = matches!(program, Program::Counter | Program::Heartbeat);
-        let image = UserImage::new(program)?;
+        let image = UserImage::new_with_env(program, env, None)?;
         let pid = self.install(name, linux, stopwatch, image)?;
         self.tasks
             .iter_mut()
@@ -413,6 +452,15 @@ pub fn init() {
         }
         SCHED_ACTIVE.store(true, Ordering::Release);
     });
+}
+
+
+pub fn current_user_bytes(addr: u64, bytes: &mut [u8]) -> bool {
+    let sched = SCHED.lock();
+    sched.tasks[sched.current]
+        .image
+        .as_ref()
+        .is_some_and(|image| image.copy_from_user(addr, bytes))
 }
 
 pub fn spawn_user_worker(name: &str) -> Option<u32> {
@@ -655,6 +703,10 @@ pub(crate) fn on_timer_tick(frame_rsp: u64) -> u64 {
             task.state = TaskState::Ready;
         }
     }
+    sched.wake_polls();
+    if let Some(next) = sched.expire_timers(unsafe { &mut *(frame_rsp as *mut TrapFrame) }) {
+        return next;
+    }
     sched.dispatch_native();
     sched.tasks[current].ticks += 1;
     sched.elapsed += 1;
@@ -768,6 +820,13 @@ fn linux_dispatch(sched: &mut Scheduler, frame_rsp: u64) -> u64 {
         return compositor::exchange(sched, frame, frame_rsp);
     }
     if matches!(frame.rax, 19 | 20) {
+        if let Some(end) = task
+            .files
+            .as_ref()
+            .and_then(|files| files.io_end(frame.rdi, frame.rax == 20))
+        {
+            return sched.vectored_pipe_io(frame, end);
+        }
         if let Some(h) = task
             .files
             .as_ref()
@@ -834,6 +893,7 @@ fn linux_dispatch(sched: &mut Scheduler, frame_rsp: u64) -> u64 {
         0x4b05 => abi(play_pcm(task, frame, false)),
         0x4b08 => abi(play_pcm(task, frame, true)),
         318 => abi(random_bytes(task.image.as_ref().unwrap(), frame)),
+        7 | 23 | 270 | 271 => return sched.poll_call(frame),
         16 => (-25i64) as u64,
         0 => abi(task.read_fd(frame.rdi, frame.rsi, frame.rdx)),
         1 if task.files.as_ref().is_some_and(|f| f.can_write(frame.rdi)) => task.write(
@@ -852,11 +912,16 @@ fn linux_dispatch(sched: &mut Scheduler, frame_rsp: u64) -> u64 {
             .unwrap()
             .seek(frame.rdi, frame.rsi as i64, frame.rdx)),
 
-        9 => task
-            .image
-            .as_ref()
-            .unwrap()
-            .mmap(frame.rsi, frame.rdx, frame.r10, frame.r9),
+        9 => {
+            if frame.r10 & 0x20 != 0 {
+                task.image.as_ref().unwrap().mmap(frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r9)
+            } else {
+                match task.files.as_ref().and_then(|files| files.local_handle(frame.r8)) {
+                    Some(handle) => task.image.as_ref().unwrap().mmap_file(frame.rdi, frame.rsi, frame.rdx, frame.r10, &handle, frame.r9),
+                    None => vfs::EBADF as u64,
+                }
+            }
+        }
         10 => task
             .image
             .as_ref()

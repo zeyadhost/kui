@@ -252,6 +252,7 @@ impl Handle {
     pub fn take_signal(&self) -> Option<(u32, u32, u8)> {
         self.0.pair.lock().signal.take()
     }
+
     pub fn read(
         &self,
         n: usize,

@@ -5,7 +5,7 @@ use crate::mm::{paging, phys_to_virt};
 
 pub(super) const MAX_ARGS: usize = 32;
 const MAX_HEADERS: usize = 32;
-const MAX_PAGES: u64 = 4096;
+const MAX_PAGES: u64 = 32768;
 const LINUX_STACK_PAGES: u64 = 2048;
 
 fn u16_at(input: &[u8], offset: usize) -> Option<u16> {
@@ -298,7 +298,8 @@ fn linux_stack(
     if !(1..=MAX_ARGS).contains(&argv.len()) || env.len() > MAX_ARGS {
         return None;
     }
-    // Give libc and compilers room for startup and nested calls.
+    // Reserve an 8 MiB lazily materialized main stack. Only the top page is
+    // eager because it carries argv/env and the initial auxiliary vector.
     for page in 1..LINUX_STACK_PAGES {
         paging::map_anonymous(space.cr3(), STACK - page * PAGE_SIZE, 3, false)?;
     }

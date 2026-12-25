@@ -6,10 +6,13 @@ import tarfile
 from pathlib import Path
 
 boot = Path(sys.argv[1])
-programs = {name: boot / (name + ".elf") for name in ("busybox", "audio", "doom", "dropbear", "dropbearkey", "emacs", "files", "pkg", "paint", "glmark2", "openui3d", "tcc", "fetch", "monid", "gateway", "resolve", "print", "scp", "df", "python3")}
+programs = {name: boot / (name + ".elf") for name in ("busybox", "audio", "doom", "dropbear", "dropbearkey", "emacs", "files", "pkg", "paint", "glmark2", "openui3d", "tcc", "fetch", "monid", "gateway", "resolve", "print", "scp", "df", "python3", "xserver")}
 for name in ("cat", "echo", "edit", "sleep", "supervise", "netcheck"):
     programs[name] = boot / f"linux-{name}.elf"
 programs["demo"] = boot / "linux-demo.elf"
+if (boot / "xdemo.elf").exists():
+    programs["xdemo"] = boot / "xdemo.elf"
+programs["xserver"] = boot / "x11-server.elf"
 programs["dyncheck"] = boot / "dynamic-probe.elf"
 programs["words"] = boot / "linux-text.elf"
 aliases = {name: "words" for name in ("lines", "uppercase", "reverse")}

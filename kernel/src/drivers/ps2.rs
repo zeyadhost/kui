@@ -3,6 +3,10 @@ use spin::Mutex;
 use crate::arch::gdt_idt::without_interrupts;
 use crate::arch::port::{inb, outb};
 
+pub const RAW_EVENT: i32 = 1 << 28;
+pub const RAW_RELEASE: i32 = 1 << 30;
+pub const RAW_EXTENDED: i32 = 1 << 29;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyEvent {
     Char(char),
@@ -57,13 +61,17 @@ struct InputState {
     boot_keys_down: Option<[bool; 2]>,
     shift: u8,
     ctrl: u8,
+    alt: u8,
+    usb_modifiers: u8,
     extended: bool,
     super_held: u8,
     super_tap: bool,
 
     mouse: MouseState,
     mouse_cycle: u8,
-    mouse_pkt: [u8; 3],
+    mouse_pkt: [u8; 4],
+    mouse_len: u8,
+    wheel: i8,
     usb_buttons: u8,
     touchpad_buttons: u8,
     mouse_fraction: (i32, i32),
@@ -85,6 +93,8 @@ impl InputState {
             boot_keys_down: None,
             shift: 0,
             ctrl: 0,
+            alt: 0,
+            usb_modifiers: 0,
             extended: false,
             super_held: 0,
             super_tap: false,
@@ -96,7 +106,9 @@ impl InputState {
                 middle: false,
             },
             mouse_cycle: 0,
-            mouse_pkt: [0; 3],
+            mouse_pkt: [0; 4],
+            mouse_len: 3,
+            wheel: 0,
             usb_buttons: 0,
             touchpad_buttons: 0,
             mouse_fraction: (0, 0),
@@ -250,6 +262,21 @@ fn configure_controller() -> Option<Ports> {
 
     write_controller(0x64, 0xa8)?;
     let mouse = device_command(true, 0xf6).is_some() && device_command(true, 0xf4).is_some();
+    if mouse {
+        // Microsoft IntelliMouse probing: three sample-rate writes followed
+        // by an ID read select four-byte packets when the controller mouse
+        // supports a wheel. QEMU implements that protocol for its PS/2 mouse.
+        let rates = device_command(true, 0xf3).is_some()
+            && device_command(true, 200).is_some()
+            && device_command(true, 0xf3).is_some()
+            && device_command(true, 100).is_some()
+            && device_command(true, 0xf3).is_some()
+            && device_command(true, 80).is_some();
+        if rates && device_command(true, 0xf2).is_some() && wait_status(0x01, 0x01).is_some() {
+            let id = unsafe { inb(0x60) };
+            INPUT.lock().mouse_len = if id == 3 { 4 } else { 3 };
+        }
+    }
 
     // Keep the ports active for polling if the firmware does not route their IRQs.
     let config =
@@ -322,6 +349,10 @@ fn keyboard_byte(scancode: u8) {
             }
             return;
         }
+        if scancode & 0x7f == 0x38 {
+            if scancode & 0x80 == 0 { st.alt |= 2; } else { st.alt &= !2; }
+            return;
+        }
         if st.super_held != 0 {
             st.super_tap = false;
             return;
@@ -358,6 +389,10 @@ fn keyboard_byte(scancode: u8) {
         }
         0x1D => {
             if scancode & 0x80 == 0 { st.ctrl |= 1; } else { st.ctrl &= !1; }
+            return;
+        }
+        0x38 => {
+            if scancode & 0x80 == 0 { st.alt |= 1; } else { st.alt &= !1; }
             return;
         }
         _ => {}
@@ -422,18 +457,36 @@ fn mouse_byte(byte: u8) {
             st.mouse_pkt[1] = byte;
             st.mouse_cycle = 2;
         }
-        _ => {
+        2 => {
             st.mouse_pkt[2] = byte;
+            if st.mouse_len == 4 {
+                st.mouse_cycle = 3;
+                return;
+            }
             st.mouse_cycle = 0;
+        }
+        _ => {
+            st.mouse_pkt[3] = byte;
+            st.mouse_cycle = 0;
+        }
+    }
+    if st.mouse_cycle != 0 {
+        return;
+    }
 
-            let flags = st.mouse_pkt[0];
-            if (flags & 0xC0) == 0 {
-                let dx = i32::from(st.mouse_pkt[1]) - (i32::from(flags & 0x10) << 4);
-                let dy = i32::from(st.mouse_pkt[2]) - (i32::from(flags & 0x20) << 3);
-                st.move_pointer(dx, -dy);
-                st.mouse.left = (flags & 0x01) != 0;
-                st.mouse.right = (flags & 0x02) != 0;
-                st.mouse.middle = (flags & 0x04) != 0;
+    let flags = st.mouse_pkt[0];
+    if (flags & 0xC0) == 0 {
+        let dx = i32::from(st.mouse_pkt[1]) - (i32::from(flags & 0x10) << 4);
+        let dy = i32::from(st.mouse_pkt[2]) - (i32::from(flags & 0x20) << 3);
+        st.move_pointer(dx, -dy);
+        st.mouse.left = (flags & 0x01) != 0;
+        st.mouse.right = (flags & 0x02) != 0;
+        st.mouse.middle = (flags & 0x04) != 0;
+        if st.mouse_len == 4 {
+            let magnitude = (st.mouse_pkt[3] & 7) as i8;
+            if magnitude != 0 {
+                let delta = if st.mouse_pkt[3] & 8 != 0 { -magnitude } else { magnitude };
+                st.wheel = st.wheel.saturating_add(delta);
             }
         }
     }
@@ -475,6 +528,16 @@ pub fn pop_raw_key() -> Option<u32> {
     without_interrupts(|| INPUT.lock().pop_raw_key())
 }
 
+pub fn modifiers() -> u8 {
+    without_interrupts(|| {
+        let input = INPUT.lock();
+        (input.shift != 0) as u8
+            | ((input.ctrl != 0) as u8) << 1
+            | ((input.alt != 0) as u8) << 2
+            | input.usb_modifiers
+    })
+}
+
 pub fn mouse_state() -> MouseState {
     without_interrupts(|| {
         let input = INPUT.lock();
@@ -487,6 +550,11 @@ pub fn mouse_state() -> MouseState {
     })
 }
 
+
+pub fn take_wheel() -> i8 {
+    without_interrupts(|| core::mem::replace(&mut INPUT.lock().wheel, 0))
+}
+
 pub(super) fn usb_absolute(x:u16,y:u16){
     without_interrupts(||{
         let mut input=INPUT.lock();
@@ -496,7 +564,7 @@ pub(super) fn usb_absolute(x:u16,y:u16){
     });
 }
 
-pub(super) fn usb_mouse_motion(dx: i8, dy: i8) {
+pub(super) fn usb_mouse_motion(dx: i8, dy: i8, wheel: i8) {
     without_interrupts(|| {
         let mut input = INPUT.lock();
         let (dx, dy) = (i32::from(dx), i32::from(dy));
@@ -507,6 +575,7 @@ pub(super) fn usb_mouse_motion(dx: i8, dy: i8) {
         let y = dy * gain + input.mouse_fraction.1;
         input.move_pointer(x / 256, y / 256);
         input.mouse_fraction = (x % 256, y % 256);
+        input.wheel = input.wheel.saturating_add(wheel);
     });
 }
 
@@ -584,7 +653,16 @@ pub(super) fn usb_raw_key(usage: u8, pressed: bool) {
     without_interrupts(|| INPUT.lock().push_raw_key(code, pressed));
 }
 
+pub(super) fn usb_modifiers(modifiers: u8) {
+    without_interrupts(|| {
+        INPUT.lock().usb_modifiers = ((modifiers & 0x22 != 0) as u8)
+            | (((modifiers & 0x11 != 0) as u8) << 1)
+            | (((modifiers & 0x44 != 0) as u8) << 2);
+    });
+}
+
 pub(super) fn usb_key(usage: u8, modifiers: u8) {
+    usb_modifiers(modifiers);
     use KeyEvent::*;
     let shift = modifiers & 0x22 != 0;
     let key = match usage {

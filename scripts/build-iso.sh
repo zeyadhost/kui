@@ -69,7 +69,7 @@ cp build/python/python311.zip "$ISO_ROOT/boot/python311.zip"
 cp build/python/python-os.py "$ISO_ROOT/boot/python-os.py"
 bash scripts/gpu-assets.sh
 bash scripts/build-doom.sh "$ISO_ROOT/boot/doom.elf"
-for app in audio files paint resolve glmark2; do
+for app in audio files paint resolve glmark2 x11-server; do
   build/tools/sdk/bin/musl-gcc -Os -march=x86-64 -mno-avx -static -fno-pie -no-pie -Wl,-z,separate-code \
     -o "$ISO_ROOT/boot/$app.elf" "userspace/$app.c" -lm
 done
@@ -97,10 +97,17 @@ cp build/tools/dropbearkey "$ISO_ROOT/boot/dropbearkey.elf"
 cp build/tools/scp "$ISO_ROOT/boot/scp.elf"
 cp build/tools/mg "$ISO_ROOT/boot/emacs.elf"
 python3 scripts/pack-sdk.py "$ISO_ROOT/boot/sdk.bin"
+if [[ ${KUI_SELFTEST:-0} == 0 ]]; then
+  bash scripts/build-emacs-gui.sh
+  cp build/x11/xdemo "$ISO_ROOT/boot/xdemo.elf"
+  if [[ -f build/emacs/emacs && -f build/emacs/emacs.pdmp ]]; then
+    python3 scripts/pack-emacs.py build/emacs/emacs build/emacs/emacs.pdmp build/emacs-src "$ISO_ROOT/boot/emacs.bin"
+  fi
+fi
 mkdir -p "$ISO_ROOT/userspace-source"
 cp build/gpu/glmark.tar.gz userspace/{glmark2.c,kui3d.h} scripts/{glmark_mesh.py,gpu-assets.sh,build-gpu.sh} "$ISO_ROOT/userspace-source/"
 cp -r gpu "$ISO_ROOT/userspace-source/"
-cp build/tools/{busybox.tar.bz2,musl.tar.gz,tcc.tar.bz2,mg-7.3.tar.gz} scripts/build-tools.sh scripts/build-python.sh scripts/pack-sdk.py userspace/{hello.c,paint.c,kui.h,openui3d.c,openui3d_lang.h,openui3d_render.h} "$ISO_ROOT/userspace-source/"
+cp build/tools/{busybox.tar.bz2,musl.tar.gz,tcc.tar.bz2,mg-7.3.tar.gz} scripts/build-tools.sh scripts/build-python.sh scripts/pack-sdk.py userspace/{hello.c,paint.c,kui.h,openui3d.c,openui3d_lang.h,openui3d_render.h,x11-server.c,x11font.h,x11colors.h} "$ISO_ROOT/userspace-source/"
 cp build/tools/{bearssl.tar.gz,cacert-2026-12-03.pem} userspace/{fetch.c,https.h,esp_at.h,monid.c,monid.h,reddit.h,desk-tools.h,resolve.c,gateway.c,pair.h,gateway-json.h,gateway-stream.h,kui-tools.c} build/gateway-prompt.h "$ISO_ROOT/userspace-source/"
 cp assets/Wat-LICENSE "$ISO_ROOT/userspace-source/"
 cp -r userspace/mg "$ISO_ROOT/userspace-source/"
@@ -112,6 +119,15 @@ cp build/tools/tcc-0.9.27/COPYING "$ISO_ROOT/userspace-source/tcc-COPYING"
 cp build/python/{Python-LICENSE,zlib-LICENSE,expat-LICENSE,mpdecimal-LICENSE,blake2-LICENSE,sha3-LICENSE} "$ISO_ROOT/userspace-source/"
 cp build/tools/dropbear.tar.bz2 userspace/dropbear-localoptions.h "$ISO_ROOT/userspace-source/"
 cp build/tools/dropbear-2026.95/LICENSE "$ISO_ROOT/userspace-source/dropbear-LICENSE"
+mkdir -p "$ISO_ROOT/userspace-source/x11-licenses"
+for package in emacs-30.1 ncurses-6.5 libX11-1.8.12 libxcb-1.17.0 xcb-proto-1.17.0 libXau-1.0.12 libXdmcp-1.1.5 libXext-1.3.6 libICE-1.1.2 libSM-1.2.6 libXt-1.3.1 libXmu-1.2.1 libXpm-3.5.17 libXaw-1.0.16 xtrans-1.6.0 pkgconf-2.3.0; do
+  if [[ -f "build/x11/src/$package/COPYING" ]]; then
+    cp "build/x11/src/$package/COPYING" "$ISO_ROOT/userspace-source/x11-licenses/$package-COPYING"
+  fi
+done
+for license in build/x11/src/xorgproto-2024.1/COPYING-*; do
+  [[ -f "$license" ]] && cp "$license" "$ISO_ROOT/userspace-source/x11-licenses/xorgproto-${license##*/}"
+done
 build_program linux-text
 build_program compositor
 build_program linux-cat
@@ -169,6 +185,7 @@ if [[ ${KUI_SELFTEST:-0} == 1 ]]; then
   as --64 -o build/memory-probe.o scripts/memory-probe.S
   ld -m elf_x86_64 -static -o "$ISO_ROOT/boot/memory-probe.elf" build/memory-probe.o
   sed -i '/module_path: .*linux-text.elf/a\    module_path: boot():/boot/memory-probe.elf' "$ISO_ROOT/boot/limine/limine.conf"
+  sed -i '/module_path: .*emacs.bin/d' "$ISO_ROOT/boot/limine/limine.conf"
 fi
 python3 scripts/pack-bin.py "$ISO_ROOT/boot"
 cp limine/limine-bios.sys "$ISO_ROOT/boot/limine/"

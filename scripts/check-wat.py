@@ -115,7 +115,15 @@ with tempfile.TemporaryDirectory() as folder:
         wait(b"wat: replay exit 0")
         time.sleep(.08)
         hop = out / "05-hop.png"
-        rpc("screendump", filename=str(hop), format="png")
+        try:
+            rpc("screendump", filename=str(hop), format="png")
+        except RuntimeError as error:
+            if "format" not in str(error):
+                raise
+            ppm = out / "05-hop.ppm"
+            rpc("screendump", filename=str(ppm))
+            subprocess.run([shutil.which("magick") or "convert", str(ppm), str(hop)], check=True)
+            ppm.unlink(missing_ok=True)
         time.sleep(.55)
         snap("05-fixed")
         before = gray(hop, "660x420+310+145")

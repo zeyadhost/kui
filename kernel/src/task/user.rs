@@ -2,6 +2,7 @@
 use alloc::sync::Arc;
 use core::arch::{asm, global_asm, x86_64::__cpuid};
 use core::mem::size_of;
+use core::sync::atomic::AtomicU64;
 use core::ptr::{addr_of, copy_nonoverlapping};
 
 use crate::arch::gdt_idt::{TrapFrame, USER_CS, USER_SS};
@@ -166,6 +167,22 @@ impl AddressSpace {
         }
     }
 
+    pub(super) fn map_anonymous(&self, virt: u64) -> Option<()> {
+        paging::map_anonymous(self.0, virt, 3, false)
+    }
+
+    pub(super) fn map_eager(&self, virt: u64, writable: bool, executable: bool) -> Option<()> {
+        paging::remove_user_leaf(self.0, virt);
+        let phys = pmm::alloc_user_frame()?;
+        unsafe { phys_to_virt(phys).write_bytes(0, 4096) };
+        if paging::map_user_page(self.0, virt, phys, writable, executable) {
+            Some(())
+        } else {
+            pmm::free_contiguous(phys, 1);
+            None
+        }
+    }
+
     // The hardware checks U/S and Present at every level. Use the same checks
     // before copying through the supervisor direct map; SMAP can stay enabled.
     pub(super) fn translate_user(&self, addr: u64) -> Option<u64> {
@@ -186,6 +203,7 @@ impl Drop for AddressSpace {
 pub(super) struct UserImage {
     pub(super) space: Arc<AddressSpace>,
     kernel_stack_phys: u64,
+    mmap_hint: AtomicU64,
 }
 
 impl UserImage {
@@ -211,6 +229,7 @@ impl UserImage {
         let image = Self {
             space,
             kernel_stack_phys: pmm::alloc_user_contiguous(STACK_PAGES)?,
+            mmap_hint: AtomicU64::new(0),
         };
         let frame = image.initial_frame() as *mut TrapFrame;
         unsafe {
@@ -230,6 +249,7 @@ impl UserImage {
         let image = Self {
             space,
             kernel_stack_phys: pmm::alloc_user_contiguous(STACK_PAGES)?,
+            mmap_hint: AtomicU64::new(0),
         };
         frame.rax = 0;
         unsafe { (image.initial_frame() as *mut TrapFrame).write(frame) };
@@ -269,6 +289,10 @@ impl UserImage {
 
     pub(super) fn cr3(&self) -> u64 {
         self.space.0
+    }
+
+    pub(super) fn mmap_hint(&self) -> &AtomicU64 {
+        &self.mmap_hint
     }
 
     pub(super) fn kernel_stack_top(&self) -> u64 {

@@ -331,12 +331,24 @@ extern "C" fn rust_isr_dispatch(frame_rsp: u64) -> u64 {
                     return frame_rsp;
                 }
                 crate::serial_println!(
-                    "[kui] Ring-3 fault pid={} vec={} rip={:#x} cr2={:#x}",
+                    "[kui] Ring-3 fault pid={} vec={} rip={:#x} cr2={:#x} rdi={:#x} rsi={:#x} rdx={:#x} rcx={:#x} rax={:#x} rsp={:#x}",
                     crate::task::sched::current_pid(),
                     frame.vector,
                     frame.rip,
-                    cr2
+                    cr2,
+                    frame.rdi,
+                    frame.rsi,
+                    frame.rdx,
+                    frame.rcx,
+                    frame.rax,
+                    frame.rsp
                 );
+                let mut stack = [0u8; 96];
+                if crate::task::sched::current_user_bytes(frame.rsp, &mut stack) {
+                    for q in stack.chunks_exact(8) {
+                        crate::serial_println!("[kui] stack word {:#x}", u64::from_le_bytes(q.try_into().unwrap()));
+                    }
+                }
                 return crate::task::sched::kill_current_and_switch(frame_rsp, frame.vector as u8);
             }
             crate::fatal(format_args!(

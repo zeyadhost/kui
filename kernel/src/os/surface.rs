@@ -40,8 +40,9 @@ impl KuiOs {
         {
             self.close(window.id)
         }
-        for (pid, name, custom_title, size) in live {
+        for (pid, name, custom_title, size, task_name) in live {
             let kind = WindowKind::Surface(pid);
+            let borderless = surface::window_flags(pid) & surface::BORDERLESS != 0;
             let title = if custom_title {
                 name
             } else {
@@ -53,17 +54,32 @@ impl KuiOs {
             };
             if let Some(window) = self.shell.windows.iter_mut().find(|w| w.kind == kind) {
                 if window.title != title {
-                    window.title = title;
+                    window.title = title.clone();
+                }
+                window.borderless = borderless;
+                if borderless {
+                    window.rect = self.area;
+                    window.restore_rect = None;
+                    window.auto_place = false;
+                }
+                let id = window.id;
+                if surface::take_raise(pid) {
+                    self.focus(id);
                 }
                 continue;
             }
-            // Give 320x200 clients room for a 2x integer scale.
-            let rect = if size == [320, 200] {
+            let rect = if borderless {
+                self.area
+            } else if task_name == "xserver" {
+                self.center_window(1040, 682)
+            } else if size == [320, 200] {
+                // Give 320x200 clients room for a 2x integer scale.
                 self.center_window(660.min(self.area.w), 456.min(self.area.h))
             } else {
                 self.center_window(528, 332)
             };
-            let win = self.create_window(kind, &title, rect);
+            let mut win = self.create_window(kind, &title, rect);
+            win.borderless = borderless;
             self.shell.windows.push(win);
             self.shell.prompt_focused = false;
         }
@@ -120,6 +136,7 @@ pub(super) fn paint(fb: &mut Framebuffer, id: surface::Id, r: Rect, state: Clien
             press,
             flags: state.teal.is_some() as i32 * surface::TEAL
                 | state.focused as i32 * surface::FOCUSED,
+            wheel: if state.focused { i32::from(crate::drivers::ps2::take_wheel()) } else { 0 },
         }
     }) else {
         return;
