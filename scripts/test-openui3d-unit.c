@@ -75,11 +75,32 @@ static void test_annotation_coordinate_conversion(void) {
     require(fabsf(app.labels[0].at[2]-3.75f)<1e-5f,"annotation z coordinate conversion is wrong");
 }
 
+static void test_wheel_zoom(void) {
+    require(sizeof(kui_window_input)==8*sizeof(int32_t),"kui_window_input must carry 8 int32 words including wheel");
+    O3App app;
+    memset(&app,0,sizeof app);
+    app.distance=2.0f;
+    kui_window_input in={-1,-1,0,0,KUI_FOCUSED,-1,-1,2};
+    handle_input(&app,&in);
+    require(app.user_zoom==1,"positive wheel did not mark user_zoom");
+    require(fabsf(app.distance-1.62f)<1e-4f,"wheel-up did not zoom in by two 0.9x steps");
+    in.wheel=-4;
+    handle_input(&app,&in);
+    require(app.distance>2.3f&&app.distance<2.4f,"wheel-down did not zoom out by four 1.1x steps");
+    in.wheel=100;
+    handle_input(&app,&in);
+    require(app.distance>=.65f,"wheel-up exceeded minimum zoom clamp");
+    in.wheel=-100;
+    handle_input(&app,&in);
+    require(app.distance<=5.2f,"wheel-down exceeded maximum zoom clamp");
+}
+
 int main(void) {
     test_text_clipping();
     test_box_frontface_visibility();
     test_backface_culling();
     test_annotation_coordinate_conversion();
+    test_wheel_zoom();
     puts("openui3d unit regressions passed");
     return 0;
 }
