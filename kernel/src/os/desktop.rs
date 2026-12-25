@@ -125,36 +125,9 @@ fn pane_label(fb: &mut Framebuffer, r: Rect, label: &str, pal: &Win95Palette) {
     );
 }
 
-pub(super) struct NativeControls<'a> {
-    pub style: ControlStyle,
-    pub(super) input: ControlInput<'a>,
-    pub(super) hits: Vec<HitTarget>,
-}
+pub(super) use crate::ui::native_controls::NativeControls;
 
 impl NativeControls<'_> {
-    pub(super) fn add(&mut self, fb: &Framebuffer, rect: Rect, key: &str, kind: HitKind) {
-        let visible = fb.clip().map_or(Some(rect), |clip| rect.intersect(clip));
-        if let Some(rect) = visible {
-            self.hits.push(HitTarget { key: key.into(), rect, kind });
-        }
-    }
-
-    pub(super) fn button(
-        &mut self,
-        fb: &mut Framebuffer,
-        rect: Rect,
-        label: &str,
-        key: &str,
-        role: ButtonRole,
-        action: Option<HitKind>,
-    ) {
-        let state = self.input.state(fb, rect, key, action.is_none());
-        self.style.button(fb, rect, label, role, state);
-        if let Some(action) = action {
-            self.add(fb, rect, key, action);
-        }
-    }
-
     fn review(&mut self, fb: &mut Framebuffer, panel: Rect, review: &super::mutations::Review) {
         use super::mutations::Choice;
         let pad = compact::DIALOG_PAD;

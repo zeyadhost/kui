@@ -31,7 +31,9 @@ fn graph(fb: &mut Framebuffer, r: Rect, controls: ControlStyle) {
 
 #[derive(Debug, Clone)]
 pub enum HitKind {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     File(crate::os::files::Target),
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     Inspector(crate::os::system_inspector::InspectorTarget),
     RunInput(FieldView),
     RunSubmit,
@@ -39,14 +41,14 @@ pub enum HitKind {
     Close,
     Pin,
     PreviewChoice(bool),
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     Review(crate::os::mutations::ReviewHit),
     ConfirmPower,
-    #[cfg(target_os = "none")]
-    #[cfg(feature = "lab-https")]
+    #[cfg(all(target_arch = "x86_64", target_os = "none", feature = "lab-https"))]
     Wifi(crate::os::wifi::Action),
-    #[cfg(target_os = "none")]
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     Desk(crate::os::desk::Action),
-    #[cfg(target_os = "none")]
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     Wat(crate::os::wat::Action),
     RedditSearch,
     RedditPage(bool),
