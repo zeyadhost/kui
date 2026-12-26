@@ -53,6 +53,7 @@ struct ConnJob {
     wpa: Option<Wpa2Supplicant>,
     step: ConnStep,
     keys: Option<Wpa2Keys>,
+    keys_due_ms: u64,
     started_ms: u64,
 }
 
@@ -304,6 +305,7 @@ impl WifiNetManager {
             wpa,
             step: ConnStep::Start,
             keys: None,
+            keys_due_ms: 0,
             started_ms: now_ms,
         });
         self.detail_note = String::from("Starting Wi-Fi connection");
@@ -740,26 +742,36 @@ impl WifiNetManager {
                         let bssid = cj.ap.bssid;
                         let mut usb_ok = true;
                         let mut usb_payload_bytes = 0usize;
-                        // Send all EAPOL PDUs (including M4) over endpoint 2 first.
-                        for pdu in out_eapol {
-                            usb_payload_bytes += pdu.len();
-                            let mut frame = Vec::with_capacity(14 + pdu.len());
-                            frame.extend_from_slice(&bssid);
-                            frame.extend_from_slice(&self.mac);
-                            frame.extend_from_slice(&ETHER_EAPOL.to_be_bytes());
-                            frame.extend_from_slice(&pdu);
-                            if !self.send_eth_frame(bus, &frame, 7) {
-                                usb_ok = false;
+                        // Suppress late M4 retransmissions once PTK installation has begun (M4 must go unencrypted).
+                        let allow_tx = !(matches!(ev, WpaEvent::Retransmitted)
+                            && matches!(cj.step, ConnStep::InstallingPtk | ConnStep::InstallingGtk));
+                        if allow_tx {
+                            for pdu in out_eapol {
+                                usb_payload_bytes += pdu.len();
+                                let mut frame = Vec::with_capacity(14 + pdu.len());
+                                frame.extend_from_slice(&bssid);
+                                frame.extend_from_slice(&self.mac);
+                                frame.extend_from_slice(&ETHER_EAPOL.to_be_bytes());
+                                frame.extend_from_slice(&pdu);
+                                // EAPOL priority 0 (proven bare-metal 88W8786U data path).
+                                if !self.send_eth_frame(bus, &frame, 0) {
+                                    usb_ok = false;
+                                }
                             }
                         }
                         match ev {
                             WpaEvent::Complete(keys) => {
-                                push_log(&mut self.log_lines, String::from("Wi-Fi WPA2 M4 sent, installing keys"));
+                                if !usb_ok {
+                                    self.fail_connect("M4 USB write failed");
+                                    return;
+                                }
+                                push_log(&mut self.log_lines, String::from("Wi-Fi WPA2 M4 USB ok, keys in 30ms"));
                                 if let Some(cj2) = self.conn_job.as_mut() {
                                     cj2.keys = Some(keys);
+                                    // Let M4 finish air transmission unencrypted before firmware installs PTK.
+                                    cj2.keys_due_ms = now_ms + 30;
                                     cj2.step = ConnStep::InstallingPtk;
                                 }
-                                self.install_ptk_now(bus, now_ms);
                             }
                             WpaEvent::Failed(e) => {
                                 self.fail_connect(e);
@@ -913,9 +925,9 @@ impl WifiNetManager {
             }
         }
 
-        // Retry PTK submission if key command failed to queue while no other command pending.
+        // Submit PTK 30 ms after M4 was handed to USB (non-blocking timer; USB pipes keep pumping).
         if let Some(cj) = self.conn_job.as_ref() {
-            if cj.step == ConnStep::InstallingPtk && self.pending.is_none() {
+            if cj.step == ConnStep::InstallingPtk && self.pending.is_none() && now_ms >= cj.keys_due_ms {
                 self.install_ptk_now(bus, now_ms);
             }
         }

@@ -70,7 +70,7 @@ pub struct AccessPoint {
     pub beacon_period: u16,
     pub cap_info: u16,
     pub rsn_ie_body: Vec<u8>,
-    pub has_wmm: bool,
+    pub rates: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,7 +292,7 @@ pub fn parse_scan_response(buf: &[u8], aps: &mut Vec<AccessPoint>) {
         let mut ssid = String::new();
         let mut ssid_raw = Vec::new();
         let mut rsn_ie_body = Vec::new();
-        let mut has_wmm = false;
+        let mut rates = Vec::new();
         let mut i = 19usize;
         while i + 2 <= entry.len() {
             let id = entry[i];
@@ -311,9 +311,9 @@ pub fn parse_scan_response(buf: &[u8], aps: &mut Vec<AccessPoint>) {
                     security = Security::Rsn;
                     rsn_ie_body = entry[i..i + len].to_vec();
                 }
-                // Vendor specific WMM Information/Parameter IE (OUI 00:50:f2, OUI type 2 = WMM).
-                0xdd if len >= 5 && entry[i..i + 4] == [0x00, 0x50, 0xf2, 0x02] => {
-                    has_wmm = true;
+                // Supported Rates (1) and Extended Supported Rates (50).
+                1 | 50 => {
+                    rates.extend_from_slice(&entry[i..i + len]);
                 }
                 _ => {}
             }
@@ -330,7 +330,7 @@ pub fn parse_scan_response(buf: &[u8], aps: &mut Vec<AccessPoint>) {
             beacon_period,
             cap_info: cap,
             rsn_ie_body,
-            has_wmm,
+            rates,
         };
         if let Some(existing) = aps.iter_mut().find(|old| old.bssid == bssid) {
             if ap.rssi_dbm > existing.rssi_dbm {
@@ -760,21 +760,27 @@ pub fn build_assoc_command(out: &mut [u8], seq: u16, ap: &AccessPoint) -> Option
         return None;
     }
     push_tlv(&mut body, 0, ssid_bytes); // WLAN_EID_SSID
-    push_tlv(&mut body, 3, &[ch, 0, 0]); // WLAN_EID_DS_PARAMS (sizeof ds_param_set = 3, byte0=channel)
-    push_tlv(&mut body, 4, &[0u8; 8]); // CF param set (zero-filled driver buffer)
-    push_tlv(&mut body, 1, &[0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6c]); // rates
+    // mwifiex uses mwifiex_ds_param_set { u8 current_chan } => sizeof = 1 byte.
+    push_tlv(&mut body, 3, &[ch]); // WLAN_EID_DS_PARAMS
+    // mwifiex_cf_param_set is 6 bytes (cfp_cnt, cfp_period, cfp_max_duration, cfp_duration_remaining).
+    push_tlv(&mut body, 4, &[0u8; 6]); // WLAN_EID_CF_PARAMS
+    // Intersection of AP rates with 802.11b/g rates, preserving AP basic-rate bits (mwifiex_setup_rates_from_bssdesc).
+    const BG_RATES: [u8; 12] = [0x02, 0x04, 0x0b, 0x16, 0x0c, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6c];
+    let mut rates = Vec::with_capacity(12);
+    for &r in &ap.rates {
+        let r7 = r & 0x7f;
+        if BG_RATES.contains(&r7) && !rates.contains(&r) {
+            rates.push(r);
+        }
+    }
+    if rates.is_empty() {
+        rates.extend_from_slice(&[0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6c]);
+    }
+    push_tlv(&mut body, 1, &rates);
     push_tlv(&mut body, 0x011f, &0u16.to_le_bytes()); // TLV_TYPE_AUTH_TYPE = OPEN_SYSTEM (0)
-    // Single-channel TLV (7-byte mwifiex_chan_scan_param_set: radio, chan, bitmap, min u16, max u16).
-    push_tlv(&mut body, 0x0101, &[0, ch, 0, 0, 0, 0, 0]);
     if mode == WifiSecurityMode::Wpa2Psk {
         // mwifiex_append_rsn_ie_wpa_wpa2 uses header.type = IE element id (48 = 0x30).
         push_tlv(&mut body, 48, &wpa2_rsn_ie_body());
-    }
-    if ap.has_wmm {
-        // mwifiex_wmm_process_association_req appends WMM Information IE (00:50:f2:02:00:01:00)
-        // with TLV type = WLAN_EID_VENDOR_SPECIFIC (0x00dd) and len = 7. Without this firmware
-        // negotiates non-QoS while host sends priority-7 EAPOL frames.
-        push_tlv(&mut body, 0x00dd, &[0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00]);
     }
     build_command(out, seq, CMD_80211_ASSOCIATE, &body)
 }
@@ -895,12 +901,10 @@ pub fn build_data_tx(eth_frame: &[u8], out: &mut [u8], priority: u8) -> Option<u
     if eth_frame.len() < 14 || eth_frame.len() > 1600 {
         return None;
     }
-    let mut total = 64 + eth_frame.len();
-    // Avoid ending USB transfer on an exact bulk max-packet-size multiple.
-    let padded = total % 512 == 0;
-    if padded {
-        total += 1;
-    }
+    // Put Ethernet frame right after the 20-byte TxPD (offset 20), or offset 24 when
+    // (20 + len) % 64 == 0 so the total transfer is never a multiple of 64 or 512 (no ZLP on EP2 OUT).
+    let off = if (20 + eth_frame.len()) % 64 == 0 { 24 } else { 20 };
+    let total = off + eth_frame.len();
     if out.len() < total {
         return None;
     }
@@ -908,10 +912,10 @@ pub fn build_data_tx(eth_frame: &[u8], out: &mut [u8], priority: u8) -> Option<u
     out[0] = 0; // bss_type STA
     out[1] = 0; // bss_num 0
     out[2..4].copy_from_slice(&(eth_frame.len() as u16).to_le_bytes());
-    out[4..6].copy_from_slice(&64u16.to_le_bytes()); // tx_pkt_offset
+    out[4..6].copy_from_slice(&(off as u16).to_le_bytes()); // tx_pkt_offset
     out[6..8].copy_from_slice(&0u16.to_le_bytes()); // tx_pkt_type = data
     out[12] = priority.min(7);
-    out[64..64 + eth_frame.len()].copy_from_slice(eth_frame);
+    out[off..off + eth_frame.len()].copy_from_slice(eth_frame);
     Some(total)
 }
 

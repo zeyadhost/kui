@@ -68,20 +68,34 @@ fn marvell_join_key_and_framing_unit_contracts() {
     let full_rsn = wifi::wpa2_rsn_ie_full();
     assert_eq!(full_rsn.len(), 22);
     assert_eq!(&full_rsn[..2], &[0x30, 20]);
-    // WMM Information IE must be parsed from beacon and appended as TLV (type 0x00dd, len 7).
-    assert!(wpa_ap.has_wmm);
-    let wmm_tlv = [0xdd, 0x00, 0x07, 0x00, 0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00];
-    assert!(buf[..n].windows(wmm_tlv.len()).any(|w| w == wmm_tlv), "WMM TLV missing in ASSOC command");
-    // DS_PARAM TLV (type 3) must carry len=3 with [channel, 0, 0] per ieee_types_ds_param_set.
+    // Proven 88W8786U ASSOC TLV sequence: SSID(0), DS(3,len=1), CF(4,len=6), RATES(1,AP∩bg), AUTH(0x011f), RSN(48,len=20).
     {
         let mut p = 12 + 13; // start of SSID TLV after USB hdr(12) + fixed(13)
-        assert_eq!(u16::from_le_bytes([buf[p], buf[p+1]]), 0, "expected SSID TLV first");
-        let ssid_len = u16::from_le_bytes([buf[p+2], buf[p+3]]) as usize;
-        p += 4 + ssid_len;
-        assert_eq!(u16::from_le_bytes([buf[p], buf[p+1]]), 3, "DS_PARAM TLV type");
-        assert_eq!(u16::from_le_bytes([buf[p+2], buf[p+3]]), 3, "DS_PARAM TLV len must be 3");
-        assert_eq!(buf[p+4], wpa_ap.channel, "DS_PARAM payload byte0 = channel");
-        assert_eq!(&buf[p+5..p+7], &[0, 0]);
+        let mut types = Vec::new();
+        while p + 4 <= n {
+            let t = u16::from_le_bytes([buf[p], buf[p+1]]);
+            let l = u16::from_le_bytes([buf[p+2], buf[p+3]]) as usize;
+            assert!(p + 4 + l <= n, "TLV overruns command end");
+            types.push((t, l));
+            if t == 3 {
+                assert_eq!(l, 1, "DS_PARAM TLV len must be 1 (mwifiex_ds_param_set)");
+                assert_eq!(buf[p+4], wpa_ap.channel);
+            } else if t == 4 {
+                assert_eq!(l, 6, "CF TLV len must be 6 (mwifiex_cf_param_set)");
+                assert_eq!(&buf[p+4..p+4+6], &[0u8; 6]);
+            } else if t == 1 {
+                let r = &buf[p+4..p+4+l];
+                assert!(!r.is_empty());
+                assert!(r.iter().all(|&b| [0x02,0x04,0x0b,0x16,0x0c,0x12,0x18,0x24,0x30,0x48,0x60,0x6c].contains(&(b & 0x7f))));
+            }
+            p += 4 + l;
+        }
+        assert_eq!(p, n, "TLVs must exactly fill command body");
+        let seq_t: Vec<u16> = types.iter().map(|&(t, _)| t).collect();
+        assert_eq!(seq_t, vec![0, 3, 4, 1, 0x011f, 48], "unexpected ASSOC TLV sequence");
+        assert_eq!(types[1].1, 1);
+        assert_eq!(types[2].1, 6);
+        assert_eq!(types[5].1, 20, "RSN TLV len must be 20");
     }
 
     let mut ibuf = [0u8; 64];
@@ -110,9 +124,16 @@ fn marvell_join_key_and_framing_unit_contracts() {
     let eth = wrap_ip([1,2,3,4,5,6], OUR_MAC, [10,0,0,2], [10,0,0,1], 1, &[8,0,0,0,0,1,0,1]);
     let mut txb = [0u8; 2048];
     let tn = wifi::build_data_tx(&eth, &mut txb, 0).unwrap();
-    assert_eq!(tn, 64 + eth.len());
-    assert_eq!(u16::from_le_bytes([txb[4], txb[5]]), 64);
-    assert_eq!(&txb[64..tn], &eth[..]);
+    let off_expected = if (20 + eth.len()) % 64 == 0 { 24 } else { 20 };
+    assert_eq!(tn, off_expected + eth.len());
+    assert_ne!(tn % 512, 0);
+    assert_eq!(u16::from_le_bytes([txb[4], txb[5]]), off_expected as u16);
+    assert_eq!(&txb[off_expected..tn], &eth[..]);
+    // Explicit pad boundary: len 492 makes (20+492)%64 == 0 -> offset 24 and total 516 (not 64/512 multiple).
+    let eth492 = vec![0x42u8; 492];
+    let t492 = wifi::build_data_tx(&eth492, &mut txb, 0).unwrap();
+    assert_eq!(t492, 24 + 492);
+    assert_eq!(u16::from_le_bytes([txb[4], txb[5]]), 24);
 
     let rxb = wrap_rxpd_snap(&eth, &OPEN_BSSID);
     let mut decoded = Vec::new();
@@ -175,6 +196,9 @@ fn wpa2_scan_connect_key_install_dhcp_ping_and_http_openui_over_dns_and_ip() {
     assert!(sim.ptk_match_ok, "PTK installed in radio matched handshake PTK");
     assert!(sim.gtk_match_ok, "GTK installed in radio matched handshake GTK");
     assert_eq!(sim.keys_installed, 2);
+    let m4_ms = sim.m4_seen_ms.expect("M4 must be recorded");
+    let ptk_ms = sim.first_ptk_cmd_ms.expect("PTK install command must be sent");
+    assert!(ptk_ms >= m4_ms + 30, "PTK must be installed >=30ms after M4 so M4 goes unencrypted (got {}ms)", ptk_ms.saturating_sub(m4_ms));
 
     // Auto gateway ping runs after DHCP bind; poll until ping_note reports reply.
     run_steps(&mut mgr, &mut sim, 100, 10);

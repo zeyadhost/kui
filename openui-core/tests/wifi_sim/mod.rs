@@ -50,8 +50,8 @@ pub fn sample_ap_entry(ch: u8, bssid: [u8;6], rssi: u8, ssid: &str, wpa: bool) -
         ie.push(rsn_ie_body().len() as u8);
         ie.extend_from_slice(&rsn_ie_body());
     }
-    // WMM Information IE: OUI 00:50:f2, type 2 (WMM), subtype 0 (Info), version 1, QoS info 0.
-    ie.extend_from_slice(&[0xdd, 7, 0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00]);
+    // Supported Rates IE with basic-rate bits on 1/2/5.5/11.
+    ie.extend_from_slice(&[1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24]);
     let mut entry = Vec::new();
     entry.extend_from_slice(&bssid);
     entry.push(rssi);
@@ -272,6 +272,8 @@ pub struct SimMarvell {
     pub associated: Option<[u8; 6]>,
     pub assoc_ok_count: usize,
     pub m4_ok: bool,
+    pub m4_seen_ms: Option<u64>,
+    pub first_ptk_cmd_ms: Option<u64>,
     pub ptk_match_ok: bool,
     pub gtk_match_ok: bool,
     pub keys_installed: u32,
@@ -307,6 +309,8 @@ impl SimMarvell {
             associated: None,
             assoc_ok_count: 0,
             m4_ok: false,
+            m4_seen_ms: None,
+            first_ptk_cmd_ms: None,
             ptk_match_ok: false,
             gtk_match_ok: false,
             keys_installed: 0,
@@ -464,6 +468,9 @@ impl SimMarvell {
                     assert_eq!(u16::from_le_bytes([frame[22], frame[23]]), 16);
                     (ki & 2 != 0, &frame[24..40])
                 };
+                if pairwise && self.first_ptk_cmd_ms.is_none() {
+                    self.first_ptk_cmd_ms = Some(self.now_ms);
+                }
                 if let Some(b) = self.associated {
                     if let Some(ap) = self.aps.iter().find(|a| a.bssid == b && a.wpa) {
                         if pairwise {
@@ -525,8 +532,9 @@ impl SimMarvell {
     fn on_data_out(&mut self, frame: &[u8]) {
         let off = u16::from_le_bytes([frame[4], frame[5]]) as usize;
         let len = u16::from_le_bytes([frame[2], frame[3]]) as usize;
-        assert_eq!(off, 64, "tx_pkt_offset must be 64");
+        assert!(off == 20 || off == 24, "tx_pkt_offset must be 20 or 24, got {off}");
         assert!(off + len <= frame.len(), "frame must contain full eth payload");
+        assert_ne!((off + len) % 512, 0, "EP2 OUT transfer must never be a multiple of 512 (ZLP risk)");
         let eth = &frame[off..off + len];
         assert_eq!(eth.len(), len);
         let et = be16(&eth[12..14]);
@@ -537,6 +545,9 @@ impl SimMarvell {
                 if let Some(ap) = self.aps.iter_mut().find(|a| a.bssid == dst) {
                     let mut r = Vec::new();
                     ap.on_eapol(&eth[14..], self.now_ms, &mut r);
+                    if ap.m4_ok && self.m4_seen_ms.is_none() {
+                        self.m4_seen_ms = Some(self.now_ms);
+                    }
                     self.m4_ok |= ap.m4_ok;
                     r
                 } else {
