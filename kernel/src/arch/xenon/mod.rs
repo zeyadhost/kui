@@ -1,5 +1,7 @@
 //! Xbox 360 Xenon PowerPC64 kernel bring-up: boots `kui`'s interactive desktop shell.
 
+mod ehci;
+mod ehci_hw;
 pub mod fdt;
 pub mod mm;
 pub mod ohci;
@@ -8,7 +10,9 @@ pub mod sound;
 pub mod timebase;
 pub mod uart;
 pub mod usb_desc;
+mod usb_disk;
 pub mod usb_hid;
+mod wifi;
 pub mod xenos;
 
 use alloc::format;
@@ -129,12 +133,23 @@ fn run_qemu_reference(style: ChromeStyle, xenon_hw: bool, scanout: &mut xenos::X
         let dst = unsafe { QEMU_RGB_ADDR.add(i * REF_W * REF_H * 3) };
         write_rgb_bytes(dst, frame);
         // Also exercise Xenos scanout tiling + readback on this desktop.
-        let mut lin = frame.clone();
-        scanout.present_slice(&lin);
+        scanout.present(Some(frame), None);
         let px = scanout.read_pixel(20, 20);
-        let expected = lin[20 * REF_W + 20] & 0x00FF_FFFF;
+        let expected = frame[20 * REF_W + 20] & 0x00FF_FFFF;
         assert_eq!(px, expected, "scanout readback mismatch on QEMU reference");
-        lin.clear();
+        // Exercise the same cursor-only path as the console, including a
+        // tile boundary, overlapping arrows and the last visible pixel.
+        let mode = scanout.mode();
+        let edge = (mode.width - 1, mode.height - 1);
+        let prior = scanout.read_pixel(edge.0, edge.1);
+        scanout.present(None, Some((31, 31)));
+        assert_eq!(scanout.read_pixel(32, 33), 0xffffff);
+        scanout.present(None, Some((32, 33)));
+        assert_eq!(scanout.read_pixel(32, 33), 0);
+        scanout.present(None, Some(edge));
+        assert_eq!(scanout.read_pixel(32, 33), frame[33 * mode.width + 32] & 0xffffff);
+        scanout.present(None, None);
+        assert_eq!(scanout.read_pixel(edge.0, edge.1), prior);
     }
 
     if !xenon_hw {
@@ -155,6 +170,8 @@ fn make_live_hw(
     xell_handoff: bool,
     now_ms: u64,
     usb_status: &ohci::UsbStatusSummary,
+    wifi_text: &str,
+    wifi_ready: bool,
 ) -> ShellHardware {
     let (used_bytes, cap_bytes) = mm::heap_stats_bytes();
     let secs = now_ms / 1000;
@@ -177,6 +194,9 @@ fn make_live_hw(
     if usb_status.pads > 0 {
         drivers.push(String::from("xbox-pad"));
     }
+    if wifi_ready {
+        drivers.push(String::from("marvell-wifi"));
+    }
     let _ = style;
     ShellHardware {
         ram_mib: ram_bytes / (1024 * 1024),
@@ -192,13 +212,14 @@ fn make_live_hw(
         fb_base,
         boot_from_xell: xell_handoff,
         usb_text: format!(
-            "{} OHCI ctrl, {} dev (kbd {}, mouse {}, pad {})",
-            usb_status.controllers_ok, usb_status.devices, usb_status.keyboards, usb_status.mice, usb_status.pads
+            "hosts {}   receivers {}   pads {}   kbd {}   mice {}",
+            usb_status.controllers_ok, usb_status.receivers, usb_status.pads, usb_status.keyboards, usb_status.mice
         ),
         usb_ports: usb_status.usb_ports,
         usb_connected: usb_status.usb_connected,
         clock_hms: clock,
         link_up: false,
+        wifi_text: wifi_text.into(),
     }
 }
 
@@ -240,7 +261,7 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
 
     gfx::icons::load_pack(include_bytes!("../../../../assets/icons/kui-icons.rgba"));
     sound::init(xenon_hw);
-    let mut scanout = xenos::XenosScanout::probe(ram_bytes, xenon_hw);
+    let mut scanout = xenos::XenosScanout::probe(xenon_hw, xell_handoff);
     let fb_mode = scanout.mode();
 
     crate::xenon_println!(
@@ -266,7 +287,9 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
         park_forever();
     }
 
-    // Xenon / Xbox 360 interactive path: initialize OHCI USB with bounded timeouts.
+    // Claim high-speed ports first. Low/full-speed devices and empty ports
+    // go to the companion before OHCI starts polling the receiver and HID.
+    let high_speed = ehci_hw::inventory();
     let usb_status = ohci::init(timebase_hz);
     crate::xenon_println!(
         "[kui-xenon] usb: controllers ok={}, ports={}, devices={} (kbd={}, mouse={}, pad={})",
@@ -277,57 +300,96 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
         usb_status.mice,
         usb_status.pads
     );
-    for detail in &usb_status.details {
+    for detail in high_speed.iter().chain(&usb_status.details) {
         crate::xenon_println!("[kui-xenon] usb: {detail}");
     }
 
-    // Linear buffer backing `Framebuffer::mmio` for present() and cursor composition.
-    let mut linear = vec![0u32; fb_mode.width * fb_mode.height];
-    let mut fb = unsafe {
-        Framebuffer::new(
-            linear.as_mut_ptr().cast::<u8>(),
-            fb_mode.width,
-            fb_mode.height,
-            fb_mode.width * 4,
-        )
-    };
+    // The Xenos driver composites the cursor directly on the tiled surface.
+    let mut fb = Framebuffer::offscreen(fb_mode.width, fb_mode.height);
     fb.clear(0);
     let mut console = BootConsole::new(&fb);
     console.push(&mut fb, "kui 0.4.0 powerpc64-be desktop", None);
-    console.push(&mut fb, &format!("fb: {}x{}x32 xenos tiled @ {:#x}", fb_mode.width, fb_mode.height, fb_mode.base), None);
+    if let Some(regs) = scanout.registers {
+        let line = format!(
+            "plane: base={:#x} end={}x{} pitch={} viewport={:#x}",
+            regs.base, regs.width, regs.height, regs.pitch, regs.viewport
+        );
+        crate::xenon_println!("[kui-xenon] {line}");
+        console.push(&mut fb, &line, None);
+    }
+    let display = format!(
+        "fb: {}x{} pitch {} @ {:#x} ({:?})",
+        fb_mode.width, fb_mode.height, fb_mode.stride_w, fb_mode.base, fb_mode.origin
+    );
+    console.push(&mut fb, &display, None);
     console.push(&mut fb, &format!("usb: {} OHCI controllers, {} devices", usb_status.controllers_ok, usb_status.devices), None);
+    for detail in high_speed.iter().chain(&usb_status.details) {
+        console.push(&mut fb, detail, None);
+    }
     console.push(&mut fb, "desktop: initializing", None);
-    fb.present();
-    scanout.present_slice(&linear);
+    scanout.present(Some(&fb.back), None);
 
-    let mut desktop = Shell::new(fb.width, fb.height, style, make_live_hw(ram_bytes, cpu_total, style, &model, fb_mode.base, xell_handoff, 0, &usb_status), console);
+    let wifi_ready = high_speed
+        .iter()
+        .any(|l| l.contains("flash firmware") || l.starts_with("wifi: FUNC_INIT ok"));
+    let wifi_text = if !high_speed.iter().any(|l| l.contains("Wi-Fi internal") || l.starts_with("wifi: ")) {
+        String::from("Not detected")
+    } else if wifi_ready {
+        let count = high_speed
+            .iter()
+            .find_map(|l| l.strip_prefix("wifi: scan found "))
+            .unwrap_or("");
+        format!("Radio running; scan {count}")
+    } else {
+        String::from(
+            high_speed
+                .iter()
+                .find_map(|l| l.strip_prefix("wifi: "))
+                .unwrap_or("Firmware bring-up pending"),
+        )
+    };
+    let mut desktop = Shell::new(fb.width, fb.height, style, make_live_hw(ram_bytes, cpu_total, style, &model, fb_mode.base, xell_handoff, 0, &usb_status, &wifi_text, wifi_ready), console);
 
     let boot_tb = timebase::now();
     let mut mouse_x = (fb.width / 2).max(0);
     let mut mouse_y = (fb.height / 2).max(0);
     let mut last_usb_refresh = 0u64;
     let mut usb_cached = usb_status;
-    let mut last_frame_ms = 0u64;
+    let mut last_poll_ms = 0u64;
+    let mut frames = xenos::DesktopClock::default();
     let mut announced = false;
 
     loop {
         let now_ms = if timebase::is_running() {
             let tb_ms = timebase::elapsed_ms(boot_tb, timebase_hz);
-            if tb_ms.saturating_sub(last_frame_ms) < 30 {
-                timebase::delay_ms(2);
+            if tb_ms.saturating_sub(last_poll_ms) < xenos::POLL_MS {
+                timebase::spin_cycles(10_000);
                 continue;
             }
-            tb_ms.max(last_frame_ms + 1)
+            tb_ms
         } else {
-            timebase::delay_ms(30);
-            last_frame_ms.saturating_add(33)
+            timebase::delay_ms(xenos::POLL_MS);
+            last_poll_ms.saturating_add(xenos::POLL_MS)
         };
-        last_frame_ms = now_ms;
+        last_poll_ms = now_ms;
         LOGICAL_NOW_MS.store(now_ms, Ordering::Relaxed);
 
         let usb_poll: ohci::UsbPoll = ohci::poll(now_ms);
         mouse_x = (mouse_x + usb_poll.dx).clamp(0, fb.width - 1);
         mouse_y = (mouse_y + usb_poll.dy).clamp(0, fb.height - 1);
+        let cursor = Some((mouse_x as usize, mouse_y as usize));
+        // Publish motion before potentially expensive window layout or VM work.
+        if announced {
+            scanout.present(None, cursor);
+        }
+        sound::poll(now_ms);
+        if !frames.due(
+            now_ms,
+            (usb_poll.left, usb_poll.right, usb_poll.middle),
+            !usb_poll.keys.is_empty(),
+        ) {
+            continue;
+        }
 
         if now_ms.saturating_sub(last_usb_refresh) >= 1000 {
             last_usb_refresh = now_ms;
@@ -344,6 +406,8 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
             xell_handoff,
             now_ms,
             &usb_cached,
+            &wifi_text,
+            wifi_ready,
         );
         desktop.render_and_interact(
             &mut fb,
@@ -360,10 +424,13 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
             },
             hw,
         );
-        fb.present();
-        fb.move_cursor(mouse_x, mouse_y);
-        scanout.present_slice(&linear);
-        sound::poll(now_ms);
+        scanout.present(Some(&fb.back), cursor);
+        let finished = if timebase::is_running() {
+            timebase::elapsed_ms(boot_tb, timebase_hz)
+        } else {
+            now_ms
+        };
+        frames.painted(now_ms, finished, desktop.animating());
 
         if !announced {
             // Verify scanout holds rendered desktop pixels before declaring pass.
@@ -375,7 +442,7 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
             ];
             let mut ok = true;
             for &(x, y) in &check_pts {
-                let expected = linear[y * fb.width as usize + x] & 0x00FF_FFFF;
+                let expected = fb.back[y * fb.width as usize + x] & 0x00FF_FFFF;
                 if scanout.read_pixel(x, y) != expected {
                     ok = false;
                 }

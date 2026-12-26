@@ -254,6 +254,23 @@ def find_xenon_ram_base(pid: int, mem_fd: int):
     return a + 16
 
 
+def check_xell_scanout(output: bytes, scanout: tuple[int, int, int, int, int]):
+    # Decode against the loader's dimensions. A self-consistent 640-wide
+    # kernel capture can still be two broken strips on a 1280-wide display.
+    surfaces = re.findall(rb"Xenos FB with [^\r\n]*?\((\d+)x(\d+)\) at 0x([0-9a-fA-F]+)", output)
+    if not surfaces:
+        raise SystemExit("Missing XeLL framebuffer geometry in UART log")
+    width, height, pointer = surfaces[-1]
+    w, h = int(width), int(height)
+    # libxenon maps physical memory at 0x80000000 for its console.
+    expected = (w, h, (w + 31) & ~31, (h + 31) & ~31, int(pointer, 16) & 0x7fffffff)
+    if scanout != expected:
+        raise SystemExit(f"XeLL framebuffer {expected} disagrees with kui {scanout}")
+    if not re.search(rb"\[kui-xenon\] xenos [^\r\n]+\((XenosRegs|Viewport)\)", output):
+        raise SystemExit("XeLL boot did not detect a hardware display mode")
+    print(f"PASS XeLL and kui agree on {w}x{h} and the tiled framebuffer")
+
+
 def run_xenon(elf_path: Path, mode: str, lab: Path, capture_png: Path, av_pack: int):
     xenon_bin = lab / "bin/Xenon"
     stage2 = lab / "bin/stage2.elf32"
@@ -359,6 +376,8 @@ CPUExecutor = "Interpreted"
                         )
                         if m:
                             w, h, sw, sh, base = (int(v, 16) if idx >= 4 else int(v) for idx, v in enumerate(m[-1]))
+                            if loader:
+                                check_xell_scanout(output, (w, h, sw, sh, base))
                             # Let a few more live frames animate on screen before snapshotting.
                             time.sleep(2.5)
                             with open(f"/proc/{proc.pid}/mem", "rb", buffering=0) as mem:

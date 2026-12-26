@@ -56,16 +56,69 @@ pub struct Framebuffer {
     text_face: TextFace,
 }
 
+/// Share one clipped pointer mask between linear and tiled scanout.
+pub(crate) fn visit_cursor(
+    mx: usize, my: usize, width: usize, height: usize, mut pixel: impl FnMut(usize, usize, u32),
+) {
+    const CURSOR: [&str; 19] = [
+        "X...........",
+        "XX..........",
+        "XOX.........",
+        "XOOX........",
+        "XOOOX.......",
+        "XOOOOX......",
+        "XOOOOOX.....",
+        "XOOOOOOX....",
+        "XOOOOOOOX...",
+        "XOOOOOOOOX..",
+        "XOOOOOOOOOX.",
+        "XOOOOOOOOOOX",
+        "XOOOOOOXXXXX",
+        "XOOOXOOX....",
+        "XOOX.XOOX...",
+        "XOX..XOOX...",
+        "XX....XOOX..",
+        "......XOOX..",
+        ".......XX...",
+    ];
+    for (dy, row) in CURSOR.iter().enumerate() {
+        let y = my + dy;
+        if y >= height {
+            break;
+        }
+        for (dx, ch) in row.bytes().enumerate() {
+            let x = mx + dx;
+            if x >= width {
+                break;
+            }
+            let color = match ch {
+                b'X' => 0x000000,
+                b'O' => 0xffffff,
+                _ => continue,
+            };
+            pixel(x, y, color);
+        }
+    }
+}
+
 impl Framebuffer {
     pub unsafe fn new(addr: *mut u8, width: usize, height: usize, pitch_bytes: usize) -> Self {
+        let mut fb = Self::offscreen(width, height);
+        fb.mmio = addr.cast();
+        fb.pitch_pixels = pitch_bytes / 4;
+        fb
+    }
+
+    /// Draw directly into the back buffer for platforms with a separate scanout driver.
+    pub fn offscreen(width: usize, height: usize) -> Self {
         let back = vec![0x008080u32; width * height];
         Self {
             #[cfg(all(target_os = "none", target_arch = "x86_64"))]
             alternate:None,
             width: width as i32,
             height: height as i32,
-            pitch_pixels: pitch_bytes / 4,
-            mmio: addr as *mut u32,
+            pitch_pixels: width,
+            mmio: core::ptr::null_mut(),
             back,
             presented: None,
             cursor: None,
@@ -550,53 +603,16 @@ impl Framebuffer {
     }
 
     pub fn move_cursor(&mut self, mx: i32, my: i32) {
-        if self.cursor == Some((mx, my)) {
+        if self.mmio.is_null() || self.cursor == Some((mx, my)) {
             return;
         }
         self.erase_cursor();
-        const CURSOR: [&str; 19] = [
-            "X...........",
-            "XX..........",
-            "XOX.........",
-            "XOOX........",
-            "XOOOX.......",
-            "XOOOOX......",
-            "XOOOOOX.....",
-            "XOOOOOOX....",
-            "XOOOOOOOX...",
-            "XOOOOOOOOX..",
-            "XOOOOOOOOOX.",
-            "XOOOOOOOOOOX",
-            "XOOOOOOXXXXX",
-            "XOOOXOOX....",
-            "XOOX.XOOX...",
-            "XOX..XOOX...",
-            "XX....XOOX..",
-            "......XOOX..",
-            ".......XX...",
-        ];
-        for (dy, row) in CURSOR.iter().enumerate() {
-            let y = my as usize + dy;
-            if y >= self.height as usize {
-                break;
-            }
-            for (dx, ch) in row.bytes().enumerate() {
-                let x = mx as usize + dx;
-                if x >= self.width as usize {
-                    break;
-                }
-                let color = match ch {
-                    b'X' => 0x000000,
-                    b'O' => 0xffffff,
-                    _ => continue,
-                };
-                unsafe {
-                    self.mmio
-                        .add(y * self.pitch_pixels + x)
-                        .write_volatile(color)
-                };
-            }
-        }
+        visit_cursor(
+            mx as usize, my as usize, self.width as usize, self.height as usize,
+            |x, y, color| unsafe {
+                self.mmio.add(y * self.pitch_pixels + x).write_volatile(color);
+            },
+        );
         self.cursor = Some((mx, my));
         #[cfg(all(target_os = "none", target_arch = "x86_64"))]
         crate::drivers::svga::update();
@@ -634,6 +650,9 @@ impl Framebuffer {
     }
 
     pub fn present(&mut self) {
+        if self.mmio.is_null() {
+            return;
+        }
         self.erase_cursor();
         let w = self.width as usize;
         #[cfg(all(target_os = "none", target_arch = "x86_64"))]

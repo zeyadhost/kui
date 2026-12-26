@@ -79,6 +79,7 @@ pub struct ShellHardware {
     pub usb_connected: usize,
     pub clock_hms: String,
     pub link_up: bool,
+    pub wifi_text: String,
 }
 
 impl Default for ShellHardware {
@@ -106,6 +107,7 @@ impl Default for ShellHardware {
             usb_connected: 0,
             clock_hms: "00:00:00".into(),
             link_up: false,
+            wifi_text: "Not detected".into(),
         }
     }
 }
@@ -1078,6 +1080,11 @@ impl Shell {
         hw
     }
 
+    pub fn animating(&self) -> bool {
+        !self.oui_ctx.tasks.is_empty()
+            || self.windows.iter().any(|w| !w.minimized && w.kind == WinKind::OpenUi)
+    }
+
     pub fn render_and_interact(&mut self, fb: &mut Framebuffer, input: &ShellInput, hw: ShellHardware) {
         self.now_ms = input.now_ms;
         self.area = Rect::new(0, 0, fb.width, (fb.height - self.chrome_style.taskbar_height()).max(1));
@@ -1684,7 +1691,10 @@ impl Shell {
                 status_pane(
                     fb,
                     pane,
-                    &format!("{} drivers   {} VM modules", self.oui_ctx.drivers.len(), self.oui_ctx.modules.len()),
+                    &format!(
+                        "USB {}   |   {} drivers   {} VM modules",
+                        hw.usb_text, self.oui_ctx.drivers.len(), self.oui_ctx.modules.len()
+                    ),
                     style,
                     &chrome_p,
                 );
@@ -2466,6 +2476,7 @@ impl Shell {
                     &[
                         ("Ethernet", if hw.link_up { "Link up".into() } else { "Link down (unconfigured)".into() }),
                         ("Network stack", "Not enabled on PowerPC yet".into()),
+                        ("Wi-Fi", hw.wifi_text.clone()),
                         ("USB host", hw.usb_text.clone()),
                         ("USB ports", format!("{} connected / {} total", hw.usb_connected, hw.usb_ports)),
                     ],
@@ -3221,29 +3232,15 @@ pub fn reference_hardware() -> ShellHardware {
         usb_connected: 0,
         clock_hms: "20:48:30".into(),
         link_up: false,
+        wifi_text: "Not detected".into(),
     }
 }
 
 pub fn reference_script(width: i32, height: i32, style: ChromeStyle) -> Vec<Vec<u32>> {
-    let fb_tmp = unsafe {
-        Framebuffer::new(
-            core::ptr::NonNull::<u32>::dangling().as_ptr().cast::<u8>(),
-            width as usize,
-            height as usize,
-            width as usize * 4,
-        )
-    };
-    let console = BootConsole::new(&fb_tmp);
+    let mut fb = Framebuffer::offscreen(width as usize, height as usize);
+    let console = BootConsole::new(&fb);
     let hw = reference_hardware();
     let mut shell = Shell::new(width, height, style, hw.clone(), console);
-    let mut fb = unsafe {
-        Framebuffer::new(
-            core::ptr::NonNull::<u32>::dangling().as_ptr().cast::<u8>(),
-            width as usize,
-            height as usize,
-            width as usize * 4,
-        )
-    };
 
     let idle_mouse = |x, y| MouseState { x, y, left: false, right: false, middle: false };
     let step = |shell: &mut Shell, fb: &mut Framebuffer, mouse: MouseState, keys: Vec<KeyEvent>, now_ms: u64| {

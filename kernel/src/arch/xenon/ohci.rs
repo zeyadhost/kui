@@ -1,8 +1,8 @@
 //! Minimal polling USB OHCI 1.0a host controller driver for Xbox 360 (Xenon).
 //!
 //! - Two southbridge OHCI controllers at physical `0xEA002000` and `0xEA004000`.
-//! - Runs with MMU off (real mode), so pointer values equal physical bus addresses.
-//! - Descriptors in RAM are little-endian; CPU CSRs are native-endian `u32`.
+//! - CPU accesses PCI through the Xenon SoC window. DMA addresses stay in low RAM.
+//! - OHCI registers and DMA descriptors are little-endian.
 //! - Every DMA structure and buffer owns whole 128-byte cache lines.
 //! - Every hardware wait has a timebase deadline. Emulator register stubs that do
 //!   not self-clear `HCR` are detected and excluded from DMA safely.
@@ -10,6 +10,13 @@
 pub const OHCI_TARGETS: [usize; 2] = [0xEA00_2000, 0xEA00_4000];
 /// Secondary-bus PCI config space bases for OHCI0 (bus 1, dev 4, fn 0) and OHCI1 (dev 5, fn 0).
 pub const OHCI_PCI_CONFIG: [usize; 2] = [0xD012_0000, 0xD012_8000];
+
+pub const fn pci_mmio(bus_address: usize) -> usize {
+    0x8000_0200_0000_0000 | bus_address
+}
+
+/// Free60's receiver query. Issue once on each slot's OUT endpoint.
+pub const RECEIVER_POLL: [u8; 12] = [0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0];
 
 pub const REG_REVISION: usize = 0x00;
 pub const REG_CONTROL: usize = 0x04;
@@ -71,6 +78,19 @@ pub fn port_status_reg(port: u8) -> usize {
     REG_RHPORTSTATUS_BASE + (usize::from(port).saturating_sub(1)) * 4
 }
 
+/// HeadP carries the data toggle in bit 1. Halt (bit 0) is cleared when
+/// republishing HeadP. The low bits of the *control* word are the USB address.
+pub fn interrupt_head(td: u32, previous_head: u32) -> u32 {
+    td | (previous_head & 2)
+}
+
+/// OHCI can write a completion code before advancing HeadP. Reusing the ED
+/// then lets its late writeback overwrite the next transfer. An error can
+/// halt an earlier stage without ever touching the final TD.
+pub fn transfer_retired(last_td: u32, head: u32, tail: u32) -> bool {
+    head & 1 != 0 || (last_td >> 28 != 0xF && head & !3 == tail)
+}
+
 pub fn is_stall(cc: u32) -> bool {
     cc == 4
 }
@@ -88,6 +108,7 @@ mod hw {
         pub keyboards: usize,
         pub mice: usize,
         pub pads: usize,
+        pub receivers: usize,
         pub usb_ports: usize,
         pub usb_connected: usize,
         pub details: alloc::vec::Vec<alloc::string::String>,
@@ -102,8 +123,6 @@ mod hw {
         pub right: bool,
         pub middle: bool,
         pub keys: alloc::vec::Vec<crate::arch::xenon::usb_hid::InputKey>,
-        pub mouse_present: bool,
-        pub kb_present: bool,
     }
     use alloc::vec::Vec;
     use core::cell::UnsafeCell;
@@ -111,12 +130,10 @@ mod hw {
 
     use crate::arch::xenon::timebase;
     use crate::arch::xenon::usb_desc::{
-        is_wired_pad, is_wireless_receiver, parse_config_descriptor, parse_device_descriptor,
-        EndpointInfo, SetupPacket, DESC_CONFIG, DESC_DEVICE, HID_CLASS,
+        enumerate, is_wired_pad, is_wireless_receiver, receiver_slots, EndpointInfo, SetupPacket, HID_CLASS,
     };
     use crate::arch::xenon::usb_hid::{
-        decode_pad_report, map_pad_to_keys, parse_mouse_report, KeyboardDecoder,
-        PadPacket, PadState,
+        parse_mouse_report, KeyboardDecoder, PadInput,
     };
 
     const CACHE_LINE: usize = 128;
@@ -233,28 +250,24 @@ mod hw {
         pending: bool,
         device_idx: usize,
         kind: DeviceKind,
-        wired_attached: bool,
         ep_addr: u8,
         mps: u16,
-        toggle_data1: bool,
-        arm_ms: u64,
-        pad_prev: PadState,
+        pad: PadInput,
+        mouse_buttons: (bool, bool, bool),
     }
 
     impl Pipe {
-        const fn empty() -> Self {
+        fn empty() -> Self {
             Self {
                 used: false,
                 dir_in: true,
                 pending: false,
                 device_idx: 0,
                 kind: DeviceKind::None,
-                wired_attached: false,
                 ep_addr: 0,
                 mps: 8,
-                toggle_data1: false,
-                arm_ms: 0,
-                pad_prev: PadState::new(),
+                pad: PadInput::default(),
+                mouse_buttons: (false, false, false),
             }
         }
     }
@@ -289,6 +302,8 @@ mod hw {
         ready: bool,
         ndp: u8,
         next_addr: u8,
+        unbound_ports: u8,
+        boot_devices: Vec<alloc::string::String>,
         last_scan_ms: u64,
         arena_ptr: *mut DmaArena,
         devices: [DeviceSlot; MAX_DEVICES],
@@ -303,6 +318,8 @@ mod hw {
                 ready: false,
                 ndp: 0,
                 next_addr: 1,
+                unbound_ports: 0,
+                boot_devices: Vec::new(),
                 last_scan_ms: 0,
                 arena_ptr: DMA_ARENAS[index].0.get(),
                 devices: core::array::from_fn(|_| DeviceSlot::empty()),
@@ -407,6 +424,8 @@ mod hw {
                     ced.set(3, 0);
                 }
 
+                // Publish the complete HCCA and ED chain before enabling DMA.
+                flush_bytes(self.arena_ptr.cast::<u8>(), core::mem::size_of::<DmaArena>());
                 self.csr_write(REG_HCCA, ptr::addr_of!((*self.arena_ptr).hcca) as usize as u32);
                 self.csr_write(REG_CONTROLHEADED, control_ed_phys);
                 self.csr_write(REG_CONTROLCURRENTED, 0);
@@ -439,18 +458,6 @@ mod hw {
             let potpgt_ms = (((desc_a >> 24) & 0xFF) * 2).clamp(20, 100) as u64;
             self.delay_ms(potpgt_ms);
 
-            // Set every HCCA interrupt bucket to point to pipe_eds[0] chain and flush HCCA.
-            unsafe {
-                for i in 0..32 {
-                    let hcca_words = ptr::addr_of_mut!((*self.arena_ptr).hcca.0).cast::<u32>();
-                    let pipe0_phys = ptr::addr_of!((*self.arena_ptr).pipe_eds[0]) as usize as u32;
-                    ptr::write_volatile(hcca_words.add(i), pipe0_phys.to_le());
-                }
-            }
-            let hcca_ptr = unsafe { ptr::addr_of!((*self.arena_ptr).hcca.0) as *const u8 };
-            flush_line(hcca_ptr);
-            flush_line(unsafe { hcca_ptr.add(128) });
-
             self.ndp = ndp;
             self.ready = true;
             self.rescan_ports(0, true);
@@ -471,7 +478,10 @@ mod hw {
             if !self.ready {
                 return Err(99);
             }
-            let data_len = buf.len().min(512);
+            let data_len = usize::from(u16::from_le_bytes([setup.bytes[6], setup.bytes[7]]));
+            if data_len > 512 || data_len != buf.len() {
+                return Err(99);
+            }
             let is_in = setup.bytes[0] & 0x80 != 0;
             if !is_in && data_len > 0 {
                 // Copy OUT payload from `buf` into DMA data buffer.
@@ -564,7 +574,9 @@ mod hw {
                 let st_ptr = self.allocate_control_td(2) as *const u8;
                 inval_line(st_ptr);
                 let st_ctrl = unsafe { &*st_ptr.cast::<TdLine>() }.get(0);
-                if (st_ctrl >> 28) & 0xF != 0xF {
+                let ced_ptr = unsafe { ptr::addr_of!((*self.arena_ptr).control_ed) };
+                inval_line(ced_ptr.cast::<u8>());
+                if transfer_retired(st_ctrl, unsafe { (*ced_ptr).get(2) }, sentinel) {
                     let mut result: Result<usize, u32> = Ok(data_len);
                     for s in 0..3 {
                         if s == 1 && data_len == 0 {
@@ -624,8 +636,7 @@ mod hw {
         }
 
         fn control_out_no_data(&mut self, addr: u8, mps: u16, ls: bool, setup: &SetupPacket) -> bool {
-            let mut scratch = [0u8; 1];
-            self.control_xfer(addr, mps, ls, setup, &mut scratch).is_ok()
+            self.control_xfer(addr, mps, ls, setup, &mut []).is_ok()
         }
 
         fn reset_port(&mut self, port: u8) -> bool {
@@ -669,7 +680,7 @@ mod hw {
             ep: EndpointInfo,
             dir_in: bool,
             kind: DeviceKind,
-            ) -> bool {
+        ) -> bool {
             if ep.max_packet == 0 || ep.max_packet > 128 {
                 return false;
             }
@@ -677,15 +688,11 @@ mod hw {
             self.pipes[idx] = Pipe {
                 used: true,
                 dir_in,
-                pending: false,
                 device_idx: dev_idx,
                 kind,
-                wired_attached: kind != DeviceKind::Keyboard && kind != DeviceKind::Mouse,
                 ep_addr: ep.address,
                 mps: ep.max_packet,
-                toggle_data1: false,
-                arm_ms: 0,
-                pad_prev: PadState::new(),
+                ..Pipe::empty()
             };
             // Configure ED registers (leave SKIP set until first arm).
             let sentinel = unsafe { ptr::addr_of!((*self.arena_ptr).sentinel_td) } as usize as u32;
@@ -711,51 +718,28 @@ mod hw {
             true
         }
 
-        fn attach_device(&mut self, port: u8, low_speed: bool) -> bool {
-            let mut dev_buf = [0u8; 64];
-            // Initial read of 8 bytes to learn EP0 max packet.
-            let s8 = SetupPacket::get_descriptor(DESC_DEVICE, 0, 8);
-            if self.control_xfer(0, 8, low_speed, &s8, &mut dev_buf[..8]).is_err() {
-                return false;
-            }
-            let mps0 = u16::from(dev_buf[7]).max(8).min(64);
-            // Assign address.
-            let addr = self.next_addr.max(1);
-            self.next_addr = (self.next_addr % 120) + 1;
-            let saddr = SetupPacket::set_address(addr);
-            if self.control_xfer(0, mps0, low_speed, &saddr, &mut []).is_err() {
-                return false;
-            }
-            self.delay_ms(10);
-
-            let sfull = SetupPacket::get_descriptor(DESC_DEVICE, 0, 18);
-            if self.control_xfer(0, mps0, low_speed, &sfull, &mut dev_buf[..18]).is_err() {
-                return false;
-            }
-            let Some(desc): Option<_> = parse_device_descriptor(&dev_buf[..18]) else {
+        fn attach_device(&mut self, port: u8, low_speed: bool, boot: bool) -> bool {
+            let addr = self.next_addr;
+            let Some((desc, cfg)) = enumerate(
+                addr,
+                |device, mps, setup, buf| self.control_xfer(device, mps, low_speed, &setup, buf).ok(),
+                timebase::delay_ms,
+            ) else {
                 return false;
             };
-
-            // Read config header (9 bytes) to learn total length.
-            let shead = SetupPacket::get_descriptor(DESC_CONFIG, 0, 9);
-            let mut cfg_buf = [0u8; 512];
-            if self.control_xfer(0, mps0, low_speed, &shead, &mut cfg_buf[..9]).is_err() {
-                return false;
+            if boot {
+                let speed = if low_speed { "LS" } else { "FS" };
+                self.boot_devices.push(alloc::format!(
+                    "ohci{}.{port} {speed} {}", self.index, desc.label()
+                ));
+                if !is_wireless_receiver(desc.vid, desc.pid)
+                    && !cfg.interfaces.iter().any(|i| i.is_boot_keyboard() || i.is_boot_mouse())
+                {
+                    cfg.describe(&mut self.boot_devices);
+                }
             }
-            let total = u16::from_le_bytes([cfg_buf[2], cfg_buf[3]]).min(512);
-            let sall = SetupPacket::get_descriptor(DESC_CONFIG, 0, total);
-            let read_len = self.control_xfer(0, mps0, low_speed, &sall, &mut cfg_buf[..usize::from(total)]);
-            let cfg_bytes = match read_len {
-                Ok(n) if n >= 9 => &cfg_buf[..n],
-                _ => return false,
-            };
-            let Some(cfg) = parse_config_descriptor(cfg_bytes) else {
-                return false;
-            };
-            if !self.control_out_no_data(0, mps0, low_speed, &SetupPacket::set_configuration(cfg.config_value)) {
-                return false;
-            }
-            self.delay_ms(10);
+            let mps0 = desc.max_packet0;
+            self.next_addr = (addr % 120) + 1;
 
             let Some(dev_idx) = self.devices.iter().position(|d| !d.used) else {
                 return false;
@@ -770,26 +754,16 @@ mod hw {
                     mps0,
                     kind: DeviceKind::WirelessReceiver,
                     keyboard: KeyboardDecoder::new(),
-                    };
-                // Wireless receiver exposes per-slot interfaces/endpoints.
+                };
                 let mut found_any = false;
-                let mut slot = 0u8;
-                for iface in &cfg.interfaces {
-                    if iface.alternate != 0 {
-                        continue;
-                    }
-                    let Some(in_ep) = iface.interrupt_in() else { continue; };
-                    if slot >= 4 {
+                for (input, output) in receiver_slots(&cfg) {
+                    if self.pipes.iter().filter(|p| !p.used).count() < 2 {
                         break;
                     }
-                    let out_ep = iface.interrupt_out();
-                    if self.setup_interrupt_pipe(dev_idx, addr, low_speed, in_ep, true, DeviceKind::WirelessReceiver) {
-                        found_any = true;
-                    }
-                    if let Some(out) = out_ep {
-                        self.setup_interrupt_pipe(dev_idx, addr, low_speed, out, false, DeviceKind::WirelessReceiver);
-                    }
-                    slot += 1;
+                    let kind = DeviceKind::WirelessReceiver;
+                    self.setup_interrupt_pipe(dev_idx, addr, low_speed, input, true, kind);
+                    self.setup_interrupt_pipe(dev_idx, addr, low_speed, output, false, kind);
+                    found_any = true;
                 }
                 if !found_any {
                     self.devices[dev_idx] = DeviceSlot::empty();
@@ -798,7 +772,8 @@ mod hw {
                 return true;
             }
 
-            if is_wired_pad(desc.vid, desc.pid, &cfg.interfaces) {
+            let wired = is_wired_pad(desc.vid, desc.pid, &cfg.interfaces);
+            if wired {
                 if let Some(iface) = cfg.interfaces.iter().find(|i| i.subclass == 0x5D || i.class == 0xFF) {
                     if let Some(ep) = iface.interrupt_in() {
                         if self.setup_interrupt_pipe(dev_idx, addr, low_speed, ep, true, DeviceKind::WiredPad) {
@@ -810,7 +785,7 @@ mod hw {
                                 mps0,
                                 kind: DeviceKind::WiredPad,
                                 keyboard: KeyboardDecoder::new(),
-                                            };
+                            };
                             return true;
                         }
                     }
@@ -843,13 +818,21 @@ mod hw {
                             mps0,
                             kind,
                             keyboard: KeyboardDecoder::new(),
-                                    };
+                        };
                         // Best-effort boot protocol and idle=0 so keyboards emit changes promptly.
                         let _ = self.control_out_no_data(addr, mps0, low_speed, &SetupPacket::hid_set_boot_protocol(iface.number));
                         let _ = self.control_out_no_data(addr, mps0, low_speed, &SetupPacket::hid_set_idle(iface.number));
                         bound = true;
                     }
                 }
+            }
+            // A successfully configured non-input device can stay plugged in.
+            // Repeating port reset + SET_ADDRESS every scan stalls all input.
+            // Keep retrying failed transfers and temporary resource shortages.
+            if !bound && !wired
+                && !cfg.interfaces.iter().any(|i| i.is_boot_keyboard() || i.is_boot_mouse())
+            {
+                self.unbound_ports |= 1 << (port - 1);
             }
             bound
         }
@@ -896,6 +879,10 @@ mod hw {
             let ndp = self.ndp.min(MAX_PORTS);
             for port in 1..=ndp {
                 let st = self.port_status(port);
+                let bit = 1 << (port - 1);
+                if st & PORT_CSC != 0 || st & PORT_CCS == 0 {
+                    self.unbound_ports &= !bit;
+                }
                 if st & PORT_CSC != 0 {
                     unsafe { self.csr_write(port_status_reg(port), PORT_CSC) };
                 }
@@ -908,19 +895,19 @@ mod hw {
                     }
                     continue;
                 }
-                if self.port_has_live_device(port) {
+                if self.unbound_ports & bit != 0 || self.port_has_live_device(port) {
                     continue;
                 }
                 let ls = st & PORT_LSDA != 0;
                 if self.reset_port(port) {
                     let after = self.port_status(port);
                     let ls_now = after & PORT_LSDA != 0 || ls;
-                    let _ = self.attach_device(port, ls_now);
+                    let _ = self.attach_device(port, ls_now, force);
                 }
             }
         }
 
-        fn service_interrupt_pipe(&mut self, idx: usize, now_ms: u64, out: &mut UsbPoll, pads: &mut Vec<PadState>) {
+        fn service_interrupt_pipe(&mut self, idx: usize, out: &mut UsbPoll) {
             if !self.pipes[idx].used {
                 return;
             }
@@ -930,9 +917,9 @@ mod hw {
             }
             let address = self.devices[dev_idx].address;
 
-            let (ep_addr, mps, pending, kind, dir_in, arm_ms) = {
+            let (ep_addr, mps, pending, kind, dir_in) = {
                 let p = &self.pipes[idx];
-                (p.ep_addr, p.mps, p.pending, p.kind, p.dir_in, p.arm_ms)
+                (p.ep_addr, p.mps, p.pending, p.kind, p.dir_in)
             };
 
             if pending {
@@ -943,9 +930,7 @@ mod hw {
                 let ed_head = unsafe { &*ed_ptr.cast::<EdLine>() }.get(2);
                 let td_ctrl = unsafe { &*td_ptr.cast::<TdLine>() }.get(0);
                 let sentinel = unsafe { ptr::addr_of!((*self.arena_ptr).sentinel_td) as usize as u32 };
-                let done = (td_ctrl >> 28) != 0xF || (ed_head & !3) == sentinel;
-
-                if done {
+                if transfer_retired(td_ctrl, ed_head, sentinel) {
                     let cc = (td_ctrl >> 28) & 0xF;
                     let cbp = unsafe { &*td_ptr.cast::<TdLine>() }.get(1);
                     let buf_base = unsafe { ptr::addr_of!((*self.arena_ptr).pipe_bufs[idx]) as usize as u32 };
@@ -957,7 +942,7 @@ mod hw {
                     };
                     len = len.min(128);
                     let mut packet = [0u8; 128];
-                    if cc == 0 {
+                    if dir_in && matches!(cc, 0 | 9) {
                         let buf_ptr = unsafe { ptr::addr_of!((*self.arena_ptr).pipe_bufs[idx]) as *const u8 };
                         inval_line(buf_ptr);
                         unsafe { ptr::copy_nonoverlapping(buf_ptr, packet.as_mut_ptr(), len) };
@@ -966,13 +951,17 @@ mod hw {
                     // Reset ED head back to tail and clear Halt before re-arming.
                     unsafe {
                         let ed = &mut (*self.arena_ptr).pipe_eds[idx];
-                        ed.set(2, sentinel);
-                        ed.set(0, ed.get(0) & !0x1); // clear Halt if set
+                        ed.set(2, interrupt_head(sentinel, ed_head));
                         flush_line(ptr::addr_of!(*ed).cast::<u8>());
                     }
                     self.pipes[idx].pending = false;
 
-                    if cc == 0 {
+                    if !dir_in {
+                        // A receiver needs one startup query, never a poll per frame.
+                        self.pipes[idx] = Pipe::empty();
+                        return;
+                    }
+                    if matches!(cc, 0 | 9) {
                         match kind {
                             DeviceKind::Keyboard if dir_in => {
                                 for key in self.devices[dev_idx].keyboard.feed(&packet[..len]) {
@@ -986,33 +975,14 @@ mod hw {
                                     out.dx = out.dx.saturating_add(m.dx);
                                     out.dy = out.dy.saturating_add(m.dy);
                                     out.wheel = out.wheel.saturating_add(m.wheel);
-                                    out.left |= m.left;
-                                    out.right |= m.right;
-                                    out.middle |= m.middle;
-                                    out.mouse_present = true;
+                                    // Deltas are relative, buttons are held until another report.
+                                    self.pipes[idx].mouse_buttons = (m.left, m.right, m.middle);
                                 }
                             }
-                            DeviceKind::WiredPad if dir_in => {
-                                if let Some(PadPacket::State(p)) = decode_pad_report(&packet[..len], false) {
-                                    out.keys.extend(map_pad_to_keys(&self.pipes[idx].pad_prev, &p));
-                                    pads.push(p);
-                                    self.pipes[idx].pad_prev = p;
-                                }
-                            }
-                            DeviceKind::WirelessReceiver if dir_in => {
-                                // Track per-slot last pad state inside pipe's pad_prev for key edges.
-                                match decode_pad_report(&packet[..len], true) {
-                                    Some(PadPacket::State(p)) => {
-                                        self.pipes[idx].wired_attached = true;
-                                        out.keys.extend(map_pad_to_keys(&self.pipes[idx].pad_prev, &p));
-                                        pads.push(p);
-                                        self.pipes[idx].pad_prev = p;
-                                    }
-                                    Some(PadPacket::Disconnected) => {
-                                        self.pipes[idx].wired_attached = false;
-                                    }
-                                    None => {}
-                                }
+                            DeviceKind::WiredPad | DeviceKind::WirelessReceiver => {
+                                self.pipes[idx].pad.feed(
+                                    &packet[..len], kind == DeviceKind::WirelessReceiver, &mut out.keys,
+                                );
                             }
                             _ => {}
                         }
@@ -1020,13 +990,11 @@ mod hw {
                         // Device not responding: drop and rescan soon.
                         self.detach_device(dev_idx);
                         return;
-                    } else if cc != 9 {
-                        // Data underrun (9) is benign on short HID reads; clear halt on other errors.
+                    } else {
                         if is_stall(cc) {
                             // STALL: best-effort CLEAR_FEATURE on endpoint + reset data toggle.
                             let halt = SetupPacket::new(0x02, crate::arch::xenon::usb_desc::REQ_CLEAR_FEATURE, 0, u16::from(ep_addr), 0);
                             let _ = self.control_out_no_data(address, self.devices[dev_idx].mps0, self.devices[dev_idx].low_speed, &halt);
-                            self.pipes[idx].toggle_data1 = false;
                         }
                         unsafe {
                             let ed = &mut (*self.arena_ptr).pipe_eds[idx];
@@ -1034,20 +1002,10 @@ mod hw {
                             flush_line(ptr::addr_of!(*ed).cast::<u8>());
                         }
                     }
-                } else if now_ms.saturating_sub(arm_ms) > 2000 {
-                    // Stuck TD watchdog: disable ED until next port scan.
-                    unsafe {
-                        let ed = &mut (*self.arena_ptr).pipe_eds[idx];
-                        ed.set(0, ed.get(0) | ED_SKIP);
-                        ed.set(2, sentinel);
-                        flush_line(ptr::addr_of!(*ed).cast::<u8>());
-                    }
-                    self.pipes[idx].pending = false;
-                    self.pipes[idx].used = false;
-                    return;
                 }
             }
 
+            // Idle interrupt endpoints NAK until input arrives, even for minutes.
             if self.pipes[idx].pending || !self.pipes[idx].used {
                 return;
             }
@@ -1060,41 +1018,54 @@ mod hw {
 
             // Prepare next TD.
             let buf_ptr = unsafe { ptr::addr_of!((*self.arena_ptr).pipe_bufs[idx]) as *mut u8 };
-            if !dir_in {
-                // Wireless poll packet (12 bytes, byte 3 = 0x40).
-                unsafe { ptr::write_bytes(buf_ptr, 0, 128) };
-                unsafe { *buf_ptr.add(3) = 0x40 };
-                flush_line(buf_ptr.cast::<u8>());
-            }
-            let toggle = if self.pipes[idx].toggle_data1 { TD_DT_DATA1 } else { TD_DT_DATA0 };
-            let td_ctrl = TD_CC_NOT_ACCESSED | TD_NOINT | toggle
+            let len = if dir_in {
+                usize::from(mps)
+            } else {
+                unsafe { ptr::copy_nonoverlapping(RECEIVER_POLL.as_ptr(), buf_ptr, RECEIVER_POLL.len()) };
+                RECEIVER_POLL.len()
+            };
+            flush_line(buf_ptr);
+            // Use the hardware-maintained data toggle from ED HeadP.
+            let td_ctrl = TD_CC_NOT_ACCESSED | TD_NOINT
                 | (if dir_in { TD_PID_IN | TD_SHORTOK } else { TD_PID_OUT });
-            let len = usize::from(mps.min(128));
             unsafe {
                 let td = &mut (*self.arena_ptr).pipe_tds[idx];
                 td.set(0, td_ctrl);
                 td.set(1, buf_ptr as u32);
                 td.set(2, ptr::addr_of!((*self.arena_ptr).sentinel_td) as usize as u32);
-                td.set(3, if dir_in { buf_ptr as u32 + len as u32 - 1 } else { 0 });
+                td.set(3, buf_ptr as u32 + len as u32 - 1);
                 flush_line(ptr::addr_of!(*td).cast::<u8>());
 
                 let ed = &mut (*self.arena_ptr).pipe_eds[idx];
-                ed.set(2, ptr::addr_of!((*self.arena_ptr).pipe_tds[idx]) as usize as u32);
+                let head = interrupt_head(ptr::addr_of!(*td) as usize as u32, ed.get(2));
+                ed.set(2, head);
+                ed.set(0, ed.get(0) & !ED_SKIP);
                 flush_line(ptr::addr_of!(*ed).cast::<u8>());
             }
-            self.pipes[idx].toggle_data1 = !self.pipes[idx].toggle_data1;
             self.pipes[idx].pending = true;
-            self.pipes[idx].arm_ms = now_ms;
         }
 
-        fn poll(&mut self, now_ms: u64, out: &mut UsbPoll, pads: &mut Vec<PadState>) {
+        fn poll(&mut self, now_ms: u64, out: &mut UsbPoll) {
             if !self.ready {
                 return;
             }
             for i in 0..MAX_PIPES {
-                self.service_interrupt_pipe(i, now_ms, out, pads);
+                self.service_interrupt_pipe(i, out);
             }
             self.rescan_ports(now_ms, false);
+            for pipe in self.pipes.iter_mut().filter(|p| p.used && p.dir_in) {
+                let (left, right, middle) = pipe.mouse_buttons;
+                out.left |= left;
+                out.right |= right;
+                out.middle |= middle;
+                if let Some(pad) = pipe.pad.state {
+                    let (dx, dy) = pipe.pad.motion(now_ms);
+                    out.dx = out.dx.saturating_add(dx);
+                    out.dy = out.dy.saturating_add(dy);
+                    out.left |= pad.a;
+                    out.right |= pad.x;
+                }
+            }
         }
 
         pub fn summary(&self, out: &mut UsbStatusSummary) {
@@ -1111,10 +1082,13 @@ mod hw {
                     DeviceKind::Keyboard => out.keyboards += 1,
                     DeviceKind::Mouse => out.mice += 1,
                     DeviceKind::WiredPad => out.pads += 1,
-                    DeviceKind::WirelessReceiver => {}
+                    DeviceKind::WirelessReceiver => out.receivers += 1,
                     DeviceKind::None => {}
                 }
             }
+            out.pads += self.pipes.iter().filter(|pipe| {
+                pipe.kind == DeviceKind::WirelessReceiver && pipe.pad.state.is_some()
+            }).count();
             if self.ready {
                 out.details.push(alloc::format!(
                     "ohci{}: {} ports ready",
@@ -1170,6 +1144,7 @@ mod hw {
     fn discover_ohci_bars() -> Vec<usize> {
         let mut bars = Vec::new();
         for (idx, &cfg) in OHCI_PCI_CONFIG.iter().enumerate() {
+            let cfg = pci_mmio(cfg);
             let id = pci_cfg_read32(cfg);
             let vendor = id & 0xFFFF;
             if vendor != 0x1414 {
@@ -1185,13 +1160,13 @@ mod hw {
             }
             let cmd = pci_cfg_read16(cfg + 0x04) | 0x0406; // memorySpace | busMaster | INTx disable
             pci_cfg_write16(cfg + 0x04, cmd);
-            bars.push(bar0 as usize);
+            bars.push(pci_mmio(bar0 as usize));
         }
         bars
     }
 
     pub fn init(_tb_hz: u64) -> UsbStatusSummary {
-            let bars = discover_ohci_bars();
+        let bars = discover_ohci_bars();
         let mut list = Vec::new();
         for (i, &base) in bars.iter().enumerate() {
             let mut hc = UsbController::new(i, base);
@@ -1201,62 +1176,20 @@ mod hw {
         let mut summary = UsbStatusSummary::default();
         for hc in &list {
             hc.summary(&mut summary);
+            summary.details.extend_from_slice(&hc.boot_devices);
         }
         unsafe { *USB.0.get() = Some(list) };
         summary
     }
 
-
     pub fn poll(now_ms: u64) -> UsbPoll {
         let mut out = UsbPoll::default();
-        let mut pads: Vec<PadState> = Vec::new();
-        let controllers: &mut Vec<UsbController> = unsafe {
-            match (*USB.0.get()).as_mut() {
-                Some(v) => v,
-                None => return out,
+        if let Some(controllers) = unsafe { (*USB.0.get()).as_mut() } {
+            for hc in controllers {
+                hc.poll(now_ms, &mut out);
             }
-        };
-        // Merge mouse button ORs across controllers: accumulate per-controller local results.
-        let mut merged_dx = 0i32;
-        let mut merged_dy = 0i32;
-        let mut merged_wheel = 0i32;
-        let mut any_left = false;
-        let mut any_right = false;
-        let mut any_middle = false;
-        let mut mouse_present = false;
-        let mut kb_present = false;
-
-        for hc in controllers.iter_mut() {
-            let mut local = UsbPoll::default();
-            hc.poll(now_ms, &mut local, &mut pads);
-            merged_dx = merged_dx.saturating_add(local.dx);
-            merged_dy = merged_dy.saturating_add(local.dy);
-            merged_wheel = merged_wheel.saturating_add(local.wheel);
-            any_left |= local.left;
-            any_right |= local.right;
-            any_middle |= local.middle;
-            mouse_present |= local.mouse_present || hc.devices.iter().any(|d| d.used && d.kind == DeviceKind::Mouse);
-            kb_present |= local.kb_present || hc.devices.iter().any(|d| d.used && d.kind == DeviceKind::Keyboard);
-            out.keys.extend(local.keys);
         }
-        // Aggregate controller buttons for cursor + click.
-        for p in &pads {
-            // Apply stick deltas scaled to ~16ms frame.
-            let lx = crate::arch::xenon::usb_hid::stick_delta(p.lx);
-            let ly = crate::arch::xenon::usb_hid::stick_delta(p.ly);
-            merged_dx = merged_dx.saturating_add(lx);
-            merged_dy = merged_dy.saturating_add(-ly);
-            any_left |= p.a;
-            any_right |= p.x;
-        }
-        out.dx = merged_dx.clamp(-64, 64);
-        out.dy = merged_dy.clamp(-64, 64);
-        out.wheel = merged_wheel.clamp(-16, 16);
-        out.left = any_left;
-        out.right = any_right;
-        out.middle = any_middle;
-        out.mouse_present = mouse_present;
-        out.kb_present = kb_present;
+        out.wheel = out.wheel.clamp(-16, 16);
         out
     }
 

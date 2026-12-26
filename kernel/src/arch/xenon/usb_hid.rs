@@ -211,41 +211,57 @@ pub struct PadState {
     pub y: bool,
 }
 
-impl PadState {
-    pub const fn new() -> Self {
-        Self {
-            lx: 0,
-            ly: 0,
-            rx: 0,
-            ry: 0,
-            lt: 0,
-            rt: 0,
-            dpad_up: false,
-            dpad_down: false,
-            dpad_left: false,
-            dpad_right: false,
-            start: false,
-            back: false,
-            lb: false,
-            rb: false,
-            guide: false,
-            a: false,
-            b: false,
-            x: false,
-            y: false,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PadPacket {
     State(PadState),
     Disconnected,
 }
 
+/// Gamepad reports are absolute. A quiet frame keeps the last stick/button
+/// values, while keyboard shortcuts fire on edges only.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PadInput {
+    pub state: Option<PadState>,
+    last_ms: Option<u64>,
+    // Thousandths of a pixel. A light tilt can move less than a pixel per poll.
+    carry: [i32; 2],
+}
+
+impl PadInput {
+    pub fn feed(&mut self, report: &[u8], wireless: bool, keys: &mut Vec<InputKey>) {
+        match decode_pad_report(report, wireless) {
+            Some(PadPacket::State(pad)) => {
+                keys.extend(map_pad_to_keys(&self.state.unwrap_or_default(), &pad));
+                self.state = Some(pad);
+            }
+            Some(PadPacket::Disconnected) => *self = Self::default(),
+            None => {}
+        }
+    }
+
+    pub fn motion(&mut self, now_ms: u64) -> (i32, i32) {
+        let Some(pad) = self.state else { return (0, 0) };
+        let last = self.last_ms.replace(now_ms).unwrap_or(now_ms);
+        // A long stall must not turn the next sample into a screen-wide jump.
+        let dt = now_ms.saturating_sub(last).min(64) as i32;
+        let mut axis = |value: i16, index: usize| {
+            let speed = stick_speed(value);
+            let rem = &mut self.carry[index];
+            if rem.signum() != speed.signum() {
+                *rem = 0;
+            }
+            *rem += speed * dt;
+            let px = *rem / 1000;
+            *rem %= 1000;
+            px
+        };
+        (axis(pad.lx, 0), -axis(pad.ly, 1))
+    }
+}
+
 pub fn decode_pad_report(report: &[u8], wireless: bool) -> Option<PadPacket> {
     let b = if wireless {
-        if report.len() >= 2 && report[0] == 0x08 && report[1] == 0x00 {
+        if report.len() >= 2 && report[0] & 0x08 != 0 && report[1] & 0x80 == 0 {
             return Some(PadPacket::Disconnected);
         }
         if report.len() < 18 || report[5] != 0x13 {
@@ -285,18 +301,16 @@ pub fn decode_pad_report(report: &[u8], wireless: bool) -> Option<PadPacket> {
 
 pub const PAD_DEADZONE: i32 = 7800;
 
-pub fn stick_delta(value: i16) -> i32 {
+/// Pixels per second. Keep a shallow slope near center for precise clicks,
+/// then accelerate toward the rim. Both ends of the signed axis reach 1600.
+pub fn stick_speed(value: i16) -> i32 {
     let v = i32::from(value);
-    let mag = v.abs();
-    if mag < PAD_DEADZONE {
+    let mag = v.abs().min(32767);
+    if mag <= PAD_DEADZONE {
         return 0;
     }
-    let scaled = (mag - PAD_DEADZONE) * 13 / (32767 - PAD_DEADZONE);
-    if v < 0 {
-        -scaled.max(1)
-    } else {
-        scaled.max(1)
-    }
+    let x = (mag - PAD_DEADZONE) * 1000 / (32767 - PAD_DEADZONE);
+    v.signum() * ((320 + 1280 * x / 1000) * x / 1000).max(1)
 }
 
 pub fn map_pad_to_keys(prev: &PadState, now: &PadState) -> Vec<InputKey> {

@@ -1,5 +1,12 @@
 #![allow(dead_code)]
 
+#[path = "../../kernel/src/gfx"]
+mod gfx {
+    pub mod font;
+    pub mod framebuffer;
+    pub mod typography;
+}
+
 #[path = "../../kernel/src/arch/xenon/fdt.rs"]
 mod fdt;
 
@@ -133,20 +140,76 @@ fn xenos_pack_bgra_be_matches_memory_layout() {
 }
 
 #[test]
+fn xenos_real_mode_probe_keeps_xell_hdmi_tile_rows_together() {
+    // With translation disabled, only the SoC window has valid device registers.
+    let read = |addr| match addr {
+        0x8000_0200_ec80_6110usize => 0x1e00_0000,
+        0x8000_0200_ec80_6120 | 0x8000_0200_ec80_6134 => 1280,
+        0x8000_0200_ec80_6138 => 720,
+        0x8000_0200_ec80_6584 => (1280 << 16) | 720,
+        _ => 0,
+    };
+    let regs = xenos::DisplayRegs::read(read);
+    let mode = regs.mode(false);
+    // At half pitch every odd macro-row lands on the right of the previous row.
+    assert_eq!(xenos::tile_index(0, 32, mode.stride_w), 32 * 1280);
+    assert_eq!((mode.width, mode.height, mode.stride_h), (1280, 720, 736));
+    assert_eq!(mode.origin, xenos::ScanoutOrigin::XenosRegs);
+    assert_eq!((regs.pitch, regs.viewport), (1280, (1280 << 16) | 720));
+
+    // The viewport can recover missing plane dimensions without guessing 720p.
+    let recovered = xenos::DisplayRegs { width: 0, ..regs }.mode(false);
+    assert_eq!(recovered.origin, xenos::ScanoutOrigin::Viewport);
+    assert_eq!((recovered.width, recovered.height, recovered.stride_w), (1280, 720, 1280));
+}
+
+#[test]
+fn xenos_fallback_never_overrides_an_inherited_sd_mode() {
+    let regs = xenos::DisplayRegs::read(|_| 0);
+    let defaults = regs.mode(false);
+    assert_eq!((defaults.width, defaults.height), (640, 480));
+    let hd = regs.mode(true);
+    assert_eq!(hd.origin, xenos::ScanoutOrigin::HdFallback);
+    assert_eq!((hd.base, hd.width, hd.height, hd.stride_w, hd.stride_h),
+               (0x1e00_0000, 1280, 720, 1280, 736));
+    let sd = xenos::DisplayRegs {
+        base: 0x1e00_0000,
+        width: 640,
+        height: 480,
+        pitch: 640,
+        viewport: 0,
+    }.mode(true);
+    assert_eq!(sd.origin, xenos::ScanoutOrigin::XenosRegs);
+    assert_eq!((sd.width, sd.height, sd.stride_w), (640, 480, 640));
+}
+
+#[test]
 fn xenos_validate_display_regs_bounds() {
     let ram = 512 * 1024 * 1024u64;
-    let pal = xenos::validate_display_regs(0x1E00_0000, 640, 480, ram).unwrap();
+    let pal = xenos::validate_display_regs(0x1E00_0000, 640, 480, 640, ram).unwrap();
     assert_eq!((pal.base, pal.width, pal.height, pal.stride_w, pal.stride_h), (0x1E00_0000, 640, 480, 640, 480));
 
-    let hd = xenos::validate_display_regs(0x1E00_0000, 1280, 720, ram).unwrap();
+    let hd = xenos::validate_display_regs(0x1E00_0000, 1280, 720, 1280, ram).unwrap();
     assert_eq!((hd.stride_w, hd.stride_h), (1280, 736));
 
     // Reject uninitialized, unaligned, out-of-range, or overflowing registers.
-    assert!(xenos::validate_display_regs(0, 640, 480, ram).is_none());
-    assert!(xenos::validate_display_regs(0x1E00_0000, 0, 0, ram).is_none());
-    assert!(xenos::validate_display_regs(0xFFFF_FFFF, 640, 480, ram).is_none());
-    assert!(xenos::validate_display_regs(0x1E00_0004, 640, 480, ram).is_none());
-    assert!(xenos::validate_display_regs(0x1FF0_0000, 1280, 720, ram).is_none());
+    assert!(xenos::validate_display_regs(0, 640, 480, 640, ram).is_none());
+    assert!(xenos::validate_display_regs(0x1E00_0000, 0, 0, 0, ram).is_none());
+    assert!(xenos::validate_display_regs(0xFFFF_FFFF, 640, 480, 640, ram).is_none());
+    assert!(xenos::validate_display_regs(0x1E00_0004, 640, 480, 640, ram).is_none());
+    assert!(xenos::validate_display_regs(0x1FF0_0000, 1280, 720, 1280, ram).is_none());
+}
+
+#[test]
+fn xenos_honors_padded_pitch_and_checks_its_full_extent() {
+    let mode = |pitch, ram| xenos::validate_display_regs(0x1e00_0000, 800, 600, pitch, ram);
+    assert_eq!(mode(0, 512 << 20).unwrap().stride_w, 800);
+    assert_eq!(mode(1024, 512 << 20).unwrap().stride_w, 1024);
+    assert!(mode(640, 512 << 20).is_none());
+    assert!(mode(4096, 512 << 20).is_none());
+    let end = 0x1e00_0000 + 1024 * 608 * 4;
+    assert!(mode(1024, end).is_some());
+    assert!(mode(1024, end - 1).is_none());
 }
 
 #[test]
@@ -278,6 +341,78 @@ fn usb_setup_packets_and_device_descriptor_are_little_endian() {
     assert!(usb_desc::parse_device_descriptor(&bad).is_none());
 }
 
+#[test]
+fn usb_enumeration_uses_the_assigned_address_and_exact_control_lengths() {
+    let dev = [18, 1, 0, 2, 0, 0, 0, 32, 0x5e, 4, 0xa9, 2, 0, 1, 0, 0, 0, 1];
+    let cfg = build_hid_and_pad_config();
+    let mut requests = Vec::new();
+    let (desc, config) = usb_desc::enumerate(
+        5,
+        |addr, mps, setup, buf| {
+            let w_length = u16::from_le_bytes([setup.bytes[6], setup.bytes[7]]);
+            assert_eq!(buf.len(), usize::from(w_length));
+            requests.push((addr, mps, setup.bytes[1], buf.len()));
+            match (setup.bytes[1], setup.bytes[3]) {
+                (6, 1) => buf.copy_from_slice(&dev[..buf.len()]),
+                (6, 2) => buf.copy_from_slice(&cfg[..buf.len()]),
+                (5, 0) => assert_eq!(setup.bytes[2], 5),
+                (9, 0) => assert_eq!(setup.bytes[2], cfg[5]),
+                _ => panic!("unexpected setup packet: {:?}", setup.bytes),
+            }
+            Some(buf.len())
+        },
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(desc.max_packet0, 32);
+    assert_eq!(config.config_value, cfg[5]);
+    assert_eq!(
+        requests,
+        [
+            (0, 8, 6, 8),
+            (0, 32, 5, 0),
+            (5, 32, 6, 18),
+            (5, 32, 6, 9),
+            (5, 32, 6, cfg.len()),
+            (5, 32, 9, 0),
+        ]
+    );
+    // Even a valid max-packet byte cannot make a short prefix trustworthy.
+    assert!(usb_desc::enumerate(
+        5,
+        |addr, _, _, buf| {
+            assert_eq!(addr, 0);
+            buf.copy_from_slice(&dev[..8]);
+            Some(7)
+        },
+        |_| panic!("short device descriptor must stop enumeration"),
+    )
+    .is_none());
+}
+
+#[test]
+fn wireless_receiver_uses_four_pad_slots_and_skips_headsets() {
+    let mut cfg = vec![9, 2, 0, 0, 8, 1, 0, 0x80, 50];
+    for i in 0u8..8 {
+        cfg.extend([9, 4, i, 0, 2, 0xff, 0x5d, 0x81 + i % 2, 0]);
+        cfg.extend([7, 5, 0x81 + i, 3, 32, 0, 4]);
+        cfg.extend([7, 5, 1 + i, 3, 32, 0, 4]);
+    }
+    let total = cfg.len() as u16;
+    cfg[2..4].copy_from_slice(&total.to_le_bytes());
+    let mut info = usb_desc::parse_config_descriptor(&cfg).unwrap();
+    let slots = usb_desc::receiver_slots(&info)
+        .map(|(input, output)| (input.address, output.address))
+        .collect::<Vec<_>>();
+    assert_eq!(slots, [(0x81, 1), (0x83, 3), (0x85, 5), (0x87, 7)]);
+    info.interfaces[0].endpoints[1].max_packet = 8;
+    info.interfaces[2].endpoints[0].max_packet = 16;
+    assert_eq!(usb_desc::receiver_slots(&info).count(), 2);
+    assert!(usb_desc::is_wireless_receiver(0x045e, 0x02a9));
+    assert!(usb_desc::is_wireless_receiver(0x045e, 0x0719));
+    assert_eq!(ohci_pure::RECEIVER_POLL, [0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0]);
+}
+
 fn build_hid_and_pad_config() -> Vec<u8> {
     let mut cfg = vec![
         9, 2, 0, 0, 4, 1, 0, 0x80, 50, // config header (total length filled below)
@@ -390,7 +525,7 @@ fn hid_mouse_and_xbox360_pads_decode_reports_and_map_edges() {
     let usb_hid::PadPacket::State(p) = pkt else { panic!("expected pad state"); };
     assert!(p.start && p.dpad_up && p.a && p.lb && !p.b);
     assert_eq!((p.lt, p.rt, p.lx, p.ly), (128, 255, 16384, -16384));
-    let keys = usb_hid::map_pad_to_keys(&usb_hid::PadState::new(), &p);
+    let keys = usb_hid::map_pad_to_keys(&usb_hid::PadState::default(), &p);
     assert!(keys.contains(&usb_hid::InputKey::Super));
     assert!(keys.contains(&usb_hid::InputKey::Up));
     // Holding the same buttons next poll must not re-fire edge keys.
@@ -406,14 +541,143 @@ fn hid_mouse_and_xbox360_pads_decode_reports_and_map_edges() {
     assert_eq!(usb_hid::decode_pad_report(&[0x08, 0x00, 0, 0, 0, 0], true), Some(usb_hid::PadPacket::Disconnected));
 
     // Stick deadzone and scaling.
-    assert_eq!(usb_hid::stick_delta(0), 0);
-    assert_eq!(usb_hid::stick_delta(5000), 0);
-    assert!(usb_hid::stick_delta(30000) > 0);
-    assert!(usb_hid::stick_delta(-30000) < 0);
+    assert_eq!(usb_hid::stick_speed(0), 0);
+    assert_eq!(usb_hid::stick_speed(5000), 0);
+    assert!(usb_hid::stick_speed(30000) > 0);
+    assert!(usb_hid::stick_speed(-30000) < 0);
+}
+
+#[test]
+fn wireless_pad_retains_motion_and_emits_start_only_on_press() {
+    use usb_hid::{InputKey, PadInput};
+    let mut pad = PadInput::default();
+    let mut keys = Vec::new();
+    let report = [
+        0, 1, 0, 0xf0, 0, 0x13, 0x10, 0x10, 0, 0, 0xff, 0x7f, 0, 0x80, 0, 0, 0, 0,
+    ];
+    pad.feed(&report[..17], true, &mut keys);
+    assert!(pad.state.is_none());
+    pad.feed(&report, true, &mut keys);
+    pad.feed(&report, true, &mut keys);
+    pad.feed(&[8, 0x80], true, &mut keys);
+    let held = pad.state.unwrap();
+    assert!(held.start && held.a);
+    assert_eq!(pad.motion(100), (0, 0));
+    assert_eq!(pad.motion(110), (16, 16));
+    assert_eq!(keys, [InputKey::Super]);
+    pad.feed(&[8, 0x40], true, &mut keys);
+    assert!(pad.state.is_none());
+    assert_eq!(pad.motion(112), (0, 0));
+    pad.feed(&report, true, &mut keys);
+    assert_eq!(keys, [InputKey::Super, InputKey::Super]);
+}
+
+#[test]
+fn stick_speed_is_independent_of_paint_cadence_and_stops_at_center() {
+    use usb_hid::{stick_speed, PadInput, PadState, PAD_DEADZONE};
+    assert_eq!(stick_speed(PAD_DEADZONE as i16), 0);
+    assert_eq!(stick_speed(i16::MIN), -1600);
+    assert_eq!(stick_speed(i16::MAX), 1600);
+    assert!(stick_speed(20000) < stick_speed(i16::MAX) / 2);
+    for interval in [4, 7, 16, 30, 50] {
+        let mut pad = PadInput::default();
+        pad.state = Some(PadState { lx: i16::MAX, ly: 9500, ..PadState::default() });
+        pad.motion(0);
+        let mut px = (0, 0);
+        let mut now = 0;
+        while now < 1000 {
+            now = (now + interval).min(1000);
+            let (dx, dy) = pad.motion(now);
+            px.0 += dx;
+            px.1 += dy;
+        }
+        assert_eq!(px, (1600, -stick_speed(9500)));
+        pad.state = Some(PadState::default());
+        assert_eq!(pad.motion(1010), (0, 0));
+        pad.state.as_mut().unwrap().lx = i16::MIN;
+        assert_eq!(pad.motion(1020), (-16, 0));
+        assert_eq!(pad.motion(6020), (-102, 0)); // bounded after a stall
+    }
+}
+
+#[test]
+fn cursor_polls_continue_between_paints_and_edges_dispatch_immediately() {
+    let mut clock = xenos::DesktopClock::default();
+    let up = (false, false, false);
+    let down = (true, false, false);
+    assert!(clock.due(4, up, false));
+    clock.painted(4, 12, false);
+    assert!(!clock.due(16, up, false));
+    assert!(clock.due(20, down, false));
+    clock.painted(20, 23, false);
+    assert!(!clock.due(24, down, false));
+    assert!(clock.due(36, down, false)); // live drag
+    clock.painted(36, 39, false);
+    assert!(clock.due(40, up, false));
+    clock.painted(40, 100, true); // expensive VM frame
+    assert!(!clock.due(104, up, false));
+    assert!(clock.due(108, up, false));
+    clock.painted(108, 109, true);
+    assert!(clock.due(112, up, true)); // keyboard
+}
+
+#[test]
+fn cursor_only_updates_restore_tiled_scene_and_bound_damage() {
+    let mode = xenos::validate_display_regs(0x1e00_0000, 1280, 720, 1344, 512 << 20).unwrap();
+    let scene: Vec<_> = (0..mode.width * mode.height).map(|i| (i + 1) as u32).collect();
+    let mut linear = vec![0; scene.len()];
+    let mut reference = unsafe {
+        gfx::framebuffer::Framebuffer::new(linear.as_mut_ptr().cast(), mode.width, mode.height, mode.width * 4)
+    };
+    reference.back.copy_from_slice(&scene);
+    reference.present();
+    let tile = |x, y| xenos::tile_index(x, y, mode.stride_w);
+    let mut tiled = vec![0; mode.stride_w * mode.stride_h];
+    for (i, &c) in scene.iter().enumerate() {
+        tiled[tile(i % mode.width, i / mode.width)] = xenos::pack_bgra_be(c);
+    }
+    let mut old = None;
+    for pos in [(31, 31), (32, 33), (880, 477), (1279, 719), (0, 0)] {
+        let (x, y) = pos;
+        reference.move_cursor(x as i32, y as i32);
+        let mut dirty = xenos::DirtyTiles::new();
+        let mut writes = Vec::new();
+        xenos::composite_cursor(mode, &scene, old, Some(pos), &mut dirty, |idx, word| {
+            tiled[idx] = word;
+            writes.push(idx);
+        });
+        let mut bases = Vec::new();
+        dirty.visit(mode.stride_w, |base| bases.push(base));
+        assert!(bases.len() <= 8);
+        assert!(writes.len() <= 2 * 12 * 19);
+        assert!(writes.iter().all(|&idx| bases.contains(&(idx & !1023))));
+        for (i, &c) in linear.iter().enumerate() {
+            assert_eq!(tiled[tile(i % mode.width, i / mode.width)], xenos::pack_bgra_be(c));
+        }
+        old = Some(pos);
+    }
+}
+
+#[test]
+fn ohci_waits_for_dma_head_writeback_before_reusing_a_queue() {
+    use ohci_pure::{transfer_retired, TD_CC_NOT_ACCESSED};
+    let tail = 0x0200_3780;
+    // A successful status TD was visible while HeadP still referenced SETUP.
+    assert!(!transfer_retired(0, 0x0200_3000, tail));
+    assert!(!transfer_retired(0, 0x0200_3102, tail));
+    assert!(!transfer_retired(TD_CC_NOT_ACCESSED, tail, tail));
+    assert!(transfer_retired(0, tail, tail));
+    assert!(transfer_retired(0, tail | 2, tail));
+    // A failed SETUP leaves the status TD untouched and the ED halted.
+    assert!(transfer_retired(TD_CC_NOT_ACCESSED, 0x0200_3001, tail));
 }
 
 #[test]
 fn ohci_pure_register_helpers_are_exact() {
+    assert_eq!(ohci_pure::pci_mmio(0xD012_0000), 0x8000_0200_D012_0000);
+    assert_eq!(ohci_pure::pci_mmio(0xEA00_4000), 0x8000_0200_EA00_4000);
+    assert_eq!(ohci_pure::interrupt_head(0x1200, 0x3403), 0x1202);
+    assert_eq!(ohci_pure::interrupt_head(0x1200, 0x3401), 0x1200);
     assert_eq!(ohci_pure::port_status_reg(1), 0x54);
     assert_eq!(ohci_pure::port_status_reg(2), 0x58);
     assert_eq!(ohci_pure::OHCI_TARGETS, [0xEA002000, 0xEA004000]);
@@ -439,4 +703,55 @@ fn sound_voice_rendering_is_stereo_le_and_expires_on_time() {
     let mut silent = [0u8; 16];
     sound_mix::render_frames(&mut voices, &mut silent, 500);
     assert!(silent.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn xenon_probes_high_speed_radio_without_configuring_or_reading_strings() {
+    use usb_desc::*;
+    let mut dev = [
+        18, 1, 0, 2, 0xff, 0, 0, 64, 0x5e, 4, 0x65, 7, 0x23, 1, 1, 2, 3, 1,
+    ];
+    let cfg = [
+        9, 2, 32, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 2, 0xff, 0xff, 0xff, 0, 7, 5, 0x81, 2, 0, 2, 0,
+        7, 5, 2, 2, 0, 2, 0,
+    ];
+    let mut calls = vec![];
+    let mut request = |addr, mps, setup: SetupPacket, buf: &mut [u8]| {
+        assert_eq!(mps, 64);
+        calls.push((addr, buf.len()));
+        match (setup.bytes[1], setup.bytes[3]) {
+            (6, 1) => buf.copy_from_slice(&dev[..buf.len()]),
+            (6, 2) => buf.copy_from_slice(&cfg[..buf.len()]),
+            (5, 0) => assert_eq!(setup.bytes[2], 3),
+            _ => panic!("unexpected request {setup:?}"),
+        }
+        Some(buf.len())
+    };
+    let d = identify(3, true, &mut request, |_| {}).unwrap();
+    let mut lines = vec![];
+    configuration(3, d.max_packet0, request)
+        .unwrap()
+        .describe(&mut lines);
+    assert_eq!(calls, [(0, 8), (0, 0), (3, 18), (3, 9), (3, 32)]);
+    assert_eq!(lines, ["  cfg1 if0.0 ff/ff/ff 81:bulk:512 02:bulk:512"]);
+    assert!(d
+        .label()
+        .contains("045e:0765 rev=0123 class=ff Wi-Fi internal"));
+    assert!(DeviceDescriptor { pid: 0x02a8, ..d }
+        .role()
+        .contains("external"));
+    for pid in [0x02a9, 0x02aa, 0x0719, 0x0291, 0x1234] {
+        assert!(!DeviceDescriptor { pid, ..d }.role().contains("Wi-Fi"));
+    }
+    dev[7] = 8;
+    assert!(identify(
+        3,
+        true,
+        |_, _, _, b| {
+            b.copy_from_slice(&dev[..8]);
+            Some(8)
+        },
+        |_| panic!()
+    )
+    .is_none());
 }
