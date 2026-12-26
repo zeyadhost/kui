@@ -1,0 +1,145 @@
+# Xbox 360 (Xenon PowerPC64) Kernel Bring-Up
+
+`kui` builds a freestanding, big-endian PowerPC64 kernel for the Xbox 360 (`build/kui-xenon.elf`) that boots through **XeLL (XeLL-Reloaded)** — from a FAT32 USB stick, a burned DVD, or TFTP — and starts an **interactive `kui` desktop** rendered through kui's real `gfx` chrome, `ControlStyle`, OpenUI `render_node` / `KuiVm` runtime, text editing, fonts, and icon pack onto the **Xenos 32x32 tiled scanout**.
+
+Nothing in this path touches `/boot`, Limine, x86 PC drivers, or the x86_64 kernel's boot path. x86_64 and PowerPC64 share `kernel/` and `openui-core` behind architecture gates.
+
+## What is 1:1 with the ISO
+
+At boot (default Compact chrome, `ChromeStyle::Compact`, matching the ISO's first Limine entry) the PowerPC desktop opens the same three default windows at the exact `KuiOs` geometry (`fit_rect` and `compact::initial_windows`), the same six desktop icons with the same labels and two-line wrapping, the same taskbar (Start button, ID-sorted task buttons, link/speaker/activity tray icons, clock), and the same Start menu layout and dividers:
+
+| Element | Geometry (1280x720 ISO default) | Source parity |
+| --- | --- | --- |
+| Work area / taskbar | `y = 0..684`, taskbar `36` px (`y = 684..720`) | `compact::TASKBAR_HEIGHT`, `os/desktop.rs` |
+| Desktop icons | Six icons at `x = 4, y = 10 + 76*i` (`System`, `Run`, `OpenUI`, `Event Recorder`, `Linux Program`, `OpenUI 3D`) | `desktop_icons` label/icon logic |
+| System window (`id = 3`, focused) | `(116, 24, 600, 426)`, tabs `General` / `Processes` / `Network` / `Hardware` / `Widgets` / `Clock` | `compact::initial_windows` + System overview layout |
+| Run window (`id = 2`) | `(116, 462, 600, 184)` | `draw_prompt` layout, `Synth` / `Plasma` / `Hardware` / `Theme` quick buttons |
+| OpenUI monitor (`id = 1`) | `(area.w - 416, 24, 400, 290)` = `(864, 24, 400, 290)` | `WindowKind::Monitor` + HUD console well |
+| Start menu | 288 px wide, 28 px rows, flush above taskbar with ISO dividers | `launcher.rs` menu drawing |
+
+Landmark comparisons against a QEMU x86_64 capture of the real ISO at 1280x720 (`iso-desktop-1280x720.png`) measured **0 differing pixels** on all desktop icons, taskbar, System titlebar, and the OpenUI window; ~99.7% of the whole frame matched pixel-for-pixel, with the only remaining pixels being real hardware telemetry differences (RAM MiB, processor count, timer driver label, audio name, heap capacity/history) and the mouse cursor position.
+
+### Interactions that work natively on PowerPC
+
+- **Windows:** click to focus/raise, drag by titlebar, resize via grip, minimize/maximize/restore/close caption buttons, taskbar button toggle (click active task button to minimize, click again to restore), `F2` toggles OpenUI monitor, `F5` restarts the desktop shell, `Meta`/`Super` or Start button opens Start menu, arrow keys + `Enter` + `Esc` navigate it.
+- **Run prompt:** click the field or use quick buttons (`Synth`, `Plasma`, `Hardware`, `Theme`); type commands (`plasma`, `synth`, `pulse`, `hardware`, `theme`, or raw `Window(...)` OpenUI source) and press `Enter`.
+- **Native OpenUI apps:** `plasma.oui`, `synth.oui`, `pulse.oui`, `dashboard.oui`, and `inspector.oui` are embedded from `bridge/examples/` and run through kui's real `StreamingParser`, `Runtime`, `KuiVm`, and `ui::renderer::render_node` — buttons, sliders, toggles, tabs, text fields, Canvas drawing, and live `sys.mem` / `sys.hw` / `sys.info` / `sys.task` host queries execute on PowerPC. `Pulse` VM tasks and VM interval modules run on the timebase/logical clock.
+- **Terminal:** in-kernel PowerPC command console (`help`, `version`, `sysinfo`, `mem`, `drivers`/`ls`, `open <app>`, `plasma`/`synth`/`pulse`/`hardware`, `theme compact|classic`, `echo`, `uptime`, `events`, `reboot`, `poweroff`, `clear`, Up/Down command history).
+- **Event Recorder:** records real window/input/shell events with timestamps; Clear button works.
+- **System inspector tabs:** General (live RAM, CPUs, timer, audio, heap graph), Processes (thread model + open windows), Network (link + USB status), Hardware (Xenos mode, addresses, boot path, on-screen control help), Widgets (quick-launch buttons), Clock (timebase clock + UTC offset buttons).
+- **Power menu:** Start → Power → *Shut down* / *Restart* confirmation dialogs (or `Y` to confirm, matching the dialog hint) send SMC power-off (`0x82, 0x01`) or SMC warm-reset (`0x82, 0x04, 0x30`) commands to the console's System Management Controller. *Restart desktop* restarts the desktop shell without rebooting hardware.
+
+### What does not run natively on PowerPC (by design)
+
+- **x86-64 Linux ELF userland binaries** (`busybox`, X11/Emacs userland, `linux-demo.elf`) cannot execute natively on a PowerPC CPU. Those desktop icons/menu entries exist to preserve 1:1 desktop parity, and open an honest native information window when clicked. Native OpenUI apps and the PowerPC terminal do not depend on them.
+- **x86 PC hardware drivers** (PCIe xHCI on PC, PS/2, SATA/AHCI PC, Wi-Fi 8260, AC'97/HDA) are gated to `x86_64`. PowerPC uses its own Xenon-specific modules under `kernel/src/arch/xenon/`.
+- **Ring-3 multitasking on PowerPC** is not in this milestone; the desktop shell and OpenUI VM run in Ring 0 on hardware thread 0 with external interrupts disabled (`MSR[EE] = 0`) and polled USB I/O.
+
+## Hardware support on PowerPC64 Xenon
+
+- **Boot & ELF handoff (`entry.S`, `linker-xenon.ld`):**
+  - XeLL-compatible big-endian ELF32 (`ET_EXEC`, `EM_PPC`, entry `0x01200000`), containing 64-bit PowerPC instructions; `llvm-objcopy -O elf32-powerpc` converts the ELF64 image into the ELF32 container XeLL requires.
+  - Branch at `_start` skips XeLL's `ARGV_MAGIC` (`entry+4`) and `argv` (`entry+8`) header; secondary threads starting at `entry+0x60` park in a low-priority loop, and any extra threads entering at `_start` are parked by `PIR != 0` (verified by clean UART output on Xenon's direct ELF loader).
+  - Sets `MSR` explicitly: 64-bit `SF=1`, `FP=1`, `VEC=1` (AltiVec native on Xenon PPE, 16-byte-aligned stack), and clears `EE`, `ME`, `SE`, `BE`, `IR`, `DR` — no MMU translation or stray PC IRQs.
+  - Zeroes `.bss` (excluding its own stack above `__bss_end`) and sets `r12` for PowerPC64 ELFv2 TOC setup before calling `xenon_main`.
+- **Heap (`mm.rs`):** `linked_list_allocator::LockedHeap` initialized **before any `String`/`Vec` allocation**, above `__heap_start`, capped at 32 MiB and strictly below both the XeLL FDT and the Xenos framebuffer floor (`0x1E000000`).
+- **FDT (`fdt.rs`):** zero-allocation FDT v17 parser for `/model`, `/memory/reg` (`#address-cells`/`#size-cells`), `/cpus` count and `timebase-frequency`, and `/chosen/bootargs` (supports `chrome=classic` to boot in Classic chrome).
+- **Timing (`timebase.rs`):** hardware-independent CPU-cycle countdown delays plus `mftb` detection. On hosts whose timebase advances (real Xbox 360 hardware, QEMU) frame pacing uses `mftb`; on emulator hosts with a frozen timebase it falls back to a monotonic logical clock so animations, caret blink, clocks, and VM tasks still advance.
+- **Display (`xenos.rs`):**
+  - With translation disabled, reads the Xenos plane address, pitch in pixels and visible dimensions through the real-mode PCI window at `0x80000200EC800000`. If the plane dimensions are invalid, kui checks the scaler viewport. It leaves XeLL's display timing alone.
+  - Packs `0x00RRGGBB` into Xenos's exact 32x32 macro-tiled BGRA layout (matching libxenon's `console_pset32`), rounds stride to 32-pixel macro-tiles (`stride_h` also tile-aligned, e.g. 1280x736 for 1280x720), and flushes changed 4 KiB tiles through 128-byte `dcbst` lines followed by `sync`. Between desktop frames the driver restores the old cursor from the saved scene and writes the new cursor directly to Xenos. Only the tiles touched by those two footprints need flushing.
+  - Unreadable registers default to 640x480 at `0x1E000000`. For a console known to boot XeLL at 1280x720, `KUI_XENON_FALLBACK=720p make xenon` selects that size only if detection fails after a XeLL handoff. Direct ELF boots retain the 640x480 default. The boot log identifies the chosen source and pitch.
+- **USB 2.0 EHCI at boot (`ehci.rs`, `ehci_hw.rs`):** claims high-speed root ports on Xenon's southbridge EHCI functions (`0x1414:0x5805` at PCI `0xD0121000`, `0x1414:0x5807` at `0xD0129000`, using XeLL's initialized BARs). Low/full-speed devices and empty ports stay on the OHCI companions for hot-plug input. Bulk transfers use hardware-maintained data toggle (`QH_TOGGLE_CTL = 0`) initialized from a per-endpoint-address toggle table, clear endpoint halts on `HALT` (`CLEAR_FEATURE(ENDPOINT_HALT)` resetting both device and host toggle to `DATA0`), and give short bulk IN requests a full max-packet-sized DMA window so devices returning CSW data directly cannot overflow. F1 lists high-speed root devices, USB IDs, revisions and interface endpoints. Plug high-speed devices in before starting XeLL.
+- **Read-only mass storage (`usb_disk.rs`):** compatible BOT SCSI transparent devices get Bulk-Only Reset (`0xFF`) followed by clear-halts on both bulk pipes, `INQUIRY`, `TEST UNIT READY`, and `REQUEST SENSE` retries (including skipped-data-phase CSW replies for unit attention) before `READ CAPACITY(10)` and one read-only `READ(10)` of sector zero. No file system is mounted and nothing is ever written to the drive.
+- **Internal Wi-Fi radio (`wifi.rs`):** the Marvell 88W8786U USB module (`045e:0765`, separate from the wireless pad receiver) runs firmware from its own onboard SPI flash; no host firmware file is needed. Boot sequence:
+  1. Safe state probe with a framed `FUNC_INIT` (`0x00A9`) command on endpoint 1 (`0x01` OUT / `0x81` IN).
+  2. Only when it identifies as **boot ROM** (8-byte reply with type word `1`), send the 16-byte `MRVL` message to start flash firmware and wait for `EVENT_INIT_DONE` (`0x07`). Already-running firmware (a `TYPE_CMD`/`TYPE_EVENT` frame) is never sent `MRVL`.
+  3. Runtime `FUNC_INIT`, then read-only `GET_HW_SPEC` (`0x0003`) reporting firmware release and permanent MAC.
+  4. Legacy wildcard scan (`0x0006`, `bss_mode` ANY, zero BSSID filter, `NUMPROBES`/`CHANLIST` TLVs) in 4-channel batches across channels 1–11, parsing SSID, channel, RSSI and security (open / enc / WPA2 RSN), deduplicated by BSSID. Power-save enable and `SET_BSS_MODE` are not sent because this firmware rejects them.
+  F1 shows the bring-up log and scanned networks; System inspector → Network also shows a `Wi-Fi` summary row.
+- **Wi-Fi networking (`wifi_net.rs`, `wpa2.rs`, `crypto.rs`, `net.rs`, `http.rs`):** after boot Wi-Fi bring-up, `ehci_hw` re-opens the live EHCI controller without resetting ports and runs a non-blocking network manager once per desktop tick. All firmware command responses are tracked with deadlines rather than blocking waits, and idle USB IN pipes are polled every 15 ms so cursor/input stay responsive.
+  - **Association and encryption:** infrastructure association (`HostCmd_CMD_802_11_ASSOCIATE`) for **Open** and **WPA2-CCMP-PSK** networks (SSID, BSSID, channel, beacon period, rates, auth and RSN TLVs built from scan results). WPA2 runs the four-way EAPOL-Key handshake in software on data endpoint 2 (PBKDF2-HMAC-SHA1 PMK, PRF-SHA1 PTK, HMAC-SHA1 MIC verify/generate, RFC 3394 AES key unwrap of GTK, AES-128 primitives implemented in clean-room Rust and checked against FIPS/RFC/Python/OpenSSL vectors). **M4 is transmitted on endpoint 2 before pairwise (`PTK`) and group (`GTK`) keys are installed** via `HostCmd_CMD_802_11_KEY_MATERIAL` using V1 or V2 format selected by the `KEY_API_REV` TLV from `GET_HW_SPEC`. Firmware events (link sensed, deauthenticated, disassociated, link lost) are handled on endpoint 1. M1/M3 retransmissions and MIC failures are handled cleanly; wrong passwords time out without wedging the radio.
+  - **IPv4 stack (`net.rs`):** ARP (request/reply, cache, packet queueing while resolving), DHCP client (DISCOVER/OFFER/REQUEST/ACK, NAK and timeout reporting, T1/T2 lease timers), ICMP echo (ping and reply), UDP sockets with checksums, DNS A-record resolver (with compressed-name pointer bounds checks), and a TCP client (SYN/SYN-ACK, sliding window, partial-ACK trimming, RTT estimation, RTO backoff and 3-duplicate-ACK fast retransmit, RST and clean FIN close).
+  - **Live OpenUI over Wi-Fi (`http.rs`):** non-blocking HTTP GET (`http://host[:port]/path` or IPv4 literal) supporting `Content-Length`, `Transfer-Encoding: chunked` and EOF-delimited bodies within bounded memory. When the reply completes, its OpenUI source is loaded directly into kui's native OpenUI window (`StreamingParser` + `KuiVm`), generating a live interface from a server on your Wi-Fi network.
+  - **Wi-Fi window UI and controls:** open **Wi-Fi** from **Run → `wifi`**, **Terminal → `wifi`**, or **System → Network → `Wi-Fi networks...`**. Buttons: `Rescan`, `Connect`, `Disconnect`, `Ping gateway` (an automatic gateway ping also runs right after DHCP bind). Click a network row or use **Up/Down** to select, **Enter** to focus password (WPA2) or connect (open). The **SSID** field can be edited (including for `<hidden>` networks); the **Pass** field is masked as `*` and **Tab** moves between fields. **Enter** in the password field connects. The **URL** field plus **Fetch** downloads OpenUI over `http://` and opens it in a native OpenUI window.
+  - **Secret hygiene and limits:** passphrases are typed on the Xbox console with the USB keyboard and are never written to source, git, the USB stick, UART or F1/Event Recorder logs. Passphrases are only borrowed during PMK derivation and dropped immediately; `WPA2` password field is cleared after a successful connect request. Firmware and driver debug lines never print key material. **Supported now:** Open and WPA2-CCMP-PSK 2.4 GHz networks, IPv4, HTTP (`http://`) for OpenUI fetches. **Not implemented in this milestone:** WPA3-SAE, WPA/TKIP-only or enterprise 802.1X networks, HTTPS/TLS (`https://` URLs are rejected with an explanatory message), IPv6, Wi-Fi Direct, and USB mass-storage filesystem mounting/writes (storage probe remains strictly read-only).
+- **USB input (`ohci.rs`, `usb_desc.rs`, `usb_hid.rs`):**
+  - Clean original polling **USB OHCI 1.0a** stack for the two southbridge OHCI controllers, discovered via PCI config space (`0xD0120000` bus 1 dev 4 fn 0, `0xD0128000` bus 1 dev 5 fn 0) with BAR0 assignment into the secondary-bus MMIO window (`0xEA002000` / `0xEA004000`) when firmware did not assign it, PCI memory-space/bus-master enable, and legacy INTx disabled.
+  - Big-endian PowerPC descriptor words are stored little-endian (`to_le()` / `u32::from_le()`); CSRs use matching little-endian conversion verified against Xenon emulator's PCI bridge. Every ED, TD, HCCA, and data buffer occupies whole 128-byte cache lines; cache flushes (`dcbst`) and invalidations (`dcbf`) never touch neighboring descriptors.
+  - **Bounded timeouts everywhere** (hard iteration budgets plus timebase checks where available) and detection of non-DMA register stubs: boot and desktop never hang on missing hardware or emulator register stubs.
+  - USB chapter-9 enumeration (`GET_DESCRIPTOR`, `SET_ADDRESS`, `SET_CONFIGURATION`, best-effort HID `SET_PROTOCOL` boot and `SET_IDLE`), hot-plug detection and `STALL` recovery. Idle input endpoints stay armed between reports.
+  - Devices supported:
+    - **USB HID boot keyboards** (US layout, Shift, CapsLock, Ctrl+A select-all, Shift+arrows selection, arrows/Home/End/PgUp/PgDn/Delete, F1/F2/F3/F5, GUI key → Start menu, key-down edge tracking so held keys don't repeat-storm).
+    - **USB HID boot mice** (X/Y deltas, buttons, wheel deltas).
+    - **Wired Xbox 360 controllers** (`0x045E:0x028E`, PDP `0x1BAD:0xF900`, or interface subclass `0x5D`; Play & Charge `0x028F` excluded).
+    - **Wireless Xbox 360 controllers** via Microsoft receivers (`0x045E:0x0291`, `0x02A9`, `0x02AA`, `0x0719`). Each of the four controller slots gets one startup query. The System footer counts USB hosts, receivers, pads, keyboards and mice. A wireless pad counts once kui receives its first input report.
+  - Controller-to-desktop mapping:
+    - Left stick = mouse cursor. Light tilt gives fine control and full tilt targets 1,600 pixels per second. The input loop targets a 4 ms poll interval between paints.
+    - `A` = left click, `X` = right click, `B` or `Back` = `Esc`, `Y` = Run dialog
+    - D-pad = arrow keys, `Start` = Start menu
+- **Sound (`sound.rs`):** non-blocking square-wave synthesizer on Xbox 360's 48 kHz s16 stereo audio DMA ring (`0xEA001600`, 64 KiB PCM ring and 32 descriptors placed in `.bss` below the 32 MiB audio DMA limit). Plays `Synth` piano keys, `audio.play` syscalls, and `Play Chord` (3-voice triad) with four voice mixing, and never blocks the UI waiting for ring space. Speaker mute toggle in the taskbar tray works.
+- **SMC UART (`uart.rs`):** bounded-timeout serial logging at `0xEA001014`/`0xEA001018` with `eieio`/`sync` barriers and full per-character budget so real 115200-baud timing never drops characters; cleanly disabled when UART status is absent (e.g. QEMU `-machine none`).
+- **Diagnostics & verification signals:** prints stage markers on SMC UART (`KUI-XELL-HANDOFF-PASS`, `KUI-XENOS-FB-PASS`, `KUI-DESKTOP-PASS`, `KUI-TEST-PASS`) after verifying scanout readback and the taskbar landmark pixel. On QEMU `-machine none` it runs a deterministic 4-checkpoint interactive script and writes RGB24 frames + `PASS` mailbox status for external verification.
+
+## Build
+
+Requires `clang`, `ld.lld`, `llvm-objcopy`, `cargo`, `rust-src` (for `-Zbuild-std`), `xorriso`, and `dosfstools` + `mtools` for packaging:
+
+```sh
+make xenon           # builds build/kui-xenon.elf (ELF32 BE PPC, entry 0x01200000), zero warnings
+make xenon-package   # builds build/xenon-dist/{xenon.elf,kui-xenon.iso,kui-xenon-usb.img,README-XBOX360.txt}
+```
+
+## Verification
+
+```sh
+make check-xenon       # fast cross-architecture pixel test on QEMU PowerPC 970 + host reference
+cargo test --locked -p openui-core --test xenon_crypto --test xenon_wpa2   # WPA2 crypto KATs and 4-way handshake state machine
+cargo test --locked -p openui-core --test xenon_net --test xenon_wifi_net # ARP/DHCP/ICMP/DNS/TCP/HTTP + full Wi-Fi manager simulation
+cargo test --locked -p openui-core --test xenon_wifi_ui --test xenon_wifi  # Wi-Fi window UI + Marvell wire framing
+cargo test --locked -p openui-core --test xenon_ehci -- --include-ignored  # QEMU EHCI + usb-storage + usb-redir radio (both boot ROM and running) + OHCI keyboard
+make check-xenon-all   # QEMU PowerPC + Xenon direct ELF + XeLL-Reloaded 0.993 in Xenon (full suite)
+make check             # runs all workspace unit tests including openui-core/tests/xenon.rs
+```
+
+With the local Xenon/XeLL lab (`~/kui-artifacts/xell-lab`), `python3 scripts/check-xenon.py --mode all` verifies:
+
+1. **QEMU PowerPC 970 (`-machine none`, 970 CPU)** runs the shared `shell::reference_script`:
+   - Checkpoint 0: default desktop settle.
+   - Checkpoint 1: Start menu opened via a simulated mouse click on the Start button (asserts menu open).
+   - Checkpoint 2: menu closed via `Escape`, then Plasma launched by a simulated mouse click on the Run dialog's Plasma quick button (asserts OpenUI Plasma window exists) plus animation ticks.
+   - Checkpoint 3: Terminal opened and `help` + `Enter` typed via key events (asserts help output executed).
+   All four 1280x720 RGB24 frames are dumped from guest RAM via QMP and compared **byte-for-byte** against a native x86_64 host build of the same `shell.rs`/`gfx`/`ui` code ([scripts/xenon-host-ref.rs](../scripts/xenon-host-ref.rs)). Expected: `0` differing bytes on all four.
+2. **Xenon direct ELF boot** in the Xbox 360 emulator: FDT/heap/timebase/UART/USB init, live OpenUI runtime, scanout readback + taskbar landmark checks, and Xenos physical scanout dump (untiled BGRA → PNG, asserting rich color diversity and the Compact taskbar rule color).
+3. **XeLL-Reloaded 0.993 → `dvd0:/xenon.elf`** in Xenon: official XeLL second stage boots, mounts virtual optical media, loads the ELF, hands off the FDT, and kui's interactive desktop runs onto Xenos scanout (`KUI-XELL-HANDOFF-PASS` through `KUI-TEST-PASS` + Xenos scanout PNG capture).
+
+Unit tests in [openui-core/tests/xenon.rs](../openui-core/tests/xenon.rs) cover FDT parsing/rejection, Xenos tiling bijection and BGRA packing, display register validation, USB setup packets, USB device/config descriptor walking (including `bLength = 0` guards), keyboard shift/caps/Ctrl+A/selection/edge rules, mouse and wired/wireless controller report decoding, OHCI register constants, and sound voice mixing/expiry.
+
+## Running on a physical Xbox 360
+
+You need a console that already boots **XeLL** (e.g. XeLL-Reloaded on a JTAG/RGH console). Nothing is flashed to NAND by this project.
+
+1. Run `make xenon-package` (or download the PR's preview assets).
+2. Choose a medium:
+   - **FAT32 USB stick (simplest):** format a USB stick as FAT32 (MBR) and copy `xenon.elf` to its root. Leave off `xell.conf` and `kboot.conf` (those are higher priority in XeLL's `filelist`). Plug into Xbox 360 and boot XeLL — its `fileloop()` finds `usb...:/xenon.elf` and launches `kui` automatically.
+   - **Flash-ready USB image:** write `kui-xenon-usb.img` to a USB stick with balenaEtcher / Rufus (DD image) / `dd` (erases the stick). It has a standard MBR, a FAT32 LBA (`0x0C`) partition at LBA 2048, and `xenon.elf` in the root directory. Plug into Xbox 360 and boot XeLL.
+   - **DVD:** burn `kui-xenon.iso` as an image to DVD-R and boot XeLL — XeLL loads `dvd0:/xenon.elf` automatically (this exact DVD path is tested end-to-end in Xenon).
+   - **TFTP / network:** serve `xenon.elf` as XeLL's boot file over TFTP (XeLL fetches `xenon.elf` over TFTP by default).
+3. Display & controls:
+   - On HDMI or component-HD cables, XeLL typically selects **1280x720**, giving the exact ISO desktop geometry. On VGA it selects **1024x768**, and on composite/SD **640x480** (windows clamp via `fit_rect` just like `KuiOs`). The driver never changes XeLL's negotiated display mode — it draws directly into XeLL's active Xenos framebuffer.
+   - Plug a USB keyboard/mouse and/or connect a wired Xbox 360 controller (or power on a wireless controller paired with the console's internal receiver). Input is polled immediately once the desktop appears.
+   - SMC UART logs (`115200` or SMC debug UART) print `kui 0.4.0 PowerPC64 BE kernel` and `KUI-DESKTOP-PASS` on successful desktop start.
+   - If hardware ever needs a reset, power-cycle the console normally; nothing persistent is modified.
+
+## Source layout
+
+- [kernel/src/main.rs](../kernel/src/main.rs) — architecture gates plus minimal pure `drivers::{ps2, pcspeaker}` platform glue on PowerPC.
+- [kernel/src/arch/mod.rs](../kernel/src/arch/mod.rs) — exports `arch::xenon` on `powerpc64`.
+- [kernel/src/gfx/framebuffer.rs](../kernel/src/gfx/framebuffer.rs) — scanout hooks gated to `x86_64` so shared `Framebuffer` rendering is target-clean.
+- [kernel/src/ui/mod.rs](../kernel/src/ui/mod.rs), [kernel/src/ui/renderer.rs](../kernel/src/ui/renderer.rs), [kernel/src/ui/native_controls.rs](../kernel/src/ui/native_controls.rs) — shared OpenUI node renderer and extracted `NativeControls` (x86-only items gated so `ui/` compiles cleanly on both architectures without touching x86 behavior).
+- [kernel/src/arch/xenon/entry.S](../kernel/src/arch/xenon/entry.S), [kernel/linker-xenon.ld](../kernel/linker-xenon.ld) — entry/handoff/MSR setup and ELF layout.
+- [kernel/src/arch/xenon/mod.rs](../kernel/src/arch/xenon/mod.rs) — boot orchestration, QEMU reference mailbox runner, live interactive desktop loop, and SMC power actions.
+- [kernel/src/arch/xenon/shell.rs](../kernel/src/arch/xenon/shell.rs) — interactive desktop shell, window manager, Start menu, Run prompt, System tabs, Terminal, Event Recorder, OpenUI app host, and deterministic reference script.
+- [kernel/src/arch/xenon/xenos.rs](../kernel/src/arch/xenon/xenos.rs), [mm.rs](../kernel/src/arch/xenon/mm.rs), [fdt.rs](../kernel/src/arch/xenon/fdt.rs), [timebase.rs](../kernel/src/arch/xenon/timebase.rs), [uart.rs](../kernel/src/arch/xenon/uart.rs) — platform primitives.
+- [kernel/src/arch/xenon/ohci.rs](../kernel/src/arch/xenon/ohci.rs), [ehci.rs](../kernel/src/arch/xenon/ehci.rs), [ehci_hw.rs](../kernel/src/arch/xenon/ehci_hw.rs), [usb_desc.rs](../kernel/src/arch/xenon/usb_desc.rs), [usb_hid.rs](../kernel/src/arch/xenon/usb_hid.rs), [usb_disk.rs](../kernel/src/arch/xenon/usb_disk.rs), [wifi.rs](../kernel/src/arch/xenon/wifi.rs), [wifi_net.rs](../kernel/src/arch/xenon/wifi_net.rs), [wpa2.rs](../kernel/src/arch/xenon/wpa2.rs), [crypto.rs](../kernel/src/arch/xenon/crypto.rs), [net.rs](../kernel/src/arch/xenon/net.rs), [http.rs](../kernel/src/arch/xenon/http.rs), [sound.rs](../kernel/src/arch/xenon/sound.rs) — USB OHCI and EHCI stacks, HID/Xbox controller decoders, read-only BOT disk probe, Marvell 88W8786U Wi-Fi bring-up, WPA2 association and IPv4/TCP/HTTP networking, and non-blocking audio synthesizer.
+- [scripts/build-xenon.sh](../scripts/build-xenon.sh), [scripts/check-xenon.py](../scripts/check-xenon.py), [scripts/package-xenon.py](../scripts/package-xenon.py) — build, verification, and USB/DVD packaging.

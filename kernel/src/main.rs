@@ -3,10 +3,11 @@
 
 extern crate alloc;
 
-#[cfg(feature = "gpu-profile")]
+#[cfg(all(target_arch = "x86_64", feature = "gpu-profile"))]
 mod gpu_profile;
 
 // Arguments and probes compile out of normal kernels.
+#[cfg(target_arch = "x86_64")]
 macro_rules! gpu_trace {
     ($event:literal) => { gpu_trace!($event, 0) };
     ($event:literal, $value:expr) => {
@@ -16,21 +17,115 @@ macro_rules! gpu_trace {
 }
 
 mod arch;
-mod drivers;
+#[cfg_attr(target_arch = "powerpc64", allow(dead_code))]
 mod gfx;
-mod home;
-mod bin_volume;
-mod mm;
-mod net;
-#[cfg(feature = "lab-https")]
-mod monid;
-mod os;
-mod task;
-#[cfg(feature = "selftest")]
-mod selftest;
-mod ui;
-mod vfs;
 
+#[cfg(target_arch = "x86_64")]
+mod bin_volume;
+#[cfg(target_arch = "x86_64")]
+mod drivers;
+#[cfg(target_arch = "x86_64")]
+mod home;
+#[cfg(target_arch = "x86_64")]
+mod mm;
+#[cfg(all(target_arch = "x86_64", feature = "lab-https"))]
+mod monid;
+#[cfg(target_arch = "x86_64")]
+mod net;
+#[cfg(target_arch = "x86_64")]
+mod os;
+#[cfg(all(target_arch = "x86_64", feature = "selftest"))]
+mod selftest;
+#[cfg(target_arch = "x86_64")]
+mod task;
+// Shared OpenUI widget renderer exposes x86 desktop-only hit targets unused on Xenon.
+#[cfg_attr(target_arch = "powerpc64", allow(dead_code))]
+mod ui;
+
+#[cfg(target_arch = "powerpc64")]
+mod drivers {
+    pub mod ps2 {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum KeyEvent {
+            Char(char),
+            Control(u8),
+            Backspace,
+            Enter,
+            Escape,
+            Tab,
+            Up,
+            Down,
+            Left,
+            Right,
+            Home,
+            End,
+            Delete,
+            SelectLeft,
+            SelectRight,
+            SelectHome,
+            SelectEnd,
+            SelectAll,
+            PageUp,
+            PageDown,
+            F1,
+            F2,
+            F3,
+            F5,
+            Super,
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        pub struct MouseState {
+            pub x: i32,
+            pub y: i32,
+            pub left: bool,
+            pub right: bool,
+            pub middle: bool,
+        }
+    }
+
+    pub mod pcspeaker {
+        pub fn play_tone(hz: u32, ms: u32) {
+            crate::arch::xenon::sound::play_tone(hz, ms, 0, crate::arch::xenon::logical_now_ms());
+        }
+
+        pub fn play_wave(hz: u32, ms: u32, wave: u32) {
+            crate::arch::xenon::sound::play_tone(hz, ms, wave, crate::arch::xenon::logical_now_ms());
+        }
+
+        pub fn stop_all() {
+            crate::arch::xenon::sound::stop_all();
+        }
+
+        pub fn set_enabled(enabled: bool) {
+            crate::arch::xenon::sound::set_enabled(enabled);
+        }
+
+        pub fn is_enabled() -> bool {
+            crate::arch::xenon::sound::is_enabled()
+        }
+
+        pub fn current_hz() -> u32 {
+            crate::arch::xenon::sound::current_hz()
+        }
+    }
+}
+#[cfg(target_arch = "x86_64")]
+mod vfs;
+#[cfg(all(target_arch = "x86_64", feature = "wifi-probe"))]
+#[path = "drivers/iwl8260/mod.rs"]
+mod iwl8260;
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) use x86_boot::{boot_argument, boot_asset, checked_boot_asset, fatal};
+#[cfg(all(target_arch = "x86_64", feature = "wifi-probe"))]
+pub(crate) use x86_boot::wifi_lab;
+#[cfg(all(target_arch = "x86_64", feature = "lab-https"))]
+pub(crate) use x86_boot::wifi_desktop;
+
+#[cfg(target_arch = "x86_64")]
+mod x86_boot {
+use super::*;
 use crate::arch::{gdt_idt, pic_pit, smp};
 use crate::drivers::{ac97, acpi, battery, pci, power, ps2, serial, touchpad, xhci};
 use crate::gfx::win95::ChromeStyle;
@@ -82,7 +177,7 @@ static MODULE_REQUEST: ModuleRequest = ModuleRequest::new();
 #[link_section = ".requests"]
 static EXECUTABLE_FILE_REQUEST: ExecutableFileRequest = ExecutableFileRequest::new();
 
-fn boot_argument(wanted: &[u8]) -> bool {
+pub(crate) fn boot_argument(wanted: &[u8]) -> bool {
     EXECUTABLE_FILE_REQUEST.get_response().is_some_and(|response| {
         response
             .file()
@@ -105,13 +200,13 @@ fn chrome_style() -> ChromeStyle {
 #[link_section = ".requests"]
 static RSDP_REQUEST: RsdpRequest = RsdpRequest::new();
 
-fn boot_asset(name: &[u8]) -> Option<&'static [u8]> {
+pub(crate) fn boot_asset(name: &[u8]) -> Option<&'static [u8]> {
     checked_boot_asset(name).ok().flatten()
 }
 
 // An optional credential module may be absent, but must never be silently
 // ignored if the loader supplied a named module with unusable metadata.
-fn checked_boot_asset(name: &[u8]) -> Result<Option<&'static [u8]>, ()> {
+pub(crate) fn checked_boot_asset(name: &[u8]) -> Result<Option<&'static [u8]>, ()> {
     let Some(file) = MODULE_REQUEST.get_response().and_then(|response| {
         response.modules().iter().find(|file| {
             file.path().to_bytes().rsplit(|byte| *byte == b'/').next() == Some(name)
@@ -505,11 +600,7 @@ fn panic(info: &PanicInfo) -> ! {
 }
 
 #[cfg(feature = "wifi-probe")]
-#[path = "drivers/iwl8260/mod.rs"]
-mod iwl8260;
-
-#[cfg(feature = "wifi-probe")]
-fn wifi_lab() -> bool {
+pub(crate) fn wifi_lab() -> bool {
     // Decide once before any radio DMA, including for later USB mount requests.
     static LAB: spin::Once<bool> = spin::Once::new();
     *LAB.call_once(|| boot_argument(b"intel-wifi=probe"))
@@ -565,4 +656,5 @@ fn wifi_probe(devices: &[pci::PciDevice], fb: &mut Framebuffer, console: &mut Bo
         }
     }
     greeting
+}
 }

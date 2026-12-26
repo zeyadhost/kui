@@ -229,3 +229,16 @@ check-x11: iso
 
 check-emacs-gui: iso
 	python3 scripts/check-emacs-gui.py
+
+.PHONY: xenon xenon-package check-xenon check-xenon-all
+xenon:
+	./scripts/build-xenon.sh
+
+xenon-package: xenon
+	python3 scripts/package-xenon.py
+
+check-xenon: xenon
+	python3 scripts/check-xenon.py --mode qemu
+
+check-xenon-all: xenon
+	python3 scripts/check-xenon.py --mode all
