@@ -127,9 +127,74 @@ impl PowerAction {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WifiApView {
+    pub ssid: String,
+    pub channel: u8,
+    pub rssi_dbm: i32,
+    pub security_label: String,
+    pub is_open: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WifiStatusView {
+    pub phase: String,
+    pub detail: String,
+    pub connected: bool,
+    pub l2_connected: bool,
+    pub authorized: bool,
+    pub ip_text: String,
+    pub gateway_text: String,
+    pub dns_text: String,
+    pub ping_note: String,
+    pub fetch_note: String,
+    pub busy: bool,
+}
+
+/// Platform bridge between the shell UI and a background Wi-Fi network stack.
+/// Implementations must never block the UI on association or HTTP deadlines.
+pub trait WifiBridge {
+    fn status(&self) -> WifiStatusView;
+    fn networks(&self) -> Vec<WifiApView>;
+    fn rescan(&mut self);
+    fn connect(&mut self, index: usize, ssid: &str, passphrase: &str) -> Result<(), String>;
+    fn disconnect(&mut self);
+    fn ping_gateway(&mut self) -> Result<(), String>;
+    fn fetch_url(&mut self, url: &str) -> Result<(), String>;
+    fn take_fetched_oui(&mut self) -> Option<(String, String)>;
+}
+
+struct NullWifiBridge;
+
+impl WifiBridge for NullWifiBridge {
+    fn status(&self) -> WifiStatusView {
+        WifiStatusView {
+            phase: "Unavailable".into(),
+            detail: "Wi-Fi manager is active on Xbox 360 hardware".into(),
+            connected: false,
+            l2_connected: false,
+            authorized: false,
+            ip_text: "—".into(),
+            gateway_text: "—".into(),
+            dns_text: "—".into(),
+            ping_note: String::new(),
+            fetch_note: String::new(),
+            busy: false,
+        }
+    }
+    fn networks(&self) -> Vec<WifiApView> { Vec::new() }
+    fn rescan(&mut self) {}
+    fn connect(&mut self, _: usize, _: &str, _: &str) -> Result<(), String> { Err("Wi-Fi bridge not attached".into()) }
+    fn disconnect(&mut self) {}
+    fn ping_gateway(&mut self) -> Result<(), String> { Err("Wi-Fi bridge not attached".into()) }
+    fn fetch_url(&mut self, _: &str) -> Result<(), String> { Err("Wi-Fi bridge not attached".into()) }
+    fn take_fetched_oui(&mut self) -> Option<(String, String)> { None }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WinKind {
     Monitor,
+    Wifi,
     Run,
     System,
     OpenUi,
@@ -545,6 +610,14 @@ enum ShellAction {
     SysTab(usize),
     ClockShift(i64),
     OpenUi(HitKind),
+    OpenShellKind(WinKind),
+    WifiSelect(usize),
+    WifiRescan,
+    WifiConnect,
+    WifiDisconnect,
+    WifiPing,
+    WifiFetch,
+    WifiField(u8),
 }
 
 #[derive(Clone)]
@@ -605,6 +678,14 @@ pub struct Shell {
     now_ms: u64,
     pending_power: Option<PowerAction>,
     boot_hardware: ShellHardware,
+    wifi_bridge: alloc::boxed::Box<dyn WifiBridge>,
+    wifi_sel: usize,
+    wifi_pass: String,
+    wifi_ssid_field: String,
+    wifi_url: String,
+    wifi_field: u8,
+    wifi_edit: TextEdit,
+    wifi_msg: String,
 }
 
 impl Shell {
@@ -654,6 +735,14 @@ impl Shell {
             now_ms: 0,
             pending_power: None,
             boot_hardware: hw,
+            wifi_bridge: alloc::boxed::Box::new(NullWifiBridge),
+            wifi_sel: 0,
+            wifi_pass: String::new(),
+            wifi_ssid_field: String::new(),
+            wifi_url: String::from("http://192.168.1.1/"),
+            wifi_field: 0,
+            wifi_edit: TextEdit::default(),
+            wifi_msg: String::new(),
         };
         shell.open_default_windows();
         shell
@@ -664,6 +753,25 @@ impl Shell {
             self.events.remove(0);
         }
         self.events.push(format!("[{:05}.{:02}] {}", self.now_ms / 1000, (self.now_ms / 10) % 100, msg));
+    }
+
+    #[allow(dead_code)] // Public inspection helper used by host UI tests.
+    pub fn window_kind_labels(&self) -> Vec<&'static str> {
+        self.windows.iter().map(|w| kind_label(w.kind)).collect()
+    }
+
+    #[allow(dead_code)] // Public Wi-Fi window entry point used by tests and external callers.
+    pub fn open_wifi_window(&mut self) {
+        self.open_shell(WinKind::Wifi);
+    }
+
+    pub fn set_wifi_bridge(&mut self, bridge: alloc::boxed::Box<dyn WifiBridge>) {
+        self.wifi_bridge = bridge;
+    }
+
+    pub fn push_external_log(&mut self, fb: &mut Framebuffer, line: &str) {
+        self.boot_console.push(fb, line, None);
+        self.log_event(line.into());
     }
 
     fn open_default_windows(&mut self) {
@@ -698,6 +806,7 @@ impl Shell {
             "plasma" | "synth" | "pulse" | "dashboard" | "inspector" => self.launch_example(name),
             "system" => self.open_app("system"),
             "events" => self.open_shell(WinKind::Events),
+            "wifi" => self.open_shell(WinKind::Wifi),
             _ => {}
         }
     }
@@ -800,7 +909,12 @@ impl Shell {
     }
 
     fn close(&mut self, id: usize) {
+        let closing_wifi = self.windows.iter().any(|w| w.id == id && w.kind == WinKind::Wifi);
         self.windows.retain(|w| w.id != id);
+        if closing_wifi {
+            self.wifi_pass.clear();
+            self.wifi_field = 0;
+        }
         if self.text_focus.as_ref().is_some_and(|(w, _)| *w == id) {
             self.text_focus = None;
         }
@@ -838,9 +952,13 @@ impl Shell {
             WinKind::Info => ("Information", self.center_window(520, 240)),
             WinKind::Power(a) => (a.label(), self.center_window(416, 151)),
             WinKind::OpenUi => return,
+            WinKind::Wifi => ("Wi-Fi", self.center_window(740, 560)),
         };
         let win = self.create_window(kind, title, rect);
         self.shell_push(win, kind == WinKind::Run);
+        if kind == WinKind::Wifi && self.wifi_bridge.networks().is_empty() {
+            self.wifi_bridge.rescan();
+        }
     }
 
     fn shell_push(&mut self, win: ShellWindow, prompt_focus: bool) {
@@ -992,6 +1110,7 @@ impl Shell {
             }
             "compact" => self.chrome_style = ChromeStyle::Compact,
             "help" | "/help" => self.open_shell(WinKind::Terminal),
+            "wifi" | "wireless" => self.open_shell(WinKind::Wifi),
             _ if cmd.starts_with('/') => {
                 self.open_info("Command", "Commands for the PC assistant are not connected on PowerPC. Try 'plasma', 'synth', 'hardware', 'pulse', or 'theme'.");
             }
@@ -1177,7 +1296,295 @@ impl Shell {
             self.dragging_slider = None;
             self.text_drag = None;
         }
+        if let Some((title, src)) = self.wifi_bridge.take_fetched_oui() {
+            self.launch_oui(&title, &src, None);
+        }
         self.draw_taskbar(fb, mouse, down, up, &hw);
+    }
+
+    fn wifi_connect_selected(&mut self) {
+        let aps = self.wifi_bridge.networks();
+        if aps.is_empty() || self.wifi_sel >= aps.len() {
+            self.wifi_msg = "Select a network from the list first".into();
+            return;
+        }
+        let ssid = self.wifi_ssid_field.trim().to_string();
+        if ssid.is_empty() && aps[self.wifi_sel].ssid == "<hidden>" {
+            self.wifi_msg = "Enter the hidden network's SSID in the SSID field".into();
+            self.wifi_field = 1;
+            return;
+        }
+        let idx = self.wifi_sel;
+        if !aps[idx].is_open && (self.wifi_pass.len() < 8 || self.wifi_pass.len() > 63) {
+            self.wifi_msg = "WPA2 password must be 8..63 characters".into();
+            self.wifi_field = 2;
+            self.wifi_edit.reset(self.wifi_pass.len());
+            return;
+        }
+        let mut pass = core::mem::take(&mut self.wifi_pass);
+        let res = self.wifi_bridge.connect(idx, &ssid, &pass);
+        match res {
+            Ok(()) => {
+                pass.clear();
+                self.wifi_pass.clear();
+                self.wifi_field = 0;
+                self.wifi_msg = "Connecting (progress also appears on F1)".into();
+            }
+            Err(e) => {
+                // Restore typed password and keep focus so user can correct and retry.
+                self.wifi_pass = pass;
+                if !aps[idx].is_open {
+                    self.wifi_field = 2;
+                    self.wifi_edit.reset(self.wifi_pass.len());
+                }
+                self.wifi_msg = e;
+            }
+        }
+    }
+
+    fn wifi_fetch_action(&mut self) {
+        let url = self.wifi_url.trim().to_string();
+        self.wifi_field = 0;
+        self.wifi_msg = match self.wifi_bridge.fetch_url(&url) {
+            Ok(()) => "Fetching OpenUI from URL...".into(),
+            Err(e) => e,
+        };
+    }
+
+    fn wifi_key(&mut self, key: KeyEvent) -> bool {
+        let Some(id) = self.active_id() else { return false; };
+        if !self.windows.iter().any(|w| w.id == id && w.kind == WinKind::Wifi) {
+            return false;
+        }
+        if self.wifi_field != 0 {
+            match key {
+                KeyEvent::Escape => {
+                    self.wifi_field = 0;
+                    return true;
+                }
+                KeyEvent::Enter => {
+                    match self.wifi_field {
+                        1 => {
+                            self.wifi_field = 2;
+                            self.wifi_edit.reset(self.wifi_pass.len());
+                        }
+                        2 => self.wifi_connect_selected(),
+                        _ => self.wifi_fetch_action(),
+                    }
+                    return true;
+                }
+                KeyEvent::Tab => {
+                    self.wifi_field = match self.wifi_field {
+                        1 => 2,
+                        2 => 3,
+                        _ => 1,
+                    };
+                    let len = match self.wifi_field {
+                        1 => self.wifi_ssid_field.len(),
+                        2 => self.wifi_pass.len(),
+                        _ => self.wifi_url.len(),
+                    };
+                    self.wifi_edit.reset(len);
+                    return true;
+                }
+                _ => {
+                    match self.wifi_field {
+                        1 => self.wifi_edit.key(&mut self.wifi_ssid_field, key, 32),
+                        2 => self.wifi_edit.key(&mut self.wifi_pass, key, 63),
+                        _ => self.wifi_edit.key(&mut self.wifi_url, key, 200),
+                    };
+                    return true;
+                }
+            }
+        }
+        match key {
+            KeyEvent::Up | KeyEvent::Down => {
+                let n = self.wifi_bridge.networks().len();
+                if n > 0 {
+                    self.wifi_sel = if key == KeyEvent::Up {
+                        (self.wifi_sel + n - 1) % n
+                    } else {
+                        (self.wifi_sel + 1) % n
+                    };
+                    let aps = self.wifi_bridge.networks();
+                    self.wifi_ssid_field = aps[self.wifi_sel].ssid.clone();
+                    if self.wifi_ssid_field == "<hidden>" {
+                        self.wifi_ssid_field.clear();
+                    }
+                }
+                true
+            }
+            KeyEvent::Enter => {
+                let aps = self.wifi_bridge.networks();
+                if self.wifi_sel < aps.len() && aps[self.wifi_sel].is_open {
+                    self.wifi_connect_selected();
+                } else {
+                    self.wifi_field = 2;
+                    self.wifi_edit.reset(self.wifi_pass.len());
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn draw_wifi(
+        &mut self,
+        fb: &mut Framebuffer,
+        body: Rect,
+        style: ControlStyle,
+        input: &mut ControlInput<'_>,
+        hits: &mut Vec<ShellHit>,
+        active: bool,
+    ) {
+        let p = style.palette;
+        fb.fill_rect(body.x, body.y, body.w, body.h, p.face);
+        let pad = 12;
+        let x = body.x + pad;
+        let w = (body.w - 2 * pad).max(120);
+        let lh = fb.text_face().line_height();
+        let st = self.wifi_bridge.status();
+        let aps = self.wifi_bridge.networks();
+        if self.wifi_sel >= aps.len() && !aps.is_empty() {
+            self.wifi_sel = aps.len() - 1;
+        }
+
+        let mut y = body.y + 6;
+        let busy_tag = if st.busy { " (busy)" } else { "" };
+        fb.draw_text_clipped(x, y, w, &alloc::format!("Wi-Fi: {}{} — {}", st.phase, busy_tag, st.detail), p.text, false);
+        y += lh + 4;
+        let link_tag = alloc::format!(
+            "L2 {} / port {}",
+            if st.l2_connected { "up" } else { "down" },
+            if st.authorized { "open" } else { "locked" }
+        );
+        let ping_part = if !st.ping_note.is_empty() { st.ping_note.clone() } else if st.connected { String::from("IP lease active") } else { String::new() };
+        let net_line = alloc::format!(
+            "{} | IP {} | GW {} | DNS {} {}",
+            link_tag, st.ip_text, st.gateway_text, st.dns_text, ping_part
+        );
+        fb.draw_text_clipped(x, y, w, &net_line, p.muted, false);
+        y += lh + 6;
+
+        // AP list well (up to 7 rows visible around selection).
+        let list_h = 7 * (lh + 3) + 8;
+        let list_rect = Rect::new(x, y, w, list_h);
+        style.well(fb, list_rect, if style.is_compact() { p.field_bg } else { p.field_bg });
+        let row_h = lh + 3;
+        let max_rows = 7usize;
+        let start = if aps.len() > max_rows {
+            self.wifi_sel.saturating_sub(max_rows - 1).min(aps.len() - max_rows)
+        } else {
+            0
+        };
+        for (vis, idx) in (start..(start + max_rows).min(aps.len())).enumerate() {
+            let ap = &aps[idx];
+            let r = Rect::new(list_rect.x + 3, list_rect.y + 4 + vis as i32 * row_h, list_rect.w - 6, row_h);
+            let selected = idx == self.wifi_sel;
+            if selected {
+                fb.fill_rect(r.x, r.y, r.w, r.h, p.face);
+                fb.fill_rect(r.x, r.y, 3, r.h, p.accent);
+            }
+            let label = alloc::format!(
+                "ch {:2}  {:4} dBm  {:11} {}",
+                ap.channel, ap.rssi_dbm, ap.security_label, ap.ssid
+            );
+            fb.draw_text_clipped(r.x + 7, r.y + 1, r.w - 10, &label, p.text, selected);
+            hits.push(ShellHit { rect: r, kind: ShellAction::WifiSelect(idx) });
+        }
+        if aps.is_empty() {
+            fb.draw_text_clipped(list_rect.x + 8, list_rect.y + 8, list_rect.w - 16, "No networks listed yet — press Rescan (radio firmware must have booted at startup).", p.muted, false);
+        }
+        y += list_h + 8;
+
+        // Action buttons row.
+        self.sys_button_row(
+            fb,
+            style,
+            input,
+            hits,
+            Rect::new(x, y, w, compact::ACTION_HEIGHT),
+            &[
+                ("Rescan", "@wifi-rescan", ShellAction::WifiRescan),
+                ("Connect", "@wifi-connect", ShellAction::WifiConnect),
+                ("Disconnect", "@wifi-disc", ShellAction::WifiDisconnect),
+                ("Ping gateway", "@wifi-ping", ShellAction::WifiPing),
+            ],
+        );
+        y += compact::ACTION_HEIGHT + 8;
+
+        // Two text fields side by side: SSID override and password.
+        let half = (w - 12) / 2;
+        let ssid_label_w = fb.text_width("SSID: ", false) + 4;
+        let ssid_r = Rect::new(x + ssid_label_w, y, (half - ssid_label_w).max(60), 24);
+        fb.draw_text_clipped(x, y + 4, ssid_label_w, "SSID:", p.muted, false);
+        style.field(fb, ssid_r, ControlState { focused: active && self.wifi_field == 1, ..ControlState::default() });
+        let caret_on = self.now_ms / 400 % 2 == 0;
+        paint_field(
+            fb,
+            ssid_r,
+            &self.wifi_ssid_field,
+            p.text,
+            (p.accent, p.field_bg),
+            if active && self.wifi_field == 1 { Some(&self.wifi_edit) } else { None },
+            caret_on,
+        );
+        hits.push(ShellHit { rect: Rect::new(x, y, half, 24), kind: ShellAction::WifiField(1) });
+
+        let px = x + half + 12;
+        let pass_label_w = fb.text_width("Pass: ", false) + 4;
+        let pass_r = Rect::new(px + pass_label_w, y, (half - pass_label_w).max(60), 24);
+        fb.draw_text_clipped(px, y + 4, pass_label_w, "Pass:", p.muted, false);
+        let masked = "*".repeat(self.wifi_pass.chars().count());
+        style.field(fb, pass_r, ControlState { focused: active && self.wifi_field == 2, ..ControlState::default() });
+        paint_field(
+            fb,
+            pass_r,
+            &masked,
+            p.text,
+            (p.accent, p.field_bg),
+            if active && self.wifi_field == 2 { Some(&self.wifi_edit) } else { None },
+            caret_on,
+        );
+        hits.push(ShellHit { rect: Rect::new(px, y, half, 24), kind: ShellAction::WifiField(2) });
+        y += 30;
+
+        // HTTP OpenUI URL row.
+        let fetch_w = 76;
+        let url_label_w = fb.text_width("URL: ", false) + 4;
+        let url_r = Rect::new(x + url_label_w, y, (w - url_label_w - fetch_w - 8).max(60), 24);
+        fb.draw_text_clipped(x, y + 4, url_label_w, "URL:", p.muted, false);
+        style.field(fb, url_r, ControlState { focused: active && self.wifi_field == 3, ..ControlState::default() });
+        paint_field(
+            fb,
+            url_r,
+            &self.wifi_url,
+            p.text,
+            (p.accent, p.field_bg),
+            if active && self.wifi_field == 3 { Some(&self.wifi_edit) } else { None },
+            caret_on,
+        );
+        hits.push(ShellHit { rect: url_r, kind: ShellAction::WifiField(3) });
+        self.paint_button(
+            fb,
+            style,
+            input,
+            hits,
+            Rect::new(url_r.x + url_r.w + 8, y, fetch_w, 24),
+            "Fetch",
+            "@wifi-fetch-btn",
+            ButtonRole::Normal,
+            Some(ShellAction::WifiFetch),
+        );
+        y += 32;
+
+        if !self.wifi_msg.is_empty() {
+            fb.draw_text_clipped(x, y, w, &self.wifi_msg, p.accent, false);
+            y += lh + 4;
+        }
+        if !st.fetch_note.is_empty() {
+            fb.draw_text_clipped(x, y, w, &st.fetch_note, p.muted, false);
+        }
     }
 
     fn handle_key(&mut self, key: KeyEvent, _hw: &ShellHardware) {
@@ -1187,6 +1594,9 @@ impl Shell {
             } else {
                 self.boot_console.navigate(Navigation::Open);
             }
+            return;
+        }
+        if self.wifi_key(key) {
             return;
         }
         if self.edit_text_field(key) {
@@ -1293,7 +1703,7 @@ impl Shell {
                 for l in [
                     "help, version, sysinfo, mem, drivers, ls, open <app>",
                     "plasma, synth, pulse, hardware, theme compact|classic",
-                    "echo <text>, uptime, events, reboot, poweroff",
+                    "echo <text>, uptime, events, wifi, reboot, poweroff",
                 ] {
                     self.terminal_lines.push(l.into());
                 }
@@ -1330,6 +1740,7 @@ impl Shell {
             "synth" => self.launch_example("synth"),
             "pulse" => self.launch_example("pulse"),
             "hardware" => self.launch_example("dashboard"),
+            "wifi" => self.open_shell(WinKind::Wifi),
             _ if cmd.starts_with("open ") => {
                 let target = cmd.trim_start_matches("open ").trim();
                 self.open_window_by_name(target);
@@ -1452,6 +1863,7 @@ fn kind_label(kind: WinKind) -> &'static str {
         WinKind::Info => "Information",
         WinKind::About => "About",
         WinKind::Power(_) => "Power",
+        WinKind::Wifi => "Wi-Fi",
     }
 }
 
@@ -1496,6 +1908,7 @@ fn window_icon(style: ChromeStyle, kind: WinKind, title: &str, name: Option<&str
     match kind {
         WinKind::Run => IconKind::RunPrompt,
         WinKind::System => IconKind::Computer,
+        WinKind::Wifi => IconKind::Watch,
         WinKind::Terminal => IconKind::Console,
         WinKind::Monitor => IconKind::OpenUi,
         WinKind::About => IconKind::KuiLogo,
@@ -1763,6 +2176,15 @@ impl Shell {
             }
             WinKind::Terminal => {
                 self.draw_terminal(fb, chrome.body, active && self.menu.is_none(), controls);
+            }
+            WinKind::Wifi => {
+                self.draw_wifi(fb, chrome.body, controls, &mut input, &mut hits, active && self.menu.is_none());
+                fb.set_clip(None);
+                if chrome.statusbar.h > 0 {
+                    let pane = Rect::new(status.x, status.y, (status.w - grip_space).max(0), status.h);
+                    let st = self.wifi_bridge.status();
+                    status_pane(fb, pane, &format!("Wi-Fi: {}", st.phase), style, &chrome_p);
+                }
             }
         }
         fb.set_clip(None);
@@ -2482,6 +2904,14 @@ impl Shell {
                     ],
                 );
                 sys_line(fb, style, content, content.y + 160, "Keyboards, mice and Xbox 360 controllers are polled over OHCI.");
+                self.sys_button_row(
+                    fb,
+                    style,
+                    input,
+                    hits,
+                    Rect::new(content.x, content.y + 186, content.w.min(320), compact::ACTION_HEIGHT),
+                    &[("Wi-Fi networks...", "@sys-wifi-btn", ShellAction::OpenShellKind(WinKind::Wifi))],
+                );
             }
             3 => {
                 sys_title(fb, style, content, content.y, "Xbox 360 hardware");
@@ -3028,7 +3458,7 @@ impl Shell {
         let Some(target) = hits.into_iter().rev().find(|hit| over(hit.rect)) else { return; };
         let activate_on_down = matches!(
             target.kind,
-            ShellAction::SysTab(_) | ShellAction::ClockShift(_) | ShellAction::RunInput(_)
+            ShellAction::SysTab(_) | ShellAction::ClockShift(_) | ShellAction::RunInput(_) | ShellAction::WifiField(_)
         ) || matches!(
             target.kind,
             ShellAction::OpenUi(HitKind::TextVar(..) | HitKind::SliderVar { .. } | HitKind::ToggleVar(..) | HitKind::TabSelect { .. })
@@ -3080,6 +3510,43 @@ impl Shell {
                 self.clock_offset_secs += delta;
             }
             ShellAction::OpenUi(hk) => self.dispatch_openui(id, hk, x),
+            ShellAction::OpenShellKind(k) => self.open_shell(k),
+            ShellAction::WifiSelect(i) => {
+                let aps = self.wifi_bridge.networks();
+                if i < aps.len() {
+                    self.wifi_sel = i;
+                    self.wifi_field = 0;
+                    self.wifi_ssid_field = aps[i].ssid.clone();
+                    if self.wifi_ssid_field == "<hidden>" {
+                        self.wifi_ssid_field.clear();
+                    }
+                }
+            }
+            ShellAction::WifiRescan => {
+                self.wifi_bridge.rescan();
+                self.wifi_msg.clear();
+            }
+            ShellAction::WifiConnect => self.wifi_connect_selected(),
+            ShellAction::WifiDisconnect => {
+                self.wifi_bridge.disconnect();
+                self.wifi_msg = "Disconnect requested".into();
+            }
+            ShellAction::WifiPing => {
+                self.wifi_msg = match self.wifi_bridge.ping_gateway() {
+                    Ok(()) => "Gateway ping started".into(),
+                    Err(e) => e,
+                };
+            }
+            ShellAction::WifiFetch => self.wifi_fetch_action(),
+            ShellAction::WifiField(field) => {
+                self.wifi_field = field.clamp(1, 3);
+                let len = match self.wifi_field {
+                    1 => self.wifi_ssid_field.len(),
+                    2 => self.wifi_pass.len(),
+                    _ => self.wifi_url.len(),
+                };
+                self.wifi_edit.reset(len);
+            }
         }
     }
 

@@ -1,7 +1,10 @@
 //! Xbox 360 Xenon PowerPC64 kernel bring-up: boots `kui`'s interactive desktop shell.
 
+mod crypto;
 mod ehci;
 mod ehci_hw;
+mod http;
+mod net;
 pub mod fdt;
 pub mod mm;
 pub mod ohci;
@@ -13,6 +16,8 @@ pub mod usb_desc;
 mod usb_disk;
 pub mod usb_hid;
 mod wifi;
+mod wifi_net;
+mod wpa2;
 pub mod xenos;
 
 use alloc::format;
@@ -159,6 +164,109 @@ fn run_qemu_reference(style: ChromeStyle, xenon_hw: bool, scanout: &mut xenos::X
     crate::xenon_println!("KUI-PLASMA-PASS");
     crate::xenon_println!("KUI-DESKTOP-PASS");
     crate::xenon_println!("KUI-TEST-PASS");
+}
+
+// Bridge between shell Wi-Fi window and the live non-blocking Marvell Wi-Fi manager.
+struct XenonWifiBridge;
+
+impl shell::WifiBridge for XenonWifiBridge {
+    fn status(&self) -> shell::WifiStatusView {
+        ehci_hw::with_wifi_manager(|m| {
+            if let Some(m) = m {
+                let s = m.status();
+                shell::WifiStatusView {
+                    phase: s.phase,
+                    detail: s.detail,
+                    connected: s.ip_bound,
+                    l2_connected: s.l2_connected,
+                    authorized: s.authorized,
+                    ip_text: s.ip_text,
+                    gateway_text: s.gateway_text,
+                    dns_text: s.dns_text,
+                    ping_note: s.ping_note,
+                    fetch_note: s.fetch_note,
+                    busy: s.busy,
+                }
+            } else {
+                shell::WifiStatusView {
+                    phase: "Not running".into(),
+                    detail: "Internal Wi-Fi radio firmware did not come up on this boot".into(),
+                    connected: false,
+                    l2_connected: false,
+                    authorized: false,
+                    ip_text: "—".into(),
+                    gateway_text: "—".into(),
+                    dns_text: "—".into(),
+                    ping_note: alloc::string::String::new(),
+                    fetch_note: alloc::string::String::new(),
+                    busy: false,
+                }
+            }
+        })
+    }
+
+    fn networks(&self) -> alloc::vec::Vec<shell::WifiApView> {
+        ehci_hw::with_wifi_manager(|m| {
+            let Some(m) = m else { return alloc::vec::Vec::new() };
+            m.networks()
+                .iter()
+                .map(|ap| {
+                    let mode = wifi::security_mode(ap);
+                    let (sec, is_open) = match mode {
+                        wifi::WifiSecurityMode::Open => (String::from("Open"), true),
+                        wifi::WifiSecurityMode::Wpa2Psk => (String::from("WPA2"), false),
+                        wifi::WifiSecurityMode::Unsupported => (String::from("Other"), false),
+                    };
+                    shell::WifiApView {
+                        ssid: if ap.ssid.is_empty() { String::from("<hidden>") } else { ap.ssid.clone() },
+                        channel: ap.channel,
+                        rssi_dbm: ap.rssi_dbm,
+                        security_label: sec,
+                        is_open,
+                    }
+                })
+                .collect()
+        })
+    }
+
+    fn rescan(&mut self) {
+        let now = LOGICAL_NOW_MS.load(Ordering::Relaxed);
+        ehci_hw::with_wifi_manager(|m| {
+            if let Some(m) = m {
+                let _ = m.start_scan(now);
+            }
+        });
+    }
+
+    fn connect(&mut self, index: usize, ssid: &str, passphrase: &str) -> Result<(), alloc::string::String> {
+        let now = LOGICAL_NOW_MS.load(Ordering::Relaxed);
+        ehci_hw::with_wifi_manager(|m| {
+            let Some(m) = m else {
+                return Err(alloc::string::String::from("Wi-Fi manager is not running"));
+            };
+            m.connect(index, ssid, passphrase, now, now.rotate_left(13) ^ 0x9e37_79b9)
+                .map_err(alloc::string::String::from)
+        })
+    }
+
+    fn disconnect(&mut self) {
+        let now = LOGICAL_NOW_MS.load(Ordering::Relaxed);
+        ehci_hw::live_disconnect(now);
+    }
+
+    fn ping_gateway(&mut self) -> Result<(), alloc::string::String> {
+        let now = LOGICAL_NOW_MS.load(Ordering::Relaxed);
+        ehci_hw::live_ping_gateway(now).map_err(alloc::string::String::from)
+    }
+
+    fn fetch_url(&mut self, url: &str) -> Result<(), alloc::string::String> {
+        let now = LOGICAL_NOW_MS.load(Ordering::Relaxed);
+        ehci_hw::live_start_fetch(url, now).map_err(alloc::string::String::from)
+    }
+
+    fn take_fetched_oui(&mut self) -> Option<(alloc::string::String, alloc::string::String)> {
+        ehci_hw::with_wifi_manager(|m| m.and_then(|m| m.take_fetched_oui()))
+    }
 }
 
 fn make_live_hw(
@@ -349,6 +457,7 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
         )
     };
     let mut desktop = Shell::new(fb.width, fb.height, style, make_live_hw(ram_bytes, cpu_total, style, &model, fb_mode.base, xell_handoff, 0, &usb_status, &wifi_text, wifi_ready), console);
+    desktop.set_wifi_bridge(alloc::boxed::Box::new(XenonWifiBridge));
 
     let boot_tb = timebase::now();
     let mut mouse_x = (fb.width / 2).max(0);
@@ -397,6 +506,22 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
         }
 
         let keys: alloc::vec::Vec<KeyEvent> = usb_poll.keys.into_iter().map(map_input_key).collect();
+        ehci_hw::poll_live_wifi(now_ms);
+        for line in ehci_hw::drain_live_wifi_logs() {
+            desktop.push_external_log(&mut fb, &line);
+        }
+        let (wifi_now_text, wifi_now_ready) = ehci_hw::with_wifi_manager(|m| match m {
+            Some(m) => {
+                let s = m.status();
+                let t = if s.ip_bound {
+                    alloc::format!("Connected ({})", s.ip_text)
+                } else {
+                    alloc::format!("{} — {}", s.phase, s.detail)
+                };
+                (t, true)
+            }
+            None => (wifi_text.clone(), wifi_ready),
+        });
         let hw = make_live_hw(
             ram_bytes,
             cpu_total,
@@ -406,8 +531,8 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
             xell_handoff,
             now_ms,
             &usb_cached,
-            &wifi_text,
-            wifi_ready,
+            &wifi_now_text,
+            wifi_now_ready,
         );
         desktop.render_and_interact(
             &mut fb,

@@ -58,6 +58,10 @@ pub struct AccessPoint {
     pub channel: u8,
     pub rssi_dbm: i32,
     pub security: Security,
+    pub ssid_raw: Vec<u8>,
+    pub beacon_period: u16,
+    pub cap_info: u16,
+    pub rsn_ie_body: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +77,7 @@ pub struct WifiSummary {
     pub mac: Option<[u8; 6]>,
     pub aps: Vec<AccessPoint>,
     pub brief: String,
+    pub key_api_major: u8,
 }
 
 /// Command/event endpoint pair on interface class 0xff for 88W8786U.
@@ -276,6 +281,8 @@ pub fn parse_scan_response(buf: &[u8], aps: &mut Vec<AccessPoint>) {
         };
         let mut channel = 0u8;
         let mut ssid = String::new();
+        let mut ssid_raw = Vec::new();
+        let mut rsn_ie_body = Vec::new();
         let mut i = 19usize;
         while i + 2 <= entry.len() {
             let id = entry[i];
@@ -285,19 +292,30 @@ pub fn parse_scan_response(buf: &[u8], aps: &mut Vec<AccessPoint>) {
                 break;
             }
             match id {
-                0 => ssid = clean_ssid(&entry[i..i + len]),
+                0 => {
+                    ssid = clean_ssid(&entry[i..i + len]);
+                    ssid_raw = entry[i..i + len.min(32)].to_vec();
+                }
                 3 if len >= 1 => channel = entry[i],
-                48 => security = Security::Rsn,
+                48 => {
+                    security = Security::Rsn;
+                    rsn_ie_body = entry[i..i + len].to_vec();
+                }
                 _ => {}
             }
             i += len;
         }
+        let beacon_period = get_u16(entry, 15).unwrap_or(100).max(1);
         let ap = AccessPoint {
             bssid,
             ssid,
             channel,
             rssi_dbm,
             security,
+            ssid_raw,
+            beacon_period,
+            cap_info: cap,
+            rsn_ie_body,
         };
         if let Some(existing) = aps.iter_mut().find(|old| old.bssid == bssid) {
             if ap.rssi_dbm > existing.rssi_dbm {
@@ -319,7 +337,7 @@ pub fn wire_tx_len(payload_len: usize, mps: usize) -> usize {
     }
 }
 
-fn send_bulk(
+pub fn send_bulk(
     bus: &mut impl RadioBus,
     ep: u8,
     payload: &[u8],
@@ -452,6 +470,7 @@ pub fn bring_up(bus: &mut impl RadioBus, out_ep: u8, in_ep: u8, log: &mut Vec<St
         if send_bulk(bus, out_ep, &tx[..n], 512, 1000) {
             if let Some(resp) = await_cmd_response(bus, in_ep, CMD_GET_HW_SPEC, 2000) {
                 if let Some(spec) = parse_hw_spec(&resp) {
+                    summary.key_api_major = key_api_major_from_hw_spec(&resp);
                     summary.mac = Some(spec.mac);
                     summary.brief = format!(
                         "fw {:08x} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
@@ -463,7 +482,7 @@ pub fn bring_up(bus: &mut impl RadioBus, out_ep: u8, in_ep: u8, log: &mut Vec<St
                         spec.mac[4],
                         spec.mac[5]
                     );
-                    log.push(format!("wifi: {fw}", fw = summary.brief));
+                    log.push(format!("wifi: {} keyapi=v{}", summary.brief, summary.key_api_major));
                 } else {
                     log.push(format!(
                         "wifi: GET_HW_SPEC failed result={:#x}",
@@ -540,4 +559,337 @@ pub fn bring_up(bus: &mut impl RadioBus, out_ep: u8, in_ep: u8, log: &mut Vec<St
     }
     bus.delay_ms(1);
     summary
+}
+
+// ---------------------------------------------------------------------------
+// Marvell STA association, WPA key install and endpoint-2 data framing
+// ---------------------------------------------------------------------------
+
+pub const CMD_80211_ASSOCIATE: u16 = 0x0012;
+pub const CMD_80211_DEAUTHENTICATE: u16 = 0x0024;
+pub const CMD_KEY_MATERIAL: u16 = 0x005e;
+
+pub const EVENT_LINK_LOST: u32 = 0x0000_0003;
+pub const EVENT_LINK_SENSED: u32 = 0x0000_0004;
+pub const EVENT_DEAUTHENTICATED: u32 = 0x0000_0008;
+pub const EVENT_DISASSOCIATED: u32 = 0x0000_0009;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WifiSecurityMode {
+    Open,
+    Wpa2Psk,
+    Unsupported,
+}
+
+pub fn command_event_cause(pkt: &[u8]) -> Option<(u32, &[u8])> {
+    if pkt.len() < 8 || get_u32(pkt, 0) != Some(USB_TYPE_EVENT) {
+        return None;
+    }
+    Some((get_u32(pkt, 4)?, &pkt[8..]))
+}
+
+/// Find endpoint-2 bulk data OUT/IN pair for 88W8786U.
+pub fn data_endpoints(cfg: &ConfigInfo) -> Option<(u8, u8)> {
+    for iface in &cfg.interfaces {
+        let find = |input| {
+            iface
+                .endpoints
+                .iter()
+                .find(|ep| ep.is_in() == input && ep.attributes == 2 && ep.max_packet == 512 && ep.number() == 2)
+                .map(|ep| ep.address)
+        };
+        if let (Some(out), Some(input)) = (find(false), find(true)) {
+            return Some((out, input));
+        }
+    }
+    None
+}
+
+pub fn security_mode(ap: &AccessPoint) -> WifiSecurityMode {
+    if !ap.rsn_ie_body.is_empty() {
+        let b = &ap.rsn_ie_body;
+        if b.len() < 8 || get_u16(b, 0) != Some(1) {
+            return WifiSecurityMode::Unsupported;
+        }
+        let group_ccmp = b[2..6] == [0x00, 0x0f, 0xac, 0x04];
+        let Some(pw_cnt) = get_u16(b, 6).map(|v| v as usize) else {
+            return WifiSecurityMode::Unsupported;
+        };
+        let mut pos = 8usize;
+        let mut pair_ccmp = false;
+        for _ in 0..pw_cnt {
+            let Some(end) = pos.checked_add(4) else {
+                return WifiSecurityMode::Unsupported;
+            };
+            if end > b.len() {
+                return WifiSecurityMode::Unsupported;
+            }
+            if b[pos..end] == [0x00, 0x0f, 0xac, 0x04] {
+                pair_ccmp = true;
+            }
+            pos = end;
+        }
+        if pos + 2 > b.len() {
+            return WifiSecurityMode::Unsupported;
+        }
+        let akm_cnt = get_u16(b, pos).unwrap_or(0) as usize;
+        pos += 2;
+        let mut psk = false;
+        for _ in 0..akm_cnt {
+            let Some(end) = pos.checked_add(4) else {
+                return WifiSecurityMode::Unsupported;
+            };
+            if end > b.len() {
+                return WifiSecurityMode::Unsupported;
+            }
+            // 00:0f:ac:02 = PSK, 00:0f:ac:04 = 802.1X SHA256 (not supported).
+            if b[pos..end] == [0x00, 0x0f, 0xac, 0x02] {
+                psk = true;
+            }
+            pos = end;
+        }
+        if group_ccmp && pair_ccmp && psk {
+            return WifiSecurityMode::Wpa2Psk;
+        }
+        return WifiSecurityMode::Unsupported;
+    }
+    if ap.cap_info & 0x0010 == 0 {
+        WifiSecurityMode::Open
+    } else {
+        WifiSecurityMode::Unsupported
+    }
+}
+
+/// 18-byte WPA2-PSK/CCMP RSN IE body (station capabilities).
+pub fn wpa2_rsn_ie_body() -> [u8; 18] {
+    [
+        0x01, 0x00, // version 1
+        0x00, 0x0f, 0xac, 0x04, // group CCMP
+        0x01, 0x00, // pairwise count 1
+        0x00, 0x0f, 0xac, 0x04, // pairwise CCMP
+        0x01, 0x00, // AKM count 1
+        0x00, 0x0f, 0xac, 0x02, // AKM PSK
+    ]
+}
+
+/// Full 802.11 RSN IE including `[0x30, 18]` element header (for EAPOL M2 key data).
+pub fn wpa2_rsn_ie_full() -> Vec<u8> {
+    let body = wpa2_rsn_ie_body();
+    let mut out = Vec::with_capacity(20);
+    out.push(0x30);
+    out.push(body.len() as u8);
+    out.extend_from_slice(&body);
+    out
+}
+
+fn push_tlv(buf: &mut Vec<u8>, tlv_type: u16, data: &[u8]) {
+    buf.extend_from_slice(&tlv_type.to_le_bytes());
+    buf.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    buf.extend_from_slice(data);
+}
+
+/// Build `HostCmd_CMD_802_11_ASSOCIATE` command frame matching mwifiex's layout.
+pub fn build_assoc_command(out: &mut [u8], seq: u16, ap: &AccessPoint) -> Option<usize> {
+    let mode = security_mode(ap);
+    if mode == WifiSecurityMode::Unsupported {
+        return None;
+    }
+    let ch = if ap.channel == 0 { 1 } else { ap.channel };
+    let bcast_filter = !(0x8000u16 | 0x4000 | 0x1000 | 0x0800 | 0x0200); // CAPINFO_MASK
+    let mut body = Vec::with_capacity(200);
+    body.extend_from_slice(&ap.bssid);
+    body.extend_from_slice(&(ap.cap_info & bcast_filter).to_le_bytes());
+    body.extend_from_slice(&10u16.to_le_bytes()); // listen interval = MWIFIEX_DEFAULT_LISTEN_INTERVAL
+    body.extend_from_slice(&(if ap.beacon_period == 0 { 100 } else { ap.beacon_period }).to_le_bytes());
+    body.push(0); // dtim period (driver leaves 0)
+
+    let ssid_bytes: &[u8] = if !ap.ssid_raw.is_empty() { &ap.ssid_raw } else { ap.ssid.as_bytes() };
+    if ssid_bytes.is_empty() || ssid_bytes.len() > 32 {
+        return None;
+    }
+    push_tlv(&mut body, 0, ssid_bytes); // WLAN_EID_SSID
+    push_tlv(&mut body, 3, &[ch]); // WLAN_EID_DS_PARAMS
+    push_tlv(&mut body, 4, &[0u8; 8]); // CF param set (zero-filled driver buffer)
+    push_tlv(&mut body, 1, &[0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6c]); // rates
+    push_tlv(&mut body, 0x011f, &0u16.to_le_bytes()); // TLV_TYPE_AUTH_TYPE = OPEN_SYSTEM (0)
+    // Single-channel TLV (7-byte mwifiex_chan_scan_param_set: radio, chan, bitmap, min u16, max u16).
+    push_tlv(&mut body, 0x0101, &[0, ch, 0, 0, 0, 0, 0]);
+    if mode == WifiSecurityMode::Wpa2Psk {
+        // mwifiex_append_rsn_ie_wpa_wpa2 uses header.type = IE element id (48 = 0x30).
+        push_tlv(&mut body, 48, &wpa2_rsn_ie_body());
+    }
+    build_command(out, seq, CMD_80211_ASSOCIATE, &body)
+}
+
+pub fn build_deauth_command(out: &mut [u8], seq: u16, bssid: &[u8; 6], reason: u16) -> Option<usize> {
+    let mut body = [0u8; 8];
+    body[..6].copy_from_slice(bssid);
+    body[6..8].copy_from_slice(&reason.to_le_bytes());
+    build_command(out, seq, CMD_80211_DEAUTHENTICATE, &body)
+}
+
+/// Validate `ASSOCIATE` command response; returns status codes on failure.
+pub fn check_assoc_response(buf: &[u8]) -> Result<(), (u16, u16)> {
+    if buf.len() < 18 || !is_cmd_response(buf, CMD_80211_ASSOCIATE) {
+        return Err((0xffff, cmd_result(buf)));
+    }
+    let status = get_u16(buf, 14).unwrap_or(0xffff);
+    let res = cmd_result(buf);
+    if status != 0 {
+        Err((status, res))
+    } else {
+        Ok(())
+    }
+}
+
+/// Extract key API major revision from `GET_HW_SPEC` response API_REV TLV.
+pub fn key_api_major_from_hw_spec(buf: &[u8]) -> u8 {
+    if buf.len() < 75 {
+        return 0;
+    }
+    let end = 4usize
+        .saturating_add(get_u16(buf, 6).unwrap_or(0) as usize)
+        .min(buf.len());
+    let mut pos = 75usize; // 4 (USB type) + 8 (host_cmd hdr) + 63 (hw_spec fixed struct)
+    while pos + 4 <= end {
+        let Some(ty) = get_u16(buf, pos) else { break };
+        let Some(len) = get_u16(buf, pos + 2).map(|v| v as usize) else { break };
+        if pos + 4 + len > end || len == 0 {
+            break;
+        }
+        if ty == 0x01c7 && len >= 4 {
+            // TLV_TYPE_API_REV: api_id u16 LE, major_ver u8, minor_ver u8.
+            if get_u16(buf, pos + 4) == Some(1) {
+                // KEY_API_VER_ID = 1.
+                return buf[pos + 6];
+            }
+        }
+        pos += 4 + len;
+    }
+    0
+}
+
+/// Build `HostCmd_CMD_802_11_KEY_MATERIAL` for an AES-CCMP 16-byte key, V1 or V2
+/// depending on firmware's advertised key API revision.
+pub fn build_key_material(
+    out: &mut [u8],
+    seq: u16,
+    key_api_v2: bool,
+    pairwise: bool,
+    bssid: &[u8; 6],
+    gtk_idx: u8,
+    key: &[u8],
+) -> Option<usize> {
+    if key.len() != 16 {
+        return None;
+    }
+    if key_api_v2 {
+        // V2: action(2) + TLV hdr(4) + fixed(10: mac,idx,type,key_info) + aes_param(42: pn8,len2,key32).
+        let mut body = [0u8; 58];
+        put_u16(&mut body, 0, 1); // HostCmd_ACT_GEN_SET
+        put_u16(&mut body, 2, 0x019c); // TLV_TYPE_KEY_PARAM_V2 = 0x0100 + 156
+        put_u16(&mut body, 4, 52); // TLV len = 10 + 42
+        if pairwise {
+            body[6..12].copy_from_slice(bssid);
+            body[12] = 0; // pairwise key index 0
+            body[14..16].copy_from_slice(&(4u16 | 2 | 16 | 32 | 8).to_le_bytes()); // ENABLED|UNICAST|TX|RX|DEFAULT
+        } else {
+            body[6..12].copy_from_slice(&[0xff; 6]);
+            body[12] = gtk_idx & 0x0f;
+            body[14..16].copy_from_slice(&(4u16 | 1 | 32 | 8).to_le_bytes()); // ENABLED|MCAST|RX|DEFAULT
+        }
+        body[13] = 2; // key_type KEY_TYPE_ID_AES = 2
+        put_u16(&mut body, 24, 16); // aes.key_len
+        body[26..42].copy_from_slice(key);
+        build_command(out, seq, CMD_KEY_MATERIAL, &body)
+    } else {
+        // V1: action(2) + TLV hdr(4) + key_type_id(2) + key_info(2) + key_len(2) + key(16).
+        let mut body = [0u8; 28];
+        put_u16(&mut body, 0, 1);
+        put_u16(&mut body, 2, 0x0100); // TLV_TYPE_KEY_MATERIAL
+        put_u16(&mut body, 4, 22); // 16 + KEYPARAMSET_FIXED_LEN(6)
+        put_u16(&mut body, 6, 2); // key_type_id = KEY_TYPE_ID_AES
+        let kinfo: u16 = if pairwise { 4 | 2 } else { 4 | 1 }; // KEY_ENABLED(4) | KEY_UNICAST(2) / KEY_MCAST(1)
+        put_u16(&mut body, 8, kinfo);
+        put_u16(&mut body, 10, 16); // key_len
+        body[12..28].copy_from_slice(key);
+        build_command(out, seq, CMD_KEY_MATERIAL, &body)
+    }
+}
+
+/// Wrap an Ethernet II frame for Marvell USB endpoint 2 using TxPD at offset 0
+/// and payload at offset 64 (64-byte aligned, matching mwifiex TxPD alignment).
+pub fn build_data_tx(eth_frame: &[u8], out: &mut [u8], priority: u8) -> Option<usize> {
+    if eth_frame.len() < 14 || eth_frame.len() > 1600 {
+        return None;
+    }
+    let mut total = 64 + eth_frame.len();
+    // Avoid ending USB transfer on an exact bulk max-packet-size multiple.
+    let padded = total % 512 == 0;
+    if padded {
+        total += 1;
+    }
+    if out.len() < total {
+        return None;
+    }
+    out[..total].fill(0);
+    out[0] = 0; // bss_type STA
+    out[1] = 0; // bss_num 0
+    out[2..4].copy_from_slice(&(eth_frame.len() as u16).to_le_bytes());
+    out[4..6].copy_from_slice(&64u16.to_le_bytes()); // tx_pkt_offset
+    out[6..8].copy_from_slice(&0u16.to_le_bytes()); // tx_pkt_type = data
+    out[12] = priority.min(7);
+    out[64..64 + eth_frame.len()].copy_from_slice(eth_frame);
+    Some(total)
+}
+
+/// Convert a bulk packet from Marvell EP2 (`rxpd` at byte 0) into Ethernet II.
+pub fn parse_data_rx(pkt: &[u8], out_eth: &mut Vec<u8>) -> bool {
+    if pkt.len() < 19 {
+        return false;
+    }
+    let rx_len = get_u16(pkt, 2).unwrap_or(0) as usize;
+    let off = get_u16(pkt, 4).unwrap_or(0) as usize;
+    let pkt_type = get_u16(pkt, 6).unwrap_or(0);
+    if pkt_type == 0x00e5 {
+        return false; // Management frame, not data.
+    }
+    if off < 19 || off >= pkt.len() {
+        return false;
+    }
+    let end = if rx_len == 0 {
+        pkt.len()
+    } else {
+        off.saturating_add(rx_len).min(pkt.len())
+    };
+    if end < off + 14 {
+        return false;
+    }
+
+    let (et, payload_start) = if off + 22 <= end {
+        let llc = &pkt[off + 14..off + 20];
+        if llc == [0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00] || llc == [0xaa, 0xaa, 0x03, 0x00, 0x00, 0xf8] {
+            (u16::from_be_bytes([pkt[off + 20], pkt[off + 21]]), off + 22)
+        } else {
+            (u16::from_be_bytes([pkt[off + 12], pkt[off + 13]]), off + 14)
+        }
+    } else {
+        (u16::from_be_bytes([pkt[off + 12], pkt[off + 13]]), off + 14)
+    };
+
+    let mut payload = &pkt[payload_start..end];
+    let mut eth_type = et;
+    if eth_type == 0x8100 && payload.len() >= 4 {
+        // Strip 802.1Q VLAN tag if firmware leaves one in place.
+        eth_type = u16::from_be_bytes([payload[2], payload[3]]);
+        payload = &payload[4..];
+    }
+
+    out_eth.clear();
+    out_eth.reserve(14 + payload.len());
+    out_eth.extend_from_slice(&pkt[off..off + 6]); // dst
+    out_eth.extend_from_slice(&pkt[off + 6..off + 12]); // src
+    out_eth.extend_from_slice(&eth_type.to_be_bytes());
+    out_eth.extend_from_slice(payload);
+    true
 }

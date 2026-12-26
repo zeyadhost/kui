@@ -56,8 +56,10 @@ pub fn bulk_outcome(token: u32, qtd_len: usize, mps: usize, _input: bool) -> Bul
     let flags = token & 0xfc;
     let left = ((token >> 16) & 0x7fff) as usize;
     let done = qtd_len.saturating_sub(left).min(qtd_len);
+    // Clean completion with 0 residual bytes consumed is a received ZLP (which
+    // toggles data PID once). Timeout with ACTIVE still set and 0 bytes is NAK-only.
     let packets = if done == 0 {
-        0
+        if flags == 0 { 1 } else { 0 }
     } else {
         done.div_ceil(mps.max(1))
     };
@@ -86,12 +88,29 @@ pub trait Bus {
     fn collect(&mut self, bytes: &mut [u8; DMA_BYTES]);
 }
 
-struct Host<'a, B> {
+pub struct Host<'a, B> {
     bus: &'a mut B,
     op: usize,
+    ctrl_index: usize,
     stuck: bool,
     // Per-endpoint-address data toggle (OUT and IN of the same number kept apart).
     bulk_toggles: [bool; 32],
+    found_radio: Option<BootRadioInfo>,
+}
+
+/// Information handed to the live Wi-Fi manager after boot-time bring-up.
+/// All fields are owned so the EHCI bus can be re-opened for live polling.
+pub struct BootRadioInfo {
+    pub ctrl_index: usize,
+    pub device_addr: u8,
+    pub cmd_out: u8,
+    pub cmd_in: u8,
+    pub data_out: u8,
+    pub data_in: u8,
+    pub mac: [u8; 6],
+    pub key_api_major: u8,
+    pub aps: Vec<super::wifi::AccessPoint>,
+    pub toggles: [bool; 32],
 }
 
 fn put(buf: &mut [u8], at: usize, value: u32) {
@@ -224,7 +243,8 @@ impl<B: Bus> Host<'_, B> {
             self.stuck = true;
             return false;
         }
-        self.write(ASYNC_LIST, 0);
+        // Leave ASYNC_LIST registered at our page (Linux never zeroes ASYNCLISTADDR
+        // between transactions); it is only updated at controller reset.
         self.bus.collect(buf);
         true
     }
@@ -285,7 +305,12 @@ impl<B: Bus> Host<'_, B> {
         self.bulk_toggles[toggle_index(ep)] = false;
     }
 
-    fn bulk_xfer(
+    #[allow(dead_code)] // Live host health diagnostic used by tests and supervisors.
+    pub fn is_stuck(&self) -> bool {
+        self.stuck
+    }
+
+    pub fn bulk_xfer(
         &mut self,
         addr: u8,
         ep: u8,
@@ -343,7 +368,13 @@ impl<B: Bus> Host<'_, B> {
             self.bulk_toggles[tidx] = !toggle;
         }
         if !outcome.ok {
-            return None;
+            // Pure NAK timeout (nothing ACKed into DMA) transfers no packet and leaves
+            // toggle unchanged. If bytes did arrive into DMA before schedule stop, they
+            // were ACKed on the wire (toggle advanced), so deliver them rather than
+            // dropping silently; upper-layer framing/checksums validate completeness.
+            if !input || outcome.bytes == 0 {
+                return None;
+            }
         }
         let n = outcome.bytes.min(bytes.len());
         if input {
@@ -416,12 +447,33 @@ impl<B: Bus> Host<'_, B> {
             ));
         }
         if dev.vid == super::wifi::VENDOR_ID && dev.pid == super::wifi::PRODUCT_ID {
+            let data_eps = super::wifi::data_endpoints(&cfg);
             if let Some((out_ep, in_ep)) = super::wifi::command_endpoints(&cfg) {
                 let setup = SetupPacket::set_configuration(cfg.config_value);
                 if self.control(addr, 64, setup, &mut []).is_some() {
                     B::delay(50);
-                    let mut adapter = RadioAdapter { host: self, addr };
-                    super::wifi::bring_up(&mut adapter, out_ep, in_ep, log);
+                    let summary = {
+                        let mut adapter = RadioAdapter { host: self, addr };
+                        super::wifi::bring_up(&mut adapter, out_ep, in_ep, log)
+                    };
+                    if summary.running {
+                        if let Some((d_out, d_in)) = data_eps {
+                            self.found_radio = Some(BootRadioInfo {
+                                ctrl_index: self.ctrl_index,
+                                device_addr: addr,
+                                cmd_out: out_ep,
+                                cmd_in: in_ep,
+                                data_out: d_out,
+                                data_in: d_in,
+                                mac: summary.mac.unwrap_or([0x02, 0x58, 0x78, 0x88, 0x01, addr]),
+                                key_api_major: summary.key_api_major,
+                                aps: summary.aps,
+                                toggles: self.bulk_toggles,
+                            });
+                        } else {
+                            log.push(String::from("wifi: data endpoints missing; live manager disabled"));
+                        }
+                    }
                 } else {
                     log.push(format!("{name} radio configuration failed"));
                 }
@@ -444,7 +496,7 @@ fn residual(buf: &[u8], td: usize) -> Option<usize> {
     (token & 0xfc == 0).then_some(((token >> 16) & 0x7fff) as usize)
 }
 
-pub fn probe(bus: &mut impl Bus, index: usize, log: &mut Vec<String>) {
+pub fn probe(bus: &mut impl Bus, index: usize, log: &mut Vec<String>) -> Option<BootRadioInfo> {
     let caps = bus.read(0);
     let op = (caps & 0xff) as usize;
     let ports = (bus.read(4) & 15) as usize;
@@ -458,17 +510,19 @@ pub fn probe(bus: &mut impl Bus, index: usize, log: &mut Vec<String>) {
         log.push(format!(
             "ehci{index}: caps={caps:08x} ports={ports}, skipped"
         ));
-        return;
+        return None;
     }
     let mut host = Host {
         bus,
         op,
+        ctrl_index: index,
         stuck: false,
         bulk_toggles: [false; 32],
+        found_radio: None,
     };
     if let Err(e) = host.start(ports) {
         log.push(format!("ehci{index}: {e}"));
-        return;
+        return None;
     }
     let mut found = 0;
     let mut connected: u8 = 0;
@@ -493,13 +547,36 @@ pub fn probe(bus: &mut impl Bus, index: usize, log: &mut Vec<String>) {
                 log.push(format!(
                     "ehci{index}: queue or port timeout, returned to OHCI"
                 ));
-                return;
+                return None;
             }
         }
     }
     log.push(format!(
         "ehci{index}: {ports} ports, connected={connected:02x}, {found} high-speed"
     ));
+    host.found_radio.take()
+}
+
+/// Re-open an already running EHCI controller for non-blocking live I/O without
+/// resetting ports or endpoints. Restores the bulk data toggles exported from probe.
+pub fn open_live_boxed<B: Bus + 'static>(bus: B, ctrl_index: usize, toggles: [bool; 32]) -> Option<Host<'static, B>> {
+    let leaked: &'static mut B = alloc::boxed::Box::leak(alloc::boxed::Box::new(bus));
+    let caps = leaked.read(0);
+    let op = (caps & 0xff) as usize;
+    if !(0x10..=0x80).contains(&op) || caps == u32::MAX {
+        return None;
+    }
+    if leaked.read(op + STATUS) & HALTED != 0 {
+        return None;
+    }
+    Some(Host {
+        bus: leaked,
+        op,
+        ctrl_index,
+        stuck: false,
+        bulk_toggles: toggles,
+        found_radio: None,
+    })
 }
 
 struct RadioAdapter<'a, 'b, B: Bus> {

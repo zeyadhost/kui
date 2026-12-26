@@ -9,6 +9,18 @@ mod usb_desc;
 mod usb_disk;
 #[path = "../../kernel/src/arch/xenon/wifi.rs"]
 mod wifi;
+#[path = "../../kernel/src/arch/xenon/crypto.rs"]
+mod crypto;
+#[path = "../../kernel/src/arch/xenon/wpa2.rs"]
+mod wpa2;
+#[path = "../../kernel/src/arch/xenon/net.rs"]
+mod net;
+#[path = "../../kernel/src/arch/xenon/http.rs"]
+mod http;
+#[path = "../../kernel/src/arch/xenon/wifi_net.rs"]
+mod wifi_net;
+#[path = "wifi_sim/mod.rs"]
+mod wifi_sim;
 
 use ehci::{Bus, DMA_BYTES};
 
@@ -73,7 +85,7 @@ fn bulk_token_outcome_decoding() {
 
     // Clean ZLP: left == qtd_len and ACTIVE clear.
     let zlp = ehci::bulk_outcome(512u32 << 16, 512, 512, true);
-    assert!(zlp.ok && zlp.bytes == 0 && zlp.packets == 0);
+    assert!(zlp.ok && zlp.bytes == 0 && zlp.packets == 1, "ZLP toggles data PID once");
 
     // Bit 0 PING set by controller does not count as an error.
     let with_ping = ehci::bulk_outcome((0u32 << 16) | 1, 512, 512, false);
@@ -621,4 +633,410 @@ mod qtest {
         drop(vm);
         responder.join().unwrap();
     }
+
+    use super::wifi_sim;
+
+    use std::sync::{
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+        Arc,
+    };
+    use std::time::Instant;
+    use wifi_net::WifiNetManager;
+    use wifi_sim::SimMarvell;
+
+    fn redir_send(s: &mut UnixStream, kind: u32, id: u32, bytes: &[u8]) {
+        for n in [kind, bytes.len() as u32, id] {
+            s.write_all(&n.to_le_bytes()).unwrap();
+        }
+        s.write_all(bytes).unwrap();
+        s.flush().unwrap();
+    }
+
+
+    fn usbredir_radio_loop(mut s: UnixStream, mut sim: SimMarvell, stop: Arc<AtomicBool>) -> SimMarvell {
+        s.set_nonblocking(true).unwrap();
+        let mut rx_buf: Vec<u8> = Vec::new();
+        // Pending bulk-IN URBs waiting for device data (simulates real NAK behavior, never ZLPs).
+        let mut pending_in: Vec<(u8, u32, Vec<u8>, u64)> = Vec::new();
+        let mut recent_replies: Vec<(u32, u8, Vec<u8>, u64)> = Vec::new();
+        let mut known_eps: Vec<(u32, u8)> = Vec::new();
+        let send_cancelled = |s: &mut UnixStream, rid: u32, ep: u8| {
+            let reply = [ep, 1u8, 0, 0, 0, 0, 0, 0]; // status = usb_redir_cancelled (1)
+            redir_send(s, 101, rid, &reply);
+        };
+        let start = Instant::now();
+
+        // Initial device announcements (same 12-byte usb-redir header framing as negotiated caps 0x12).
+        assert_eq!(recv_blocking_first(&mut s).0, 0);
+        s.set_nonblocking(true).unwrap();
+        s.set_read_timeout(None).unwrap();
+        let mut hello = [0u8; 68];
+        hello[64] = 0x12;
+        redir_send(&mut s, 0, 0, &hello);
+        let mut interfaces = [0u8; 132];
+        interfaces[0] = 1;
+        interfaces[36..].fill(255);
+        redir_send(&mut s, 4, 0, &interfaces);
+        let mut endpoints = [0u8; 160];
+        endpoints[..32].fill(255);
+        for (i, kind, size) in [
+            (0, 0, 64u16),
+            (16, 0, 64),
+            (1, 2, 512),
+            (17, 2, 512),
+            (2, 2, 512),
+            (18, 2, 512),
+        ] {
+            endpoints[i] = kind;
+            endpoints[96 + 2 * i..98 + 2 * i].copy_from_slice(&size.to_le_bytes());
+        }
+        redir_send(&mut s, 5, 0, &endpoints);
+        redir_send(&mut s, 1, 0, &[2, 255, 255, 255, 0x5e, 4, 0x65, 7, 0, 1]);
+
+        let device = [18u8, 1, 0, 2, 255, 255, 255, 64, 0x5e, 4, 0x65, 7, 0, 1, 1, 2, 3, 1];
+        let mut config = vec![9u8, 2, 46, 0, 1, 1, 0, 128, 50, 9, 4, 0, 0, 4, 255, 255, 255, 0];
+        for ep in [0x01u8, 0x81, 0x02, 0x82] {
+            config.extend_from_slice(&[7, 5, ep, 2, 0, 2, 0]);
+        }
+
+        while !stop.load(AtomicOrdering::Relaxed) {
+            let mut chunk = [0u8; 8192];
+            match s.read(&mut chunk) {
+                Ok(0) => break, // VM closed socket.
+                Ok(n) => rx_buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("usb-redir socket read failed: {e}"),
+            }
+            sim.now_ms = start.elapsed().as_millis() as u64;
+
+            loop {
+                if rx_buf.len() < 12 {
+                    break;
+                }
+                let kind = u32::from_le_bytes([rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]]);
+                let len = u32::from_le_bytes([rx_buf[4], rx_buf[5], rx_buf[6], rx_buf[7]]) as usize;
+                let id = u32::from_le_bytes([rx_buf[8], rx_buf[9], rx_buf[10], rx_buf[11]]);
+                if len > 65_536 {
+                    panic!("bad usb-redir message length {len}");
+                }
+                if rx_buf.len() < 12 + len {
+                    break;
+                }
+                let msg = rx_buf[12..12 + len].to_vec();
+                rx_buf.drain(..12 + len);
+
+                match kind {
+                    3 => {
+                        // Port reset during chapter-9 enumeration.
+                        sim.clear_cmd_inbox();
+                        pending_in.clear();
+                    }
+                    21 => {
+                        // usb_redir_cancel_data_packet: acknowledge with usb_redir_cancelled.
+                        if let Some(pos) = pending_in.iter().position(|(_, rid, _, _)| *rid == id) {
+                            let (ep, _, _, _) = pending_in.remove(pos);
+                            known_eps.retain(|(rid2, _)| *rid2 != id);
+                            send_cancelled(&mut s, id, ep);
+                        } else if let Some(pos) = recent_replies.iter().rposition(|(rid, _, _, _)| *rid == id) {
+                            let (_, ep, frame, _) = recent_replies.remove(pos);
+                            // Data reply crossed cancel on the socket: frame was not consumed, requeue it.
+                            sim.requeue_front(ep, frame);
+                        } else {
+                            let ep = known_eps.iter().find(|(rid, _)| *rid == id).map(|(_, e)| *e).unwrap_or(0x81);
+                            known_eps.retain(|(rid, _)| *rid != id);
+                            send_cancelled(&mut s, id, ep);
+                        }
+                    }
+                    6 => {
+                        redir_send(&mut s, 8, id, &[0, msg[0]]);
+                    }
+                    100 => {
+                        assert!(msg.len() >= 10);
+                        let mut head = msg[..10].to_vec();
+                        head[3] = 0; // success
+                        let req = msg[1];
+                        let wlen = u16::from_le_bytes([msg[8], msg[9]]) as usize;
+                        if req == 9 || req == 1 {
+                            head[8..10].copy_from_slice(&0u16.to_le_bytes());
+                            redir_send(&mut s, 100, id, &head);
+                        } else if req == 6 {
+                            let kind_d = msg[5];
+                            let src: &[u8] = if kind_d == 1 { &device } else { &config };
+                            let take = wlen.min(src.len());
+                            head[8..10].copy_from_slice(&(take as u16).to_le_bytes());
+                            let mut reply = head;
+                            reply.extend_from_slice(&src[..take]);
+                            redir_send(&mut s, 100, id, &reply);
+                        } else {
+                            head[8..10].copy_from_slice(&0u16.to_le_bytes());
+                            redir_send(&mut s, 100, id, &head);
+                        }
+                    }
+                    101 => {
+                        assert!(msg.len() >= 8);
+                        let ep = msg[0];
+                        if ep & 0x80 == 0 {
+                            let plen = u16::from_le_bytes([msg[2], msg[3]]) as usize;
+                            assert_eq!(msg.len(), 8 + plen);
+                            sim.bulk_out_raw(ep, &msg[8..]);
+                            let mut reply = msg[..8].to_vec();
+                            reply[1] = 0;
+                            redir_send(&mut s, 101, id, &reply);
+                        } else {
+                            // Hold URB until real frame data is due (no fake ZLPs); never leak an old pending URB.
+                            let old_same_ep: Vec<(u32, u8)> = pending_in.iter().filter(|(e, _, _, _)| *e == ep).map(|(_, rid, _, _)| (*rid, ep)).collect();
+                            pending_in.retain(|(e, _, _, _)| *e != ep);
+                            for (old_id, old_ep) in old_same_ep {
+                                send_cancelled(&mut s, old_id, old_ep);
+                            }
+                            known_eps.push((id, ep));
+                            if known_eps.len() > 256 {
+                                known_eps.remove(0);
+                            }
+                            pending_in.push((ep, id, msg[..8].to_vec(), start.elapsed().as_millis() as u64));
+                        }
+                    }
+                    _ => {
+                        // Ignore non-data bookkeeping packets.
+                    }
+                }
+            }
+            sim.now_ms = start.elapsed().as_millis() as u64;
+            sim.pump_timers();
+            let snapshot = pending_in.clone();
+            for (ep, rid, hdr, _) in snapshot {
+                if let Some(frame) = sim.bulk_in_pop(ep) {
+                    pending_in.retain(|(e, r, _, _)| !(*e == ep && *r == rid));
+                    recent_replies.retain(|(_, _, _, t)| start.elapsed().as_millis() as u64 - *t < 120);
+                    recent_replies.push((rid, ep, frame.clone(), start.elapsed().as_millis() as u64));
+                    let n = frame.len();
+                    let mut reply = vec![ep, 0, (n & 0xff) as u8, ((n >> 8) & 0xff) as u8];
+                    reply.extend_from_slice(&hdr[4..8]);
+                    reply.extend_from_slice(&frame);
+                    redir_send(&mut s, 101, rid, &reply);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        sim
+    }
+
+    fn recv_blocking_first(s: &mut UnixStream) -> (u32, u32, Vec<u8>) {
+        s.set_nonblocking(false).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut hdr = [0u8; 12];
+        s.read_exact(&mut hdr).unwrap();
+        let u = |o: usize| u32::from_le_bytes([hdr[o], hdr[o + 1], hdr[o + 2], hdr[o + 3]]);
+        let (kind, n, id) = (u(0), u(4), u(8));
+        let mut body = vec![0u8; n as usize];
+        s.read_exact(&mut body).unwrap();
+        s.set_read_timeout(None).unwrap();
+        (kind, id, body)
+    }
+
+    struct LiveEh<'a> {
+        host: &'a mut ehci::Host<'static, Controller>,
+        addr: u8,
+    }
+
+    impl wifi::RadioBus for LiveEh<'_> {
+        fn bulk(&mut self, ep: u8, data: &mut [u8], timeout_ms: usize) -> Option<usize> {
+            self.host.bulk_xfer(self.addr, ep, 512, timeout_ms.clamp(1, 60), data)
+        }
+        fn delay_ms(&mut self, ms: u64) {
+            std::thread::sleep(Duration::from_millis(ms.min(5)));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires qemu-system-x86_64 with usb-redir"]
+    fn wifi_networking_ehci() {
+        for key_api_major in [2u8, 1u8] {
+            let dir = std::env::temp_dir().join(format!("kui-ehci-wifi-{}-{}", std::process::id(), key_api_major));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut bios = [0u8; 65536];
+            bios[65520..65524].copy_from_slice(&[0xfa, 0xf4, 0xeb, 0xfd]);
+            std::fs::write(dir.join("idle.bin"), bios).unwrap();
+            let mut disk = vec![0u8; 2 * 1024 * 1024];
+            disk[510..512].copy_from_slice(&[0x55, 0xaa]);
+            std::fs::write(dir.join("test.img"), &disk).unwrap();
+
+            let mut vm = Guest(
+                Command::new("qemu-system-x86_64")
+                    .current_dir(&dir)
+                    .args([
+                        "-machine", "pc,accel=tcg",
+                        "-nodefaults",
+                        "-display", "none",
+                        "-nic", "none",
+                        "-bios", "idle.bin",
+                        "-qtest", "unix:bus,server=on,wait=off",
+                        "-qtest-log", "/dev/null",
+                        "-device", "ich9-usb-ehci1,id=hc,bus=pci.0,addr=04.0",
+                        "-drive", "file=test.img,format=raw,if=none,id=d",
+                        "-device", "usb-storage,drive=d,bus=hc.0,port=3",
+                        "-chardev", "socket,id=radio,path=wireless,server=on,wait=off",
+                        "-device", "usb-redir,chardev=radio,id=wifi,bus=hc.0,port=1",
+                    ])
+                    .spawn()
+                    .unwrap(),
+                dir.clone(),
+            );
+
+            let mut socket = None;
+            for _ in 0..100 {
+                if let Ok(s) = UnixStream::connect(dir.join("bus")) {
+                    socket = Some(s);
+                    break;
+                }
+                assert!(vm.0.try_wait().unwrap().is_none());
+                Controller::delay(20);
+            }
+            let socket = socket.unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut bus = Controller(BufReader::new(socket));
+            for cmd in [
+                "outl 0xcf8 0x80002010",
+                "outl 0xcfc 0xea003000",
+                "outl 0xcf8 0x80002004",
+                "outw 0xcfc 6",
+            ] {
+                bus.cmd(cmd);
+            }
+
+            let peer = UnixStream::connect(dir.join("wireless")).unwrap();
+            peer.set_nonblocking(true).unwrap();
+            let mut sim = SimMarvell::new();
+            sim.key_api_major = key_api_major;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_t = Arc::clone(&stop);
+            let server = std::thread::spawn(move || usbredir_radio_loop(peer, sim, stop_t));
+
+            Controller::delay(500);
+            let mut boot_log = vec![];
+            let boot_info = ehci::probe(&mut bus, 0, &mut boot_log);
+            println!("=== boot Wi-Fi on EHCI (key api {key_api_major}) ===\n{}", boot_log.join("\n"));
+            assert!(boot_log.iter().any(|x| x.contains("booted flash firmware")), "radio did not boot flash: {boot_log:#?}");
+            assert!(boot_log.iter().any(|x| x.contains("disk (read only): 2 MiB, sector 0 read, signature 55aa")), "disk failed alongside Wi-Fi: {boot_log:#?}");
+            let info = boot_info.expect("boot radio info must be exported for live Wi-Fi manager");
+            assert_eq!(info.key_api_major, key_api_major, "key API version parsed from GET_HW_SPEC TLV");
+            assert_eq!(info.mac, wifi_sim::OUR_MAC);
+
+            // Re-open EHCI for live Wi-Fi network manager WITHOUT resetting controller or ports.
+            let mut host = ehci::open_live_boxed(bus, info.ctrl_index, info.toggles)
+                .expect("live EHCI host must open cleanly after probe");
+            let t_start = Instant::now();
+            let now_fn = || t_start.elapsed().as_millis() as u64;
+            let mut mgr = WifiNetManager::new(
+                info.mac,
+                info.cmd_out,
+                info.cmd_in,
+                info.data_out,
+                info.data_in,
+                info.key_api_major,
+                info.aps,
+                now_fn(),
+            );
+
+            {
+                let mut adapter = LiveEh { host: &mut host, addr: info.device_addr };
+                // 1. Live non-blocking rescan over EP1.
+                mgr.start_scan(now_fn()).unwrap();
+                let t0 = Instant::now();
+                loop {
+                    let n = now_fn();
+                    mgr.poll(&mut adapter, n);
+                    if !mgr.status().busy {
+                        break;
+                    }
+                    assert!(t0.elapsed().as_millis() < 20_000, "live scan timed out: {:?} logs={:?}", mgr.status(), mgr.log_lines);
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+                assert_eq!(mgr.networks().len(), 2, "live scan found 2 simulated lab APs");
+
+                // 2. WPA2 association, 4-way handshake and key installation over EHCI bulk EP2.
+                let wpa_idx = mgr.networks().iter().position(|a| a.bssid == wifi_sim::WPA_BSSID).unwrap();
+                mgr.connect(wpa_idx, "", wifi_sim::SECRET_PASS, now_fn(), 0x4242).unwrap();
+                let t0 = Instant::now();
+                loop {
+                    let n = now_fn();
+                    mgr.poll(&mut adapter, n);
+                    if mgr.status().ip_bound {
+                        break;
+                    }
+                    assert!(t0.elapsed().as_millis() < 40_000, "WPA2+DHCP over EHCI timed out: status={} detail={} logs={:?}", mgr.status().phase, mgr.status().detail, mgr.log_lines);
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+                assert_eq!(mgr.status().ip_text, "192.168.50.50");
+                println!("WPA2 connect + DHCP OK over EHCI: IP={}", mgr.status().ip_text);
+
+                // 3. Auto gateway ping after DHCP (plus explicit manual ping).
+                let t0 = Instant::now();
+                while mgr.status().gateway_ping_ms.is_none() {
+                    let n = now_fn();
+                    mgr.poll(&mut adapter, n);
+                    assert!(t0.elapsed().as_millis() < 10_000, "auto gateway ping failed over EHCI: {}", mgr.status().ping_note);
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+                println!("Gateway ping over Wi-Fi EHCI OK: {} ms", mgr.status().gateway_ping_ms.unwrap());
+
+                // 4. HTTP fetch OpenUI by IPv4 literal over TCP on Wi-Fi data endpoint.
+                mgr.start_fetch("http://192.168.50.1:8080/openui", now_fn(), &mut adapter).unwrap();
+                let t0 = Instant::now();
+                let mut fetched = None;
+                while fetched.is_none() {
+                    let n = now_fn();
+                    mgr.poll(&mut adapter, n);
+                    fetched = mgr.take_fetched_oui();
+                    assert!(t0.elapsed().as_millis() < 30_000, "HTTP OpenUI fetch over EHCI failed: note={} logs={:?}", mgr.status().fetch_note, mgr.log_lines);
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+                let (_title, src) = fetched.unwrap();
+                let mut parser = openui_core::StreamingParser::new();
+                parser.push_chunk(&src).unwrap();
+                parser.finish().unwrap();
+                assert!(parser.program.statements.len() >= 20);
+                println!("HTTP OpenUI fetch #1 over EHCI OK ({} bytes)", src.len());
+
+                // 5. Second sequential TCP session by DNS hostname (tests fresh TCP ports/ISNs and DNS).
+                mgr.start_fetch("http://openui.lab:8080/openui", now_fn(), &mut adapter).unwrap();
+                let t0 = Instant::now();
+                let mut fetched2 = None;
+                while fetched2.is_none() {
+                    let n = now_fn();
+                    mgr.poll(&mut adapter, n);
+                    fetched2 = mgr.take_fetched_oui();
+                    assert!(t0.elapsed().as_millis() < 30_000, "HTTP OpenUI fetch #2 by DNS failed: note={}", mgr.status().fetch_note);
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+                println!("HTTP OpenUI fetch #2 by DNS over EHCI OK");
+
+                // 6. Disconnect and join the open network cleanly on the same live EHCI session.
+                mgr.disconnect(&mut adapter, now_fn());
+                let open_idx = mgr.networks().iter().position(|a| a.bssid == wifi_sim::OPEN_BSSID).unwrap();
+                mgr.connect(open_idx, "", "", now_fn(), 99).unwrap();
+                let t0 = Instant::now();
+                loop {
+                    let n = now_fn();
+                    mgr.poll(&mut adapter, n);
+                    if mgr.status().ip_bound {
+                        break;
+                    }
+                    assert!(t0.elapsed().as_millis() < 25_000, "open join after WPA2 failed: {}", mgr.status().detail);
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+                println!("Open network join after disconnect over EHCI OK (key api {key_api_major})");
+            }
+
+            stop.store(true, AtomicOrdering::Relaxed);
+            let sim_result = server.join().unwrap();
+            assert_eq!(std::fs::read(dir.join("test.img")).unwrap(), disk, "disk image changed during Wi-Fi session");
+            drop(vm);
+            assert!(sim_result.m4_ok, "simulated AP never received valid M4");
+            assert!(sim_result.ptk_match_ok, "PTK key installed into radio matches handshake");
+            assert!(sim_result.gtk_match_ok, "GTK key installed into radio matches handshake");
+            assert!(sim_result.keys_installed >= 2);
+        }
+    }
+
 }

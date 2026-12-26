@@ -3,10 +3,10 @@
 use super::{
     ehci::{self, Bus, DMA_BYTES},
     ohci::pci_mmio,
-    timebase,
+    timebase, wifi, wifi_net,
 };
 use alloc::{format, string::String, vec::Vec};
-use core::{arch::asm, ptr};
+use core::{arch::asm, cell::UnsafeCell, ptr};
 
 #[repr(align(4096))]
 struct Page([u8; DMA_BYTES]);
@@ -112,7 +112,130 @@ pub fn inventory() -> Vec<String> {
             regs: pci_mmio(bar as usize),
             page,
         };
-        ehci::probe(&mut bus, i, &mut lines);
+        let found_radio = ehci::probe(&mut bus, i, &mut lines);
+        if let Some(info) = found_radio {
+            let has_live = unsafe { (*LIVE_WIFI.0.get()).is_some() };
+            if !has_live {
+                install_live_wifi(bus, info);
+            }
+        }
     }
     lines
+}
+
+// Live Wi-Fi radio session driven from the single-threaded desktop loop.
+struct LiveWifi {
+    host: ehci::Host<'static, Xenon>,
+    mgr: wifi_net::WifiNetManager,
+    addr: u8,
+}
+
+struct LiveSlot(UnsafeCell<Option<LiveWifi>>);
+// Safety: only accessed sequentially from thread 0 in the desktop boot/loop path.
+unsafe impl Sync for LiveSlot {}
+
+static LIVE_WIFI: LiveSlot = LiveSlot(UnsafeCell::new(None));
+
+fn install_live_wifi(bus: Xenon, info: ehci::BootRadioInfo) {
+    let Some(host) = ehci::open_live_boxed(bus, info.ctrl_index, info.toggles) else {
+        crate::xenon_println!("[kui-xenon] wifi: could not reopen EHCI controller for live polling");
+        return;
+    };
+    let mgr = wifi_net::WifiNetManager::new(
+        info.mac,
+        info.cmd_out,
+        info.cmd_in,
+        info.data_out,
+        info.data_in,
+        info.key_api_major,
+        info.aps,
+        0,
+    );
+    unsafe {
+        *LIVE_WIFI.0.get() = Some(LiveWifi {
+            host,
+            mgr,
+            addr: info.device_addr,
+        });
+    }
+    crate::xenon_println!("[kui-xenon] wifi: live Wi-Fi network manager installed (rescan/connect via Wi-Fi app)");
+}
+
+struct EhLiveBus<'a> {
+    host: &'a mut ehci::Host<'static, Xenon>,
+    addr: u8,
+}
+
+impl wifi::RadioBus for EhLiveBus<'_> {
+    fn bulk(&mut self, ep: u8, data: &mut [u8], timeout_ms: usize) -> Option<usize> {
+        self.host.bulk_xfer(self.addr, ep, 512, timeout_ms.clamp(1, 60), data)
+    }
+
+    fn delay_ms(&mut self, ms: u64) {
+        timebase::delay_ms(ms.min(20));
+    }
+}
+
+/// Called once per desktop tick from thread 0. Non-blocking with hard timeouts.
+pub fn poll_live_wifi(now_ms: u64) {
+    unsafe {
+        if let Some(live) = (*LIVE_WIFI.0.get()).as_mut() {
+            let LiveWifi { host, mgr, addr } = live;
+            let mut bus = EhLiveBus { host, addr: *addr };
+            mgr.poll(&mut bus, now_ms);
+        }
+    }
+}
+
+pub fn with_wifi_manager<R, F: for<'a> FnOnce(Option<&'a mut wifi_net::WifiNetManager>) -> R>(f: F) -> R {
+    unsafe {
+        match (*LIVE_WIFI.0.get()).as_mut() {
+            Some(live) => f(Some(&mut live.mgr)),
+            None => f(None),
+        }
+    }
+}
+
+pub fn live_disconnect(now_ms: u64) {
+    unsafe {
+        if let Some(live) = (*LIVE_WIFI.0.get()).as_mut() {
+            let LiveWifi { host, mgr, addr } = live;
+            let mut bus = EhLiveBus { host, addr: *addr };
+            mgr.disconnect(&mut bus, now_ms);
+        }
+    }
+}
+
+pub fn live_ping_gateway(now_ms: u64) -> Result<(), &'static str> {
+    unsafe {
+        if let Some(live) = (*LIVE_WIFI.0.get()).as_mut() {
+            let LiveWifi { host, mgr, addr } = live;
+            let mut bus = EhLiveBus { host, addr: *addr };
+            mgr.ping_gateway(now_ms, &mut bus)
+        } else {
+            Err("Wi-Fi radio not running")
+        }
+    }
+}
+
+pub fn live_start_fetch(url: &str, now_ms: u64) -> Result<(), &'static str> {
+    unsafe {
+        if let Some(live) = (*LIVE_WIFI.0.get()).as_mut() {
+            let LiveWifi { host, mgr, addr } = live;
+            let mut bus = EhLiveBus { host, addr: *addr };
+            mgr.start_fetch(url, now_ms, &mut bus)
+        } else {
+            Err("Wi-Fi radio not running")
+        }
+    }
+}
+
+pub fn drain_live_wifi_logs() -> alloc::vec::Vec<alloc::string::String> {
+    unsafe {
+        if let Some(live) = (*LIVE_WIFI.0.get()).as_mut() {
+            live.mgr.log_lines.drain(..).collect()
+        } else {
+            alloc::vec::Vec::new()
+        }
+    }
 }
