@@ -399,6 +399,9 @@ mod qtest {
                 }
                 inbox.push_back(cmd_response(seq, 0x0006, 0, &body));
             }
+            0x00d9 | 0x0028 => {
+                inbox.push_back(cmd_response(seq, cmd, 0, &[]));
+            }
             other => panic!("unexpected radio command {other:#x}"),
         }
     }

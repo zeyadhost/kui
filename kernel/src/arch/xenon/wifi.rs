@@ -495,6 +495,37 @@ pub fn bring_up(bus: &mut impl RadioBus, out_ep: u8, in_ep: u8, log: &mut Vec<St
         }
     }
 
+    // 3b. Match mwifiex init: RECONFIGURE_TX_BUFF (2K on 88W8786U), then MAC_CONTROL last.
+    {
+        let mut cbuf = [0u8; 64];
+        if let Some(n) = build_reconfigure_tx_buf(&mut cbuf, 90, 2048) {
+            if send_bulk(bus, out_ep, &cbuf[..n], 512, 1000) {
+                match await_cmd_response(bus, in_ep, CMD_RECONFIGURE_TX_BUFF, 1500) {
+                    Some(r) if cmd_result(&r) == 0 => {
+                        log.push(String::from("wifi: TX buffer configured (2K)"));
+                    }
+                    other => {
+                        let st = other.as_ref().map(|b| cmd_result(b)).unwrap_or(0xffff);
+                        log.push(format!("wifi: TX buffer config status {st:#x} (continuing)"));
+                    }
+                }
+            }
+        }
+        if let Some(n) = build_mac_control(&mut cbuf, 91, DEFAULT_MAC_FILTER) {
+            if send_bulk(bus, out_ep, &cbuf[..n], 512, 1000) {
+                match await_cmd_response(bus, in_ep, CMD_MAC_CONTROL, 1500) {
+                    Some(r) if cmd_result(&r) == 0 => {
+                        log.push(String::from("wifi: MAC control configured (RX/TX + EthernetII)"));
+                    }
+                    other => {
+                        let st = other.as_ref().map(|b| cmd_result(b)).unwrap_or(0xffff);
+                        log.push(format!("wifi: MAC control status {st:#x}"));
+                    }
+                }
+            }
+        }
+    }
+
     // 4. Legacy wildcard scan in small 4-channel batches (keeps each firmware
     // response well inside our 2 KiB receive buffer, matching mwifiex defaults).
     let batches: [&[u8]; 3] = [&[1, 2, 3, 4], &[5, 6, 7, 8], &[9, 10, 11]];
@@ -568,6 +599,11 @@ pub fn bring_up(bus: &mut impl RadioBus, out_ep: u8, in_ep: u8, log: &mut Vec<St
 pub const CMD_80211_ASSOCIATE: u16 = 0x0012;
 pub const CMD_80211_DEAUTHENTICATE: u16 = 0x0024;
 pub const CMD_KEY_MATERIAL: u16 = 0x005e;
+pub const CMD_RECONFIGURE_TX_BUFF: u16 = 0x00d9;
+pub const CMD_MAC_CONTROL: u16 = 0x0028;
+
+/// mwifiex initial curr_pkt_filter: RX_ON(1)|TX_ON(2)|ETHERNETII_ENABLE(16)|DYNAMIC_BW_ENABLE(65536).
+pub const DEFAULT_MAC_FILTER: u32 = 0x0001_0013;
 
 pub const EVENT_LINK_LOST: u32 = 0x0000_0003;
 pub const EVENT_LINK_SENSED: u32 = 0x0000_0004;
@@ -708,7 +744,7 @@ pub fn build_assoc_command(out: &mut [u8], seq: u16, ap: &AccessPoint) -> Option
         return None;
     }
     push_tlv(&mut body, 0, ssid_bytes); // WLAN_EID_SSID
-    push_tlv(&mut body, 3, &[ch]); // WLAN_EID_DS_PARAMS
+    push_tlv(&mut body, 3, &[ch, 0, 0]); // WLAN_EID_DS_PARAMS (sizeof ds_param_set = 3, byte0=channel)
     push_tlv(&mut body, 4, &[0u8; 8]); // CF param set (zero-filled driver buffer)
     push_tlv(&mut body, 1, &[0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6c]); // rates
     push_tlv(&mut body, 0x011f, &0u16.to_le_bytes()); // TLV_TYPE_AUTH_TYPE = OPEN_SYSTEM (0)
@@ -719,6 +755,20 @@ pub fn build_assoc_command(out: &mut [u8], seq: u16, ap: &AccessPoint) -> Option
         push_tlv(&mut body, 48, &wpa2_rsn_ie_body());
     }
     build_command(out, seq, CMD_80211_ASSOCIATE, &body)
+}
+
+/// RECONFIGURE_TX_BUFF (0x00d9): action=SET(1), buff_size=2048 (2K, per Free60 Xbox setting),
+/// mp_end_port=0, reserved=0 (8-byte host_cmd_ds_txbuf_cfg body).
+pub fn build_reconfigure_tx_buf(out: &mut [u8], seq: u16, buf_size: u16) -> Option<usize> {
+    let mut body = [0u8; 8];
+    put_u16(&mut body, 0, 1);
+    put_u16(&mut body, 2, buf_size);
+    build_command(out, seq, CMD_RECONFIGURE_TX_BUFF, &body)
+}
+
+/// MAC_CONTROL (0x0028): 4-byte u32 LE filter value (struct host_cmd_ds_mac_control).
+pub fn build_mac_control(out: &mut [u8], seq: u16, filter: u32) -> Option<usize> {
+    build_command(out, seq, CMD_MAC_CONTROL, &filter.to_le_bytes())
 }
 
 pub fn build_deauth_command(out: &mut [u8], seq: u16, bssid: &[u8; 6], reason: u16) -> Option<usize> {

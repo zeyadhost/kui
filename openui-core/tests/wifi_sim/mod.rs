@@ -504,6 +504,18 @@ impl SimMarvell {
                 body.push(1);
                 self.push_delayed(false, cmd_frame(seq, 0x0003, 0, &body), 3);
             }
+            0x00d9 => {
+                assert_eq!(frame.len(), 20, "RECONFIGURE_TX_BUFF must be 20 wire bytes");
+                assert_eq!(u16::from_le_bytes([frame[12], frame[13]]), 1);
+                assert_eq!(u16::from_le_bytes([frame[14], frame[15]]), 2048);
+                self.push_delayed(false, cmd_frame(seq, 0x00d9, 0, &[]), 2);
+            }
+            0x0028 => {
+                assert_eq!(frame.len(), 16, "MAC_CONTROL must be 16 wire bytes");
+                let filt = u32::from_le_bytes([frame[12], frame[13], frame[14], frame[15]]);
+                assert_eq!(filt, 0x0001_0013, "MAC_CONTROL filter must be 0x10013");
+                self.push_delayed(false, cmd_frame(seq, 0x0028, 0, &[]), 2);
+            }
             other => panic!("unexpected firmware command {other:#x}"),
         }
     }

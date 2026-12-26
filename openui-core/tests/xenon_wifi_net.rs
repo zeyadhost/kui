@@ -61,6 +61,28 @@ fn marvell_join_key_and_framing_unit_contracts() {
     assert_eq!(u16::from_le_bytes([buf[8], buf[9]]), 5);
     assert_eq!(u16::from_le_bytes([buf[6], buf[7]]) as usize, n - 4);
     assert!(buf.windows(18).any(|w| w == rsn_ie_body()));
+    // DS_PARAM TLV (type 3) must carry len=3 with [channel, 0, 0] per ieee_types_ds_param_set.
+    {
+        let mut p = 12 + 13; // start of SSID TLV after USB hdr(12) + fixed(13)
+        assert_eq!(u16::from_le_bytes([buf[p], buf[p+1]]), 0, "expected SSID TLV first");
+        let ssid_len = u16::from_le_bytes([buf[p+2], buf[p+3]]) as usize;
+        p += 4 + ssid_len;
+        assert_eq!(u16::from_le_bytes([buf[p], buf[p+1]]), 3, "DS_PARAM TLV type");
+        assert_eq!(u16::from_le_bytes([buf[p+2], buf[p+3]]), 3, "DS_PARAM TLV len must be 3");
+        assert_eq!(buf[p+4], wpa_ap.channel, "DS_PARAM payload byte0 = channel");
+        assert_eq!(&buf[p+5..p+7], &[0, 0]);
+    }
+
+    let mut ibuf = [0u8; 64];
+    let n_rc = wifi::build_reconfigure_tx_buf(&mut ibuf, 10, 2048).unwrap();
+    assert_eq!(n_rc, 20);
+    assert_eq!(u16::from_le_bytes([ibuf[6], ibuf[7]]), 16);
+    assert_eq!(u16::from_le_bytes([ibuf[12], ibuf[13]]), 1);
+    assert_eq!(u16::from_le_bytes([ibuf[14], ibuf[15]]), 2048);
+    let n_mc = wifi::build_mac_control(&mut ibuf, 11, wifi::DEFAULT_MAC_FILTER).unwrap();
+    assert_eq!(n_mc, 16);
+    assert_eq!(u16::from_le_bytes([ibuf[6], ibuf[7]]), 12);
+    assert_eq!(u32::from_le_bytes([ibuf[12], ibuf[13], ibuf[14], ibuf[15]]), 0x10013);
 
     // Key material V1 & V2 byte layout lengths and key offsets.
     let tk: [u8; 16] = core::array::from_fn(|i| i as u8 + 0x20);

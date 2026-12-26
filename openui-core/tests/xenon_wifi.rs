@@ -235,6 +235,17 @@ impl wifi::RadioBus for MockRadio {
                     }
                     self.inbox.push_back(scan_response(&entries));
                 }
+                0x00d9 => {
+                    assert_eq!(frame.len(), 20, "RECONFIGURE_TX_BUFF wire length");
+                    assert_eq!(u16_at(&frame, 12), 1);
+                    assert_eq!(u16_at(&frame, 14), 2048);
+                    self.inbox.push_back(cmd_response(seq, 0x00d9, 0, &[]));
+                }
+                0x0028 => {
+                    assert_eq!(frame.len(), 16, "MAC_CONTROL wire length");
+                    assert_eq!(u32_at(&frame, 12), 0x0001_0013);
+                    self.inbox.push_back(cmd_response(seq, 0x0028, 0, &[]));
+                }
                 other => panic!("unexpected Marvell command {other:#x}"),
             }
             return Some(data.len());

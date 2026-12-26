@@ -17,6 +17,7 @@ const TYPE_CMD_MASK: u16 = 0x7fff;
 enum PendingKind {
     ScanBatch,
     DeauthOld,
+    MacCtl,
     Assoc,
     KeyPtk,
     KeyGtk,
@@ -39,6 +40,7 @@ struct ScanJob {
 enum ConnStep {
     Start,
     WaitOldDeauth,
+    EnsureMac,
     SubmitAssoc,
     WaitAssoc,
     Handshake,
@@ -110,6 +112,8 @@ pub struct WifiNetManager {
     pub log_lines: VecDeque<String>,
     net: NetworkStack,
     last_pipe_poll_ms: u64,
+    eapol_log_budget: u8,
+    data_log_budget: u8,
 }
 
 fn push_log(list: &mut VecDeque<String>, line: String) {
@@ -159,6 +163,8 @@ impl WifiNetManager {
             log_lines: log,
             net,
             last_pipe_poll_ms: 0,
+            eapol_log_budget: 6,
+            data_log_budget: 4,
         }
     }
 
@@ -287,6 +293,8 @@ impl WifiNetManager {
             started_ms: now_ms,
         });
         self.detail_note = String::from("Starting Wi-Fi connection");
+        self.eapol_log_budget = 6;
+        self.data_log_budget = 4;
         Ok(())
     }
 
@@ -381,7 +389,7 @@ impl WifiNetManager {
         let ip_bound = self.net.lease_bound();
         let phase = if self.conn_job.is_some() {
             String::from(match self.conn_job.as_ref().map(|c| c.step) {
-                Some(ConnStep::Start | ConnStep::WaitOldDeauth | ConnStep::SubmitAssoc | ConnStep::WaitAssoc) => "Associating",
+                Some(ConnStep::Start | ConnStep::WaitOldDeauth | ConnStep::EnsureMac | ConnStep::SubmitAssoc | ConnStep::WaitAssoc) => "Associating",
                 Some(ConnStep::Handshake) => "WPA2 handshake",
                 Some(ConnStep::InstallingPtk | ConnStep::InstallingGtk) => "Installing keys",
                 None => "Connecting",
@@ -443,7 +451,8 @@ impl WifiNetManager {
                 break;
             }
             let pkt = &rx[..n];
-            if let Some((cause, _body)) = wifi::command_event_cause(pkt) {
+            if let Some((cause, body)) = wifi::command_event_cause(pkt) {
+                let reason = if body.len() >= 2 { u16::from_le_bytes([body[0], body[1]]) } else { 0 };
                 match cause {
                     wifi::EVENT_LINK_SENSED => {
                         // Carrier sensed by firmware; auth handled separately for WPA2.
@@ -453,12 +462,13 @@ impl WifiNetManager {
                         if self.l2_up || self.conn_job.is_some() {
                             if self.conn_job.is_none() {
                                 self.conn_job = None;
-                                self.reset_link(now_ms, "AP disconnected (link event)");
+                                let rmsg = format!("AP disconnected (link event {cause}, reason {reason})");
+                                self.reset_link(now_ms, &rmsg);
                             } else {
-                                self.detail_note = format!("AP disconnected during connect (event {cause})");
-                                push_log(&mut self.log_lines, self.detail_note.clone());
+                                let rmsg = format!("AP disconnected during connect (event {cause}, reason {reason})");
+                                push_log(&mut self.log_lines, rmsg.clone());
                                 self.conn_job = None;
-                                self.reset_link(now_ms, "AP rejected association");
+                                self.reset_link(now_ms, &rmsg);
                             }
                         }
                     }
@@ -515,9 +525,24 @@ impl WifiNetManager {
                 }
             }
             PendingKind::DeauthOld => {
-                // Proceed to associate regardless of old deauth response.
                 if let Some(cj) = self.conn_job.as_mut() {
-                    cj.step = ConnStep::SubmitAssoc;
+                    cj.step = ConnStep::EnsureMac;
+                }
+            }
+            PendingKind::MacCtl => {
+                match resp.as_ref() {
+                    Some(r) if wifi::cmd_result(r) == 0 => {
+                        push_log(&mut self.log_lines, String::from("Wi-Fi MAC RX/TX enabled"));
+                    }
+                    other => {
+                        let st = other.as_ref().map(|b| wifi::cmd_result(b)).unwrap_or(0xffff);
+                        push_log(&mut self.log_lines, format!("Wi-Fi MAC control status {st:#x}, continuing"));
+                    }
+                }
+                if let Some(cj) = self.conn_job.as_mut() {
+                    if matches!(cj.step, ConnStep::EnsureMac) {
+                        cj.step = ConnStep::SubmitAssoc;
+                    }
                 }
             }
             PendingKind::Assoc => {
@@ -547,7 +572,7 @@ impl WifiNetManager {
                     cj.ap.ssid.clone()
                 };
                 if cj.wpa.is_some() {
-                    if matches!(cj.step, ConnStep::Start | ConnStep::SubmitAssoc | ConnStep::WaitAssoc | ConnStep::WaitOldDeauth) {
+                    if matches!(cj.step, ConnStep::Start | ConnStep::SubmitAssoc | ConnStep::WaitAssoc | ConnStep::WaitOldDeauth | ConnStep::EnsureMac) {
                         cj.step = ConnStep::Handshake;
                     }
                     self.detail_note = String::from("Associated; running WPA2 handshake");
@@ -640,6 +665,10 @@ impl WifiNetManager {
                 continue;
             }
             if eth.len() >= 14 && u16::from_be_bytes([eth[12], eth[13]]) == ETHER_EAPOL {
+                if self.eapol_log_budget > 0 {
+                    self.eapol_log_budget -= 1;
+                    push_log(&mut self.log_lines, format!("Wi-Fi EAPOL RX {} bytes", eth.len() - 14));
+                }
                 if let Some(cj) = self.conn_job.as_mut() {
                     if let Some(wpa) = cj.wpa.as_mut() {
                         let mut out_eapol = Vec::new();
@@ -656,7 +685,7 @@ impl WifiNetManager {
                         }
                         match ev {
                             WpaEvent::Complete(keys) => {
-                                // Keys returned only after M4 was queued above; install PTK next.
+                                push_log(&mut self.log_lines, String::from("Wi-Fi WPA2 M4 sent, installing keys"));
                                 if let Some(cj2) = self.conn_job.as_mut() {
                                     cj2.keys = Some(keys);
                                     cj2.step = ConnStep::InstallingPtk;
@@ -666,11 +695,17 @@ impl WifiNetManager {
                             WpaEvent::Failed(e) => {
                                 self.fail_connect(e);
                             }
-                            _ => {}
+                            WpaEvent::M2Sent => push_log(&mut self.log_lines, String::from("Wi-Fi WPA2 M2 sent")),
+                            WpaEvent::Retransmitted => push_log(&mut self.log_lines, String::from("Wi-Fi WPA2 handshake frame re-sent")),
+                            WpaEvent::Ignored => {}
                         }
                     }
                 }
             } else if self.l2_up {
+                if self.data_log_budget > 0 {
+                    self.data_log_budget -= 1;
+                    push_log(&mut self.log_lines, format!("Wi-Fi data RX {} bytes", eth.len()));
+                }
                 let mut tx = Vec::new();
                 self.net.on_ethernet(&eth, now_ms, &mut tx);
                 self.send_eth_burst(bus, &mut tx, 0);
@@ -715,89 +750,97 @@ impl WifiNetManager {
             }
         }
 
-        // Connection state machine steps.
-        if self.conn_job.is_some() {
-            let mut action: u8 = 0; // 1 submit assoc, 2 submit deauth
-            if let Some(cj) = self.conn_job.as_ref() {
-                match cj.step {
-                    ConnStep::Start => {
-                        action = if self.l2_up { 2 } else { 1 };
-                    }
-                    ConnStep::SubmitAssoc if self.pending.is_none() => action = 1,
-                    _ => {}
-                }
-            }
-            if action == 2 {
-                let seq = self.next_seq();
-                let bssid = self.conn_job.as_ref().map(|c| c.ap.bssid).unwrap_or([0xff; 6]);
-                let mut buf = [0u8; 64];
-                if let Some(n) = wifi::build_deauth_command(&mut buf, seq, &bssid, 3) {
-                    if self.submit_cmd(bus, wifi::CMD_80211_DEAUTHENTICATE, PendingKind::DeauthOld, &buf[..n], 600, now_ms) {
-                        if let Some(cj) = self.conn_job.as_mut() {
-                            cj.step = ConnStep::WaitOldDeauth;
-                        }
-                    } else if let Some(cj) = self.conn_job.as_mut() {
-                        cj.step = ConnStep::SubmitAssoc;
-                    }
-                }
-            } else if action == 1 && self.pending.is_none() {
-                let ap = self.conn_job.as_ref().map(|c| c.ap.clone());
-                if let Some(ap) = ap {
-                    let seq = self.next_seq();
-                    let mut buf = [0u8; 384];
-                    if let Some(n) = wifi::build_assoc_command(&mut buf, seq, &ap) {
-                        if self.submit_cmd(bus, wifi::CMD_80211_ASSOCIATE, PendingKind::Assoc, &buf[..n], 4500, now_ms) {
+        // Connection state machine steps (at most one command in flight).
+        if let Some(step_now) = self.conn_job.as_ref().map(|cj| cj.step) {
+            match step_now {
+                ConnStep::Start => {
+                    if self.pending.is_none() {
+                        if self.l2_up {
+                            let seq = self.next_seq();
+                            let bssid = self.conn_job.as_ref().map(|c| c.ap.bssid).unwrap_or([0xff; 6]);
+                            let mut buf = [0u8; 64];
+                            let mut next_step = ConnStep::EnsureMac;
+                            if let Some(n) = wifi::build_deauth_command(&mut buf, seq, &bssid, 3) {
+                                if self.submit_cmd(bus, wifi::CMD_80211_DEAUTHENTICATE, PendingKind::DeauthOld, &buf[..n], 600, now_ms) {
+                                    next_step = ConnStep::WaitOldDeauth;
+                                }
+                            }
                             if let Some(cj) = self.conn_job.as_mut() {
-                                cj.step = ConnStep::WaitAssoc;
+                                cj.step = next_step;
+                            }
+                        } else if let Some(cj) = self.conn_job.as_mut() {
+                            cj.step = ConnStep::EnsureMac;
+                        }
+                    }
+                }
+                ConnStep::EnsureMac if self.pending.is_none() => {
+                    let seq = self.next_seq();
+                    let mut buf = [0u8; 64];
+                    if let Some(n) = wifi::build_mac_control(&mut buf, seq, wifi::DEFAULT_MAC_FILTER) {
+                        self.submit_cmd(bus, wifi::CMD_MAC_CONTROL, PendingKind::MacCtl, &buf[..n], 1500, now_ms);
+                    }
+                }
+                ConnStep::SubmitAssoc if self.pending.is_none() => {
+                    let ap = self.conn_job.as_ref().map(|c| c.ap.clone());
+                    if let Some(ap) = ap {
+                        let seq = self.next_seq();
+                        let mut buf = [0u8; 384];
+                        if let Some(n) = wifi::build_assoc_command(&mut buf, seq, &ap) {
+                            if self.submit_cmd(bus, wifi::CMD_80211_ASSOCIATE, PendingKind::Assoc, &buf[..n], 4500, now_ms) {
+                                if let Some(cj) = self.conn_job.as_mut() {
+                                    cj.step = ConnStep::WaitAssoc;
+                                }
+                            } else {
+                                self.fail_connect("association write failed");
                             }
                         } else {
-                            self.fail_connect("association write failed");
+                            self.fail_connect("unsupported network for association");
                         }
-                    } else {
-                        self.fail_connect("unsupported network for association");
                     }
                 }
+                _ => {}
             }
+        }
 
-            // WPA2 timers & retransmission.
-            let mut eapol_out = Vec::new();
-            let mut tick_ev = None;
-            if let Some(cj) = self.conn_job.as_mut() {
-                if cj.step == ConnStep::Handshake {
-                    if let Some(wpa) = cj.wpa.as_mut() {
-                        tick_ev = wpa.tick(now_ms, &mut eapol_out);
-                    }
+        // WPA2 timers & retransmission.
+        let mut eapol_out = Vec::new();
+        let mut tick_ev = None;
+        if let Some(cj) = self.conn_job.as_mut() {
+            if cj.step == ConnStep::Handshake {
+                if let Some(wpa) = cj.wpa.as_mut() {
+                    tick_ev = wpa.tick(now_ms, &mut eapol_out);
                 }
             }
-            if !eapol_out.is_empty() {
-                let bssid = self.link_bssid;
-                for pdu in eapol_out {
-                    let mut frame = Vec::with_capacity(14 + pdu.len());
-                    frame.extend_from_slice(&bssid);
-                    frame.extend_from_slice(&self.mac);
-                    frame.extend_from_slice(&ETHER_EAPOL.to_be_bytes());
-                    frame.extend_from_slice(&pdu);
-                    self.send_eth_frame(bus, &frame, 7);
-                }
+        }
+        if !eapol_out.is_empty() {
+            let bssid = self.link_bssid;
+            for pdu in eapol_out {
+                let mut frame = Vec::with_capacity(14 + pdu.len());
+                frame.extend_from_slice(&bssid);
+                frame.extend_from_slice(&self.mac);
+                frame.extend_from_slice(&ETHER_EAPOL.to_be_bytes());
+                frame.extend_from_slice(&pdu);
+                self.send_eth_frame(bus, &frame, 7);
             }
-            if let Some(ev) = tick_ev {
-                match ev {
-                    WpaEvent::Failed(e) => self.fail_connect(e),
-                    _ => {}
-                }
+        }
+        if let Some(ev) = tick_ev {
+            match ev {
+                WpaEvent::Failed(e) => self.fail_connect(e),
+                WpaEvent::M2Sent => push_log(&mut self.log_lines, String::from("Wi-Fi WPA2 M2 retry (waiting for M3)")),
+                _ => {}
             }
+        }
 
-            // Retry PTK submission if key command failed to queue while no other command pending.
-            if let Some(cj) = self.conn_job.as_ref() {
-                if cj.step == ConnStep::InstallingPtk && self.pending.is_none() {
-                    self.install_ptk_now(bus, now_ms);
-                }
+        // Retry PTK submission if key command failed to queue while no other command pending.
+        if let Some(cj) = self.conn_job.as_ref() {
+            if cj.step == ConnStep::InstallingPtk && self.pending.is_none() {
+                self.install_ptk_now(bus, now_ms);
             }
+        }
 
-            // Overall connect deadline.
-            if self.conn_job.as_ref().map(|c| now_ms.saturating_sub(c.started_ms) > 45_000).unwrap_or(false) {
-                self.fail_connect("Wi-Fi connect timed out");
-            }
+        // Overall connect deadline.
+        if self.conn_job.as_ref().map(|c| now_ms.saturating_sub(c.started_ms) > 45_000).unwrap_or(false) {
+            self.fail_connect("Wi-Fi connect timed out");
         }
 
         // HTTP fetch job progression.
