@@ -190,10 +190,11 @@ impl Wpa2Supplicant {
         out[1] = EAPOL_TYPE_KEY;
         put_be16(&mut out, 2, eapol_len as u16);
         out[4] = EAPOL_KEY_TYPE_RSN;
+        // Initial 4-way M2 has SECURE clear (hostap sets SECURE only when sm->ptk_set is already true).
         put_be16(
             &mut out,
             5,
-            KEY_INFO_SHA1_AES | KEY_INFO_KEY_TYPE | KEY_INFO_MIC | KEY_INFO_SECURE,
+            KEY_INFO_SHA1_AES | KEY_INFO_KEY_TYPE | KEY_INFO_MIC,
         );
         put_be16(&mut out, 7, 0); // RSN M2 key length = 0 (matches hostap)
         out[9..17].copy_from_slice(&replay[..8]);

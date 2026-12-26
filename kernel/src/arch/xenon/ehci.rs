@@ -96,6 +96,8 @@ pub struct Host<'a, B> {
     // Per-endpoint-address data toggle (OUT and IN of the same number kept apart).
     bulk_toggles: [bool; 32],
     found_radio: Option<BootRadioInfo>,
+    pub last_bulk_token: u32,
+    pub last_bulk_sts: u32,
 }
 
 /// Information handed to the live Wi-Fi manager after boot-time bring-up.
@@ -318,7 +320,10 @@ impl<B: Bus> Host<'_, B> {
         timeout_ms: usize,
         bytes: &mut [u8],
     ) -> Option<usize> {
+        self.last_bulk_token = 0;
+        self.last_bulk_sts = self.read(STATUS);
         if ep & 0x0f == 0 || mps == 0 || mps > MAX_BULK || bytes.is_empty() || bytes.len() > MAX_BULK {
+            self.last_bulk_token = 0xe000_0001;
             return None;
         }
         let tidx = toggle_index(ep);
@@ -347,6 +352,8 @@ impl<B: Bus> Host<'_, B> {
         put(&mut buf, 24, if toggle { DATA1 } else { 0 });
         if !self.submit(addr, ep, mps as u16, &mut buf, timeout_ms) {
             self.bulk_toggles[tidx] = false;
+            self.last_bulk_token = 0xe000_0002;
+            self.last_bulk_sts = self.read(STATUS);
             return None;
         }
         // While QH's current pointer still names FIRST, HC's live token state
@@ -359,6 +366,8 @@ impl<B: Bus> Host<'_, B> {
             u32::from_le_bytes(buf[FIRST + 8..FIRST + 12].try_into().unwrap())
         };
         let outcome = bulk_outcome(token_now, qtd_len, mps, input);
+        self.last_bulk_token = token_now;
+        self.last_bulk_sts = self.read(STATUS);
         if outcome.halt {
             // Device halted endpoint: CLEAR_FEATURE resets device toggle to 0.
             self.clear_endpoint_halt(addr, ep);
@@ -519,6 +528,8 @@ pub fn probe(bus: &mut impl Bus, index: usize, log: &mut Vec<String>) -> Option<
         stuck: false,
         bulk_toggles: [false; 32],
         found_radio: None,
+        last_bulk_token: 0,
+        last_bulk_sts: 0,
     };
     if let Err(e) = host.start(ports) {
         log.push(format!("ehci{index}: {e}"));
@@ -576,6 +587,8 @@ pub fn open_live_boxed<B: Bus + 'static>(bus: B, ctrl_index: usize, toggles: [bo
         stuck: false,
         bulk_toggles: toggles,
         found_radio: None,
+        last_bulk_token: 0,
+        last_bulk_sts: 0,
     })
 }
 

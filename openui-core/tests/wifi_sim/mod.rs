@@ -37,7 +37,7 @@ pub fn cmd_frame(seq: u16, cmd: u16, result: u16, body: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn rsn_ie_body() -> [u8; 18] {
+pub fn rsn_ie_body() -> [u8; 20] {
     wifi::wpa2_rsn_ie_body()
 }
 
@@ -47,9 +47,11 @@ pub fn sample_ap_entry(ch: u8, bssid: [u8;6], rssi: u8, ssid: &str, wpa: bool) -
     ie.extend_from_slice(&[3, 1, ch]);
     if wpa {
         ie.push(0x30);
-        ie.push(18);
+        ie.push(rsn_ie_body().len() as u8);
         ie.extend_from_slice(&rsn_ie_body());
     }
+    // WMM Information IE: OUI 00:50:f2, type 2 (WMM), subtype 0 (Info), version 1, QoS info 0.
+    ie.extend_from_slice(&[0xdd, 7, 0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00]);
     let mut entry = Vec::new();
     entry.extend_from_slice(&bssid);
     entry.push(rssi);

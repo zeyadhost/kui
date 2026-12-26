@@ -174,6 +174,14 @@ impl wifi::RadioBus for EhLiveBus<'_> {
     fn delay_ms(&mut self, ms: u64) {
         timebase::delay_ms(ms.min(20));
     }
+
+    fn last_token(&self) -> u32 {
+        self.host.last_bulk_token
+    }
+
+    fn last_sts(&self) -> u32 {
+        self.host.last_bulk_sts
+    }
 }
 
 /// Called once per desktop tick from thread 0. Non-blocking with hard timeouts.

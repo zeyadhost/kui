@@ -42,6 +42,14 @@ const MAX_SCAN_SSIDS_IN_LOG: usize = 8;
 pub trait RadioBus {
     fn bulk(&mut self, ep: u8, data: &mut [u8], timeout_ms: usize) -> Option<usize>;
     fn delay_ms(&mut self, ms: u64);
+    /// Last bulk qTD token observed by the USB host (0 when unavailable). Non-secret diagnostics only.
+    fn last_token(&self) -> u32 {
+        0
+    }
+    /// Last EHCI USBSTS value observed after a bulk transfer (0 when unavailable).
+    fn last_sts(&self) -> u32 {
+        0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +70,7 @@ pub struct AccessPoint {
     pub beacon_period: u16,
     pub cap_info: u16,
     pub rsn_ie_body: Vec<u8>,
+    pub has_wmm: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,6 +292,7 @@ pub fn parse_scan_response(buf: &[u8], aps: &mut Vec<AccessPoint>) {
         let mut ssid = String::new();
         let mut ssid_raw = Vec::new();
         let mut rsn_ie_body = Vec::new();
+        let mut has_wmm = false;
         let mut i = 19usize;
         while i + 2 <= entry.len() {
             let id = entry[i];
@@ -301,6 +311,10 @@ pub fn parse_scan_response(buf: &[u8], aps: &mut Vec<AccessPoint>) {
                     security = Security::Rsn;
                     rsn_ie_body = entry[i..i + len].to_vec();
                 }
+                // Vendor specific WMM Information/Parameter IE (OUI 00:50:f2, OUI type 2 = WMM).
+                0xdd if len >= 5 && entry[i..i + 4] == [0x00, 0x50, 0xf2, 0x02] => {
+                    has_wmm = true;
+                }
                 _ => {}
             }
             i += len;
@@ -316,6 +330,7 @@ pub fn parse_scan_response(buf: &[u8], aps: &mut Vec<AccessPoint>) {
             beacon_period,
             cap_info: cap,
             rsn_ie_body,
+            has_wmm,
         };
         if let Some(existing) = aps.iter_mut().find(|old| old.bssid == bssid) {
             if ap.rssi_dbm > existing.rssi_dbm {
@@ -697,7 +712,7 @@ pub fn security_mode(ap: &AccessPoint) -> WifiSecurityMode {
 }
 
 /// 18-byte WPA2-PSK/CCMP RSN IE body (station capabilities).
-pub fn wpa2_rsn_ie_body() -> [u8; 18] {
+pub fn wpa2_rsn_ie_body() -> [u8; 20] {
     [
         0x01, 0x00, // version 1
         0x00, 0x0f, 0xac, 0x04, // group CCMP
@@ -705,13 +720,14 @@ pub fn wpa2_rsn_ie_body() -> [u8; 18] {
         0x00, 0x0f, 0xac, 0x04, // pairwise CCMP
         0x01, 0x00, // AKM count 1
         0x00, 0x0f, 0xac, 0x02, // AKM PSK
+        0x00, 0x00, // RSN capabilities (standard non-PMF supplicant; 20-byte RSNE body)
     ]
 }
 
-/// Full 802.11 RSN IE including `[0x30, 18]` element header (for EAPOL M2 key data).
+/// Full 802.11 RSN IE including `[0x30, 20]` element header (identical in ASSOCIATE and EAPOL M2).
 pub fn wpa2_rsn_ie_full() -> Vec<u8> {
     let body = wpa2_rsn_ie_body();
-    let mut out = Vec::with_capacity(20);
+    let mut out = Vec::with_capacity(22);
     out.push(0x30);
     out.push(body.len() as u8);
     out.extend_from_slice(&body);
@@ -753,6 +769,12 @@ pub fn build_assoc_command(out: &mut [u8], seq: u16, ap: &AccessPoint) -> Option
     if mode == WifiSecurityMode::Wpa2Psk {
         // mwifiex_append_rsn_ie_wpa_wpa2 uses header.type = IE element id (48 = 0x30).
         push_tlv(&mut body, 48, &wpa2_rsn_ie_body());
+    }
+    if ap.has_wmm {
+        // mwifiex_wmm_process_association_req appends WMM Information IE (00:50:f2:02:00:01:00)
+        // with TLV type = WLAN_EID_VENDOR_SPECIFIC (0x00dd) and len = 7. Without this firmware
+        // negotiates non-QoS while host sends priority-7 EAPOL frames.
+        push_tlv(&mut body, 0x00dd, &[0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00]);
     }
     build_command(out, seq, CMD_80211_ASSOCIATE, &body)
 }

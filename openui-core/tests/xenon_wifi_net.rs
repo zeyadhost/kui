@@ -60,7 +60,18 @@ fn marvell_join_key_and_framing_unit_contracts() {
     assert_eq!(&buf[12..18], &WPA_BSSID);
     assert_eq!(u16::from_le_bytes([buf[8], buf[9]]), 5);
     assert_eq!(u16::from_le_bytes([buf[6], buf[7]]) as usize, n - 4);
-    assert!(buf.windows(18).any(|w| w == rsn_ie_body()));
+    let rb = rsn_ie_body();
+    assert_eq!(rb.len(), 20);
+    assert!(buf.windows(rb.len()).any(|w| w == rb));
+    // 20-byte RSN body includes RSN Capabilities = 0x0000; full IE for M2 is [0x30, 20] + body.
+    assert_eq!(&rb[18..], &[0x00, 0x00]);
+    let full_rsn = wifi::wpa2_rsn_ie_full();
+    assert_eq!(full_rsn.len(), 22);
+    assert_eq!(&full_rsn[..2], &[0x30, 20]);
+    // WMM Information IE must be parsed from beacon and appended as TLV (type 0x00dd, len 7).
+    assert!(wpa_ap.has_wmm);
+    let wmm_tlv = [0xdd, 0x00, 0x07, 0x00, 0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00];
+    assert!(buf[..n].windows(wmm_tlv.len()).any(|w| w == wmm_tlv), "WMM TLV missing in ASSOC command");
     // DS_PARAM TLV (type 3) must carry len=3 with [channel, 0, 0] per ieee_types_ds_param_set.
     {
         let mut p = 12 + 13; // start of SSID TLV after USB hdr(12) + fixed(13)
@@ -258,4 +269,56 @@ fn wrong_password_times_out_cleanly_then_open_network_join_works_and_link_loss_e
     run_steps(&mut mgr, &mut sim, 20, 10);
     assert!(!mgr.status().l2_connected, "link-loss event should drop L2 link");
     assert!(!mgr.status().ip_bound, "link-loss event should drop IP lease");
+}
+
+#[test]
+fn event_link_lost_with_nonmatching_bssid_is_ignored_per_nxp_rule() {
+    let mut sim = SimMarvell::new();
+    let mut mgr = WifiNetManager::new(OUR_MAC, 1, 0x81, 2, 0x82, 0, Vec::new(), 0);
+    mgr.start_scan(0).unwrap();
+    run_steps(&mut mgr, &mut sim, 60, 10);
+    let wpa_idx = mgr.networks().iter().position(|a| a.bssid == WPA_BSSID).unwrap();
+
+    mgr.connect(wpa_idx, "", SECRET_PASS, sim.now_ms, 99).unwrap();
+    let mut m2_seen = false;
+    for _ in 0..400 {
+        sim.now_ms += 10;
+        { let t = sim.now_ms; mgr.poll(&mut sim, t); }
+        if mgr.log_lines.iter().any(|l| l.contains("M2 USB ok")) {
+            m2_seen = true;
+            break;
+        }
+    }
+    assert!(m2_seen, "expected WPA2 M2 to be sent over USB");
+
+    // Event_Link_Lost { reason: 0, bssid: 00:00:00:00:00:00 } — zero BSSID != attempted AP BSSID:
+    // NXP MLAN skips this event; Wi-Fi link and WPA2 handshake must stay alive.
+    let mut ev = Vec::new();
+    ev.extend_from_slice(&wifi::USB_TYPE_EVENT.to_le_bytes());
+    ev.extend_from_slice(&wifi::EVENT_LINK_LOST.to_le_bytes());
+    ev.extend_from_slice(&0u16.to_le_bytes());
+    ev.extend_from_slice(&[0u8; 6]);
+    sim.inject_cmd_frame(ev);
+
+    let mut bound = false;
+    for _ in 0..1500 {
+        sim.now_ms += 10;
+        { let t = sim.now_ms; mgr.poll(&mut sim, t); }
+        assert!(mgr.status().l2_connected, "zero-BSSID link-lost must not drop link");
+        if mgr.status().ip_bound {
+            bound = true;
+            break;
+        }
+    }
+    assert!(bound, "WPA2+DHCP must finish after skipped link-lost: {}", mgr.status().detail);
+
+    // Same event but embedded BSSID == current AP BSSID -> link lost honored.
+    let mut ev2 = Vec::new();
+    ev2.extend_from_slice(&wifi::USB_TYPE_EVENT.to_le_bytes());
+    ev2.extend_from_slice(&wifi::EVENT_LINK_LOST.to_le_bytes());
+    ev2.extend_from_slice(&0u16.to_le_bytes());
+    ev2.extend_from_slice(&WPA_BSSID);
+    sim.inject_cmd_frame(ev2);
+    run_steps(&mut mgr, &mut sim, 20, 10);
+    assert!(!mgr.status().l2_connected, "matching-BSSID link-lost must drop link");
 }

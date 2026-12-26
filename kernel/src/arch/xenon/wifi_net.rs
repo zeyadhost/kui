@@ -114,6 +114,17 @@ pub struct WifiNetManager {
     last_pipe_poll_ms: u64,
     eapol_log_budget: u8,
     data_log_budget: u8,
+    data_err_budget: u8,
+    m1_first_ms: Option<u64>,
+    m2_usb_ms: Option<u64>,
+}
+
+fn link_timing_note(now_ms: u64, m1_ms: Option<u64>, m2_ms: Option<u64>) -> String {
+    match (m1_ms, m2_ms) {
+        (Some(a), Some(b)) => format!(" [m1+{}ms, m2tx+{}ms]", now_ms.saturating_sub(a), now_ms.saturating_sub(b)),
+        (Some(a), None) => format!(" [m1+{}ms]", now_ms.saturating_sub(a)),
+        _ => String::new(),
+    }
 }
 
 fn push_log(list: &mut VecDeque<String>, line: String) {
@@ -165,6 +176,9 @@ impl WifiNetManager {
             last_pipe_poll_ms: 0,
             eapol_log_budget: 6,
             data_log_budget: 4,
+            data_err_budget: 3,
+            m1_first_ms: None,
+            m2_usb_ms: None,
         }
     }
 
@@ -295,6 +309,9 @@ impl WifiNetManager {
         self.detail_note = String::from("Starting Wi-Fi connection");
         self.eapol_log_budget = 6;
         self.data_log_budget = 4;
+        self.data_err_budget = 3;
+        self.m1_first_ms = None;
+        self.m2_usb_ms = None;
         Ok(())
     }
 
@@ -453,19 +470,54 @@ impl WifiNetManager {
             let pkt = &rx[..n];
             if let Some((cause, body)) = wifi::command_event_cause(pkt) {
                 let reason = if body.len() >= 2 { u16::from_le_bytes([body[0], body[1]]) } else { 0 };
+                // Event_Link_Lost { reason_code: u16, bssid: [u8; 6] } — body[2..8] carries BSSID.
+                let bstate: &str = if body.len() < 8 {
+                    "short"
+                } else {
+                    let b = &body[2..8];
+                    if b.iter().all(|&x| x == 0) {
+                        "zero"
+                    } else if b.iter().all(|&x| x == 0xff) {
+                        "bcast"
+                    } else {
+                        let expected = self.conn_job.as_ref().map(|c| c.ap.bssid).unwrap_or(self.link_bssid);
+                        if b == expected { "match" } else { "other" }
+                    }
+                };
                 match cause {
                     wifi::EVENT_LINK_SENSED => {
                         // Carrier sensed by firmware; auth handled separately for WPA2.
                         push_log(&mut self.log_lines, String::from("Radio event: LINK_SENSED"));
                     }
-                    wifi::EVENT_LINK_LOST | wifi::EVENT_DEAUTHENTICATED | wifi::EVENT_DISASSOCIATED => {
+                    wifi::EVENT_LINK_LOST => {
+                        // NXP mwifiex/MLAN skips Event_Link_Lost when embedded BSSID != attempted/current BSSID
+                        // (including zero or wildcard BSSID). Acting on those aborts live WPA2 unnecessarily.
+                        if bstate != "match" && bstate != "short" {
+                            push_log(&mut self.log_lines, format!("Wi-Fi skipped link-lost (bssid {bstate}, r={reason})"));
+                            continue;
+                        }
                         if self.l2_up || self.conn_job.is_some() {
+                            let timing = link_timing_note(now_ms, self.m1_first_ms, self.m2_usb_ms);
+                            let rmsg = format!("AP disconnected during connect (event {cause}, reason {reason}, bssid {bstate}{timing})");
+                            let msg = if self.conn_job.is_none() {
+                                format!("AP disconnected (link event {cause}, reason {reason}, bssid {bstate}{timing})")
+                            } else {
+                                push_log(&mut self.log_lines, rmsg.clone());
+                                rmsg
+                            };
+                            self.conn_job = None;
+                            self.reset_link(now_ms, &msg);
+                        }
+                    }
+                    wifi::EVENT_DEAUTHENTICATED | wifi::EVENT_DISASSOCIATED => {
+                        if self.l2_up || self.conn_job.is_some() {
+                            let timing = link_timing_note(now_ms, self.m1_first_ms, self.m2_usb_ms);
                             if self.conn_job.is_none() {
                                 self.conn_job = None;
-                                let rmsg = format!("AP disconnected (link event {cause}, reason {reason})");
+                                let rmsg = format!("AP disconnected (link event {cause}, reason {reason}{timing})");
                                 self.reset_link(now_ms, &rmsg);
                             } else {
-                                let rmsg = format!("AP disconnected during connect (event {cause}, reason {reason})");
+                                let rmsg = format!("AP disconnected during connect (event {cause}, reason {reason}{timing})");
                                 push_log(&mut self.log_lines, rmsg.clone());
                                 self.conn_job = None;
                                 self.reset_link(now_ms, &rmsg);
@@ -657,7 +709,15 @@ impl WifiNetManager {
         let mut rx = [0u8; 2048];
         let mut eth = Vec::with_capacity(1600);
         for _ in 0..8 {
-            let Some(n) = bus.bulk(self.data_in, &mut rx, 1) else { break };
+            let Some(n) = bus.bulk(self.data_in, &mut rx, 1) else {
+                // Distinguish pure NAK timeouts (token still ACTIVE 0x80, no error status) from real USB/qTD errors.
+                let tok = bus.last_token();
+                if tok & 0x7c != 0 && self.data_err_budget > 0 {
+                    self.data_err_budget -= 1;
+                    push_log(&mut self.log_lines, format!("Wi-Fi data RX err tok={tok:x} sts={:x}", bus.last_sts()));
+                }
+                break;
+            };
             if n == 0 || n > rx.len() {
                 break;
             }
@@ -665,23 +725,32 @@ impl WifiNetManager {
                 continue;
             }
             if eth.len() >= 14 && u16::from_be_bytes([eth[12], eth[13]]) == ETHER_EAPOL {
+                if self.m1_first_ms.is_none() {
+                    self.m1_first_ms = Some(now_ms);
+                }
+                let ki = if eth.len() >= 21 { u16::from_be_bytes([eth[19], eth[20]]) } else { 0 };
                 if self.eapol_log_budget > 0 {
                     self.eapol_log_budget -= 1;
-                    push_log(&mut self.log_lines, format!("Wi-Fi EAPOL RX {} bytes", eth.len() - 14));
+                    push_log(&mut self.log_lines, format!("Wi-Fi EAPOL RX {}B ki={ki:04x}", eth.len() - 14));
                 }
                 if let Some(cj) = self.conn_job.as_mut() {
                     if let Some(wpa) = cj.wpa.as_mut() {
                         let mut out_eapol = Vec::new();
                         let ev = wpa.on_eapol(&eth[14..], now_ms, &mut out_eapol);
                         let bssid = cj.ap.bssid;
+                        let mut usb_ok = true;
+                        let mut usb_payload_bytes = 0usize;
                         // Send all EAPOL PDUs (including M4) over endpoint 2 first.
                         for pdu in out_eapol {
+                            usb_payload_bytes += pdu.len();
                             let mut frame = Vec::with_capacity(14 + pdu.len());
                             frame.extend_from_slice(&bssid);
                             frame.extend_from_slice(&self.mac);
                             frame.extend_from_slice(&ETHER_EAPOL.to_be_bytes());
                             frame.extend_from_slice(&pdu);
-                            self.send_eth_frame(bus, &frame, 7);
+                            if !self.send_eth_frame(bus, &frame, 7) {
+                                usb_ok = false;
+                            }
                         }
                         match ev {
                             WpaEvent::Complete(keys) => {
@@ -695,8 +764,21 @@ impl WifiNetManager {
                             WpaEvent::Failed(e) => {
                                 self.fail_connect(e);
                             }
-                            WpaEvent::M2Sent => push_log(&mut self.log_lines, String::from("Wi-Fi WPA2 M2 sent")),
-                            WpaEvent::Retransmitted => push_log(&mut self.log_lines, String::from("Wi-Fi WPA2 handshake frame re-sent")),
+                            WpaEvent::M2Sent => {
+                                self.m2_usb_ms = Some(now_ms);
+                                if usb_ok {
+                                    push_log(&mut self.log_lines, format!("Wi-Fi WPA2 M2 USB ok ({usb_payload_bytes}B EAPOL)"));
+                                } else {
+                                    push_log(&mut self.log_lines, format!("Wi-Fi M2 USB FAIL tok={:x} sts={:x}", bus.last_token(), bus.last_sts()));
+                                }
+                            }
+                            WpaEvent::Retransmitted => {
+                                if usb_ok {
+                                    push_log(&mut self.log_lines, String::from("Wi-Fi WPA2 handshake frame re-sent"));
+                                } else {
+                                    push_log(&mut self.log_lines, format!("Wi-Fi handshake re-send USB FAIL tok={:x}", bus.last_token()));
+                                }
+                            }
                             WpaEvent::Ignored => {}
                         }
                     }
@@ -1052,7 +1134,7 @@ impl WifiNetManager {
             || self.fetch_job.is_some()
             || self.ping_note.starts_with("Pinging")
             || self.ping_note.starts_with("Auto-pinging")
-            || !self.net.has_outstanding_net_work();
+            || self.net.has_outstanding_net_work();
         if active_work || now_ms.saturating_sub(self.last_pipe_poll_ms) >= 15 || self.last_pipe_poll_ms == 0 {
             self.last_pipe_poll_ms = now_ms;
             self.drain_cmd_pipe(bus, now_ms);

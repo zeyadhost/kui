@@ -65,7 +65,7 @@ impl MockAp {
         assert_eq!(4 + eapol_len, m2.len());
         assert_eq!(m2[4], 2);
         let ki = u16::from_be_bytes([m2[5], m2[6]]);
-        assert_eq!(ki, 0x030a);
+        assert_eq!(ki, 0x010a, "initial M2 has MIC+KEY_TYPE+AES and SECURE clear (hostap !ptk_set)");
         assert_eq!(u16::from_be_bytes([m2[7], m2[8]]), 0, "RSN M2 key_length must be 0");
 
         let mut data = Vec::new();
