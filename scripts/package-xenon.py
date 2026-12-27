@@ -2,7 +2,7 @@
 """Package build/kui-xenon.elf into ready-to-run Xbox 360 XeLL boot media.
 
 Outputs under build/xenon-dist/:
-  - xenon.elf          Copy to the root of a FAT32 USB stick (XeLL auto-boots xenon.elf).
+  - xenon.elf, kboot.conf, se98.bin, artwork.zip for the first FAT32 USB volume.
   - kui-xenon.iso      Rock Ridge / Joliet ISO with /xenon.elf (burn to DVD or mount as ODD).
   - kui-xenon-usb.img  Raw 128 MiB disk image: MBR + FAT32 partition holding xenon.elf.
                        Write directly to a USB stick (balenaEtcher / Rufus / dd) and boot XeLL.
@@ -14,6 +14,8 @@ import shutil
 import struct
 import subprocess
 from pathlib import Path
+
+from xenon_media import boot_files, make_dvd
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -46,7 +48,7 @@ def main() -> None:
 
     if not args.elf.is_file():
         raise SystemExit(f"Missing kernel ELF {args.elf}; run `make xenon` first")
-    for tool in ("xorriso", "mkfs.fat", "mcopy", "mdir"):
+    for tool in ("xorriso", "mkfs.fat", "mcopy", "mdir", "mtype"):
         if not shutil.which(tool):
             raise SystemExit(f"Missing required packaging tool: {tool}")
 
@@ -59,14 +61,8 @@ def main() -> None:
     # 1. DVD ISO image containing xenon.elf.
     iso = out / "kui-xenon.iso"
     iso.unlink(missing_ok=True)
-    subprocess.run(
-        [
-            "xorriso", "-as", "mkisofs", "-quiet", "-R", "-J",
-            "-V", "KUI_XENON", "-o", str(iso),
-            "-graft-points", f"xenon.elf={usb_elf}",
-        ],
-        check=True,
-    )
+    files = boot_files(usb_elf)
+    make_dvd(iso, files)
 
     # 2. Raw FAT32 USB disk image.
     img = out / "kui-xenon-usb.img"
@@ -85,7 +81,11 @@ def main() -> None:
         text=True,
     )
     spec = f"{img}@@{PART_OFFSET_BYTES}"
-    subprocess.run(["mcopy", "-o", "-i", spec, str(usb_elf), "::/xenon.elf"], check=True)
+    for file in files:
+        subprocess.run(["mcopy", "-o", "-i", spec, file, f"::/{file.name}"], check=True)
+        data = subprocess.check_output(["mtype", "-i", spec, f"::/{file.name}"])
+        if data != file.read_bytes():
+            raise SystemExit(f"FAT32 verification failed for {file.name}")
     listing = subprocess.check_output(["mdir", "-i", spec, "::/"], text=True)
     if "xenon" not in listing.lower():
         raise SystemExit(f"FAT32 verification failed: xenon.elf not listed in {img}\n{listing}")
@@ -103,20 +103,22 @@ Three ways to run it (all use XeLL):
 
 1. FAT32 USB stick (easiest, recommended)
    - Format a USB stick as FAT32 (MBR partition) OR flash kui-xenon-usb.img directly.
-   - If formatting yourself: copy xenon.elf to the root of the USB stick.
-     (Do not put a kboot.conf or xell.conf on the same stick unless you want XeLL to run it instead.)
+   - Copy xenon.elf, kboot.conf, se98.bin and artwork.zip to the root when preparing by hand.
+     If XeLL calls the volume something other than uda0, edit both paths in kboot.conf.
    - Write kui-xenon-usb.img to a USB stick with balenaEtcher, Rufus (DD mode), or:
        sudo dd if=kui-xenon-usb.img of=/dev/sdX bs=4M conv=fsync status=progress
      (Replace /dev/sdX with the USB stick device; this erases the USB stick.)
    - Plug the USB stick into the Xbox 360 and boot XeLL (XeLL-Reloaded).
-   - XeLL's file loop finds usb...:/xenon.elf and boots kui automatically.
+   - XeLL loads the separate SE98 icon module via kboot.conf before it starts kui.
 
 2. Burned DVD
    - Burn kui-xenon.iso to a DVD-R (image mode, not a data file dragged onto a disc).
-   - Insert it and boot XeLL; XeLL finds dvd0:/xenon.elf and boots kui automatically.
+   - Insert it and boot XeLL; XeLL loads the same files as USB.
 
 3. Network / TFTP (if XeLL is configured for TFTP)
    - Rename xenon.elf if needed or select it from the XeLL boot menu.
+
+Artwork sources and notices are in artwork.zip. SE98 icons are licensed under GPL-2.0.
 
 Controls
   - USB keyboard and USB mouse: plug in and use (left button clicks, keyboard types).
@@ -136,14 +138,14 @@ Boot options (in FDT /chosen/bootargs if launched from kboot.conf):
 Checksums (SHA-256):
 """
     )
-    for path in (usb_elf, iso, img):
+    for path in (*files, iso, img):
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         with readme.open("a") as fh:
             fh.write(f"  {digest}  {path.name}\n")
 
     print(listing)
     print(f"Packaged Xbox 360 media in {out}:")
-    for path in (usb_elf, iso, img, readme):
+    for path in (*files, iso, img, readme):
         print(f"  {path.name}: {path.stat().st_size:,} bytes")
 
 

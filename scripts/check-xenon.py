@@ -16,6 +16,8 @@ import time
 import zlib
 from pathlib import Path
 
+from xenon_media import boot_files, make_dvd
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ELF = ROOT / "build/kui-xenon.elf"
 DEFAULT_LAB = Path("/home/zy/kui-artifacts/xell-lab")
@@ -99,6 +101,7 @@ edition = "2021"
 [dependencies]
 openui-core = {{ path = "{ROOT / 'openui-core'}" }}
 spin = "0.9"
+libm = "0.2"
 """
     )
     env = dict(os.environ, KUI_ROOT=str(ROOT), CARGO_BUILD_JOBS=os.environ.get("CARGO_BUILD_JOBS", "3"))
@@ -288,6 +291,7 @@ def run_xenon(elf_path: Path, mode: str, lab: Path, capture_png: Path, av_pack: 
             f"'dvd0:/xenon.elf' found, loading {elf_path.stat().st_size}...".encode(),
             b"Launching ELF...",
             b"KUI-XELL-HANDOFF-PASS",
+            b"KUI-SE98-MODULE-PASS",
         ]
     else:
         stages += [b"KUI-DIRECT-ELF-ONLY"]
@@ -317,14 +321,7 @@ def run_xenon(elf_path: Path, mode: str, lab: Path, capture_png: Path, av_pack: 
         if loader:
             with disk.open("wb") as blank:
                 blank.truncate(8 << 20)
-            subprocess.run(
-                [
-                    "xorriso", "-as", "mkisofs", "-quiet", "-R", "-J",
-                    "-V", "KUI_XENON", "-o", str(iso),
-                    "-graft-points", f"xenon.elf={guest}",
-                ],
-                check=True,
-            )
+            make_dvd(iso, boot_files(guest))
         cfg.write_text(f"""[SMC]
 PowerOnType = 18
 AvPackType = {av_pack}
@@ -408,16 +405,11 @@ CPUExecutor = "Interpreted"
                     colors.add((rgb[o], rgb[o + 1], rgb[o + 2]))
             if len(colors) < 32:
                 raise SystemExit(f"Xenos framebuffer too uniform ({len(colors)} colors) at {capture_png}")
-            # Verify Compact taskbar top rule (0x748A8C) at y = h - 36 or Classic highlight along bottom.
-            ty = h - 36
-            rule_hits = 0
-            for tx in range(0, w, 32):
-                o = (ty * w + tx) * 3
-                if (rgb[o], rgb[o + 1], rgb[o + 2]) == (0x74, 0x8A, 0x8C):
-                    rule_hits += 1
-            if rule_hits == 0:
-                raise SystemExit(f"Taskbar rule landmark color not found on Xenos scanout in {capture_png}")
-            # Verify taskbar rule exists near bottom and desktop teal exists on left side.
+            # Both 1 px top bevels in the 30 px Compact taskbar must survive tiled scanout.
+            for ty, color in [(h - 30, b"\x53\x59\x5f"), (h - 29, b"\x77\x7f\x85")]:
+                hits = sum(rgb[o:o+3] == color for o in range(ty * w * 3, (ty+1) * w * 3, 3))
+                if hits < w * 9 // 10:
+                    raise SystemExit(f"Taskbar bevel at {ty} matched only {hits}/{w} pixels in {capture_png}")
             print(
                 f"PASS {mode} Xenos {w}x{h} scanout captured to {capture_png} "
                 f"(stride {sw}x{sh}, base {base:#x}, {len(colors)} sampled colors)"

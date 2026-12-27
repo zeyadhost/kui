@@ -237,6 +237,22 @@ fn xenos_blit_tiled_slice_round_trip() {
 }
 
 #[test]
+fn xell_0993_initrd_uses_only_the_reserved_range() {
+    for base in [0x05fe_0000u32, 0x0120_0000, 0x05fe_1000] {
+        let mut b = FdtBuilder::new();
+        b.begin_node("");
+        b.begin_node("chosen");
+        b.prop_u32("linux,initrd-start", base);
+        b.prop_u32("linux,initrd-end", base + 332_808);
+        b.end_node();
+        b.end_node();
+        let mut info = fdt::parse(&b.finish()).unwrap();
+        info.mem_size = 480 << 20;
+        assert_eq!(info.icon_module(332_808), (base == 0x05fe_0000).then_some(base as usize));
+    }
+}
+
+#[test]
 fn fdt_parses_xenon_device_tree() {
     let mut b = FdtBuilder::new();
     b.begin_node("");
@@ -246,6 +262,8 @@ fn fdt_parses_xenon_device_tree() {
 
     b.begin_node("chosen");
     b.prop_str("bootargs", "console=uart chrome=classic");
+    b.prop("linux,initrd-start", &0x0600_0000u64.to_be_bytes());
+    b.prop("linux,initrd-end", &0x0605_1408u64.to_be_bytes());
     b.end_node();
 
     b.begin_node("memory@0");
@@ -274,6 +292,13 @@ fn fdt_parses_xenon_device_tree() {
     assert_eq!(info.mem_size, 512 * 1024 * 1024);
     assert_eq!(info.cpu_count, 6);
     assert_eq!(info.timebase_hz, 49_875_000);
+    let pack_len = 8 + 65 * 5120;
+    assert_eq!(info.icon_module(pack_len), Some(0x0600_0000));
+    assert_eq!(info.icon_module(pack_len - 1), None);
+    let mut too_small = info;
+    too_small.mem_size = 64 << 20;
+    assert_eq!(too_small.icon_module(pack_len), None);
+    assert_eq!(fdt::DeviceTreeInfo::empty().icon_module(pack_len), None);
     assert!(info.has_bootarg("chrome=classic"));
     assert!(!info.has_bootarg("chrome=compact"));
 }

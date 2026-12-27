@@ -4,20 +4,13 @@
 
 Nothing in this path touches `/boot`, Limine, x86 PC drivers, or the x86_64 kernel's boot path. x86_64 and PowerPC64 share `kernel/` and `openui-core` behind architecture gates.
 
-## What is 1:1 with the ISO
+## Compact desktop and boot assets
 
-At boot (default Compact chrome, `ChromeStyle::Compact`, matching the ISO's first Limine entry) the PowerPC desktop opens the same three default windows at the exact `KuiOs` geometry (`fit_rect` and `compact::initial_windows`), the same six desktop icons with the same labels and two-line wrapping, the same taskbar (Start button, ID-sorted task buttons, link/speaker/activity tray icons, clock), and the same Start menu layout and dividers:
+PowerPC uses the shared charcoal palette, Helvetica text, selection colours and taskbar bevels. At 1280×720 the 30 px taskbar starts at y=690. System opens at (116, 20) with a 592×380 frame, Run at (116, 412) with a 600×172 frame, and OpenUI at (864, 24) with a 400×290 frame. The desktop shortcut pitch is 65 px when every label fits on one line. System reports Xbox hardware and has its own panel layout.
 
-| Element | Geometry (1280x720 ISO default) | Source parity |
-| --- | --- | --- |
-| Work area / taskbar | `y = 0..684`, taskbar `36` px (`y = 684..720`) | `compact::TASKBAR_HEIGHT`, `os/desktop.rs` |
-| Desktop icons | Six icons at `x = 4, y = 10 + 76*i` (`System`, `Run`, `OpenUI`, `Event Recorder`, `Linux Program`, `OpenUI 3D`) | `desktop_icons` label/icon logic |
-| System window (`id = 3`, focused) | `(116, 24, 600, 426)`, tabs `General` / `Processes` / `Network` / `Hardware` / `Widgets` / `Clock` | `compact::initial_windows` + System overview layout |
-| Run window (`id = 2`) | `(116, 462, 600, 184)` | `draw_prompt` layout, `Synth` / `Plasma` / `Hardware` / `Theme` quick buttons |
-| OpenUI monitor (`id = 1`) | `(area.w - 416, 24, 400, 290)` = `(864, 24, 400, 290)` | `WindowKind::Monitor` + HUD console well |
-| Start menu | 288 px wide, 28 px rows, flush above taskbar with ISO dividers | `launcher.rs` menu drawing |
+The [media builder](../scripts/xenon_media.py) writes a separate KUIICON1 file named `se98.bin`. XeLL reads it as an initrd using `kboot.conf`. The kernel accepts the reserved physical locations used by XeLL 0.993 and newer libxenon, checks the length, and validates the pack signature before drawing icons. A successful load prints `KUI-SE98-MODULE-PASS`. A direct ELF launch without an initrd uses the existing Classic artwork for the whole session. The native kui mark stays the same.
 
-Landmark comparisons against a QEMU x86_64 capture of the real ISO at 1280x720 (`iso-desktop-1280x720.png`) measured **0 differing pixels** on all desktop icons, taskbar, System titlebar, and the OpenUI window; ~99.7% of the whole frame matched pixel-for-pixel, with the only remaining pixels being real hardware telemetry differences (RAM MiB, processor count, timer driver label, audio name, heap capacity/history) and the mouse cursor position.
+The USB and DVD images include `artwork.zip` with the [SE98 licence](../assets/icons/se98/LICENSE), original PNGs, [provenance](../assets/icons/se98/origins.tsv), packing script and [Helvetica notice](../assets/fonts/helvetica/COPYING). Keep the archive with the boot files when redistributing them.
 
 ### Interactions that work natively on PowerPC
 
@@ -31,7 +24,7 @@ Landmark comparisons against a QEMU x86_64 capture of the real ISO at 1280x720 (
 
 ### What does not run natively on PowerPC (by design)
 
-- **x86-64 Linux ELF userland binaries** (`busybox`, X11/Emacs userland, `linux-demo.elf`) cannot execute natively on a PowerPC CPU. Those desktop icons/menu entries exist to preserve 1:1 desktop parity, and open an honest native information window when clicked. Native OpenUI apps and the PowerPC terminal do not depend on them.
+- **x86-64 Linux ELF userland binaries** (`busybox`, the graphical Files client, X11/Emacs userland, `linux-demo.elf`) cannot execute natively on a PowerPC CPU. Those desktop icons/menu entries exist to preserve 1:1 desktop parity, and open an honest native information window when clicked. Native OpenUI apps and the PowerPC terminal do not depend on them.
 - **x86 PC hardware drivers** (PCIe xHCI on PC, PS/2, SATA/AHCI PC, Wi-Fi 8260, AC'97/HDA) are gated to `x86_64`. PowerPC uses its own Xenon-specific modules under `kernel/src/arch/xenon/`.
 - **Ring-3 multitasking on PowerPC** is not in this milestone; the desktop shell and OpenUI VM run in Ring 0 on hardware thread 0 with external interrupts disabled (`MSR[EE] = 0`) and polled USB I/O.
 
@@ -87,7 +80,7 @@ Requires `clang`, `ld.lld`, `llvm-objcopy`, `cargo`, `rust-src` (for `-Zbuild-st
 
 ```sh
 make xenon           # builds build/kui-xenon.elf (ELF32 BE PPC, entry 0x01200000), zero warnings
-make xenon-package   # builds build/xenon-dist/{xenon.elf,kui-xenon.iso,kui-xenon-usb.img,README-XBOX360.txt}
+make xenon-package   # writes USB and DVD images and their boot files to build/xenon-dist/
 ```
 
 ## Verification
@@ -111,7 +104,7 @@ With the local Xenon/XeLL lab (`~/kui-artifacts/xell-lab`), `python3 scripts/che
    - Checkpoint 3: Terminal opened and `help` + `Enter` typed via key events (asserts help output executed).
    All four 1280x720 RGB24 frames are dumped from guest RAM via QMP and compared **byte-for-byte** against a native x86_64 host build of the same `shell.rs`/`gfx`/`ui` code ([scripts/xenon-host-ref.rs](../scripts/xenon-host-ref.rs)). Expected: `0` differing bytes on all four.
 2. **Xenon direct ELF boot** in the Xbox 360 emulator: FDT/heap/timebase/UART/USB init, live OpenUI runtime, scanout readback + taskbar landmark checks, and Xenos physical scanout dump (untiled BGRA → PNG, asserting rich color diversity and the Compact taskbar rule color).
-3. **XeLL-Reloaded 0.993 → `dvd0:/xenon.elf`** in Xenon: official XeLL second stage boots, mounts virtual optical media, loads the ELF, hands off the FDT, and kui's interactive desktop runs onto Xenos scanout (`KUI-XELL-HANDOFF-PASS` through `KUI-TEST-PASS` + Xenos scanout PNG capture).
+3. **XeLL-Reloaded 0.993 → `dvd0:/xenon.elf`** in Xenon: official XeLL second stage boots, mounts virtual optical media, loads the separate icon pack and ELF, hands off the FDT, and kui's interactive desktop runs onto Xenos scanout (`KUI-XELL-HANDOFF-PASS` through `KUI-TEST-PASS` + Xenos scanout PNG capture).
 
 Unit tests in [openui-core/tests/xenon.rs](../openui-core/tests/xenon.rs) cover FDT parsing/rejection, Xenos tiling bijection and BGRA packing, display register validation, USB setup packets, USB device/config descriptor walking (including `bLength = 0` guards), keyboard shift/caps/Ctrl+A/selection/edge rules, mouse and wired/wireless controller report decoding, OHCI register constants, and sound voice mixing/expiry.
 
@@ -121,8 +114,8 @@ You need a console that already boots **XeLL** (e.g. XeLL-Reloaded on a JTAG/RGH
 
 1. Run `make xenon-package` (or download the PR's preview assets).
 2. Choose a medium:
-   - **FAT32 USB stick (simplest):** format a USB stick as FAT32 (MBR) and copy `xenon.elf` to its root. Leave off `xell.conf` and `kboot.conf` (those are higher priority in XeLL's `filelist`). Plug into Xbox 360 and boot XeLL — its `fileloop()` finds `usb...:/xenon.elf` and launches `kui` automatically.
-   - **Flash-ready USB image:** write `kui-xenon-usb.img` to a USB stick with balenaEtcher / Rufus (DD image) / `dd` (erases the stick). It has a standard MBR, a FAT32 LBA (`0x0C`) partition at LBA 2048, and `xenon.elf` in the root directory. Plug into Xbox 360 and boot XeLL.
+   - **FAT32 USB stick**. Copy `xenon.elf`, `kboot.conf`, `se98.bin` and `artwork.zip` to the root of the first FAT32 partition. The supplied USB entry uses `uda0:/`. If XeLL lists another device, change both prefixes in the configuration. The DVD entry uses `dvd0:/`.
+   - **Flash-ready USB image:** write `kui-xenon-usb.img` to a USB stick with balenaEtcher / Rufus (DD image) / `dd` (erases the stick). It has a standard MBR, a FAT32 LBA (`0x0C`) partition at LBA 2048, and all four files in the root directory. Plug into Xbox 360 and boot XeLL.
    - **DVD:** burn `kui-xenon.iso` as an image to DVD-R and boot XeLL — XeLL loads `dvd0:/xenon.elf` automatically (this exact DVD path is tested end-to-end in Xenon).
    - **TFTP / network:** serve `xenon.elf` as XeLL's boot file over TFTP (XeLL fetches `xenon.elf` over TFTP by default).
 3. Display & controls:

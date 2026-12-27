@@ -19,6 +19,8 @@ pub struct DeviceTreeInfo {
     pub mem_size: u64,
     pub cpu_count: u32,
     pub timebase_hz: u32,
+    initrd_start: u64,
+    initrd_end: u64,
     model: [u8; 64],
     model_len: usize,
     bootargs: [u8; 256],
@@ -33,11 +35,23 @@ impl DeviceTreeInfo {
             mem_size: 0,
             cpu_count: 0,
             timebase_hz: 0,
+            initrd_start: 0,
+            initrd_end: 0,
             model: [0; 64],
             model_len: 0,
             bootargs: [0; 256],
             bootargs_len: 0,
         }
+    }
+
+    /// XeLL 0.993 and newer libxenon use two known relocation addresses.
+    /// Both are above the heap. Reject other pointers and truncated modules.
+    pub fn icon_module(&self, bytes: usize) -> Option<usize> {
+        (matches!(self.initrd_start, 0x05fe_0000 | 0x0600_0000)
+            && self.initrd_end == self.initrd_start.checked_add(bytes as u64)?
+            && self.mem_base == 0
+            && self.mem_size >= self.initrd_end)
+            .then_some(self.initrd_start as usize)
     }
 
     pub fn model(&self) -> &str {
@@ -79,6 +93,14 @@ fn read_be_u64(bytes: &[u8], off: usize) -> Option<u64> {
     Some(u64::from_be_bytes([
         slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
     ]))
+}
+
+fn address(val: &[u8]) -> Option<u64> {
+    match val.len() {
+        4 => read_be_u32(val, 0).map(u64::from),
+        8 => read_be_u64(val, 0),
+        _ => None,
+    }
 }
 
 fn trim_cstr(raw: &[u8]) -> &[u8] {
@@ -200,6 +222,12 @@ pub fn parse(bytes: &[u8]) -> Option<DeviceTreeInfo> {
                         size_cells = read_be_u32(val, 0)?.clamp(1, 2);
                     }
                     (NodeKind::Root, b"model") => info.set_model(val),
+                    (NodeKind::Chosen, b"linux,initrd-start") => {
+                        info.initrd_start = address(val)?;
+                    }
+                    (NodeKind::Chosen, b"linux,initrd-end") => {
+                        info.initrd_end = address(val)?;
+                    }
                     (NodeKind::Chosen, b"bootargs") => info.set_bootargs(val),
                     (NodeKind::Memory, b"reg") => {
                         let ab = (addr_cells as usize) * 4;

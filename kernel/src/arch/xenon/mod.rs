@@ -368,6 +368,19 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
     };
 
     gfx::icons::load_pack(include_bytes!("../../../../assets/icons/kui-icons.rgba"));
+    if xenon_hw && xell_handoff {
+        use gfx::icons::COMPACT_PACK_BYTES;
+        if let Some(base) = parsed_fdt.and_then(|d| d.icon_module(COMPACT_PACK_BYTES)) {
+            // SAFETY: XeLL reserves this range above our heap. Copy it before
+            // scanout starts. QEMU uses the same address for its test frames.
+            let module = unsafe { core::slice::from_raw_parts(base as *const u8, COMPACT_PACK_BYTES) };
+            let bytes = alloc::boxed::Box::leak(module.to_vec().into_boxed_slice());
+            gfx::icons::load_compact_pack(bytes);
+            if gfx::icons::compact_loaded() {
+                crate::xenon_println!("KUI-SE98-MODULE-PASS");
+            }
+        }
+    }
     sound::init(xenon_hw);
     let mut scanout = xenos::XenosScanout::probe(xenon_hw, xell_handoff);
     let fb_mode = scanout.mode();
@@ -437,17 +450,16 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
     console.push(&mut fb, "desktop: initializing", None);
     scanout.present(Some(&fb.back), None);
 
-    let wifi_ready = high_speed
-        .iter()
-        .any(|l| l.contains("flash firmware") || l.starts_with("wifi: FUNC_INIT ok"));
-    let wifi_text = if !high_speed.iter().any(|l| l.contains("Wi-Fi internal") || l.starts_with("wifi: ")) {
-        String::from("Not detected")
-    } else if wifi_ready {
+    // Firmware can boot even if reopening the EHCI controller failed.
+    let wifi_ready = ehci_hw::with_wifi_manager(|manager| manager.is_some());
+    let wifi_text = if wifi_ready {
         let count = high_speed
             .iter()
             .find_map(|l| l.strip_prefix("wifi: scan found "))
             .unwrap_or("");
         format!("Radio running; scan {count}")
+    } else if !high_speed.iter().any(|l| l.contains("Wi-Fi internal") || l.starts_with("wifi: ")) {
+        String::from("Not detected")
     } else {
         String::from(
             high_speed

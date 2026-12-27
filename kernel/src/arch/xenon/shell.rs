@@ -33,8 +33,8 @@ use crate::gfx::{Framebuffer, Rect};
 use crate::ui::renderer::{estimate_height, render_node, HitKind, HitTarget, RenderCtx};
 use crate::ui::text_edit::{paint_field, FieldView, TextEdit};
 
-pub const SYS_WINDOW_WIDTH: i32 = 600;
-pub const SYS_WINDOW_HEIGHT: i32 = 426;
+pub const SYS_WINDOW_WIDTH: i32 = 592;
+pub const SYS_WINDOW_HEIGHT: i32 = 380;
 pub const SYS_MIN_HEIGHT: i32 = 370;
 const PAGE_LABELS: [&str; 6] = ["General", "Processes", "Network", "Hardware", "Widgets", "Clock"];
 const INSET: i32 = 10;
@@ -1525,7 +1525,7 @@ impl Shell {
             ssid_r,
             &self.wifi_ssid_field,
             p.text,
-            (p.accent, p.field_bg),
+            style.edit_colors(),
             if active && self.wifi_field == 1 { Some(&self.wifi_edit) } else { None },
             caret_on,
         );
@@ -1542,7 +1542,7 @@ impl Shell {
             pass_r,
             &masked,
             p.text,
-            (p.accent, p.field_bg),
+            style.edit_colors(),
             if active && self.wifi_field == 2 { Some(&self.wifi_edit) } else { None },
             caret_on,
         );
@@ -1560,7 +1560,7 @@ impl Shell {
             url_r,
             &self.wifi_url,
             p.text,
-            (p.accent, p.field_bg),
+            style.edit_colors(),
             if active && self.wifi_field == 3 { Some(&self.wifi_edit) } else { None },
             caret_on,
         );
@@ -2195,9 +2195,9 @@ impl Shell {
     }
 
     fn draw_console(&self, fb: &mut Framebuffer, r: Rect, style: ControlStyle) {
-        style.well(fb, r, if style.is_compact() { 0x252D33 } else { 0 });
+        style.well(fb, r, if style.is_compact() { style.plot() } else { 0 });
         let (patch, driver, module, expr, window, normal) = if style.is_compact() {
-            (0xE9D9A2, 0xE2B48E, 0x9FD3CE, 0xA5CCA9, 0xB4C5DD, 0xDAE3E7)
+            (style.bright(), style.palette.muted, style.bright(), style.bright(), style.palette.text, style.palette.muted)
         } else {
             (0xFFFF55, 0xFFAA55, 0x55FFFF, 0x55FF55, 0xAAAAFF, 0xC0C0C0)
         };
@@ -2240,15 +2240,20 @@ impl Shell {
         let w = r.w - pad * 2;
         let mut y = r.y + 8;
         if style.is_compact() {
-            fb.draw_text_clipped(x0, y + 8, w, "What should kui build or change?", p.text, true);
+            dialog_icon(fb, x0+2, r.y+16, IconKind::RunPrompt, style);
+            fb.draw_text_clipped(x0+48, r.y+13, w-48, "What should kui build or change?", p.text, true);
+            if self.run_feedback.is_none() {
+                fb.draw_text_clipped(x0+48,r.y+34,w-48,"Describe a tool or enter a command.",p.muted,false);
+            }
         } else {
             draw_icon_32(fb, x0, y, IconKind::RunPrompt);
-            fb.draw_text_clipped(x0 + 42, y + 8, w - 42, "Type what you want kui to build or change.", p.text, false);
+            fb.draw_text_clipped(x0 + 42, y + 8, w - 42,
+                "Type what you want kui to build or change.", p.text, false);
         }
         y += 40;
 
         let field_rect = if style.is_compact() {
-            Rect::new(x0, y, w, compact::ACTION_HEIGHT)
+            Rect::new(x0, r.y+60, w, 26)
         } else {
             fb.draw_text(x0, y + 5, "Open:", p.text, false);
             Rect::new(x0 + 48, y, w - 48, 25)
@@ -2259,7 +2264,7 @@ impl Shell {
         style.field(fb, field_rect, state);
         let placeholder = self.prompt_input.is_empty() && !editing;
         let shown = if placeholder {
-            if style.is_compact() { "Describe a tool or enter a command" } else { "e.g. a synth, a plasma shader, a clock" }
+            if style.is_compact() { "" } else { "e.g. a synth, a plasma shader, a clock" }
         } else {
             &self.prompt_input
         };
@@ -2269,7 +2274,7 @@ impl Shell {
             field_rect,
             shown,
             if placeholder { p.muted } else { p.text },
-            (p.accent, p.field_bg),
+            style.edit_colors(),
             editing.then_some(&self.prompt_edit),
             caret_on,
         );
@@ -2279,19 +2284,19 @@ impl Shell {
 
         let [submit, cancel] = if style.is_compact() {
             if let Some(feedback) = &self.run_feedback {
-                let ty = field_rect.y + field_rect.h + 4;
+                let ty = r.y + 34;
                 let (icon, ink) = match feedback {
-                    RunFeedback::Waiting(_) => (IconKind::Info, p.accent),
+                    RunFeedback::Waiting(_) => (IconKind::Info, p.text),
                     RunFeedback::Error(_) => (IconKind::Error, p.err),
                 };
                 let text: &str = match feedback {
                     RunFeedback::Waiting(t) => t,
                     RunFeedback::Error(t) => t.as_str(),
                 };
-                symbol_16(fb, x0, ty, icon, ink);
-                fb.draw_text_clipped(x0 + 20, ty, w - 20, text, ink, false);
+                symbol_16(fb, x0 + 48, ty, icon, ink);
+                fb.draw_text_clipped(x0 + 68, ty, w - 68, text, ink, false);
             }
-            let y = r.y + r.h - compact::ACTION_HEIGHT;
+            let y = r.y + r.h - compact::ACTION_HEIGHT - 14;
             dialog_actions(Rect::new(x0, y, w, compact::ACTION_HEIGHT))
         } else {
             let cancel = Rect::new(x0 + w - 72, y + 35, 72, 24);
@@ -2300,7 +2305,7 @@ impl Shell {
 
         let quick_w = (submit.x - x0 - 12).max(0);
         let gap = if style.is_compact() { 4 } else { 5 };
-        let each = (quick_w - gap * 3) / 4;
+        let each = ((quick_w - gap * 3) / 4).min(if style.is_compact() { 83 } else { i32::MAX });
         let demos = [
             ("Synth", "synth"),
             ("Plasma", "plasma"),
@@ -2634,7 +2639,11 @@ impl Shell {
     }
 
     fn draw_terminal(&self, fb: &mut Framebuffer, r: Rect, active: bool, style: ControlStyle) {
-        style.well(fb, r, if style.is_compact() { 0x20272C } else { 0x000000 });
+        let original_face = fb.text_face();
+        if style.is_compact() {
+            fb.set_text_face(TextFace::Terminal);
+        }
+        style.well(fb, r, if style.is_compact() { style.plot() } else { 0 });
         let pad = 8;
         let usable_h = (r.h - 38).max(CHAR_H);
         let rows = (usable_h / CHAR_H).max(1) as usize;
@@ -2651,10 +2660,11 @@ impl Shell {
             field,
             &shown,
             style.palette.text,
-            (style.palette.accent, style.palette.field_bg),
+            style.edit_colors(),
             active.then_some(&self.terminal_edit),
             caret_on,
         );
+        fb.set_text_face(original_face);
     }
 
     fn desktop_icons(&mut self, fb: &mut Framebuffer, mouse: MouseState, click: bool) {
@@ -2664,14 +2674,18 @@ impl Shell {
             ("openui".into(), "OpenUI".into(), IconKind::OpenUi),
         ];
         for name in ["events", "linux-demo", "openui3d"] {
-            let icon = app_icon(name);
+            let icon = if self.chrome_style == ChromeStyle::Compact && name == "openui3d" {
+                IconKind::Cube
+            } else {
+                app_icon(name)
+            };
             let label = app_title(name).to_string();
             entries.push((name.to_string(), label, icon));
         }
         let compact_mode = self.chrome_style == ChromeStyle::Compact;
         let p = self.chrome_style.palette(Win95Palette::default());
         let ink = if luma(p.desktop) < 140 { 0xF6FCFA } else { 0x172F33 };
-        let pitch = if compact_mode { compact::SHORTCUT_PITCH } else { 76 };
+        let pitch = if compact_mode && entries.iter().all(|(_, t, _)| fb.text_width(t, false) <= 94) { compact::SHORTCUT_PITCH } else { 76 };
         let rows = ((self.area.h - 12) / pitch).max(1);
         let mut clicked_action: Option<u32> = None;
         for (i, (name, label, icon)) in entries.into_iter().enumerate() {
@@ -3016,30 +3030,35 @@ impl Shell {
         let compact_mode = style == ChromeStyle::Compact;
         let p = style.palette(Win95Palette::default());
         let y = self.area.h;
-        let row_y = y + 4;
-        let row_h = style.task_height();
-        fb.fill_rect(0, y, fb.width, style.taskbar_height(), p.face);
-        fb.fill_rect(0, y, fb.width, 1, if compact_mode { p.shadow } else { p.highlight });
-        let start = Rect::new(3, row_y, 82, row_h);
+        let controls = ControlStyle::new(style, p);
+        let start = controls.taskbar_frame(fb, y);
+        let row_y = start.y;
+        let row_h = start.h;
         let open = self.menu.is_some();
         let over_start = start.contains(mouse.x, mouse.y);
         if down && compact_mode {
             self.pressed_start = over_start;
         }
         let held = compact_mode && self.pressed_start && mouse.left && over_start;
-        style.draw_task_button(fb, start, &p, open, !mouse.left && over_start, held);
-        let offset = i32::from(open && !compact_mode);
+        style.draw_task_button(fb, start, &p, open && !compact_mode, !mouse.left && over_start, held || (compact_mode && open));
+        let offset = i32::from(open || held);
         let start_y = start.y + (start.h - CHAR_H) / 2 + offset;
         if compact_mode {
-            symbol_16(fb, start.x + 6, start_y, IconKind::KuiLogo, p.accent);
+            symbol_16(fb, start.x + 6 + offset, start_y, IconKind::KuiLogo, controls.bright());
         } else {
             draw_icon_16(fb, start.x + 6 + offset, start_y, IconKind::KuiLogo);
         }
-        fb.draw_text(start.x + 29 + offset, start_y, "Start", p.text, true);
+        fb.draw_text(
+            start.x + (if compact_mode {31} else {29}) + offset,
+            start_y,
+            "Start",
+            p.text,
+            true,
+        );
 
-        let tray_width = 6 * 6 + 3 * 16 + 2 + 8 * CHAR_W;
-        let tray = Rect::new(fb.width - tray_width - 3, row_y, tray_width, row_h);
-        let tab_x = start.x + start.w + 5;
+        let tray_width = if compact_mode { 164 } else { 150 };
+        let tray = Rect::new(fb.width - tray_width - if compact_mode { 4 } else { 3 }, row_y, tray_width, row_h);
+        let tab_x = if compact_mode { 92 } else { start.x + start.w + 5 };
 
         let mut ids: Vec<usize> = self.windows.iter().map(|w| w.id).collect();
         ids.sort_unstable();
@@ -3118,9 +3137,7 @@ impl Shell {
 
     fn draw_tray(&self, fb: &mut Framebuffer, tray: Rect, mouse: MouseState, click: bool, hw: &ShellHardware, p: &Win95Palette) {
         let style = self.chrome_style;
-        if style == ChromeStyle::Classic {
-            style.draw_inset(fb, tray, p);
-        }
+        style.draw_inset(fb, tray, p);
         let x = tray.x + 6;
         let y = tray.y + (tray.h - 16) / 2;
         let speaker = Rect::new(x + 22, y, 16, 16);

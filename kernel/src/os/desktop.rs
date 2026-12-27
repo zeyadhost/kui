@@ -884,17 +884,10 @@ impl KuiOs {
         let compact = style == ChromeStyle::Compact;
         let p = style.palette(self.palette());
         let y = self.area.h;
-        let row_y = y + 4;
-        let row_h = style.task_height();
-        fb.fill_rect(0, y, fb.width, style.taskbar_height(), p.face);
-        let controls = ControlStyle::new(style,p);
-        fb.fill_rect(0,y,fb.width,1,if compact {p.light} else {p.highlight});
-        let start = if compact {
-            fb.fill_rect(0,y+1,fb.width,1,p.highlight);
-            fb.fill_rect(85,y+5,1,21,p.shadow);
-            fb.fill_rect(86,y+5,1,21,p.highlight);
-            Rect::new(4,row_y,76,row_h)
-        } else { Rect::new(3,row_y,82,row_h) };
+        let controls = ControlStyle::new(style, p);
+        let start = controls.taskbar_frame(fb, y);
+        let row_y = start.y;
+        let row_h = start.h;
         let open = self.shell.menu.is_some();
         let over_start = start.contains(m.x, m.y);
         if down && compact {
