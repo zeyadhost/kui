@@ -1,0 +1,131 @@
+actions	size	file	requested	origin	sha256
+System / Hardware	16	16/computer_win98.png	SE98/devices/16/computer_win98.png	SE98/devices/16/computer_win98.png	f58bbbab467e93ce7150c7fecd18d89e503da4bea0095dac0231d565aec5ecff
+System / Hardware	32	32/computer_win98.png	SE98/devices/32/computer_win98.png	SE98/devices/32/computer_win98.png	a40474efa42ccc8dc483fb7170ca45e2a5ff9c4953ce010f77229e4b131f0f15
+Run / Run example	16	16/system-run.png	SE98/actions/16/system-run.png	SE98/actions/16/system-run.png	66dce11dc40e2db5fdf48a811a6cf83e475d1352904d515e687dd999a3d3abda
+Run / Run example	32	32/system-run.png	SE98/actions/32/system-run.png	SE98/actions/32/system-run.png	7b4fb5483b31e8fb6d87695798189e091999f8b2b5148bff850e4649c8ea0765
+OpenUI monitor	16	16/preferences-system-session.png	SE98/apps/16/preferences-system-session.png	SE98/apps/16/preferences-system-session.png	1d1545239265f8a72040d3be3f00c1aefc703f8d77e830feb0da7ebc16c8a4bc
+OpenUI monitor	32	32/preferences-system-session.png	SE98/apps/32/preferences-system-session.png	SE98/apps/32/preferences-system-session.png	cbbe62c20f20669807f393a9deaece968b6fabb4cb4cbec14be039a4fca962a6
+Event Recorder | Desk / notebook	16	16/accessories-notes.png	SE98/apps/16/accessories-notes.png	SE98/apps/16/accessories-notes.png	fb61a8125449481eac355e8701b4298d38487287e1fd5b0266cddb790239b06a
+Event Recorder | Desk / notebook	32	32/accessories-notes.png	SE98/apps/32/accessories-notes.png	SE98/apps/32/accessories-notes.png	b20e490ccae6cf482785fac836e3feb2bb06b92eaac82014a4fb47b98854e9d5
+OpenUI 3D	16	kui/16/cube.png	-	kui / original pixel art (MIT)	90e0233237b35104aede7eb4846b52bcc0321416db3b93c4e6fbd63df2072dd2
+OpenUI 3D	32	kui/32/cube.png	-	kui / original pixel art (MIT)	681dac5d44bd4d495886e1e832a4488c4afe847ed1e1f69f9477ecb01593b60a
+Linux Program / Text Tools	16	kui/16/shell.png	-	kui / original pixel art (MIT)	626d4bb73265fbe6b077ab9582f9662ecc937135fd529c2727448abc530ed075
+Linux Program / Text Tools	32	kui/32/shell.png	-	kui / original pixel art (MIT)	d1b9be6d3014b556fb0edddf7e67bf2d3e00d3216e2c447877c615ca02cbee09
+Terminal / Wat	16	16/utilities-terminal.png	SE98/apps/16/utilities-terminal.png	SE98/apps/16/utilities-terminal.png	ebb0357c0c78acba2d84972019c763869bbf740e0256c30b3df98915b5a51035
+Terminal / Wat	32	32/utilities-terminal.png	SE98/apps/32/utilities-terminal.png	SE98/apps/32/utilities-terminal.png	fa6ad976af855d6ce9ef527cfb4fdd4283f8f03e2a0f3152cbbea8be17fa3360
+Open file / picker	16	16/document-open.png	SE98/actions/16/document-open.png	SE98/actions/16/document-open.png	714cc29689a5e50c5fa82f9db7b9fa08254e95696b170c4329fbfbbc014dfda3
+Open file / picker	32	32/document-open.png	SE98/actions/32/document-open.png	SE98/actions/32/document-open.png	409660b6b1bf7d0e2b2c94cd14f11510f863ff6dddb5fa5f49b09330ed68751e
+Apps	16	16/applications-system.png	SE98/categories/16/applications-system.png	SE98/categories/16/applications-system.png	893b0e4b93879eb9ce04dfe4c0fcbb1aad1425f149640ee00a40e4dbd0eed8a5
+Apps	32	32/applications-system.png	SE98/categories/32/applications-system.png	SE98/categories/32/applications-system.png	045720f1ab0d2fee431191e1d869baa15ee116ce087c99d09f0ddb52f5b95ece
+Examples	16	16/applications-accessories.png	SE98/categories/16/applications-accessories.png	SE98/categories/16/applications-accessories.png	94ff65c22038eb3a058b7359d0edba953623ac6e7c858daf141d642bd3a9a695
+Examples	32	32/applications-accessories.png	SE98/categories/32/applications-accessories.png	SE98/categories/32/applications-accessories.png	dfa0173b0caf8c68688f57445870a63506e6171c4b7faa602e666f8648e77586
+Next page / submenu | Next / forward	16	16/go-next.png	SE98/actions/16/go-next.png	SE98/actions/16/go-next.png	407886a2ebd3badf7bf6781549923fc30649e01e97cde40ec9db8660220bc364
+Next page / submenu | Next / forward	32	32/go-next.png	SE98/actions/32/go-next.png	SE98/actions/32/go-next.png	15ae375e50abdb9d011f646f987003c87c1f131df76fc5072b5b38774d951384
+Back / previous page | Back / previous	16	16/go-previous.png	SE98/actions/16/go-previous.png	SE98/actions/16/go-previous.png	cf17bc08a15a2e9ced26275c80ef33f48315a7d3926ff43e2dcf1c5d04a448d3
+Back / previous page | Back / previous	32	32/go-previous.png	SE98/actions/32/go-previous.png	SE98/actions/32/go-previous.png	43272eea442e860105c0c0fee6ab2250e5e5cccf14063923a8cfada6e693c72c
+Pulse / task monitor | Activity / process monitor	16	16/utilities-system-monitor.png	SE98/apps/16/utilities-system-monitor.png	SE98/apps/16/utilities-system-monitor.png	43f1f7da49b845568b4de9687cb4518a4b2f876c861595cebf6aa541c608ee26
+Pulse / task monitor | Activity / process monitor	32	32/utilities-system-monitor.png	SE98/apps/32/utilities-system-monitor.png	SE98/apps/32/utilities-system-monitor.png	7b7567d2064f1b6e2845203bc314c340156eee135290c79ef2877211a037116b
+Set rate / timer | Clock / set time | Schedule task	16	16/clock.png	SE98/apps/16/clock.png	SE98/apps/16/clock.png	b936a8c761daf7acd2bc2f6b8ee38648d4d97c5c08a72ad937df9a8b0ebda2ca
+Set rate / timer | Clock / set time | Schedule task	32	32/clock.png	SE98/apps/32/clock.png	SE98/apps/32/clock.png	7b1eec0eea1610380d36188c0f93af96d2ab64d18e5f0002578e38fa38f8031f
+GNU Emacs / Emacs (mg)	16	16/accessories-text-editor.png	SE98/apps/16/accessories-text-editor.png	SE98/apps/16/accessories-text-editor.png	f4d4a6f0d51bf946a2caa4eff996505e4d20d727f378ae6a903df0e93679113c
+GNU Emacs / Emacs (mg)	32	32/accessories-text-editor.png	SE98/apps/32/accessories-text-editor.png	SE98/apps/32/accessories-text-editor.png	10ca13bfafe7c2fee78bb881128b08e798cb23f17f58256cf9c48aa5f439b541
+DOOM shareware	16	16/applications-games.png	SE98/categories/16/applications-games.png	SE98/categories/16/applications-games.png	8d0496e53755d7d42a8a2b228f4a8810bed00093a366368e6363aa02ee734bdf
+DOOM shareware	32	32/applications-games.png	SE98/categories/32/applications-games.png	SE98/categories/32/applications-games.png	08378b14fd8c4b618336d31952f7212aa66c567043e0ac737a1d12b7608ee251
+Reddit search / Help search | Find	16	16/system-search.png	SE98/apps/16/system-search.png	SE98/apps/16/system-search.png	8991c928953f09209a7584cca6a33015ed0f589532d35f8118db7e9ddbd60132
+Reddit search / Help search | Find	32	32/system-search.png	SE98/apps/32/system-search.png	SE98/apps/32/system-search.png	8368af026113e544751a841deea174e6cc9ba45722cb80c0a40e05a1e8d38b66
+Questions / Answers	16	16/dialog-question.png	SE98/status/16/dialog-question.png	SE98/status/16/dialog-question.png	8e8d19d02ebdcdc7b1a47c129d13551ec0edc509109c944ddf7e5e2a0838e21e
+Questions / Answers	32	32/dialog-question.png	SE98/status/32/dialog-question.png	SE98/status/32/dialog-question.png	4abf4a9763105e2715b69ed5c0e0b0514961d96a304f41c421c5b602a73eaf9e
+Weather	16	kui/16/weather.png	-	kui / original pixel art (MIT)	641dbcb4088809d694609b016d464b7029a261deb566e552320284e46da7b3ac
+Weather	32	kui/32/weather.png	-	kui / original pixel art (MIT)	9631f21ef29ff16b67781458e0b6203484b4bcacc8a8fbe88b9d139cf35a407a
+Issues	16	16/gnome-panel-notification-area.png	SE98/apps/16/gnome-panel-notification-area.png	SE98/apps/16/gnome-panel-notification-area.png	b7987d811e0b5edb1fea8ba5c7c8c077e0e7d9f67f58e7ea731c067d21e3b6b2
+Issues	32	32/gnome-panel-notification-area.png	SE98/apps/32/gnome-panel-notification-area.png	SE98/apps/32/gnome-panel-notification-area.png	23bc99a02cea6a2df873f2174ea2e33fdce5961d39e59c0c0f695bd989e0c065
+Synth / Play Chord | Open Synth / audio	16	16/audio-midi.png	SE98/mimes/16/audio-midi.png	SE98/mimes/16/audio-midi.png	660b2ee7ae4a2413398113025265f2e9211e9516b90e2467bc3aaebfed4a44e8
+Synth / Play Chord | Open Synth / audio	32	32/audio-midi.png	SE98/mimes/32/audio-midi.png	SE98/mimes/32/audio-midi.png	9fb0355eecb6fc4051082ddf49976519823746e8bc1bde6ddc812a6fdb584a09
+Room Mixer	16	16/multimedia-volume-control.png	SE98/apps/16/multimedia-volume-control.png	SE98/apps/16/multimedia-volume-control.png	c81b406168782314c536c693f8bd529b6cc1e6e6cfd90ed34eecc7bb41a161a3
+Room Mixer	32	32/multimedia-volume-control.png	SE98/apps/32/multimedia-volume-control.png	SE98/apps/32/multimedia-volume-control.png	9636842a1701b71e57e9674f50120b9f43de9964fff8181aab01074d4b07c8d7
+Plasma / Canvas / VM	16	16/accessories-image-viewer.png	SE98/apps/16/accessories-image-viewer.png	SE98/apps/16/accessories-image-viewer.png	2871f6c9177994c0b53e39da6b52e3b1fde021e355868de34da3462265d11234
+Plasma / Canvas / VM	32	32/accessories-image-viewer.png	SE98/apps/32/accessories-image-viewer.png	SE98/apps/32/accessories-image-viewer.png	03c214251ab39d3750e4271e15715172003318a7f11c793d5146f306add4684c
+Theme / setup preview	16	16/preferences-desktop-theme.png	SE98/apps/16/preferences-desktop-theme.png	SE98/apps/16/preferences-desktop-theme.png	fd5b31595386142b760ef7d65dced71b61d7868149ffee7353225b4bfd6c84c7
+Theme / setup preview	32	32/preferences-desktop-theme.png	SE98/apps/32/preferences-desktop-theme.png	SE98/apps/32/preferences-desktop-theme.png	aaa066babafacbe16097a226f8a8cdfc6ebf371910f34e75e3fee64824dbda0b
+Audio Workspace	16	16/audio-card.png	SE98/devices/16/audio-card.png	SE98/devices/16/audio-card.png	39f03a35248d347a1b00b1716e4e2781a371504daaa52fb41e1824701e21266e
+Audio Workspace	32	32/audio-card.png	SE98/devices/32/audio-card.png	SE98/devices/32/audio-card.png	da5c17a028a9461b3636cbcc53b93a7cda76630267e451f2fe304661188d87c3
+Network Watch / Offline Desk | Link up / Ping	16	16/network-transmit-receive.png	SE98/status/16/network-transmit-receive.png	SE98/status/16/network-transmit-receive.png	5dcb3f189e7c90f6a4eedabf346345e7787e318bf5f5c5f182802062f6a2a18d
+Network Watch / Offline Desk | Link up / Ping	32	32/network-transmit-receive.png	SE98/status/32/network-transmit-receive.png	SE98/status/32/network-transmit-receive.png	c4959487703149ee4b96967b55f33156cc4f366511d1828330021d634994da0b
+Stopwatch / Process Rescue	16	kui/16/timer.png	-	kui / original pixel art (MIT)	0bd3fb9a23a5b29878290dfe8c985b391ea2095f34de948aea3ed1a05008ae39
+Stopwatch / Process Rescue	32	kui/32/timer.png	-	kui / original pixel art (MIT)	acc0f0d31ee8d67c65928a9cd3ca0d0dafa4b63edff5ad09a34bbec12347d134
+Viewer / generated app	16	16/application-x-executable.png	SE98/mimes/16/application-x-executable.png	SE98/mimes/16/application-x-executable.png	93100551338aee8237203a1c5804cf466df6d561158a203571296cd1b4311ae9
+Viewer / generated app	32	32/application-x-executable.png	SE98/mimes/32/application-x-executable.png	SE98/mimes/32/application-x-executable.png	61139999b87e137c5f55e13b7982247176bdf28e60c74b642004337b7e9d8796
+Control preview | Task / process settings	16	16/system-settings.png	SE98/apps/16/system-settings.png	SE98/apps/16/system-settings.png	bc1aba322a23f32e4a04e21f86227f39e37932592840714d44a9d4fcf9e69f9f
+Control preview | Task / process settings	32	32/system-settings.png	SE98/apps/32/system-settings.png	SE98/apps/32/system-settings.png	c22c3a740c88faf835311e6612f8745548ccf9dc72a5434330e229f4ba6e2d51
+Undo Desktop Setup | Revert / Undo widget	16	16/edit-undo.png	SE98/actions/16/edit-undo.png	SE98/actions/16/edit-undo.png	e5a21a900e4f0f85c69cb817b18db975d1e62d28364e7d91094c3e889d007417
+Undo Desktop Setup | Revert / Undo widget	32	32/edit-undo.png	SE98/actions/32/edit-undo.png	SE98/actions/32/edit-undo.png	c59e4e644d271375c10a4fcc60dde65fbf977e2a396f483db7855959c8ac9791
+Logs / replay | Report	16	16/internet-feed-reader.png	SE98/apps/16/internet-feed-reader.png	SE98/apps/16/internet-feed-reader.png	7a66b9cb2653052275a1119c224f7c795c6e01d29c8577da163a5484b610075c
+Logs / replay | Report	32	32/internet-feed-reader.png	SE98/apps/32/internet-feed-reader.png	SE98/apps/32/internet-feed-reader.png	c45c6d3b4421602ef2434f2f42e7af174ebf4716184977d1a1f7427a5392549a
+Gateway setup / Pair	16	16/preferences-system-network.png	SE98/apps/16/preferences-system-network.png	SE98/apps/16/preferences-system-network.png	30f3e74dc568e70b6a6804967abae6bb646df75f4aec27402ddced3ea3698724
+Gateway setup / Pair	32	32/preferences-system-network.png	SE98/apps/32/preferences-system-network.png	SE98/apps/32/preferences-system-network.png	4fccbfa65826a77a5e534ea1462bf3331b77e5a9cbe6077d280e22f413ba4be4
+Wi-Fi / scan / connect	16	kui/16/wifi.png	-	kui / original pixel art (MIT)	c24c053b56ef17fa24b5e97571b058fa9d7a8e20227264540d940de574f0f5cb
+Wi-Fi / scan / connect	32	kui/32/wifi.png	-	kui / original pixel art (MIT)	06234d3edb927a97c36861dc1e29dcc0150105aa20b17b2d2f63ef29c0ef6159
+Link down / offline	16	16/network-error.png	SE98/status/16/network-error.png	SE98/status/16/network-error.png	5772f01f95852c58d5724037d356e41596d67808120ebe5a402eb3d64eebd8b3
+Link down / offline	32	32/network-error.png	SE98/status/32/network-error.png	SE98/status/32/network-error.png	6973b8355a5471fd65c502044c57f25890fb4a5a421364540281f8dc331a1397
+Speaker / playing	16	16/audio-volume-high.png	SE98/status/16/audio-volume-high.png	SE98/status/16/audio-volume-high.png	31cfe3943af4d5d45b7b109d3e96ba154cbfcdfc00abbfb080d03c6531702b4f
+Speaker / playing	32	32/audio-volume-high.png	SE98/status/32/audio-volume-high.png	SE98/status/32/audio-volume-high.png	3f3bfd50d0b2b2e77efa2a36fb95b615843c73267e3f321fa53df8ca31b49db7
+Muted	16	16/audio-volume-muted.png	SE98/status/16/audio-volume-muted.png	SE98/status/16/audio-volume-muted.png	d73756735adac2ad1720110b41cdd71c36bc15977c4513a431383993212be3e9
+Muted	32	32/audio-volume-muted.png	SE98/status/32/audio-volume-muted.png	SE98/status/32/audio-volume-muted.png	8832426de0e22ae623eb795573d21a5d760198f453e082ea1f3d8d184c4ec200
+Info / success	16	16/dialog-information.png	SE98/status/16/dialog-information.png	SE98/status/16/dialog-information.png	27bb2648c48eba06a3358a1c3c38c739adba88082cb6a259f99c8d5a3eb4c89b
+Info / success	32	32/dialog-information.png	SE98/status/32/dialog-information.png	SE98/status/32/dialog-information.png	11f52062fc860456f39a7cf571b697a6cda36c85fe11e8e3108953164ec135ce
+Warning	16	16/dialog-warning.png	SE98/status/16/dialog-warning.png	SE98/status/16/dialog-warning.png	1b9286a6250c87e04e92b202eecb80179884da2e85efbafd8a3341c373156bb5
+Warning	32	32/dialog-warning.png	SE98/status/32/dialog-warning.png	SE98/status/32/dialog-warning.png	e0f10f0c473ced5a276b01279e600ab2161b0021feec7229d04229930b5e5d99
+Error / failure	16	16/dialog-error.png	SE98/status/16/dialog-error.png	SE98/status/16/dialog-error.png	a2f04513cb46e04f8c058f538fe68c0531966cc0b500821ffc6bb9d6924a204f
+Error / failure	32	32/dialog-error.png	SE98/status/32/dialog-error.png	SE98/status/32/dialog-error.png	15a58ac558cc2c355f4a19748bd97f5a310417c36b14dcc8deb40ea75e794f32
+Power / Shut down	16	16/system-shutdown.png	SE98/actions/16/system-shutdown.png	SE98/actions/16/system-shutdown.png	90641d07247a83b224c34f328e4e3de3aedb58c90658dcf8fe2987725614ce99
+Power / Shut down	32	32/system-shutdown.png	SE98/actions/32/system-shutdown.png	SE98/actions/32/system-shutdown.png	25cc2f56200d8d9b85611bdc04a182ac0e323dace7e31ce14f600c1f371daecd
+Restart computer	16	16/system-reboot.png	SE98/actions/16/system-reboot.png	SE98/actions/16/system-reboot.png	bdc1a1ebe432d5d4b0deec139c521cb14b490f4f10c9df52dabf376ba716d965
+Restart computer	32	32/system-reboot.png	SE98/actions/32/system-reboot.png	SE98/actions/32/system-reboot.png	0ac201e5afe6a2a9a29e4566a6c170b60696f7712c87e9e723ff5bd798644f7f
+Restart desktop	16	kui/16/reload.png	-	kui / original pixel art (MIT)	390a0d78faf739f0f0336434278f93e073f21b05225c3068212370e7a9d81e75
+Restart desktop	32	kui/32/reload.png	-	kui / original pixel art (MIT)	d73cb048dc353d8141b9ce1c3c52ffc3746bf0ca38c8d2869ebcbb764498c1f0
+Pause task	16	16/media-playback-pause.png	SE98/actions/16/media-playback-pause.png	SE98/actions/16/media-playback-pause.png	5913e25fee9ff59a2d17c9cdc5ba9e9cc2abf2e3906d3b7ac0e4050c5c4fe681
+Pause task	32	32/media-playback-pause.png	SE98/actions/32/media-playback-pause.png	SE98/actions/32/media-playback-pause.png	46527c37c9be1f597d11a9078001049ec599e41c937a68f4d063458b69b38154
+Resume task	16	16/media-playback-start.png	SE98/actions/16/media-playback-start.png	SE98/actions/16/media-playback-start.png	72542d0db20a4f01b333e2b48c8a148f439138eed73a7e73387cc181e8f586ac
+Resume task	32	32/media-playback-start.png	SE98/actions/32/media-playback-start.png	SE98/actions/32/media-playback-start.png	ca17f8f07f6584bd98c89d3e6c0a58c1692a101e2c6044e780be17e5e786229b
+Stop task	16	16/media-playback-stop.png	SE98/actions/16/media-playback-stop.png	SE98/actions/16/media-playback-stop.png	2ae8e880a9dae0ea340af795d0d94dfaea6b8ddb75e483c5db945623ecf9cef7
+Stop task	32	32/media-playback-stop.png	SE98/actions/32/media-playback-stop.png	SE98/actions/32/media-playback-stop.png	559448ce32f7cd583250ccf4a6071fe282ef140e6eab784f22e5beb38ad912cf
+Folder | Files / file manager	16	16/folder.png	SE98/places/16/folder.png	SE98/places/16/folder.png	a8a6eea9124fb4f45f2045f44e81e8c6af4e6e23935500073b7d9cf736b4484f
+Folder | Files / file manager	32	32/folder.png	SE98/places/32/folder.png	SE98/places/32/folder.png	7bd91de40e438f649434314d2474b49892ce9d850ce86018c2d122f43cc96307
+File / document	16	16/text-x-generic.png	SE98/mimes/16/text-x-generic.png	SE98/mimes/16/text-x-generic.png	114bf2a8c25619c3d660909128bd081a7be013975e2530ed0496af7e9bfe0b93
+File / document	32	32/text-x-generic.png	SE98/mimes/32/text-x-generic.png	SE98/mimes/32/text-x-generic.png	a80b781c5246230a1d68c442cf3e8a2a3a342431d363c84cb0b3b6731430737c
+Up	16	16/go-up.png	SE98/actions/16/go-up.png	SE98/actions/16/go-up.png	6a1fc8eb7522bbafe856a1e8c3ac9ab1bf20818b64234bf4685785c6ae71ed7f
+Up	32	32/go-up.png	SE98/actions/32/go-up.png	SE98/actions/32/go-up.png	fad5f3e02f10b44c94059ae062865b898e6970c1ec86d28107643df4335f63a6
+New dir	16	16/folder-new.png	SE98/actions/16/folder-new.png	SE98/actions/16/folder-new.png	66b2be62d52e8caffbed12aee82d4e50ae42e9f80f64e32da105a572ab46295e
+New dir	32	32/folder-new.png	SE98/actions/32/folder-new.png	SE98/actions/32/folder-new.png	0fa2158f92110ca2aef589fd579cc21a38b7e493231b0d33a2bff2c907b888c0
+Copy	16	16/edit-copy.png	SE98/actions/16/edit-copy.png	SE98/actions/16/edit-copy.png	5d74176f9e6163a6a3a943bef75bb16038ea95db4a0b1fbd2ff7d278c4913bc6
+Copy	32	32/edit-copy.png	SE98/actions/32/edit-copy.png	SE98/actions/32/edit-copy.png	d4a5735a413ad81a1dac5509ea68cf33787034aea67152684f74c2d6463788dd
+Rename / edit	16	16/user-desktop.png	SE98/places/16/user-desktop.png	SE98/places/16/user-desktop.png	e28b8765dee77411b0607f7299775c0658aa6f19cc9fee141018097a8a13cef7
+Rename / edit	32	32/user-desktop.png	SE98/places/32/user-desktop.png	SE98/places/32/user-desktop.png	b896dc63457d94649861499ceaeb46e702db6b849b2aabc31f2ed78a4f6280ee
+Delete / remove / forget | Discard / Cancel / Close	16	16/edit-delete.png	SE98/actions/16/edit-delete.png	SE98/actions/16/edit-delete.png	294c4f8e11c0b8a44c08e9f20ad58b50aae6a991b45e69b2b39a44613d1fba84
+Delete / remove / forget | Discard / Cancel / Close	32	32/edit-delete.png	SE98/actions/32/edit-delete.png	SE98/actions/32/edit-delete.png	acf5b9bbb37852b33fdf0c1cb0f70adde73516939a689dd51c814bebc596697b
+Sort	16	16/view-sort-ascending.png	SE98/actions/16/view-sort-ascending.png	SE98/actions/16/view-sort-ascending.png	4144e886ba30a8f31034e4d5168e778d516fde0fa9b61a8888dbae6f7f722880
+Sort	32	32/view-sort-ascending.png	SE98/actions/32/view-sort-ascending.png	SE98/actions/32/view-sort-ascending.png	7087b8edbb9feb7c4ad5464257a6071d656c1018a60e74fd667be2ec41581579
+Info / properties	16	16/document-properties.png	SE98/actions/16/document-properties.png	SE98/actions/16/document-properties.png	5c7b5a256ba1b4fd04954b93a1430362d76ea82d55608086b28a0f0b11c27686
+Info / properties	32	32/document-properties.png	SE98/actions/32/document-properties.png	SE98/actions/32/document-properties.png	07066a77558637932a2bc52d6641ade7ff89a7ede2a3be9b010373fe3b388b3c
+Save / saved	16	16/document-save.png	SE98/actions/16/document-save.png	SE98/actions/16/document-save.png	4c311c9be5c8ea066f6ce2d5e7c4d18360d59335c4d438d57577daf9095dc9eb
+Save / saved	32	32/document-save.png	SE98/actions/32/document-save.png	SE98/actions/32/document-save.png	76c4796e172ca05a07081329c38a8748d82412c4d1bb39602fb3d207c5d03051
+Refresh / retry	16	16/view-refresh.png	SE98/actions/16/view-refresh.png	SE98/actions/16/view-refresh.png	1800462c35215bc744fc7d25f6ee9ba17184c01ba9fc1ec4c71ae228394204aa
+Refresh / retry	32	32/view-refresh.png	SE98/actions/32/view-refresh.png	SE98/actions/32/view-refresh.png	52bdbe2d4b8973d4408773f77d862ac31b21f97d019adb0bd19351e3bd4e738c
+Install viewer / add widget | Open app / spawn	16	16/gnome-panel-launcher.png	SE98/apps/16/gnome-panel-launcher.png	SE98/apps/16/gnome-panel-launcher.png	8f634c74257e00306b1b3d65ddbdf63479f6fd6d840e12ae8cd2e75481449d2c
+Install viewer / add widget | Open app / spawn	32	32/gnome-panel-launcher.png	SE98/apps/32/gnome-panel-launcher.png	SE98/apps/32/gnome-panel-launcher.png	d41ba6adb35602c64be48baf514fb7dfbf671f97af82fc5f9883e25c076d19d9
+Grant access / unlock	16	16/system-lock-screen.png	SE98/actions/16/system-lock-screen.png	SE98/actions/16/system-lock-screen.png	4adc7d47348153c6bf146f008a66870f2bc07109a13782bde0a9e74aff70ffbe
+Grant access / unlock	32	32/system-lock-screen.png	SE98/actions/32/system-lock-screen.png	SE98/actions/32/system-lock-screen.png	32b8233df931e5de828e1a38ba5a228b996f3e2374da32d314e152adbf1fcd58
+Home	16	16/go-home.png	SE98/actions/16/go-home.png	SE98/actions/16/go-home.png	e1d0354cab0ce569467f7f97ab5deefb159c45d75691e55806c5fd158bbe0d64
+Home	32	32/go-home.png	SE98/actions/32/go-home.png	SE98/actions/32/go-home.png	7062eb0522fad030ced6cf8fc4095a6d4388fb51d0be6fac1e14ba1ec53df19a
+Current folder / address	16	16/folder-open.png	SE98/places/16/folder-open.png	SE98/places/16/folder-open.png	c3b2bd56044a8f8d6d37c471ffa1df035cff9cdb000cd30f449cbe94ac88e863
+Current folder / address	32	32/folder-open.png	SE98/places/32/folder-open.png	SE98/places/32/folder-open.png	5d82b32cae884c0d3183a36792b78a285e48077352f9e22f9e52b4dfbff0e964
+Approve / Keep / Confirm	16	kui/16/approve.png	-	kui / original pixel art (MIT)	0df3d1a28ce984679d77e888a466da9639a95d6aded6702b5c9c7584e4a69a90
+Approve / Keep / Confirm	32	kui/32/approve.png	-	kui / original pixel art (MIT)	6375cdb9133c91427eed0c7e7765409684d927fe75ced3b97cc90b344d824100
+New / create	16	16/document-new.png	SE98/actions/16/document-new.png	SE98/actions/16/document-new.png	dc54c7a065b5789f2ee522536ca442f9a1bcd4d0b4b158f99f295a761d424f77
+New / create	32	32/document-new.png	SE98/actions/32/document-new.png	SE98/actions/32/document-new.png	aa1139adf73fc84b458c07c9fb8a3df8320c6395257779c578d0a1c7390bfdb5
+Settings / preferences	16	16/preferences-system.png	SE98/apps/16/preferences-system.png	SE98/apps/16/preferences-system.png	2537cc6e209abc285af2eb582c0e7b9c9defad94a62a224631b1cd050964b739
+Settings / preferences	32	32/preferences-system.png	SE98/apps/32/preferences-system.png	SE98/apps/32/preferences-system.png	ff55c34ef09f06f0e3528c3db8b6ab27d4b74c745ba97f084ed2e21e4dda5ca3
+Help / documentation	16	16/help-contents.png	SE98/apps/16/help-contents.png	SE98/apps/16/help-contents.png	f5a348830bec02c40ba747d9bb0cb345f579aa9cbe0e0e9e2661c9c0718049bb
+Help / documentation	32	32/help-contents.png	SE98/apps/32/help-contents.png	SE98/apps/32/help-contents.png	c92c8dc402d3c1e36eb075516d916e34f116565b4b04cb20affa159954b2af14
+Network connection	16	16/network-wired.png	SE98/devices/16/network-wired.png	SE98/devices/16/network-wired.png	60d0b64fa4e6fb81eb496b5aa5520835df03b26f3930957125e585a2483cbf66
+Network connection	32	32/network-wired.png	SE98/devices/32/network-wired.png	SE98/devices/32/network-wired.png	80b155e181849be06971759cfafbce3aa91fd2fef441ea0989b9d98c315135ac

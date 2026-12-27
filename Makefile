@@ -18,6 +18,8 @@ check: test build check-libretro
 
 .PHONY: check-libretro
 check-libretro:
+	mkdir -p build
+	python3 scripts/pack-se98.py build/se98.rgba
 	cargo build --locked -p openui-libretro
 	python3 openui-libretro/host.py "$${CARGO_TARGET_DIR:-target}/debug" --check
 
@@ -28,7 +30,8 @@ build:
 	cd kernel && cargo build --release --locked
 
 icons:
-	python3 scripts/build-carbon.py
+	mkdir -p build
+	python3 scripts/pack-se98.py build/se98.rgba
 	python3 scripts/pack-icons.py
 
 iso:
@@ -215,6 +218,7 @@ check-examples: iso
 
 .PHONY: check-desktop
 check-desktop: iso check-clock
+	python3 scripts/check-compact-assets.py
 	python3 scripts/check-start.py
 	python3 scripts/check-openui-messages.py
 	python3 scripts/check-generated.py

@@ -6,7 +6,7 @@ use super::font::CHAR_H;
 use super::typography::TextFace;
 use super::win95::{
     draw_bevel_raised, draw_bevel_sunken, draw_bevel_thin_sunken, draw_button, draw_groupbox,
-    mix_color, ChromeStyle, Win95Palette,
+    ChromeStyle, Win95Palette,
 };
 use super::{Framebuffer, Rect};
 
@@ -15,87 +15,123 @@ pub mod compact {
     use super::{Rect, Win95Palette};
 
     pub const UNIT: i32 = 4;
-    pub const MENU_WIDTH: i32 = 288;
-    pub const MENU_ROW: i32 = 28;
-    pub const SHORTCUT_PITCH: i32 = 76;
-    pub const TITLE_HEIGHT: i32 = 28;
-    pub const TASKBAR_HEIGHT: i32 = 36;
+    pub const MENU_WIDTH: i32 = 206;
+    pub const MENU_ROW: i32 = 23;
+    pub const SHORTCUT_PITCH: i32 = 65;
+    pub const TITLE_HEIGHT: i32 = 22;
+    pub const TASKBAR_HEIGHT: i32 = 30;
     pub const STATUS_HEIGHT: i32 = 20;
     pub const TAB_HEIGHT: i32 = 24;
-    pub const TAB_MIN_WIDTH: i32 = 68;
+    pub const TAB_MIN_WIDTH: i32 = 64;
     pub const TAB_LABEL_PAD: i32 = 10;
-    pub const TAB_PAGE_INSET: i32 = 10;
+    pub const TAB_PAGE_INSET: i32 = 12;
     pub const TAB_PAGE_EXTRA: i32 = 22;
     pub const CELL_PAD_Y: i32 = 2;
     pub const TABLE_HEADER_END: i32 = 22;
     pub const TABLE_ROWS_Y: i32 = TABLE_HEADER_END + CELL_PAD_Y;
     pub const TABLE_BOTTOM_PAD: i32 = 4;
-    pub const ACTION_HEIGHT: i32 = 28;
+    pub const ACTION_HEIGHT: i32 = 24;
     pub const ACTION_WIDTH: i32 = 88;
     pub const ACTION_GAP: i32 = 2 * UNIT;
     pub const DIALOG_PAD: i32 = 12;
-    // 31 px of chrome, 23 px resize clearance, then header, field,
-    // one full feedback line, action row and the gap between them.
-    pub const RUN_MIN_HEIGHT: i32 = 184;
+    pub const RUN_MIN_HEIGHT: i32 = 172;
 
     /// Reclaim outer margins before shrinking System. Run must keep its
     /// feedback line even on a 600 px tall screen with a visible taskbar.
     pub fn initial_windows(height: i32, width: i32, preferred: i32, minimum: i32) -> (Rect, Rect) {
-        let room = height - RUN_MIN_HEIGHT;
-        let gap = if room < minimum + DIALOG_PAD { ACTION_GAP } else { DIALOG_PAD };
+        let run_h = if height < 620 { 184 } else { RUN_MIN_HEIGHT };
+        let room = height - run_h;
+        let gap = if room < minimum + DIALOG_PAD {
+            ACTION_GAP
+        } else {
+            DIALOG_PAD
+        };
         let system_h = (room - gap).clamp(minimum, preferred);
-        let top = (room - gap - system_h).clamp(0, 24);
+        let top = (room - gap - system_h).clamp(0, 20);
         let system = Rect::new(116, top, width, system_h);
-        let run = Rect::new(system.x, (top + system_h + gap).min(room).max(0), width, RUN_MIN_HEIGHT);
+        let run = Rect::new(
+            system.x,
+            (top + system_h + gap).min(room).max(0),
+            600,
+            run_h,
+        );
         (system, run)
     }
 
-    pub const SELECTION: u32 = 0xB9E4DB;
-    pub const HOVER: u32 = 0xD5EEE8;
-    pub const PRESS: u32 = 0x9BD6CA;
-    pub const DIVIDER: u32 = 0xBACDCC;
-    pub const ACCENT: u32 = 0x006C65;
-    pub const FOCUS: i32 = 2;
+    pub const TASK_HEIGHT: i32 = 23;
+    pub const SELECTION: u32 = 0x006B68;
+    pub const HOVER: u32 = 0x475055;
+    pub const PRESS: u32 = 0x303438;
+    pub const DIVIDER: u32 = 0x212427;
+    pub const ACCENT: u32 = SELECTION;
+    pub const BRIGHT: u32 = 0x32D4C2;
+    pub const FOCUS: i32 = 1;
 
     /// Allocate the last complete line to a count when data is clipped.
     pub fn table_rows(total: usize, height: i32, row_height: i32) -> (usize, bool) {
         let capacity = ((height - TABLE_ROWS_Y - TABLE_BOTTOM_PAD).max(0) / row_height) as usize;
         let overflow = total > capacity.min(5);
-        let rows = total.min(5).min(capacity.saturating_sub(usize::from(overflow)));
+        let rows = total
+            .min(5)
+            .min(capacity.saturating_sub(usize::from(overflow)));
         (rows, overflow && capacity > 0)
     }
 
-    pub(in crate::gfx) fn chrome_palette(base: Win95Palette) -> Win95Palette {
+    pub(in crate::gfx) fn chrome_palette(_base: Win95Palette) -> Win95Palette {
         Win95Palette {
-            desktop: 0x126864,
-            face: 0xDFE9E8,
-            light: 0xEDF3F2,
-            field_bg: 0xFFFFFF,
-            shadow: 0x748A8C,
-            dark_shadow: 0x475F62,
-            title_active_l: 0x254B50,
-            title_inactive_l: 0xD5E2E1,
-            title_inactive_text: 0x475F62,
-            title_text: 0xF6FCFA,
+            desktop: 0x1A3033,
+            face: 0x373B3F,
+            light: 0x53595F,
+            highlight: 0x777F85,
+            field_bg: 0x14181B,
+            shadow: DIVIDER,
+            dark_shadow: 0x0C0E10,
+            title_active_l: ACCENT,
+            title_active_r: ACCENT,
+            title_inactive_l: 0x2A2E32,
+            title_inactive_r: 0x2A2E32,
+            title_inactive_text: 0xC1C8CC,
+            title_text: 0xF3F5F6,
             accent: ACCENT,
-            text: 0x172F33,
-            muted: 0x475F62,
-            ok: 0x236542,
-            warn: 0x875100,
-            err: 0xA03535,
-            ..base
+            text: 0xF3F5F6,
+            muted: 0xC1C8CC,
+            ok: BRIGHT,
+            warn: 0xF3F5F6,
+            err: 0xF3F5F6,
         }
     }
+}
 
-    pub(super) fn content_palette(base: Win95Palette) -> Win95Palette {
-        let chrome = chrome_palette(base);
-        Win95Palette {
-            face: chrome.light,
-            light: chrome.face,
-            ..chrome
+#[derive(Clone, Copy)]
+pub enum Bevel {
+    Raised,
+    Container,
+    Recess,
+    Held,
+    Shallow,
+    Lift,
+    Flat,
+}
+
+fn luminance(color: u32) -> f32 {
+    let channel = |shift: u32| {
+        let v = ((color >> shift) & 255) as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            libm::powf((v + 0.055) / 1.055, 2.4)
         }
-    }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
 
+fn blend(a: u32, b: u32, percent: u32) -> u32 {
+    let c = |shift: u32| {
+        let x = (a >> shift) & 255;
+        let y = (b >> shift) & 255;
+        (x * (100 - percent) + y * percent + 50) / 100
+    };
+    c(16) << 16 | c(8) << 8 | c(0)
 }
 
 /// Right-aligned, equal-height dialog actions. The row can shrink without overlap.
@@ -138,14 +174,20 @@ pub fn compact_tab_rects<'a>(
     minimum: i32,
 ) -> Vec<Rect> {
     let preferred: Vec<i32> = labels
-        .map(|label| (face.measure(label, false) + 2 * label_pad).max(minimum))
+        .map(|label| {
+            (face.measure(label, false).max(face.measure(label, true)) + 2 * label_pad).max(minimum)
+        })
         .collect();
-    let total: i32 = preferred.iter().sum();
+    compact_tab_widths(bounds, &preferred)
+}
+
+pub fn compact_tab_widths(bounds: Rect, preferred: &[i32]) -> Vec<Rect> {
+    let total: i32 = preferred.iter().sum::<i32>().max(1);
     let available = bounds.w.min(total).max(0);
     let mut end = 0;
     let mut preferred_end = 0;
     preferred
-        .into_iter()
+        .iter()
         .map(|width| {
             preferred_end += width;
             // Round cumulative edges so the row stays contiguous at narrow widths.
@@ -208,7 +250,7 @@ impl ControlStyle {
     pub fn new(style: ChromeStyle, mut palette: Win95Palette) -> Self {
         let compact = style == ChromeStyle::Compact;
         if compact && palette == Win95Palette::default() {
-            palette = compact::content_palette(palette);
+            palette = compact::chrome_palette(palette);
         }
         Self { compact, palette }
     }
@@ -217,33 +259,110 @@ impl ControlStyle {
         self.compact
     }
 
-    pub fn selection(self) -> u32 {
-        self.tint(compact::SELECTION, 49)
+    fn charcoal(self) -> bool {
+        self.compact && self.palette == compact::chrome_palette(Win95Palette::default())
     }
 
-    fn tint(self, token: u32, strength: i32) -> u32 {
-        let p = self.palette;
-        if self.compact && (p == compact::content_palette(Win95Palette::default())
-            || p == compact::chrome_palette(Win95Palette::default())) {
-            token
+    fn role(self, default: u32, custom: u32) -> u32 {
+        if self.charcoal() {
+            default
         } else {
-            mix_color(p.face, p.accent, strength)
+            custom
         }
     }
 
+    pub fn selection(self) -> u32 {
+        self.palette.accent
+    }
+    pub fn bright(self) -> u32 {
+        self.role(compact::BRIGHT, self.palette.accent)
+    }
+    pub fn plot(self) -> u32 {
+        self.role(0x080C0E, self.palette.field_bg)
+    }
+    pub fn grid(self) -> u32 {
+        self.role(0x243639, self.palette.shadow)
+    }
+    pub fn disabled(self) -> u32 {
+        self.role(0x9BA3A9, blend(self.palette.face, self.palette.text, 43))
+    }
+    pub fn checked(self) -> u32 {
+        self.role(0x27514F, blend(self.palette.face, self.palette.accent, 36))
+    }
     pub fn hover(self) -> u32 {
-        self.tint(compact::HOVER, 28)
+        self.role(
+            compact::HOVER,
+            blend(self.palette.face, self.palette.accent, 12),
+        )
     }
-
     pub fn press(self) -> u32 {
-        self.tint(compact::PRESS, 80)
+        self.role(
+            compact::PRESS,
+            blend(self.palette.face, self.palette.accent, 24),
+        )
     }
 
-    pub fn row(self, fb: &mut Framebuffer, r: Rect, base: u32, selected: bool, state: ControlState) {
+    fn contrast_ink(self, ink: u32, fill: u32, required: f32) -> u32 {
+        if !self.compact || self.charcoal() {
+            return ink;
+        }
+        let a = luminance(ink) + 0.05;
+        let b = luminance(fill) + 0.05;
+        if a.max(b) >= required * a.min(b) {
+            ink
+        } else if b * b > 0.0525 {
+            0
+        } else {
+            0xffffff
+        }
+    }
+
+    pub fn legible(self, ink: u32, fill: u32) -> u32 {
+        self.contrast_ink(ink, fill, 4.5)
+    }
+
+    fn ring(fb: &mut Framebuffer, r: Rect, near: u32, far: u32) {
+        if r.w < 2 || r.h < 2 {
+            return;
+        }
+        fb.fill_rect(r.x, r.y, r.w - 1, 1, near);
+        fb.fill_rect(r.x, r.y, 1, r.h - 1, near);
+        fb.fill_rect(r.x, r.y + r.h - 1, r.w, 1, far);
+        fb.fill_rect(r.x + r.w - 1, r.y, 1, r.h, far);
+    }
+
+    pub fn bevel(self, fb: &mut Framebuffer, r: Rect, kind: Bevel, fill: u32) {
+        use Bevel::*;
+        let p = self.palette;
+        let (h, l, s, k) = (p.highlight, p.light, p.shadow, p.dark_shadow);
+        fb.fill_rect(r.x, r.y, r.w, r.h, fill);
+        let (near, far, inner) = match kind {
+            Raised => (h, k, Some((l, s))),
+            Container => (l, k, Some((h, s))),
+            Recess => (s, h, Some((k, l))),
+            Held => (k, h, Some((s, l))),
+            Shallow => (s, h, None),
+            Lift => (h, s, None),
+            Flat => return,
+        };
+        Self::ring(fb, r, near, far);
+        if let Some((a, b)) = inner {
+            Self::ring(fb, Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2), a, b);
+        }
+    }
+
+    pub fn row(
+        self,
+        fb: &mut Framebuffer,
+        r: Rect,
+        base: u32,
+        selected: bool,
+        state: ControlState,
+    ) {
         let fill = if state.disabled {
             base
         } else if state.pressed {
-            self.press()
+            self.checked()
         } else if selected {
             self.selection()
         } else if state.hovered {
@@ -251,30 +370,55 @@ impl ControlStyle {
         } else {
             base
         };
-        fb.fill_rect(r.x, r.y, r.w, r.h, fill);
-        self.focus(fb, r, state);
+        self.bevel(fb, r, Bevel::Flat, fill);
+        self.focus_on(fb, r, state, fill);
     }
 
     pub fn ink(self, disabled: bool) -> u32 {
-        let p = self.palette;
         if self.compact && disabled {
-            mix_color(p.face, p.text, 110)
+            self.disabled()
         } else {
-            p.text
+            self.palette.text
         }
     }
 
-    fn plate(self, fb: &mut Framebuffer, r: Rect, fill: u32, border: u32) {
-        fb.fill_rect(r.x, r.y, r.w, r.h, fill);
-        fb.stroke_rect(r.x, r.y, r.w, r.h, border);
+    pub fn focus(self, fb: &mut Framebuffer, r: Rect, state: ControlState) {
+        self.focus_on(fb, r, state, self.palette.face);
     }
 
-    pub fn focus(self, fb: &mut Framebuffer, r: Rect, state: ControlState) {
-        if self.compact && state.focused && !state.disabled && r.w > 5 && r.h > 5 {
-            let width = if r.h < CHAR_H + 4 { 1 } else { compact::FOCUS };
-            for i in 0..width {
-                fb.stroke_rect(r.x + i, r.y + i, r.w - 2 * i, r.h - 2 * i, self.palette.accent);
+    pub fn focus_on(self, fb: &mut Framebuffer, r: Rect, state: ControlState, fill: u32) {
+        if !self.compact || !state.focused || state.disabled || r.w < 9 || r.h < 9 {
+            return;
+        }
+        let ink = if fill == self.selection() || fill == self.checked() {
+            self.palette.text
+        } else {
+            self.bright()
+        };
+        let ink = self.contrast_ink(ink, fill, 3.0);
+        for x in 3..r.w - 3 {
+            for y in [3, r.h - 4] {
+                if (x + y) % 2 == 0 {
+                    fb.put_pixel(r.x + x, r.y + y, ink);
+                }
             }
+        }
+        for y in 4..r.h - 4 {
+            for x in [3, r.w - 4] {
+                if (x + y) % 2 == 0 {
+                    fb.put_pixel(r.x + x, r.y + y, ink);
+                }
+            }
+        }
+    }
+
+    fn button_face(self, state: ControlState) -> (Bevel, u32) {
+        if !state.disabled && state.pressed {
+            (Bevel::Held, self.press())
+        } else if !state.disabled && state.hovered {
+            (Bevel::Raised, self.hover())
+        } else {
+            (Bevel::Raised, self.palette.face)
         }
     }
 
@@ -301,57 +445,36 @@ impl ControlStyle {
             return;
         }
 
-        let (fill, border) = if state.disabled {
-            (p.face, mix_color(p.face, p.shadow, 110))
+        let (kind, fill) = self.button_face(state);
+        let primary = role == ButtonRole::Primary && !state.disabled;
+        let face = if primary {
+            Self::ring(fb, r, p.dark_shadow, p.dark_shadow);
+            Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2)
         } else {
-            match role {
-                ButtonRole::Normal if state.pressed => (self.press(), p.accent),
-                ButtonRole::Normal if state.hovered => (self.hover(), p.accent),
-                ButtonRole::Normal => (p.field_bg, p.shadow),
-                ButtonRole::Primary => {
-                    let fill = if state.pressed {
-                        mix_color(p.accent, 0, 54)
-                    } else if state.hovered {
-                        mix_color(p.accent, p.text, 48)
-                    } else {
-                        p.accent
-                    };
-                    (fill, p.accent)
-                }
-                ButtonRole::Destructive => {
-                    let amount = if state.pressed { 60 } else if state.hovered { 32 } else { 10 };
-                    (mix_color(p.field_bg, p.err, amount), p.err)
-                }
-            }
+            r
         };
-        self.plate(fb, r, fill, border);
-        self.focus(fb, r, state);
-        if state.focused && !state.disabled && role == ButtonRole::Primary && r.w > 8 && r.h >= 20 {
-            fb.stroke_rect(r.x + 2, r.y + 2, r.w - 4, r.h - 4, p.field_bg);
-        }
+        self.bevel(fb, face, kind, fill);
         let bold = !state.disabled && role != ButtonRole::Normal;
         let avail = (r.w - 12).max(0);
-        let shown = fb.text_width(label, bold);
-        let ink = match role {
-            _ if state.disabled => self.ink(true),
-            ButtonRole::Primary => p.field_bg,
-            ButtonRole::Destructive => p.err,
-            ButtonRole::Normal => p.text,
-        };
-        fb.draw_text_clipped(
-            r.x + (r.w - shown.min(avail)) / 2,
-            fb.text_face().center_line(r.y, r.h),
-            avail,
-            label,
-            ink,
-            bold,
-        );
+        let shown = fb.text_width(label, bold).min(avail);
+        let shift = i32::from(state.pressed && !state.disabled);
+        if r.h >= CHAR_H {
+            fb.draw_text_clipped(
+                r.x + (r.w - shown) / 2 + shift,
+                fb.text_face().center_line(r.y, r.h) + shift,
+                avail,
+                label,
+                self.legible(self.ink(state.disabled), fill),
+                bold,
+            );
+        }
+        self.focus_on(fb, r, state, fill);
     }
 
     pub fn well(self, fb: &mut Framebuffer, r: Rect, fill: u32) {
         let p = self.palette;
         if self.compact {
-            self.plate(fb, r, fill, p.shadow);
+            self.bevel(fb, r, Bevel::Recess, fill);
         } else {
             draw_bevel_sunken(fb, r, &p);
             fb.fill_rect(r.x + 2, r.y + 2, r.w - 4, r.h - 4, fill);
@@ -364,16 +487,18 @@ impl ControlStyle {
             fb,
             r,
             if self.compact && state.disabled {
-                p.light
+                self.press()
             } else {
                 p.field_bg
             },
         );
         if self.compact && !state.disabled {
+            let inner = Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
             if state.focused {
-                self.focus(fb, r, state);
+                let c = self.contrast_ink(self.bright(), p.field_bg, 3.0);
+                Self::ring(fb, inner, c, c);
             } else if state.hovered {
-                fb.stroke_rect(r.x, r.y, r.w, r.h, p.dark_shadow);
+                Self::ring(fb, inner, p.dark_shadow, p.highlight);
             }
         }
     }
@@ -381,7 +506,7 @@ impl ControlStyle {
     pub fn panel(self, fb: &mut Framebuffer, r: Rect) {
         let p = self.palette;
         if self.compact {
-            self.plate(fb, r, p.face, p.shadow);
+            self.bevel(fb, r, Bevel::Raised, p.face);
         } else {
             draw_bevel_raised(fb, r, &p);
         }
@@ -389,15 +514,8 @@ impl ControlStyle {
 
     pub fn rule(self, fb: &mut Framebuffer, x: i32, y: i32, width: i32) {
         let p = self.palette;
-        let ink = if self.compact && p == compact::content_palette(Win95Palette::default()) {
-            compact::DIVIDER
-        } else {
-            p.shadow
-        };
-        fb.fill_rect(x, y, width, 1, ink);
-        if !self.compact {
-            fb.fill_rect(x, y + 1, width, 1, p.highlight);
-        }
+        fb.fill_rect(x, y, width, 1, p.shadow);
+        fb.fill_rect(x, y + 1, width, 1, p.highlight);
     }
 
     pub fn group(self, fb: &mut Framebuffer, r: Rect, label: &str) {
@@ -407,15 +525,9 @@ impl ControlStyle {
         } else if label.is_empty() {
             self.rule(fb, r.x + 10, r.y + 4, r.w - 20);
         } else {
-            let width = (r.w - 20).max(0);
-            fb.draw_text_clipped(r.x + 10, r.y, width, label, p.text, true);
-            let rule_start = (fb.text_width(label, true) + 10).min(width);
-            self.rule(
-                fb,
-                r.x + 10 + rule_start,
-                r.y + CHAR_H / 2,
-                width - rule_start,
-            );
+            fb.draw_text_clipped(r.x, r.y, r.w, label, self.legible(p.text,p.face), true);
+            let start = (fb.text_width(label, true) + 12).min(r.w);
+            self.rule(fb, r.x + start, r.y + 7, r.w - start);
         }
     }
 
@@ -425,7 +537,7 @@ impl ControlStyle {
         rect: Rect,
         label: &str,
         selected: bool,
-        last: bool,
+        _last: bool,
         state: ControlState,
         label_pad: i32,
     ) {
@@ -433,36 +545,48 @@ impl ControlStyle {
             return;
         }
         let p = self.palette;
-        let fill = if state.pressed {
-            self.press()
-        } else if selected {
-            p.face
-        } else if state.hovered {
-            self.hover()
+        let drop = if selected { 0 } else { 2 };
+        let r = Rect::new(rect.x, rect.y + drop, rect.w, rect.h - drop);
+        let (kind, fill) = if selected {
+            (Bevel::Raised, p.face)
+        } else if state.disabled || !(state.pressed || state.hovered) {
+            (Bevel::Raised, self.press())
         } else {
-            p.light
+            self.button_face(state)
         };
-        let right_border = i32::from(last);
-        fb.fill_rect(rect.x, rect.y, rect.w, rect.h, fill);
-        fb.fill_rect(rect.x, rect.y, rect.w, 1, p.shadow);
-        fb.fill_rect(rect.x, rect.y + 1, 1, rect.h - 1, p.shadow);
-        if last {
-            fb.fill_rect(rect.x + rect.w - 1, rect.y + 1, 1, rect.h - 1, p.shadow);
-        }
-        if selected {
-            fb.fill_rect(rect.x, rect.y, rect.w, 2, p.accent);
-            let seam_width = rect.w - 1 - right_border;
-            fb.fill_rect(rect.x + 1, rect.y + rect.h, seam_width, 1, p.face);
-        }
-        self.focus(fb, rect, state);
+        // The page is already painted. Inactive tabs end above its top edge.
+        // The active tab spans both rows of the edge, with no bottom bevel.
+        let visible = if selected {
+            r
+        } else {
+            Rect::new(r.x, r.y, r.w, compact::TAB_PAGE_EXTRA - drop)
+        };
+        let parent = fb.clip();
+        let Some(clip) = parent.map_or(Some(visible), |c| c.intersect(visible)) else {
+            return;
+        };
+        fb.set_clip(Some(clip));
+        // Place both bottom strokes outside the clip so the sides stay vertical.
+        self.bevel(fb, Rect { h: visible.h + 2, ..visible }, kind, fill);
+        fb.set_clip(parent);
+        let ink = if state.disabled {
+            self.disabled()
+        } else if selected || state.hovered || state.pressed {
+            p.text
+        } else {
+            p.muted
+        };
+        let pad = label_pad.min((r.w - 4).max(0) / 2);
+        let w = (r.w - 2 * pad).max(0);
         fb.draw_text_clipped(
-            rect.x + label_pad,
-            fb.text_face().center_line(rect.y, rect.h),
-            rect.w - 2 * label_pad,
+            r.x + (r.w - fb.text_width(label, selected).min(w)) / 2,
+            r.y + 3,
+            w,
             label,
-            p.text,
-            false,
+            self.legible(ink, fill),
+            selected,
         );
+        self.focus_on(fb, r, state, fill);
     }
 
     pub fn classic_tab(
@@ -488,17 +612,20 @@ impl ControlStyle {
         );
     }
 
-    pub fn table_header(self, fb: &mut Framebuffer, r: Rect, last: bool) {
-        let p = self.palette;
-        if self.compact {
-            fb.fill_rect(r.x, r.y, r.w, r.h, p.face);
-            fb.fill_rect(r.x, r.y + r.h - 1, r.w, 1, p.shadow);
-            if !last {
-                fb.fill_rect(r.x + r.w - 1, r.y, 1, r.h - 1, p.shadow);
-            }
-        } else {
-            draw_bevel_raised(fb, r, &p);
+    pub fn table_header(self, fb: &mut Framebuffer, r: Rect, _last: bool) {
+        self.panel(fb, r);
+    }
+
+    pub fn plot_well(self, fb: &mut Framebuffer, r: Rect) -> Rect {
+        self.well(fb, r, self.plot());
+        let area = Rect::new(r.x + 3, r.y + 3, (r.w - 6).max(0), (r.h - 6).max(0));
+        for x in (0..area.w).step_by(16) {
+            fb.fill_rect(area.x + x, area.y, 1, area.h, self.grid());
         }
+        for y in (0..area.h).step_by(16) {
+            fb.fill_rect(area.x, area.y + y, area.w, 1, self.grid());
+        }
+        area
     }
 
     pub fn plot_samples(
@@ -526,10 +653,10 @@ impl ControlStyle {
 
     pub fn progress(self, fb: &mut Framebuffer, r: Rect, fraction: f64) {
         let p = self.palette;
-        let fill = ((r.w - 4).max(0) as f64 * fraction) as i32;
+        let fill = ((r.w - 4).max(0) as f64 * fraction.clamp(0.0, 1.0)) as i32;
         if self.compact {
-            self.plate(fb, r, p.light, p.shadow);
-            fb.fill_rect(r.x + 2, r.y + 2, fill, r.h - 4, p.accent);
+            self.well(fb, r, p.field_bg);
+            fb.fill_rect(r.x + 2, r.y + 2, fill, r.h - 4, self.bright());
         } else {
             draw_bevel_sunken(fb, r, &p);
             for x in (0..fill).step_by(10) {
@@ -541,27 +668,29 @@ impl ControlStyle {
     pub fn slider(self, fb: &mut Framebuffer, track: Rect, thumb: Rect, state: ControlState) {
         let p = self.palette;
         if self.compact {
-            self.plate(fb, track, p.light, p.shadow);
-            if !state.disabled {
-                let amount = (thumb.x + thumb.w / 2 - track.x - 1).clamp(0, track.w - 2);
-                fb.fill_rect(track.x + 1, track.y + 1, amount, track.h - 2, p.accent);
-            }
-            let fill = if state.disabled {
-                p.light
-            } else if state.pressed {
-                self.press()
-            } else if state.hovered {
-                self.hover()
-            } else {
-                p.field_bg
-            };
-            let border = if state.disabled {
-                p.shadow
-            } else {
-                p.dark_shadow
-            };
-            self.plate(fb, thumb, fill, border);
-            self.focus(fb, thumb, state);
+            self.well(fb, track, p.field_bg);
+            let amount = (thumb.x + thumb.w / 2 - track.x - 2).clamp(0, (track.w - 4).max(0));
+            fb.fill_rect(
+                track.x + 2,
+                track.y + 2,
+                amount,
+                track.h - 4,
+                if state.disabled {
+                    self.disabled()
+                } else {
+                    self.bright()
+                },
+            );
+            let (kind, fill) = self.button_face(state);
+            self.bevel(fb, thumb, kind, fill);
+            let x = thumb.x + thumb.w / 2;
+            fb.fill_rect(x - 1, thumb.y + 6, 1, 8, p.shadow);
+            fb.fill_rect(x, thumb.y + 6, 1, 8, p.highlight);
+            self.focus(
+                fb,
+                Rect::new(track.x, thumb.y - 2, track.w, thumb.h + 4),
+                state,
+            );
         } else {
             draw_bevel_thin_sunken(fb, track, &p);
             for i in 0..=10 {
@@ -580,33 +709,34 @@ impl ControlStyle {
     pub fn checkbox(self, fb: &mut Framebuffer, r: Rect, checked: bool, state: ControlState) {
         let p = self.palette;
         if self.compact {
-            let fill = if state.pressed {
+            let fill = if state.disabled {
+                p.face
+            } else if state.pressed {
                 self.press()
-            } else if checked {
-                self.selection()
             } else if state.hovered {
-                self.hover()
+                p.title_inactive_l
             } else {
                 p.field_bg
             };
-            let border = if state.disabled {
-                p.shadow
-            } else if state.focused {
-                p.accent
-            } else if state.hovered {
-                p.dark_shadow
-            } else {
-                p.shadow
-            };
-            self.plate(fb, r, if state.disabled { p.light } else { fill }, border);
+            self.well(fb, r, fill);
         } else {
             self.well(fb, r, p.field_bg);
         }
         if checked {
-            let ink = self.ink(state.disabled);
+            let ink = if self.compact && !state.disabled {
+                self.bright()
+            } else {
+                self.ink(state.disabled)
+            };
             for dy in 0..2 {
                 fb.draw_line(r.x + 3, r.y + 6 + dy, r.x + 6, r.y + 9 + dy, ink);
-                fb.draw_line(r.x + 6, r.y + 9 + dy, r.x + 11, r.y + 4 + dy, ink);
+                fb.draw_line(
+                    r.x + 6,
+                    r.y + 9 + dy,
+                    r.x + 11,
+                    r.y + (if self.compact { 3 } else { 4 }) + dy,
+                    ink,
+                );
             }
         }
     }

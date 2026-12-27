@@ -40,9 +40,9 @@ def visible(pixels, text):
     # Match Compact glyphs at any position in the window body. Only test
     # opaque strokes and clear gaps, independent of the intermediate shades.
     width = 720
-    mask = pixels[1::3].translate(bytes(i < 155 for i in range(256)))
-    for weight in ("regular", "semibold"):
-        atlas = Path(f"assets/fonts/compact-ui/{weight}.atlas").read_bytes()
+    mask = pixels[1::3].translate(bytes(i > 155 for i in range(256)))
+    for weight in ("regular", "bold"):
+        atlas = Path(f"assets/fonts/helvetica/{weight}.atlas").read_bytes()
         count, baseline, height = struct.unpack_from("<HBB", atlas)
         rows = [bytearray(width) for _ in range(height)]
         pen = 0

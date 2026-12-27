@@ -123,6 +123,8 @@ pub(super) struct OsWindow {
     pub fit_content: bool,
     pub auto_place: bool,
     pub borderless: bool,
+    // Compact clients that draw native bitmap controls request a 1:1 canvas.
+    pub native_canvas: Option<[i32; 2]>,
 }
 
 impl OsWindow {
@@ -153,6 +155,7 @@ impl OsWindow {
             fit_content: false,
             auto_place: true,
             borderless: false,
+            native_canvas: None,
         }
     }
 

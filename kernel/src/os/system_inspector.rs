@@ -12,8 +12,8 @@ use crate::{
     arch::{pic_pit, smp},
     drivers::{ac97, i219, intel_gpu, ps2::KeyEvent, rtc, xhci},
     gfx::{
-        controls::{compact, compact_tab_rects, ButtonRole, ControlState, ControlStyle},
-        lighten, Framebuffer, Rect,
+        controls::{compact, compact_tab_widths, ButtonRole, ControlState, ControlStyle},
+        Framebuffer, Rect,
     },
     mm::allocator,
     net, task,
@@ -23,13 +23,13 @@ use crate::{
 use super::{desktop::NativeControls, state::KernelState, KuiOs};
 
 pub(super) const MIN_HEIGHT: i32 = 370;
-pub(super) const WINDOW_HEIGHT: i32 = 426;
-pub(super) const WINDOW_WIDTH: i32 = 600;
+pub(super) const WINDOW_HEIGHT: i32 = 380;
+pub(super) const WINDOW_WIDTH: i32 = 592;
 const TABLE_KEY: &str = "@system-table";
 const PAGE_LABELS: [&str; 6] = ["General", "Processes", "Network", "Hardware", "Widgets", "Clock"];
 const COL_PAD: i32 = 8;
 const NARROW_COL_PAD: i32 = 5;
-const INSET: i32 = 10;
+const TAB_WIDTHS: [i32; PAGE_LABELS.len()] = [78, 88, 78, 84, 76, 64];
 const DETAIL_HEIGHT: i32 = 36;
 const WIDGET_DETAIL_HEIGHT: i32 = 52;
 const ROW_GUTTER: i32 = 8;
@@ -185,11 +185,13 @@ impl Column {
 }
 
 fn title(fb: &mut Framebuffer, style: ControlStyle, bounds: Rect, y: i32, text: &str) {
-    fb.draw_text_clipped(bounds.x, y, bounds.w, text, style.palette.text, true);
+    let p = style.palette;
+    fb.draw_text_clipped(bounds.x, y, bounds.w, text, style.legible(p.text, p.face), true);
 }
 
 fn line(fb: &mut Framebuffer, style: ControlStyle, bounds: Rect, y: i32, text: &str) {
-    fb.draw_text_clipped(bounds.x, y, bounds.w, text, style.palette.muted, false);
+    let p = style.palette;
+    fb.draw_text_clipped(bounds.x, y, bounds.w, text, style.legible(p.muted, p.face), false);
 }
 
 fn properties(
@@ -209,13 +211,13 @@ fn properties(
     let row_h = fb.text_face().line_height() + 3;
     for (i, (label, value)) in rows.iter().enumerate() {
         let y = y + i as i32 * row_h;
-        fb.draw_text_clipped(bounds.x, y, label_width, label, style.palette.muted, false);
+        line(fb, style, Rect::new(bounds.x, y, label_width, row_h), y, label);
         fb.draw_text_clipped(
             bounds.x + label_width + gap,
             y,
             bounds.w - label_width - gap,
             value,
-            style.palette.text,
+            style.legible(style.palette.text, style.palette.face),
             false,
         );
     }
@@ -230,9 +232,10 @@ fn actions(
     let gap = compact::ACTION_GAP;
     let total_gap = gap * buttons.len().saturating_sub(1) as i32;
     let available = (bounds.w - total_gap).max(0);
+    let minimum = if buttons.len() == 2 { 96 } else { 64 };
     let widths: Vec<_> = buttons
         .iter()
-        .map(|(label, _, _)| (fb.text_width(label, false) + 20).max(66))
+        .map(|(label, _, _)| (fb.text_width(label, false) + 16).max(minimum))
         .collect();
     let natural = widths.iter().sum::<i32>();
     let mut x = bounds.x;
@@ -262,26 +265,24 @@ fn draw_table(
     list: &mut ListState,
     columns: &[Column],
     rows: &[Row],
+    active: bool,
 ) {
     let style = controls.style;
     let p = style.palette;
     let row_h = fb.text_face().line_height() + 2 * compact::CELL_PAD_Y;
     let nav_h = compact::ACTION_HEIGHT;
-    let count_h = row_h + nav_h;
-    let visible = ((bounds.h - count_h - 2) / row_h).max(0) as usize;
+    // Include both recessed edges and the gap before the page controls.
+    let visible = ((bounds.h - nav_h - 6) / row_h - 1).max(0) as usize;
     list.refresh(rows, visible);
     let table = Rect::new(
         bounds.x,
         bounds.y,
         bounds.w,
-        (1 + row_h * (1 + visible as i32)).min(bounds.h).max(0),
+        (4 + row_h * (1 + visible as i32)).min(bounds.h).max(0),
     );
-    let header = Rect::new(table.x + 1, table.y + 1, table.w - 2, row_h);
+    let header = Rect::new(table.x + 2, table.y + 2, table.w - 4, row_h);
     let focused = controls.input.focus == Some(TABLE_KEY);
     style.well(fb, table, p.field_bg);
-    if focused {
-        fb.stroke_rect(table.x, table.y, table.w, table.h, p.accent);
-    }
     if !rows.is_empty() {
         controls.add(
             fb,
@@ -299,7 +300,7 @@ fn draw_table(
     };
     let mut base = Vec::new();
     for (i, column) in columns.iter().enumerate() {
-        let label = fb.text_width(column.label, true);
+        let label = fb.text_width(column.label, false);
         let content = if column.right {
             rows.iter()
                 .map(|row| fb.text_width(&row.cells[i], false) + 2 * pad)
@@ -335,28 +336,41 @@ fn draw_table(
         };
         let cell = Rect::new(x, header.y, w, row_h);
         style.table_header(fb, cell, last);
-        table_label(fb, cell, column.label, column.right, p.text, true, pad);
+        table_label(fb, cell, column.label, column.right, style.legible(p.text, p.face), pad);
         cells.push(cell);
         x += w;
     }
 
+    let mut row_focused = false;
     for (i, row) in rows.iter().enumerate().skip(list.first).take(visible) {
         let y = header.y + row_h * (1 + (i - list.first) as i32);
         let r = Rect::new(header.x, y, header.w, row_h);
         let selected = list.selected.as_ref() == Some(&row.key);
         let state = controls.input.state(fb, r, TABLE_KEY, false);
-        let base = if i % 2 == 1 { lighten(p.field_bg, -8) } else { p.field_bg };
-        style.row(fb, r, base, selected, ControlState { focused: selected && focused, ..state });
+        let fill = if state.pressed {
+            style.checked()
+        } else if selected {
+            if active { style.selection() } else { p.light }
+        } else if state.hovered {
+            style.hover()
+        } else {
+            p.field_bg
+        };
+        fb.fill_rect(r.x, r.y, r.w, r.h, fill);
+        let ink = style.legible(p.text, fill);
         for ((cell, column), value) in cells.iter().zip(columns).zip(&row.cells) {
             table_label(
                 fb,
                 Rect::new(cell.x, y, cell.w, row_h),
                 value,
                 column.right,
-                p.text,
-                false,
+                ink,
                 pad,
             );
+        }
+        if selected && focused {
+            style.focus_on(fb, r, state, fill);
+            row_focused = true;
         }
         controls.add(
             fb,
@@ -366,10 +380,18 @@ fn draw_table(
         );
     }
 
+    if focused && !row_focused {
+        style.focus_on(fb, table, ControlState { focused, ..Default::default() }, p.field_bg);
+    }
+    if rows.is_empty() && visible > 0 {
+        let row = Rect::new(header.x, header.y + row_h, header.w, row_h);
+        table_label(fb, row, "No rows", false, style.legible(p.muted, p.field_bg), pad);
+    }
+
     let footer = Rect::new(bounds.x, table.y + table.h + 2, bounds.w, nav_h);
-    let button_w = 52.min(footer.w / 4).max(0);
+    let button_w = 64.min(footer.w / 4).max(0);
     let next = Rect::new(footer.x + footer.w - button_w, footer.y, button_w, footer.h);
-    let previous = Rect::new(next.x - button_w - 4, footer.y, button_w, footer.h);
+    let previous = Rect::new(next.x - button_w - compact::ACTION_GAP, footer.y, button_w, footer.h);
     let caption = if rows.is_empty() {
         String::from("No entries")
     } else if visible == 0 {
@@ -417,12 +439,12 @@ fn table_label(
     value: &str,
     right: bool,
     color: u32,
-    bold: bool,
     pad: i32,
 ) {
+    let pad = if right { pad } else { pad.min(6) };
     let width = (cell.w - 2 * pad).max(0);
     let offset = if right {
-        width - fb.text_width(value, bold).min(width)
+        width - fb.text_width(value, false).min(width)
     } else {
         0
     };
@@ -432,7 +454,7 @@ fn table_label(
         width - offset,
         value,
         color,
-        bold,
+        false,
     );
 }
 
@@ -449,51 +471,44 @@ impl Inspector {
         body: Rect,
         state: &KernelState,
         controls: &mut NativeControls<'_>,
+        active: bool,
     ) {
         let style = controls.style;
-        let tabs = Rect::new(body.x + 5, body.y + 4, body.w - 10, compact::TAB_HEIGHT);
-        let pane = Rect::new(tabs.x, tabs.y + tabs.h, tabs.w, body.h - tabs.h - 7);
+        let tabs = Rect::new(body.x + 8, body.y + 6, body.w - 16, compact::TAB_HEIGHT);
+        let pane = Rect::new(
+            tabs.x,
+            tabs.y + compact::TAB_PAGE_EXTRA,
+            tabs.w,
+            body.h - compact::TAB_PAGE_EXTRA - 16,
+        );
         style.panel(fb, pane);
         let page = self.page;
-        let text_width = PAGE_LABELS
-            .iter()
-            .map(|label| fb.text_width(label, false))
-            .sum::<i32>();
-        let minimum_fits = PAGE_LABELS
-            .iter()
-            .map(|label| {
-                (fb.text_width(label, false) + 2 * compact::TAB_LABEL_PAD)
-                    .max(compact::TAB_MIN_WIDTH)
-            })
-            .sum::<i32>()
-            <= tabs.w;
-        let pad = ((tabs.w - text_width) / (2 * PAGE_LABELS.len() as i32))
-            .clamp(2, compact::TAB_LABEL_PAD);
-        let minimum = if minimum_fits {
-            compact::TAB_MIN_WIDTH
-        } else {
-            0
-        };
-        let rects = compact_tab_rects(tabs, fb.text_face(), PAGE_LABELS.into_iter(), pad, minimum);
-        for (i, (label, rect)) in PAGE_LABELS.iter().zip(rects).enumerate() {
+        let rects = compact_tab_widths(tabs, &TAB_WIDTHS);
+        // Keep keyboard traversal in label order, but paint the selected seam last.
+        let mut states = [ControlState::default(); PAGE_LABELS.len()];
+        for (i, &rect) in rects.iter().enumerate() {
             let key = format!("@system-tab-{i}");
-            let state = controls.input.state(fb, rect, &key, false);
+            states[i] = controls.input.state(fb, rect, &key, false);
+            controls.add(fb, rect, &key, HitKind::Inspector(InspectorTarget::Tab(i)));
+        }
+        for i in (0..rects.len()).filter(|&i| i != page).chain([page]) {
+            let rect = rects[i];
             style.compact_tab(
                 fb,
                 rect,
-                label,
+                PAGE_LABELS[i],
                 page == i,
                 i + 1 == PAGE_LABELS.len(),
-                state,
-                pad,
+                states[i],
+                compact::TAB_LABEL_PAD.min((rect.w / 6).max(2)),
             );
-            controls.add(fb, rect, &key, HitKind::Inspector(InspectorTarget::Tab(i)));
         }
+        let inset = compact::TAB_PAGE_INSET;
         let content = Rect::new(
-            pane.x + INSET,
-            pane.y + INSET,
-            pane.w - 2 * INSET,
-            pane.h - 2 * INSET,
+            pane.x + inset,
+            pane.y + inset,
+            (pane.w - 2 * inset).max(0),
+            (pane.h - inset - 3).max(0),
         );
         let footer = Rect::new(
             content.x,
@@ -502,16 +517,16 @@ impl Inspector {
             compact::ACTION_HEIGHT,
         );
         let previous = fb.clip();
-        let Some(clip) = previous.map_or(Some(pane), |clip| clip.intersect(pane)) else {
+        let Some(clip) = previous.map_or(Some(content), |clip| clip.intersect(content)) else {
             return;
         };
         fb.set_clip(Some(clip));
         match page {
             0 => self.draw_system_general(fb, content, footer, state, controls),
-            1 => self.draw_system_processes(fb, content, footer, controls),
+            1 => self.draw_system_processes(fb, content, footer, controls, active),
             2 => self.draw_system_network(fb, content, footer, controls),
-            3 => self.draw_system_hardware(fb, content, footer, state, controls),
-            4 => self.draw_system_widgets(fb, content, footer, state, controls),
+            3 => self.draw_system_hardware(fb, content, footer, state, controls, active),
+            4 => self.draw_system_widgets(fb, content, footer, state, controls, active),
             5 => self.draw_clock(fb, content, footer, controls),
             _ => unreachable!(),
         }
@@ -604,37 +619,45 @@ impl Inspector {
         let style = controls.style;
         let cpu = smp::info();
         let (used, capacity) = allocator::heap_stats_kb();
-        let audio = ac97::audio_name();
-        title(fb, style, r, r.y, "System overview");
-        properties(
-            fb,
-            style,
-            r,
-            r.y + 22,
-            &[
-                (
-                    "Usable memory",
-                    format!("{} MiB", allocator::total_ram_kb() / 1024),
-                ),
-                (
-                    "Processors",
-                    format!("{} of {} online", cpu.online_cpus, cpu.total_cpus),
-                ),
-                (
-                    "Timer",
-                    format!("{} Hz   {}", pic_pit::timer_hz(), pic_pit::timer_driver()),
-                ),
-                ("Audio", String::from(audio)),
-            ],
-        );
-        let y = r.y + 109;
-        style.rule(fb, r.x, y, r.w);
-        title(fb, style, r, y + 8, "Kernel heap");
+        let p = style.palette;
+        let rows = [
+            ("Usable memory", format!("{} MiB", allocator::total_ram_kb() / 1024)),
+            ("Processors", format!("{} of {} online", cpu.online_cpus, cpu.total_cpus)),
+            ("Timer", format!("{} Hz   {}", pic_pit::timer_hz(), pic_pit::timer_driver())),
+            ("Audio", String::from(ac97::audio_name())),
+        ];
+        let column = (r.w - 20) / 2;
+        let offsets = [118, 100];
+        let paired = rows.iter().enumerate().all(|(i, (label, value))| {
+            let offset = offsets[i % 2];
+            fb.text_width(label, false) + 8 <= offset
+                && offset + fb.text_width(value, true) + 8 <= column
+        });
+        let group = |fb: &mut Framebuffer, y, label: &str, start: i32| {
+            title(fb, style, r, y, label);
+            let start = start.max(fb.text_width(label, true) + 12);
+            style.rule(fb, r.x + start, y + 7, r.w - start);
+        };
+        group(fb, r.y, "System overview", 128);
+        for (i, (label, value)) in rows.iter().enumerate() {
+            let (col, row, width) = if paired { (i % 2, i / 2, column) } else { (0, i, r.w) };
+            let x = r.x + col as i32 * (column + 20);
+            let y = r.y + 26 + row as i32 * 21;
+            let offset = offsets[col];
+            line(fb, style, Rect::new(x, y, offset - 8, 16), y, label);
+            title(fb, style, Rect::new(x + offset, y, width - offset, 16), y, value);
+        }
+        let y = r.y + if paired { 78 } else { 120 };
+        group(fb, y, "Kernel heap", 96);
+        let percent = format!("{}% used", used * 100 / capacity.max(1));
+        let width = fb.text_width(&percent, true).min(r.w);
+        fb.draw_text_clipped(r.x + r.w - width, y + 23, width, &percent,
+            style.legible(style.bright(), p.face), true);
         line(
             fb,
             style,
-            r,
-            y + 27,
+            Rect::new(r.x, y + 23, r.w - width - 8, 16),
+            y + 23,
             &format!(
                 "{:.2} MiB allocated / {} MiB capacity",
                 used as f64 / 1024.0,
@@ -642,11 +665,11 @@ impl Inspector {
             ),
         );
         let history = state.heap_samples();
-        let graph_y = y + 51;
-        let axis = fb.text_width("00.00 MiB", false) + compact::ACTION_GAP;
-        let h = (r.y + r.h - graph_y - 62).clamp(36, 82);
+        let graph_y = y + 47;
+        let axis = 72;
+        let h = (footer.y - graph_y - 30).clamp(0, 92);
         let graph = Rect::new(r.x + axis, graph_y, r.w - axis, h);
-        if graph.w > 4 && history.len() >= 2 {
+        if graph.w > 7 && graph.h >= 32 && history.len() >= 2 {
             let min = history
                 .iter()
                 .copied()
@@ -659,22 +682,19 @@ impl Inspector {
                 .max(used as f64);
             let low = (min as i32 / 256 * 256).max(0);
             let high = ((max as i32 + 255) / 256 * 256).max(low + 256);
-            style.well(fb, graph, style.palette.field_bg);
-            for y in [graph.y + 3, graph.y + graph.h / 2, graph.y + graph.h - 4] {
-                fb.fill_rect(graph.x + 1, y, graph.w - 2, 1, style.palette.light);
-            }
+            let plot = style.plot_well(fb, graph);
             for (value, y) in [(high, graph.y), (low, graph.y + graph.h - 16)] {
                 let label = format!("{:.2} MiB", f64::from(value) / 1024.0);
                 line(fb, style, Rect::new(r.x, y, axis - 4, 16), y, &label);
             }
-            let plot = Rect::new(graph.x + 3, graph.y + 3, graph.w - 7, graph.h - 7);
+            let plot = Rect::new(plot.x, plot.y, plot.w - 1, plot.h - 1);
             style.plot_samples(
                 fb,
                 plot,
                 history,
                 f64::from(low),
                 f64::from(high),
-                style.palette.accent,
+                style.bright(),
             );
             line(
                 fb,
@@ -683,7 +703,7 @@ impl Inspector {
                 graph.y + graph.h + 4,
                 "Recent samples (oldest to newest)",
             );
-        } else {
+        } else if graph_y + 16 <= footer.y {
             line(fb, style, r, graph_y, pending_label!(style.is_compact(), "Collecting heap samples"));
         }
         actions(
@@ -711,6 +731,7 @@ impl Inspector {
         r: Rect,
         footer: Rect,
         controls: &mut NativeControls<'_>,
+        active: bool,
     ) {
         let style = controls.style;
         let processes = task::snapshot();
@@ -753,6 +774,7 @@ impl Inspector {
                 Column::count("Syscalls", 69),
             ],
             &rows,
+            active,
         );
         let selected = self
             .processes
@@ -900,6 +922,7 @@ impl Inspector {
         footer: Rect,
         state: &KernelState,
         controls: &mut NativeControls<'_>,
+        active: bool,
     ) {
         let style = controls.style;
         let usb = xhci::info();
@@ -937,6 +960,7 @@ impl Inspector {
                 Column::text("PCI ID", 0, 92),
             ],
             &rows,
+            active,
         );
         let details = Rect::new(r.x, d, r.w, DETAIL_HEIGHT);
         let selected = self
@@ -1018,6 +1042,7 @@ impl Inspector {
         footer: Rect,
         state: &KernelState,
         controls: &mut NativeControls<'_>,
+        active: bool,
     ) {
         let style = controls.style;
         let entries = state.widgets.entries();
@@ -1067,6 +1092,7 @@ impl Inspector {
                     Column::text("State", 0, 88),
                 ],
                 &rows,
+                active,
             );
             let details = Rect::new(r.x, d, r.w, WIDGET_DETAIL_HEIGHT);
             if let Some(widget) = entries

@@ -137,7 +137,7 @@ impl Search {
             field,
             &self.query,
             p.text,
-            (p.accent, p.field_bg),
+            c.style.edit_colors(),
             editing.then_some(&self.edit),
             pic_pit::uptime_ms() / 400 % 2 == 0,
         );
@@ -158,8 +158,12 @@ impl Search {
         fb.draw_text_clipped(x, y + 46, w, note, p.text, false);
         let top = y + 74;
         let end = bottom - 42;
-        fb.fill_rect(x, top, w, (end - top).max(0), p.field_bg);
-        fb.stroke_rect(x, top, w, (end - top).max(0), p.shadow);
+        if c.style.is_compact() {
+            c.style.well(fb,Rect::new(x,top,w,(end-top).max(0)),p.field_bg);
+        } else {
+            fb.fill_rect(x, top, w, (end - top).max(0), p.field_bg);
+            fb.stroke_rect(x, top, w, (end - top).max(0), p.shadow);
+        }
         self.visible = ((end - top - 2) / 60).max(1) as usize;
         let last = (self.first + self.visible).min(self.posts.len());
         if self.posts.is_empty() {
@@ -173,7 +177,7 @@ impl Search {
             } else {
                 ("No posts to display", "Edit your search to try again.")
             };
-            fb.draw_text_clipped(x + 20, top + 22, w - 40, title, p.accent, true);
+            fb.draw_text_clipped(x + 20, top + 22, w - 40, title, c.style.bright(), true);
             fb.draw_text_clipped(x + 20, top + 48, w - 40, hint, p.muted, false);
         } else {
             let row = (end - top - 2) / self.visible as i32;
@@ -189,7 +193,7 @@ impl Search {
                     ty + 11,
                     66,
                     &score,
-                    p.accent,
+                    c.style.bright(),
                     true,
                 );
                 fb.draw_text_clipped(x + 20, ty + 32, 58, "score", p.muted, false);

@@ -2,8 +2,8 @@
 
 use super::font::{CHAR_H, CHAR_W};
 
-const REGULAR: &[u8] = include_bytes!("../../../assets/fonts/compact-ui/regular.atlas");
-const SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/compact-ui/semibold.atlas");
+const REGULAR: &[u8] = include_bytes!("../../../assets/fonts/helvetica/regular.atlas");
+const SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/helvetica/bold.atlas");
 const WAT_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/wat/sans-regular.atlas");
 const WAT_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/wat/sans-semibold.atlas");
 const WAT_TITLE: &[u8] = include_bytes!("../../../assets/fonts/wat/sans-title.atlas");
@@ -136,6 +136,7 @@ impl TextFace {
 
     /// Largest integer scale up to `preferred` whose measured line fits `width`.
     pub fn fitting_scale(self, text: &str, width: i32, preferred: i32) -> i32 {
+        if self == Self::Compact { return 1; }
         let mut scale = preferred.max(1);
         while scale > 1 && self.measure(text, false).saturating_mul(scale) > width {
             scale -= 1;
