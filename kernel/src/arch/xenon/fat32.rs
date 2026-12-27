@@ -11,6 +11,12 @@ pub type Sector = [u8; 512];
 pub trait Media {
     fn sectors(&self) -> u32;
     fn read(&mut self, lba: u32, out: &mut Sector) -> Result<()>;
+    fn write(&mut self, _lba: u32, _data: &Sector) -> Result<()> {
+        Err("Read-only disk")
+    }
+    fn flush(&mut self) -> Result<()> {
+        Err("Read-only disk")
+    }
 }
 
 pub struct Entry {

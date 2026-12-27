@@ -127,12 +127,26 @@ impl<B: Bus> super::fat32::Media for Storage<B> {
     }
 
     fn read(&mut self, lba: u32, out: &mut [u8; 512]) -> Result<(), &'static str> {
+        self.io(super::usb_disk::Request::Read(lba, out))
+    }
+
+    fn write(&mut self, lba: u32, data: &[u8; 512]) -> Result<(), &'static str> {
+        self.io(super::usb_disk::Request::Write(lba, data))
+    }
+
+    fn flush(&mut self) -> Result<(), &'static str> {
+        self.io(super::usb_disk::Request::Flush)
+    }
+}
+
+impl<B: Bus> Storage<B> {
+    fn io(&mut self, request: super::usb_disk::Request<'_>) -> Result<(), &'static str> {
         let mut host = self.host.try_borrow_mut().map_err(|_| "USB controller busy")?;
         let disk = &mut self.disk;
         // A shared controller can have two devices with the same endpoint
         // numbers. The data toggles belong to the device, not to the queue.
         core::mem::swap(&mut host.bulk_toggles, &mut disk.toggles);
-        let result = disk.device.read(lba, out, |ep, data| {
+        let result = disk.device.io(request, |ep, data| {
             host.bulk_xfer(disk.addr, ep, 512, 500, data)
         });
         core::mem::swap(&mut host.bulk_toggles, &mut disk.toggles);

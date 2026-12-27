@@ -195,11 +195,37 @@ fn disk_transport_handles_skipped_data_csw_and_rejects_bad_csw() {
             assert!(result.is_err(), "bad CSW {inject:?} accepted: {result:?}");
             assert!(!saw_read10, "sector 0 read after bad READ CAPACITY");
         } else {
-            let (text, disk) = result.unwrap();
+            let (text, mut disk) = result.unwrap();
             assert_eq!(disk.sectors, 4096);
             assert!(text.contains("sector 0 read, signature 55aa"), "{text}");
             assert!(saw_read10);
             assert!(capacity_calls >= 2, "skipped CSW path must retry capacity");
+            use usb_disk::Request;
+            assert!(disk
+                .io(Request::Write(4096, &[0; 512]), |_, _| panic!(
+                    "out of bounds"
+                ))
+                .is_err());
+            // A short OUT phase must retire the transport. Another command
+            // could otherwise be interpreted as the remainder of this sector.
+            let mut calls = 0;
+            let result = disk.io(Request::Write(1234, &[7; 512]), |ep, bytes| {
+                calls += 1;
+                assert_eq!(ep, pipes.output());
+                if calls == 1 {
+                    assert_eq!(bytes[12], 0);
+                    assert_eq!(bytes[15], 0x2a);
+                    assert_eq!(&bytes[17..21], &1234u32.to_be_bytes());
+                    assert_eq!(bytes[23], 1);
+                    Some(31)
+                } else {
+                    assert_eq!(bytes, &[7; 512]);
+                    Some(511)
+                }
+            });
+            assert!(result.is_err());
+            assert_eq!(calls, 2);
+            assert!(disk.io(Request::Flush, |_, _| panic!("offline")).is_err());
         }
     }
 }

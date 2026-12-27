@@ -1,5 +1,5 @@
-//! Read-only, single-LUN SCSI transparent / USB bulk-only transport.
-//! Keep the validated capacity and command sequence for bounded READ(10) calls.
+//! Bounded, single-LUN SCSI transparent / USB bulk-only transport.
+//! Keep the validated capacity and command sequence for single-sector I/O.
 use super::usb_desc::ConfigInfo;
 use alloc::{format, string::String};
 
@@ -60,6 +60,10 @@ impl<F: FnMut(u8, &mut [u8]) -> Option<usize>> Disk<F> {
     // Data reads go through a full 512-byte buffer so a drive that skips the data
     // phase and returns a 13-byte CSW directly never overflows an 8-byte request.
     fn read_command(&mut self, cdb: &[u8], bytes: &mut [u8]) -> Result<bool> {
+        self.command(cdb, bytes, false)
+    }
+
+    fn command(&mut self, cdb: &[u8], bytes: &mut [u8], output: bool) -> Result<bool> {
         if cdb.is_empty() || cdb.len() > 16 || bytes.len() > 512 {
             return Err("unsupported command");
         }
@@ -69,7 +73,7 @@ impl<F: FnMut(u8, &mut [u8]) -> Option<usize>> Disk<F> {
         cbw[..4].copy_from_slice(b"USBC");
         cbw[4..8].copy_from_slice(&tag_bytes);
         cbw[8..12].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-        cbw[12] = if bytes.is_empty() { 0 } else { 0x80 };
+        cbw[12] = if output || bytes.is_empty() { 0 } else { 0x80 };
         cbw[14] = cdb.len() as u8;
         cbw[15..15 + cdb.len()].copy_from_slice(cdb);
         if (self.transfer)(self.endpoints.output, &mut cbw) != Some(31) {
@@ -79,7 +83,12 @@ impl<F: FnMut(u8, &mut [u8]) -> Option<usize>> Disk<F> {
         let mut csw = [0u8; 13];
         let mut n_data = 0usize;
         let mut got_csw = false;
-        if !bytes.is_empty() {
+        if output {
+            if (self.transfer)(self.endpoints.output, bytes) != Some(bytes.len()) {
+                return Err("USB data write failed");
+            }
+            n_data = bytes.len();
+        } else if !bytes.is_empty() {
             let mut scratch = [0u8; 512];
             let n = (self.transfer)(self.endpoints.input, &mut scratch)
                 .ok_or("data failed")?
@@ -99,7 +108,7 @@ impl<F: FnMut(u8, &mut [u8]) -> Option<usize>> Disk<F> {
         }
         if !got_csw {
             let n_csw = (self.transfer)(self.endpoints.input, &mut csw).ok_or("bad status")?;
-            if n_csw < 13 {
+            if n_csw != 13 {
                 return Err("bad status");
             }
         }
@@ -126,36 +135,72 @@ impl<F: FnMut(u8, &mut [u8]) -> Option<usize>> Disk<F> {
     }
 }
 
+pub enum Request<'a> {
+    Read(u32, &'a mut [u8; 512]),
+    Write(u32, &'a [u8; 512]),
+    Flush,
+}
+
 #[derive(Debug)]
 pub struct Device {
     pub sectors: u32,
     endpoints: Pipes,
     tag: u32,
+    offline: bool,
 }
 
 impl Device {
-    pub fn read(
+    pub fn io(
         &mut self,
-        lba: u32,
-        out: &mut [u8; 512],
+        request: Request<'_>,
         transfer: impl FnMut(u8, &mut [u8]) -> Option<usize>,
     ) -> Result<()> {
-        if lba >= self.sectors {
-            return Err("Sector outside USB disk");
+        use Request::*;
+        if self.offline {
+            return Err("USB transport lost. Restart with the drive connected.");
         }
         let mut disk = Disk {
             endpoints: self.endpoints,
             tag: self.tag,
             transfer,
         };
-        let mut cdb = [0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0];
-        cdb[2..6].copy_from_slice(&lba.to_be_bytes());
-        let result = disk.read_command(&cdb, out);
+        let mut cdb = [0u8; 10];
+        if let Read(lba, _) | Write(lba, _) = &request {
+            if *lba >= self.sectors {
+                return Err("Sector outside USB disk");
+            }
+            cdb[2..6].copy_from_slice(&lba.to_be_bytes());
+            cdb[8] = 1;
+        }
+        let (result, error) = match request {
+            Read(_, out) => {
+                cdb[0] = 0x28;
+                (disk.read_command(&cdb, out), "USB disk read failed")
+            }
+            Write(_, data) => {
+                cdb[0] = 0x2a;
+                let mut buffer = *data;
+                (
+                    disk.command(&cdb, &mut buffer, true),
+                    "USB disk write failed",
+                )
+            }
+            Flush => {
+                cdb[0] = 0x35; // SYNCHRONIZE CACHE(10), wait for completion.
+                (
+                    disk.read_command(&cdb, &mut []),
+                    "USB drive could not flush writes",
+                )
+            }
+        };
+        // A failed bulk phase may leave the device waiting for payload.
+        // Never send another CBW until the controller has been reset.
+        self.offline = result.is_err();
         self.tag = disk.tag;
         if matches!(result, Ok(true)) {
             Ok(())
         } else {
-            Err("USB disk read failed")
+            Err(error)
         }
     }
 }
@@ -217,6 +262,7 @@ pub fn inspect(
             sectors: last + 1,
             endpoints,
             tag: disk.tag,
+            offline: false,
         },
     ))
 }
