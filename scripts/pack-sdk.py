@@ -40,7 +40,8 @@ with Path(sys.argv[1]).open("wb") as out:
     assert len(glyphs) == 95*16
     emit("/usr/share/font.bin", glyphs)
     emit("/usr/share/compact.atlas", Path("assets/fonts/helvetica/regular.atlas").read_bytes())
-    for name in ("files-window.h", "compact-ui.h", "files-font.h", "audio.c", "files.c", "copy.h", "resolve.c", "esp_at.h"):
+    emit("/usr/share/compact-bold.atlas", Path("assets/fonts/helvetica/bold.atlas").read_bytes())
+    for name in ("files-window.h", "files-model.h", "files-ops.h", "files-draw.h", "files-events.h", "compact-ui.h", "files-font.h", "audio.c", "files.c", "copy.h", "resolve.c", "esp_at.h"):
         emit("/usr/src/" + name, Path("userspace", name).read_bytes())
     emit("/usr/src/hello.c", Path("userspace/hello.c").read_bytes())
     emit("/usr/src/paint.c", Path("userspace/paint.c").read_bytes())

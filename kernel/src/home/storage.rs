@@ -406,9 +406,16 @@ impl Tree {
         bytes.resize(padded, 0);
         if (!bytes.is_empty() && !block::write_many(start + 1, &bytes))
             || !block::flush()
-            || !block::write(start, &header)
-            || !block::flush()
         {
+            return Err(-5);
+        }
+        if !block::write(start, &header) || !block::flush() {
+            // A failed write or barrier can still leave a valid new header.
+            // Invalidate only the inactive slot before rolling back live names.
+            // If the drive has gone away, the previous slot remains intact.
+            if block::write(start, &[0; 512]) {
+                let _ = block::flush();
+            }
             return Err(-5);
         }
         Ok(())
@@ -464,6 +471,103 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_replace_rejects_existing_names_and_rolls_back_an_unpublished_move() {
+        let mut fs = Tree::new(4096);
+        let src = "/home/src";
+        fs.mkdir("/home/folder", 0o755, 1000).unwrap();
+        fs.open(src, 66, 0o600, 1000).unwrap();
+        fs.link(src, "/home/alias", 1000).unwrap();
+        fs.symlink("missing", "/home/link", 1000).unwrap();
+        fs.sync().unwrap();
+        for dst in [src, "/home/alias", "/home/folder", "/home/link"] {
+            let before = fs.stat(dst, 1000).unwrap();
+            assert_eq!(fs.rename_at(src, dst, 1000, true), Err(-17));
+            assert_eq!(fs.stat(dst, 1000).unwrap(), before);
+        }
+        let dst = "/home/folder/moved";
+        block::fail_at(1);
+        assert_eq!(fs.rename_at(src, dst, 1000, true), Err(-5));
+        assert_eq!(fs.stat(dst, 1000), Err(-2));
+        assert_eq!(fs.stat(src, 1000).unwrap().6, 2);
+        fs.rename_at(src, dst, 1000, true).unwrap();
+        let disk = Tree::load(4096).unwrap();
+        assert_eq!(disk.stat(src, 1000), Err(-2));
+        assert_eq!(disk.stat(dst, 1000).unwrap().6, 2);
+    }
+
+    #[test]
+    fn checked_rename_rejects_swapped_source_and_destination() {
+        let mut fs = Tree::new(4096);
+        let a = "/home/from";
+        let b = "/home/to";
+        let src = fs.open(a, 66, 0o600, 1000).unwrap();
+        let dst = fs.open(b, 66, 0o600, 1000).unwrap();
+        assert_eq!(fs.rename_checked(a, b, 1000, src.id, 0), Err(-17));
+        fs.remove(b, false, 1000).unwrap();
+        let next = fs.open(b, 66, 0o600, 1000).unwrap();
+        assert_eq!(fs.rename_checked(a, b, 1000, src.id, dst.id), Err(-116));
+        assert_eq!(fs.rename_checked(a, b, 1000, dst.id, next.id), Err(-116));
+        assert_eq!(fs.stat(a, 1000).unwrap().0, src.id);
+        assert_eq!(fs.stat(b, 1000).unwrap().0, next.id);
+        fs.rename_checked(a, b, 1000, src.id, next.id).unwrap();
+        assert_eq!(fs.stat(b, 1000).unwrap().0, src.id);
+    }
+
+    #[test]
+    fn rename_failure_restores_tree_and_replaced_directory() {
+        let mut fs = Tree::new(4096);
+        fs.mkdir("/home/src", 0o755, 1000).unwrap();
+        fs.mkdir("/home/dst", 0o755, 1000).unwrap();
+        let h = fs.open("/home/src/item", 66, 0o600, 1000).unwrap();
+        fs.link("/home/src/item", "/home/src/link", 1000).unwrap();
+        let parent = fs.lookup("/home").unwrap();
+        fs.nodes[parent].times = [42; 3];
+        fs.sync().unwrap();
+        let original = [
+            "/home",
+            "/home/src",
+            "/home/dst",
+            "/home/src/item",
+            "/home/src/link",
+        ];
+        let before = original.map(|p| fs.stat(p, 1000).unwrap());
+        // Catalog write, data flush, header write, header flush.
+        for step in 1..=4 {
+            block::fail_at(step);
+            assert_eq!(fs.rename("/home/src", "/home/dst", 1000), Err(-5));
+            assert_eq!(fs.path(&h).unwrap(), "/home/src/item");
+            assert_eq!(original.map(|p| fs.stat(p, 1000).unwrap()), before);
+            assert_eq!(fs.stat("/home/dst/link", 1000), Err(-2));
+            // Reboot immediately, without a successful retry masking a published header.
+            let recovered = Tree::load(4096).unwrap();
+            assert_eq!(recovered.stat("/home/src/link", 1000).unwrap().6, 2);
+            assert_eq!(recovered.stat("/home/dst/item", 1000), Err(-2));
+            fs.sync().unwrap();
+            let disk = Tree::load(4096).unwrap();
+            assert_eq!(disk.stat("/home/src/link", 1000).unwrap().6, 2);
+            assert_eq!(disk.stat("/home/dst/item", 1000), Err(-2));
+        }
+    }
+
+    #[test]
+    fn rename_failure_preserves_both_files_and_unsynced_data() {
+        let mut fs = Tree::new(4096);
+        let src = fs.open("/home/src", 66, 0o600, 1000).unwrap();
+        let dst = fs.open("/home/dst", 66, 0o600, 1000).unwrap();
+        fs.write(&dst, &vec![9; PAGE]).unwrap();
+        fs.sync().unwrap();
+        fs.write(&src, &vec![3; PAGE]).unwrap();
+        block::fail_at(2);
+        assert_eq!(fs.rename("/home/src", "/home/dst", 1000), Err(-5));
+        assert_eq!(fs.path(&src).unwrap(), "/home/src");
+        assert_eq!(fs.path(&dst).unwrap(), "/home/dst");
+        fs.sync().unwrap();
+        let disk = Tree::load(4096).unwrap();
+        assert_eq!(disk.bytes("/home/src", 1000, false).unwrap(), vec![3; PAGE]);
+        assert_eq!(disk.bytes("/home/dst", 1000, false).unwrap(), vec![9; PAGE]);
+    }
 
     #[test]
     fn range_reads_and_unlinked_descriptions_survive_reuse() {

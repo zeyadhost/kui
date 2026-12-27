@@ -86,7 +86,11 @@ pub(super) fn compact_app_icon(label: &str, fallback: IconKind) -> IconKind {
     }
 }
 
-fn window_icon(style: ChromeStyle, kind: WindowKind, title: &str, name: Option<&str>) -> IconKind {
+fn window_icon(style: ChromeStyle, win: &super::state::OsWindow) -> IconKind {
+    if win.native_canvas == Some(super::NativeCanvas::Files) {
+        return IconKind::Folder;
+    }
+    let (kind, title, name) = (win.kind, win.title.as_str(), win.pinned_name.as_deref());
     if style == ChromeStyle::Compact {
         match kind {
             WindowKind::ControlPreview => return IconKind::Controls,
@@ -295,7 +299,7 @@ impl KuiOs {
                 fb,
                 win.rect,
                 &win.title,
-                window_icon(style, win.kind, &win.title, win.pinned_name.as_deref()),
+                window_icon(style, win),
                 active,
                 win.restore_rect.is_some(),
                 win.streaming,
@@ -995,7 +999,7 @@ impl KuiOs {
                     }
                 }
             }
-            let icon = window_icon(style, win.kind, &win.title, win.pinned_name.as_deref());
+            let icon = window_icon(style, win);
             let shift = i32::from(compact && (selected || held));
             let icon_only = compact && r.w < 44;
             let mut label_x = r.x + 4;
