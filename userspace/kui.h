@@ -33,6 +33,12 @@ static inline int kui_input_for(unsigned id, kui_input *input) {
    KUI_TEAL identifies the default Compact theme. */
 #define KUI_TEAL 1
 #define KUI_FOCUSED 2
+/* Focused default Compact Files only. Ctrl+A through Ctrl+Z use 1..26. */
+#define KUI_FILES_F2 0x10a
+#define KUI_FILES_ALT_LEFT 0x110
+#define KUI_FILES_ALT_RIGHT 0x111
+#define KUI_FILES_ALT_ENTER 0x112
+#define KUI_FILES_SHIFT_TAB 0x113
 typedef struct { int32_t x, y, buttons, key, flags, press_x, press_y, wheel; } kui_window_input;
 static inline int kui_poll_window(unsigned id, kui_window_input *input) {
     return syscall(KUI_SURFACE, 6, input, id);

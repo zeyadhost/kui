@@ -138,9 +138,11 @@ Monitor reports `unknown-component`, `wrong-arity` or `unexpected-token` with th
 
 ## Run a window in a libretro frontend
 
-The `openui-libretro` workspace member renders trusted local `.oui` programs with kui's Compact controls. It sends a 640×480 software framebuffer at 60 Hz. On Linux, build it and run the Python standard-library host from the repository root.
+The `openui-libretro` workspace member renders trusted local `.oui` programs with kui's Compact controls. The Python host uses `build/se98.rgba` for icons. Other frontends can load this file from their system directory. Packing requires ImageMagick. It sends a 640×480 software framebuffer at 60 Hz. On Linux, build it and run the Python standard-library host from the repository root.
 
 ```sh
+mkdir -p build
+python3 scripts/pack-se98.py build/se98.rgba
 cargo build --locked --release -p openui-libretro
 python3 openui-libretro/host.py target/release/libopenui_libretro.so --check
 python3 openui-libretro/host.py target/release/libopenui_libretro.so openui-libretro/practice.oui --frames 60 --out build/practice
@@ -405,9 +407,13 @@ On a 512-byte-sector NVMe drive, kui also recognizes a dedicated GPT partition w
 
 Unmount and remount with `umount /home` and `mount /home`. Close open files first.
 
-Open `files` in the terminal or `files -g` in its own desktop window. Both accept an optional directory. In the window, click an entry to select it and click the selected entry to open it. Use Up to go to the parent and the toolbar for file operations.
+Open `files` in the terminal or `files -g` in a desktop window. Both accept an optional directory and default to `/home`.
 
-Use / to find the next match, S to sort by size or name and I for ownership and permissions. Enter opens a directory or previews a file. Backspace goes up. The keys `m`, `c`, `r`, `d` and `q` create a directory, copy, rename, delete and quit. Use `edit /home/notes` to write a text file. Ctrl+S saves it and Ctrl+Q exits.
+In the default Compact desktop, click an item to select it. Double-click or press Enter to open a folder or preview a regular file. Click a path segment to visit an ancestor, or use Ctrl+L to type a path. Alt+Left and Alt+Right step through history. Backspace goes up. Ctrl+F filters this folder. Click Name, Type or Size to sort. Switch between Details and Icons with 1 and 2, toggle Preview with P and refresh with Ctrl+R.
+
+Use M for a folder, Ctrl+N for an empty text file, F2 to rename, Alt+Enter for properties and Delete to remove a file or empty folder. F2 still toggles the OpenUI monitor outside Files. Cut, Copy and Paste use Ctrl+X, Ctrl+C and Ctrl+V inside the window. You can also paste from Edit or by right-clicking empty space. Moving across volumes is blocked. Choose **Copy here** to keep the original and make a separate copy. Copies support regular files and directories without links or devices. Confirm replacements and permanent deletions explicitly. Q closes the window.
+
+In terminal Files, use / to find the next match, S to sort by size or name and I for ownership and permissions. Enter opens a directory or previews a file. Backspace goes up. The keys `m`, `c`, `r`, `d` and `q` create a directory, copy, rename, delete and quit. Use `edit /home/notes` to write a text file. Ctrl+S saves it and Ctrl+Q exits.
 
 Both writable directories support hard links to owned regular files, symbolic links and second-resolution access, modification and change times. Try `ln notes backup`, `ln -s notes shortcut` and `readlink shortcut`. Hard links stay on one volume and share contents and permissions. The kernel follows up to 40 symbolic links and supports local executable scripts with a single ELF interpreter such as `#!/bin/sh`.
 
@@ -797,7 +803,7 @@ The dynamic ABI supports freestanding programs. Static executables can use musl.
 
 ## Run the checks
 
-Run `make check` for the repository checks. See the [Contributor instructions](AGENTS.md) and [Teal workbench](DESIGN.md) for Compact controls and colour roles. Use `make icons` with librsvg and ImageMagick to regenerate icons. For the Compact font source and tool versions see [source.json](assets/fonts/compact-ui/source.json) and [pack-ui-font.py](scripts/pack-ui-font.py).
+Run `make check` for the repository checks. See the [Contributor instructions](AGENTS.md) and [Compact design](DESIGN.md) for Compact controls and colour roles. Use `make icons` with librsvg and ImageMagick to regenerate icons. For the Compact font source and tool versions see [source.json](assets/fonts/compact-ui/source.json) and [pack-ui-font.py](scripts/pack-ui-font.py).
 
 `make check-shell` tests the Terminal in QEMU with ImageMagick 7. `make check-python` tests native CPython, zipimport, persistent file I/O, subprocesses, select/poll, asyncio through the poll selector, sockets and `http.server` in the same environment. `make check-unix` exercises the expanded Unix command set, terminal pager input, capacity reporting and unsupported-option errors there too. `make check-emacs` verifies mg editing, saving, buffer switching and persistent `/home` recovery in QEMU. `make check-desktop` exercises Start, generated windows, Files and file viewers in QEMU. `make check-doom` proves interactive shareware DOOM gameplay, clean process exit and HD Audio PCM output in QEMU.
 
@@ -840,7 +846,12 @@ This repository’s [assets directory](assets/) is the canonical source for the 
 
 ## Licenses
 
-The kernel and the kui logo use [MIT](LICENSE). Compact uses [adapted IBM Carbon symbols](assets/icons/carbon/NOTICE) under [Apache-2.0](assets/icons/carbon/LICENSE). Classic Papirus artwork uses [GPL-3.0](assets/icons/papirus/LICENSE) and its [source catalog](assets/icons/catalog.tsv) lists the original icons. Inter glyph atlases use the [SIL Open Font License 1.1](assets/fonts/compact-ui/OFL.txt).
+The [Compact font proof](docs/compact/helvetica.png) uses X.Org’s bitmap Adobe Helvetica. The [Adobe Systems and Digital Equipment Corporation copyright and permission notice](assets/fonts/helvetica/COPYING) accompanies the [source record](assets/fonts/helvetica/source.json) here and on the ISO.
+
+Icons from SE98 are licensed under GPL-2.0, not MIT.
+See the [SE98 licence](assets/icons/se98/LICENSE) and [icon sources](assets/icons/se98/README.md) for the Compact artwork.
+
+The kernel and the kui logo use [MIT](LICENSE). Compact loads [native icon pairs](assets/icons/se98/README.md) as a separate Limine module. Adobe Helvetica carries the [Adobe and Digital Equipment notice](assets/fonts/helvetica/COPYING). Classic Papirus artwork uses [GPL-3.0](assets/icons/papirus/LICENSE) and its [source catalog](assets/icons/catalog.tsv) lists the original icons. Inter glyph atlases use the [SIL Open Font License 1.1](assets/fonts/compact-ui/OFL.txt).
 
 The probe build embeds the unmodified [Intel 8260 firmware](assets/firmware/iwl8260/source.json) under [Intel’s firmware license](assets/firmware/iwl8260/LICENCE.iwlwifi_firmware). The probe ISO includes the notice and metadata under `/firmware-source/iwl8260`. The normal build excludes this firmware.
 

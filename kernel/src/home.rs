@@ -624,6 +624,18 @@ impl Tree {
         Ok(n.range(0, n.len())?.into_owned())
     }
     pub fn remove(&mut self, p: &str, dir: bool, uid: u32) -> Result<()> {
+        let i = self.detach(p, dir, uid)?;
+        self.reap(i);
+        Ok(())
+    }
+    fn reap(&mut self, i: usize) {
+        let node = &self.nodes[i];
+        if node.path.is_empty() && Arc::strong_count(&node.lease) == 1 {
+            self.nodes.remove(i);
+        }
+    }
+    // Keep the inode and its position intact until a replacing rename commits.
+    fn detach(&mut self, p: &str, dir: bool, uid: u32) -> Result<usize> {
         if !writable(p) {
             return Err(-30);
         }
@@ -662,13 +674,24 @@ impl Tree {
         } else {
             node.aliases.retain(|a| a != p);
         }
-        if node.path.is_empty() && Arc::strong_count(&node.lease) == 1 {
-            self.nodes.remove(i);
-        }
         self.dirty |= home(p);
-        Ok(())
+        Ok(i)
     }
     pub fn rename(&mut self, p: &str, to: &str, uid: u32) -> Result<()> {
+        self.rename_at(p, to, uid, false)
+    }
+    // One filesystem lock covers identity validation and publication. Zero
+    // means that the caller has not approved replacing any destination.
+    pub fn rename_checked(
+        &mut self, p: &str, to: &str, uid: u32, source: u64, replace: u64,
+    ) -> Result<()> {
+        if self.stat(p, uid)?.0 != source || (replace != 0 && self.stat(to, uid)?.0 != replace) {
+            return Err(-116); // ESTALE
+        }
+        self.rename_at(p, to, uid, replace == 0)
+    }
+
+    pub fn rename_at(&mut self, p: &str, to: &str, uid: u32, no_replace: bool) -> Result<()> {
         if self.pinned(p) || self.pinned(to) {
             return Err(-16);
         }
@@ -677,15 +700,22 @@ impl Tree {
         }
         self.traverse(p, uid)?;
         self.traverse(to, uid)?;
-        self.nodes[self.lookup(parent(p))?].check(uid, 3)?;
-        self.nodes[self.lookup(parent(to))?].check(uid, 3)?;
-        let node = &self.nodes[self.lookup(p)?];
+        let from_parent = self.lookup(parent(p))?;
+        let to_parent = self.lookup(parent(to))?;
+        self.nodes[from_parent].check(uid, 3)?;
+        self.nodes[to_parent].check(uid, 3)?;
+        let src = self.lookup(p)?;
+        let node = &self.nodes[src];
         if (parent(p) == "/tmp" || p == provider::DIRECTORY) && uid != 0 && node.uid != uid {
             return Err(-1);
         }
         let dir = node.dir();
-        if self.lookup(p) == self.lookup(to) {
-            return Ok(());
+        let dst = self.lookup(to).ok();
+        if no_replace && dst.is_some() {
+            return Err(-17);
+        }
+        if dst == Some(src) {
+            return self.sync();
         }
         let prefix = format!("{p}/");
         if to.starts_with(&prefix) {
@@ -704,24 +734,52 @@ impl Tree {
             count += 1;
         }
         self.space(home(p), to.len().saturating_sub(p.len()) * (count + 1))?;
-        if self.lookup(to).is_ok() {
-            self.remove(to, dir, uid)?
+        // Only the target loses a name. Keep its link metadata, not a
+        // clone of file data or page maps invalidated by a failed commit.
+        let times = [src, from_parent, to_parent].map(|i| (i, self.nodes[i].times));
+        let replaced = if let Some(i) = dst {
+            let n = &self.nodes[i];
+            let saved = (n.path.clone(), n.aliases.clone(), n.times);
+            self.detach(to, dir, uid)?;
+            Some(saved)
+        } else {
+            None
+        };
+        self.nodes[from_parent].changed(true);
+        self.nodes[to_parent].changed(true);
+        self.nodes[src].changed(false);
+        self.move_paths(p, to);
+        self.dirty |= home(p);
+        if let Err(err) = self.sync() {
+            // The destination was absent or empty. Every path under it
+            // belongs to the move. Leave dirty set for the next sync, as
+            // the header may have been written before a failed flush.
+            self.move_paths(to, p);
+            for (i, stamps) in times {
+                self.nodes[i].times = stamps;
+            }
+            if let (Some(i), Some((path, aliases, stamps))) = (dst, replaced) {
+                let n = &mut self.nodes[i];
+                n.path = path;
+                n.aliases = aliases;
+                n.times = stamps;
+            }
+            return Err(err);
         }
+        if let Some(i) = dst {
+            self.reap(i);
+        }
+        Ok(())
+    }
+    fn move_paths(&mut self, from: &str, to: &str) {
+        let prefix = format!("{from}/");
         for n in &mut self.nodes {
-            if n.path == parent(p) || n.path == parent(to) {
-                n.changed(true);
-            }
-            if n.paths().any(|name| name == p) {
-                n.changed(false);
-            }
             for name in core::iter::once(&mut n.path).chain(n.aliases.iter_mut()) {
-                if name == p || name.starts_with(&prefix) {
-                    name.replace_range(..p.len(), to);
+                if name == from || name.starts_with(&prefix) {
+                    name.replace_range(..from.len(), to);
                 }
             }
         }
-        self.dirty |= home(p);
-        Ok(())
     }
     fn limit(&self) -> usize {
         if self.sectors == 0 {
@@ -867,6 +925,10 @@ pub fn init() {
             }
         }
     }
+    if let Some(icons) = crate::boot_asset(b"se98.rgba") {
+        tree.publish("/usr/share/se98.rgba", Some(icons), FILE | 0o444)
+            .expect("Compact icon module");
+    }
     if let Some(bin) = crate::boot_asset(b"bin.tar").and_then(crate::bin_volume::mount) {
         crate::serial_println!("[vfs] /bin mounted read-only ({} entries)", bin.len());
         for (name, bytes) in bin {
@@ -989,8 +1051,7 @@ mod tests {
         let f = fs.open("/home/log", 65, 0o600, 1000).unwrap();
         fs.write(&f, b"A").unwrap();
         fs.sync().unwrap();
-        // Payload, data barrier, commit header, header barrier. The last
-        // failure may leave the new header visible despite reporting EIO.
+        // Payload, data barrier, commit header, header barrier.
         for step in 1..=4 {
             let old = fs.bytes("/home/log", 1000, false).unwrap();
             let generation = fs.generation;
@@ -1004,7 +1065,7 @@ mod tests {
                 .unwrap()
                 .bytes("/home/log", 1000, false)
                 .unwrap();
-            assert!(restored == old || (step == 4 && restored == new));
+            assert_eq!(restored, old);
             fs.sync().unwrap();
             assert_eq!(fs.generation, generation + 1);
             assert_eq!(

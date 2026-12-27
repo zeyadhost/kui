@@ -2,6 +2,9 @@
 use super::*;
 use crate::task::sched::tty::surface;
 
+pub(super) const FILES_MIN_WIDTH: i32 = 560;
+pub(super) const FILES_MIN_HEIGHT: i32 = 340;
+
 impl KuiOs {
     pub(super) fn route_raw_input(&mut self) {
         let target =
@@ -33,6 +36,7 @@ impl KuiOs {
 
     pub(super) fn sync_surfaces(&mut self) {
         let live = surface::windows();
+        let compact = self.chrome_style == ChromeStyle::Compact;
         while let Some(window) =
             self.shell.windows.iter().find(
                 |w| matches!(w.kind,WindowKind::Surface(pid) if !live.iter().any(|p|p.0==pid)),
@@ -42,6 +46,15 @@ impl KuiOs {
         }
         for (pid, name, custom_title, size, task_name) in live {
             let kind = WindowKind::Surface(pid);
+            let native_canvas = match task_name.rsplit('/').next() {
+                Some("files") if compact && self.palette() == Win95Palette::default() => {
+                    Some(NativeCanvas::Files)
+                }
+                Some("files" | "openui3d") if compact => {
+                    Some(NativeCanvas::Fixed([size[0] as i32, size[1] as i32]))
+                }
+                _ => None,
+            };
             let borderless = surface::window_flags(pid) & surface::BORDERLESS != 0;
             let title = if custom_title {
                 name
@@ -57,6 +70,11 @@ impl KuiOs {
                     window.title = title.clone();
                 }
                 window.borderless = borderless;
+                // Files chooses its client once, at launch. A palette switch
+                // must not turn that running client into a fixed canvas.
+                if task_name.rsplit('/').next() != Some("files") {
+                    window.native_canvas = native_canvas;
+                }
                 if borderless {
                     window.rect = self.area;
                     window.restore_rect = None;
@@ -70,6 +88,11 @@ impl KuiOs {
             }
             let rect = if borderless {
                 self.area
+            } else if native_canvas == Some(NativeCanvas::Files) {
+                self.center_window(
+                    (self.area.w - 24).clamp(FILES_MIN_WIDTH, 880).min(self.area.w),
+                    (self.area.h - 24).clamp(FILES_MIN_HEIGHT, 520).min(self.area.h),
+                )
             } else if task_name == "xserver" {
                 self.center_window(1040, 682)
             } else if size == [320, 200] {
@@ -80,6 +103,7 @@ impl KuiOs {
             };
             let mut win = self.create_window(kind, &title, rect);
             win.borderless = borderless;
+            win.native_canvas = native_canvas;
             self.shell.windows.push(win);
             self.shell.prompt_focused = false;
         }
@@ -88,6 +112,7 @@ impl KuiOs {
 
 pub(super) struct ClientState {
     pub teal: Option<u32>,
+    pub native_canvas: bool,
     pub focused: bool,
     pub pointer: Option<MouseState>,
     pub press: Option<(i32, i32)>,
@@ -108,7 +133,9 @@ pub(super) fn paint(fb: &mut Framebuffer, id: surface::Id, r: Rect, state: Clien
         height = h;
         let (w, h) = (w as i32, h as i32);
         let scale = (r.w / w).min(r.h / h);
-        let (dw, dh) = if scale > 0 {
+        let (dw, dh) = if state.native_canvas {
+            (w, h)
+        } else if scale > 0 {
             (w * scale, h * scale)
         } else if r.w * h < r.h * w {
             (r.w, (r.w * h / w).max(1))
@@ -119,7 +146,7 @@ pub(super) fn paint(fb: &mut Framebuffer, id: surface::Id, r: Rect, state: Clien
         let map = |x, y| [(x - area.x) * w / dw, (y - area.y) * h / dh];
         let pointer = state
             .pointer
-            .filter(|m| state.focused && area.contains(m.x, m.y))
+            .filter(|m| state.focused && r.contains(m.x, m.y) && area.contains(m.x, m.y))
             .map_or([-1, -1, 0], |m| {
                 let [x, y] = map(m.x, m.y);
                 [
@@ -130,7 +157,7 @@ pub(super) fn paint(fb: &mut Framebuffer, id: surface::Id, r: Rect, state: Clien
             });
         let press = state
             .press
-            .filter(|&(x, y)| state.focused && area.contains(x, y))
+            .filter(|&(x, y)| state.focused && r.contains(x, y) && area.contains(x, y))
             .map_or([-1, -1], |(x, y)| map(x, y));
         surface::Input {
             pointer,

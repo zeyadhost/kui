@@ -117,9 +117,10 @@ impl MenuState {
         down: bool,
     ) -> (Rect, Option<usize>) {
         use crate::gfx::controls::compact::{
-            ACTION_GAP as GAP, MENU_ROW as ROW, MENU_WIDTH as WIDTH, UNIT as PAD,
+            ACTION_GAP as GAP, MENU_ROW as ROW, MENU_WIDTH as WIDTH,
         };
 
+        const PAD: i32 = 3;
         // Give up group spacing before hiding any commands in a short work area.
         let divider = |index: usize| match self.page {
             Page::Start => matches!(
@@ -135,7 +136,7 @@ impl MenuState {
         let rows_height = 2 * PAD + visible as i32 * ROW;
         let grouped = visible == entries.len() && rows_height + groups * GAP <= area.h;
         let height = (rows_height + if grouped { groups * GAP } else { 0 }).min(area.h);
-        let margin = PAD.min(area.w / 2);
+        let margin = 4.min(area.w / 2);
         let bounds = Rect::new(
             area.x + margin,
             area.y + area.h - height,
@@ -146,7 +147,7 @@ impl MenuState {
         let p = controls.palette;
         let old_clip = fb.clip();
         fb.set_clip(Some(bounds));
-        controls.panel(fb, bounds);
+        controls.bevel(fb,bounds,crate::gfx::controls::Bevel::Container,p.face);
 
         if down {
             self.pressed = None;
@@ -159,11 +160,12 @@ impl MenuState {
             let track = visible as i32 * ROW;
             let thumb = (track * visible as i32 / entries.len() as i32).max(4);
             let offset = (track - thumb) * first as i32 / (entries.len() - visible) as i32;
+            fb.fill_rect(bounds.x+bounds.w-8,y,4,track,p.title_inactive_l);
             fb.fill_rect(bounds.x + bounds.w - 8, y + offset, 4, thumb, p.muted);
         }
         for (index, entry) in entries.iter().enumerate().skip(first).take(visible) {
             if grouped && divider(index) {
-                controls.rule(fb, bounds.x + 12, y + GAP / 2, width - 16);
+                controls.rule(fb, bounds.x + 6, y + 3, width - 6);
                 y += GAP;
             }
             let row = Rect::new(bounds.x + PAD, y, width, ROW);
@@ -186,14 +188,17 @@ impl MenuState {
                 focused: selected && self.keyboard,
                 disabled: false,
             };
-            controls.row(fb, row, p.face, selected, state);
+            controls.row(fb, row, p.face, selected || state.hovered, state);
             let icon_y = row.y + (ROW - 16) / 2;
             let line_y = fb.text_face().center_line(row.y, ROW);
-            symbol_16(fb, row.x + 8, icon_y, entry.icon, p.text);
+            let icon = super::desktop::compact_app_icon(&entry.label, entry.icon);
+            symbol_16(fb, row.x + 6, icon_y, icon, if entry.icon==IconKind::KuiLogo {controls.bright()} else {p.text});
             let right = row.x + row.w - 8;
             let trailing = match entry.action {
                 Action::Page(_) if row.w >= 64 => {
-                    symbol_16(fb, right - 16, icon_y, IconKind::ChevronRight, p.muted);
+                    for i in 0..5 {
+                        fb.fill_rect(row.x+row.w-13+i,row.y+7+i,1,9-2*i,p.text);
+                    }
                     24
                 }
                 Action::Back(page) => {
@@ -244,14 +249,14 @@ impl KuiOs {
         let mut entries = match page {
             Page::Start => {
                 let mut entries = vec![
-                    Entry::new("Run...", RunPrompt, Window(WindowKind::Run)),
+                    Entry::new(if compact {"Run…"} else {"Run..."}, RunPrompt, Window(WindowKind::Run)),
                     Entry::new(
                         "Apps",
                         if compact { IconKind::Apps } else { Folder },
                         Action::Page(Page::Apps),
                     ),
                     Entry::new("Examples", IconKind::App, Action::Page(Page::Examples)),
-                    Entry::new("Open file...", Folder, Window(WindowKind::Files)),
+                    Entry::new(if compact {"Open file…"} else {"Open file..."}, Folder, Window(WindowKind::Files)),
                     Entry::new("Terminal", IconKind::Console, Window(WindowKind::Terminal)),
                     Entry::new("GNU Emacs", IconKind::App, Action::Emacs),
                     Entry::new("Event Recorder", Events, App("events".into())),

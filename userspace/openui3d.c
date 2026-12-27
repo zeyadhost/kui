@@ -9,6 +9,10 @@
 #include <errno.h>
 #include <time.h>
 
+enum { W=O3W, H=O3H, SLIDER_X=110 };
+static uint32_t (*canvas)[W];
+#include "compact-ui.h"
+
 #define MAX_SCENES 8
 #define MAX_UI 96
 #define MAX_LABELS 80
@@ -54,7 +58,7 @@ typedef struct {
     float yaw,pitch,distance,target[3];
     int user_orbit,user_zoom;
     int mouse_down, drag, down_x,down_y,last_x,last_y;
-    int active_slider,ui_focus;
+    int active_slider,ui_focus,ui_hover,ui_press;
     char title[96];
     char window_title[96];
     char status[96];
@@ -626,7 +630,8 @@ static void layout_ui(O3App *app) {
     for(int i=0;i<app->ui_count;i++) {
         O3Ui *u=&app->ui[i];
         int h=u->kind==1?17:u->kind==3?30:u->kind==4?27:u->kind==6?22:20;
-        if(y+h>O3H-10)break;
+        if(app->teal) h=(u->kind==4||u->kind>=6) ? 24 : 20;
+        if(y+h>O3H-(app->teal?24:10))break;
         u->x=x;u->y=y;u->w=w;u->h=h;
         y+=h+4;
     }
@@ -679,10 +684,70 @@ static void text_shadow(O3App *app,int x,int y,const char *s,uint32_t color) {
     text(app,x+1,y+1,s,0x020508);
     text(app,x,y,s,color);
 }
+static void compact_slider(O3Ui *u,int hover,int held) {
+    int x=u->x+SLIDER_X, y=u->y, w=u->w-SLIDER_X;
+    double t=u->max>u->min ? (u->num-u->min)/(u->max-u->min) : 0;
+    int thumb=x+(int)(fmax(0,fmin(1,t))*(w-12)+.5);
+    text_label(u->x+4,y+4,SLIDER_X-8,u->label,TEXT);
+    recess((struct bounds){x,y+9,w,6},0);
+    box(x+2,y+11,thumb-x+4,2,BRIGHT);
+    raised((struct bounds){thumb,y+2,12,20},hover,held);
+    box(thumb+5,y+8,1,8,SHADOW);
+    box(thumb+6,y+8,1,8,HIGHLIGHT);
+}
+
+static void compact_ui(O3App *app,int bottom) {
+    canvas=(uint32_t (*)[W])app->rr.pixels;
+    raised((struct bounds){316,24,162,bottom+6-24},0,0);
+    for(int i=0;i<app->ui_count;i++) {
+        O3Ui *u=&app->ui[i];
+        if(!u->w)continue;
+        struct bounds r={u->x,u->y,u->w,u->h};
+        int x=r.x,y=r.y,w=r.w,over=app->ui_hover==i+1;
+        int hover=over&&!app->mouse_down;
+        int held=over&&app->ui_press==i+1;
+        if(u->kind==1) {
+            text_label(x+4,y+2,w-8,u->label,TEXT);
+        } else if(u->kind==2) {
+            box(x,y,w,r.h,INACTIVE);
+            ring(r,SHADOW,HIGHLIGHT);
+            text_label(x+6,y+2,w-12,u->label,SECONDARY);
+        } else if(u->kind==3) {
+            text_label(x+4,y+2,68,u->label,SECONDARY);
+            text_label(x+76,y+2,w-80,u->value?u->value:"",TEXT);
+        } else if(u->kind==4) {
+            compact_slider(u,hover,app->active_slider==i+1);
+        } else if(u->kind==5) {
+            recess((struct bounds){x,y+3,14,14},0);
+            if(held||hover)box(x+2,y+5,10,10,held?PRESS:INACTIVE);
+            if(u->num)for(int k=0;k<=8;k++)
+                box(x+3+k,y+12-abs(k-3),1,2,BRIGHT);
+            text_label(x+20,y+2,w-24,u->label,TEXT);
+            r.x+=16;r.w-=16;
+        } else {
+            const char *label=u->label;
+            if(u->kind==7) {
+                text_label(x+4,y+4,64,u->label,SECONDARY);
+                r.x+=72;r.w-=72;
+                label=u->value?u->value:"cycle";
+            }
+            raised(r,hover,held);
+            int width=measure(label);
+            if(width>r.w-12)width=r.w-12;
+            text_label(r.x+(r.w-width)/2+held,y+4+held,width,label,TEXT);
+        }
+        if(i==app->ui_focus)focus_ring(r,BRIGHT);
+    }
+}
+
 static void draw_ui(O3App *app) {
     if(!app->ui_count)return;
     int bottom=28;
     for(int i=0;i<app->ui_count;i++)if(app->ui[i].y+app->ui[i].h>bottom)bottom=app->ui[i].y+app->ui[i].h;
+    if(app->teal) {
+        compact_ui(app,bottom);
+        return;
+    }
     rect(app,316,22,162,bottom-14,0x101a24,.84f);
     rect(app,316,22,162,1,0x5b879f,.8f);
     for(int i=0;i<app->ui_count;i++) {
@@ -856,6 +921,8 @@ static void select_scene(O3App *app,int index) {
     app->yaw=38;app->pitch=22;app->distance=2.55f;
     app->target[0]=0;app->target[1]=.42f;app->target[2]=0;
     app->user_orbit=0;app->user_zoom=0;app->ui_focus=-1;
+    app->ui_press=app->ui_hover=0;
+    if(app->teal)app->active_slider=0;
     snprintf(app->status,sizeof app->status,"%.63s  (%d/%d)",app->scenes[index].name,index+1,app->scene_count);
 }
 
@@ -890,11 +957,14 @@ static O3Ui *ui_at(O3App *app,int x,int y) {
 static void activate_ui(O3App *app,O3Ui *u,int x) {
     if(!u)return;
     if(u->kind==4&&u->var) {
-        double t=(double)(x-u->x-5)/(u->w-12);if(t<0)t=0;if(t>1)t=1;
+        int offset=app->teal?SLIDER_X:0;
+        double t=(double)(x-u->x-offset-(app->teal?6:5))/(u->w-offset-12);
+        if(t<0)t=0;
+        if(t>1)t=1;
         double v=u->min+(u->max-u->min)*t;
         if(u->step>0)v=floor(v/u->step+.5)*u->step;
         o3set_var(app->ev,u->var,o3num(v));
-        app->active_slider=(int)(u-app->ui)+1;
+        if(!app->teal)app->active_slider=(int)(u-app->ui)+1;
     } else if(u->kind==5&&u->var) {
         o3set_var(app->ev,u->var,o3boolv(!u->num));
     } else if(u->kind==6) {
@@ -972,13 +1042,29 @@ static void handle_input(O3App *app,kui_window_input *in) {
         while(steps<0){app->distance=fminf(5.2f,app->distance*1.1f);steps++;}
         app->user_zoom=1;
     }
+    if(app->teal) {
+        O3Ui *u=ui_at(app,x,y);
+        app->ui_hover=ui_interactive(u)?(int)(u-app->ui)+1:0;
+        if(!down) {
+            if(u&&app->ui_press&&app->ui_press==app->ui_hover&&u->kind!=4)
+                activate_ui(app,u,x);
+            app->ui_press=app->active_slider=0;
+        }
+    }
     if(x>=0&&y>=0) {
         int pressed=down&&!app->mouse_down;
         int released=!down&&app->mouse_down;
         if(pressed) {
             app->down_x=x;app->down_y=y;app->drag=0;
             O3Ui *u=ui_at(app,x,y);
-            if(u){app->ui_focus=(int)(u-app->ui);activate_ui(app,u,x);}
+            if(u&&(!app->teal||ui_interactive(u))) {
+                app->ui_focus=(int)(u-app->ui);
+                if(app->teal) {
+                    app->ui_press=app->ui_focus+1;
+                    if(u->kind==4)app->active_slider=app->ui_press;
+                }
+                if(!app->teal||u->kind==4)activate_ui(app,u,x);
+            }
         }
         if(down) {
             if(app->active_slider)continue_slider(app,x);
@@ -994,7 +1080,7 @@ static void handle_input(O3App *app,kui_window_input *in) {
             }
         }
         if(released) {
-            if(!app->drag&&abs(x-app->down_x)<5&&abs(y-app->down_y)<5&&!ui_at(app,x,y)) {
+            if(!app->drag&&(!app->teal||!ui_at(app,app->down_x,app->down_y))&&abs(x-app->down_x)<5&&abs(y-app->down_y)<5&&!ui_at(app,x,y)) {
                 int id=0;
                 if(x>=0&&x<O3W&&y>=0&&y<O3H)id=app->rr.pick[y*O3W+x];
                 if(id) {
@@ -1151,6 +1237,7 @@ int main(int argc,char **argv) {
         kui_window_input input={0};
         if(kui_poll_window(0,&input))break;
         app.teal=input.flags&KUI_TEAL;
+        if(app.teal&&!atlas[0]&&load_atlas("/usr/share/compact.atlas"))break;
         if(input.key==27||input.key=='q'||input.key=='Q')quit=1;
         else handle_input(&app,&input);
         frames_total++;

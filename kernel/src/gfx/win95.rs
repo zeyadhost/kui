@@ -1,6 +1,6 @@
 //! Classic application controls and the shared Classic and Compact desktop chrome.
 
-use crate::gfx::controls::{compact, ControlStyle};
+use crate::gfx::controls::{compact, Bevel, ControlStyle};
 use crate::gfx::font::{CHAR_H, CHAR_W};
 use crate::gfx::icons::draw_icon_16;
 use crate::gfx::{lighten, Framebuffer, Rect};
@@ -48,7 +48,7 @@ impl ChromeStyle {
     pub fn task_height(self) -> i32 {
         match self {
             Self::Classic => 23,
-            Self::Compact => 28,
+            Self::Compact => compact::TASK_HEIGHT,
         }
     }
 
@@ -66,8 +66,8 @@ impl ChromeStyle {
         match self {
             Self::Classic => draw_bevel_thin_sunken(fb, rect, pal),
             Self::Compact => {
-                fb.fill_rect(rect.x, rect.y, rect.w, rect.h, pal.face);
-                fb.stroke_rect(rect.x, rect.y, rect.w, rect.h, pal.shadow);
+                let style = ControlStyle::new(self, *pal);
+                style.bevel(fb, rect, Bevel::Shallow, style.palette.face);
             }
         }
     }
@@ -86,18 +86,18 @@ impl ChromeStyle {
             return pal.face;
         }
         let style = ControlStyle::new(self, *pal);
-        let fill = if pressed {
-            style.press()
-        } else if selected {
-            style.selection()
+        let (kind, fill) = if selected {
+            (Bevel::Held, style.checked())
+        } else if pressed {
+            (Bevel::Held, style.press())
         } else if hovered {
-            style.hover()
+            (Bevel::Raised, style.hover())
         } else {
-            pal.face
+            (Bevel::Raised, style.palette.face)
         };
-        fb.fill_rect(rect.x, rect.y, rect.w, rect.h, fill);
-        if selected && rect.w > 2 {
-            fb.fill_rect(rect.x, rect.y + rect.h - 2, rect.w, 2, pal.accent);
+        style.bevel(fb, rect, kind, fill);
+        if selected && pressed && rect.w >= 4 && rect.h >= 4 {
+            fb.fill_rect(rect.x + 1, rect.y + 1, rect.w - 3, 1, style.bright());
         }
         fill
     }
@@ -509,14 +509,21 @@ fn draw_title_btn_close(fb: &mut Framebuffer, r: Rect, pal: &Win95Palette) {
     }
 }
 
-/// Draws a subtle classic Windows 95 3-stripe diagonal resize grip in the bottom-right
-/// corner of a window statusbar.
+/// Draw after the client and status panes so their fills cannot hide the grip.
 pub fn draw_resize_grip(fb: &mut Framebuffer, rect: Rect, style: ChromeStyle, pal: &Win95Palette) {
     let rx = rect.x + rect.w - 3;
     let ry = rect.y + rect.h - 3;
     if style == ChromeStyle::Compact {
-        fb.draw_line(rx - 7, ry, rx, ry - 7, pal.muted);
-        fb.draw_line(rx - 3, ry, rx, ry - 3, pal.muted);
+        if rect.w < 16 || rect.h < 16 {
+            return;
+        }
+        // Leave the status pane's own bottom/right bevel clear.
+        let inset = i32::from(rect.h == compact::STATUS_HEIGHT);
+        let (x, y) = (rx - inset, ry - inset);
+        for n in [3, 7, 11] {
+            fb.draw_line(x - n, y, x, y - n, pal.highlight);
+            fb.draw_line(x - n - 1, y, x, y - n - 1, pal.shadow);
+        }
         return;
     }
     for step in [2i32, 5, 8] {
@@ -534,30 +541,39 @@ fn draw_compact_caption(
     rect: Rect,
     button: CaptionButton,
     restore: bool,
-    title: u32,
-    ink: u32,
+    style: ControlStyle,
     input: &CaptionInput,
 ) {
-    let mut background = title;
-    let held = input.press.is_some_and(|(x, y)| rect.contains(x, y));
-    if input.pointer.is_some_and(|(x, y)| rect.contains(x, y)) && (!input.button_down || held) {
-        background = mix_color(title, ink, if held { 56 } else { 30 });
-        fb.fill_rect(rect.x, rect.y, rect.w, rect.h, background);
-    }
-    let x = rect.x + (rect.w - 10) / 2;
-    let y = rect.y + (rect.h - 10) / 2;
+    let inside = |(x, y)| rect.contains(x, y);
+    let over = input.pointer.is_some_and(inside);
+    let held = over && input.button_down && input.press.is_some_and(inside);
+    let (kind, fill) = if held {
+        (Bevel::Held, style.press())
+    } else if over && !input.button_down {
+        (Bevel::Raised, style.hover())
+    } else {
+        (Bevel::Raised, style.palette.face)
+    };
+    let face = Rect::new(rect.x, rect.y + (rect.h - 16) / 2, 16, 16);
+    style.bevel(fb, face, kind, fill);
+    let x = face.x + i32::from(held);
+    let y = face.y + i32::from(held);
+    let ink = style.legible(style.palette.text, fill);
     match button {
-        CaptionButton::Minimize => fb.fill_rect(x, y + 7, 10, 2, ink),
+        CaptionButton::Minimize => fb.fill_rect(x + 4, y + 10, 7, 2, ink),
         CaptionButton::Maximize if restore => {
-            fb.stroke_rect(x + 3, y, 7, 7, ink);
-            fb.fill_rect(x, y + 3, 7, 7, background);
-            fb.stroke_rect(x, y + 3, 7, 7, ink);
+            fb.stroke_rect(x + 6, y + 3, 7, 7, ink);
+            fb.fill_rect(x + 3, y + 6, 7, 7, fill);
+            fb.stroke_rect(x + 3, y + 6, 7, 7, ink);
         }
-        CaptionButton::Maximize => fb.stroke_rect(x, y, 10, 10, ink),
+        CaptionButton::Maximize => {
+            fb.stroke_rect(x + 4, y + 4, 8, 8, ink);
+            fb.fill_rect(x + 4, y + 5, 8, 1, ink);
+        }
         CaptionButton::Close => {
-            for i in 0..10 {
-                fb.put_pixel(x + i, y + i, ink);
-                fb.put_pixel(x + 9 - i, y + i, ink);
+            for i in 0..7 {
+                fb.fill_rect(x + 4 + i, y + 4 + i, 2, 1, ink);
+                fb.fill_rect(x + 4 + i, y + 10 - i, 2, 1, ink);
             }
         }
     }
@@ -585,14 +601,15 @@ pub fn draw_window_frame(
 ) -> WindowChromeRects {
     let compact = style == ChromeStyle::Compact;
     let chrome = style.palette(*pal);
-    let content = ControlStyle::new(style, *pal).palette;
-    let (inset, title_h, body_gap) = if compact { (1, compact::TITLE_HEIGHT, 2) } else { (3, 22, 6) };
-    fb.fill_rect(r.x, r.y, r.w, r.h, content.face);
-    if compact {
-        fb.stroke_rect(r.x, r.y, r.w, r.h, chrome.dark_shadow);
+    let controls = ControlStyle::new(style, *pal);
+    let (inset, title_h, body_gap) = if compact {
+        controls.bevel(fb, r, Bevel::Container, chrome.face);
+        (4, compact::TITLE_HEIGHT.min((r.h - 8).max(0)), 2)
     } else {
+        fb.fill_rect(r.x, r.y, r.w, r.h, pal.face);
         draw_bevel_raised(fb, r, pal);
-    }
+        (3, 22, 6)
+    };
     let titlebar = Rect::new(r.x + inset, r.y + inset, (r.w - 2 * inset).max(0), title_h);
     let (title_left, title_right, text_col) = if active {
         (chrome.title_active_l, chrome.title_active_r, chrome.title_text)
@@ -612,8 +629,9 @@ pub fn draw_window_frame(
         );
     }
 
+    let text_col = if compact { controls.legible(text_col, title_left) } else { text_col };
     let (btn_w, btn_h, end_gap, max_gap, min_gap, title_offset) = if compact {
-        (compact::TITLE_HEIGHT, compact::TITLE_HEIGHT, 0, 0, 0, 28)
+        (16, title_h, 3, 5, 2, 23)
     } else {
         (16, 14, 3, 4, 2, 24)
     };
@@ -621,14 +639,15 @@ pub fn draw_window_frame(
     let close_x = titlebar.x + titlebar.w - end_gap - btn_w;
     let max_x = close_x - max_gap - btn_w;
     let min_x = max_x - min_gap - btn_w;
-    let buttons = min_x >= titlebar.x + title_offset;
+    let clearance = if compact { 4 } else { 0 };
+    let buttons = min_x >= titlebar.x + title_offset + clearance && title_h >= 16;
     let button_width = if buttons { btn_w } else { 0 };
     let btn_close = Rect::new(close_x, btn_y, button_width, btn_h);
     let btn_max = Rect::new(max_x, btn_y, button_width, btn_h);
     let btn_min = Rect::new(min_x, btn_y, button_width, btn_h);
 
-    if titlebar.w >= title_offset {
-        let icon_x = titlebar.x + if compact { 6 } else { 3 };
+    if titlebar.w >= title_offset && title_h >= 16 {
+        let icon_x = titlebar.x + 3;
         let icon_y = titlebar.y + (titlebar.h - 16) / 2;
         if compact {
             super::icons::symbol_16(fb, icon_x, icon_y, icon, text_col);
@@ -643,7 +662,7 @@ pub fn draw_window_frame(
                 (btn_max, CaptionButton::Maximize),
                 (btn_close, CaptionButton::Close),
             ] {
-                draw_compact_caption(fb, rect, button, maximized, title_left, text_col, &input);
+                draw_compact_caption(fb, rect, button, maximized, controls, &input);
             }
         } else {
             draw_title_btn_min(fb, btn_min, pal);
@@ -652,19 +671,23 @@ pub fn draw_window_frame(
         }
     }
 
-    // Optional classic activity LED when an OpenUI stream is actively generating
     let controls_x = if buttons { min_x } else { titlebar.x + titlebar.w };
     let title_x = titlebar.x + title_offset;
-    let title_right = if streaming && controls_x - title_x > 24 {
+    let title_right = if compact {
+        let end = controls_x - clearance;
+        if streaming && end - title_x >= 12 && title_h >= 6 {
+            let ink = controls.legible(chrome.text, title_left);
+            fb.fill_rect(end - 6, titlebar.y + (title_h - 6) / 2, 6, 6, ink);
+            end - 12
+        } else {
+            end
+        }
+    } else if streaming && controls_x - title_x > 24 {
         let led_x = controls_x - 14;
         let led_y = titlebar.y + (titlebar.h - 8) / 2;
-        if compact {
-            fb.fill_circle(led_x + 4, led_y + 4, 3, text_col);
-        } else {
-            fb.stroke_rect(led_x, led_y, 8, 8, pal.dark_shadow);
-            fb.fill_rect(led_x + 1, led_y + 1, 6, 6, 0x22E060);
-            fb.put_pixel(led_x + 2, led_y + 2, 0xFFFFFF);
-        }
+        fb.stroke_rect(led_x, led_y, 8, 8, pal.dark_shadow);
+        fb.fill_rect(led_x + 1, led_y + 1, 6, 6, 0x22E060);
+        fb.put_pixel(led_x + 2, led_y + 2, 0xFFFFFF);
         led_x - 6
     } else {
         controls_x - 6
@@ -674,48 +697,48 @@ pub fn draw_window_frame(
     let title_y = titlebar.y + (titlebar.h - CHAR_H) / 2;
     let bold = active || !compact;
     let title_w = (title_right - title_x - i32::from(!compact && bold)).max(0);
-    fb.draw_text_clipped(title_x, title_y, title_w, title, text_col, bold);
+    if title_h >= CHAR_H {
+        fb.draw_text_clipped(title_x, title_y, title_w, title, text_col, bold);
+    }
 
-    // Classic 20px recessed statusbar strip along the bottom inside the window frame
     let status_h = if matches!(footer, WindowFooter::Status) && r.h >= 54 {
         if compact { compact::STATUS_HEIGHT } else { 20 }
     } else {
         0
     };
     let statusbar = Rect::new(
-        r.x + 3,
-        r.y + r.h - 3 - status_h,
-        (r.w - 6).max(0),
+        titlebar.x,
+        r.y + r.h - inset - status_h,
+        titlebar.w,
         status_h,
     );
     if statusbar.w >= 8 && statusbar.h >= 4 {
-        if compact {
-            fb.fill_rect(statusbar.x, statusbar.y, statusbar.w, statusbar.h, content.light);
-            fb.fill_rect(statusbar.x, statusbar.y, statusbar.w, 1, if *pal == Win95Palette::default() {
-                compact::DIVIDER
-            } else {
-                content.shadow
-            });
-        } else {
-            style.draw_inset(fb, statusbar, &chrome);
-        }
+        style.draw_inset(fb, statusbar, &chrome);
     }
     let grip_rect = match footer {
         WindowFooter::Status if statusbar.w >= 40 && status_h > 0 => {
             Some(Rect::new(statusbar.x + statusbar.w - 16, statusbar.y, 16, status_h))
         }
-        WindowFooter::ResizeOnly => Some(Rect::new(r.x + r.w - 19, r.y + r.h - 19, 16, 16)),
+        WindowFooter::ResizeOnly if !compact || (r.w >= 22 && r.h >= 47) => {
+            Some(Rect::new(r.x + r.w - 19, r.y + r.h - 19, 16, 16))
+        }
         _ => None,
     };
     let resize_grip = grip_rect.filter(|_| !maximized && !streaming);
 
     let body_top = titlebar.y + titlebar.h + body_gap;
-    let body_bottom = grip_rect.map_or(r.y + r.h - 6, |grip| grip.y - 4);
-    let body_bottom = if status_h > 0 { statusbar.y - 4 } else { body_bottom };
+    let body_bottom = if status_h > 0 {
+        statusbar.y - 4
+    } else if compact {
+        r.y + r.h - inset
+    } else {
+        grip_rect.map_or(r.y + r.h - 6, |grip| grip.y - 4)
+    };
+    let body_inset = if compact { inset } else { 9 };
     let body = Rect::new(
-        r.x + 9,
+        r.x + body_inset,
         body_top,
-        (r.w - 18).max(0),
+        (r.w - 2 * body_inset).max(0),
         (body_bottom - body_top).max(0),
     );
 

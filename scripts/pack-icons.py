@@ -45,7 +45,7 @@ def main():
         archive.write(ROOT / "LICENSE", "LICENSE")
         archive.write(ROOT / "Makefile", "Makefile")
         archive.write(Path(__file__), "scripts/pack-icons.py")
-        archive.write(ROOT / "scripts/build-carbon.py", "scripts/build-carbon.py")
+        archive.write(ROOT / "scripts/pack-se98.py", "scripts/pack-se98.py")
         for file in ASSETS.rglob("*"):
             if file.is_file():
                 archive.write(file, Path("assets/icons") / file.relative_to(ASSETS))

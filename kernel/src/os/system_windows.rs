@@ -55,7 +55,7 @@ impl KuiOs {
         );
         let paper = Rect::new(sheet.x + 2, sheet.y + 2, sheet.w - 4, sheet.h - 4);
         let (paper_bg, ink, secondary, qualifier, heavy_rule, hairline) = if style.is_compact() {
-            (p.face, p.text, p.muted, p.muted, p.accent, p.light)
+            (p.face, p.text, p.muted, p.muted, style.bright(), p.light)
         } else if is_dark(p.face) {
             (p.field_bg, p.text, p.muted, p.muted, p.highlight, p.shadow)
         } else {
@@ -75,7 +75,7 @@ impl KuiOs {
         let py = paper.y;
 
         if style.is_compact() {
-            symbol_32(fb, left_x, py + 20, IconKind::KuiLogo, p.accent);
+            symbol_32(fb, left_x, py + 20, IconKind::KuiLogo, style.bright());
             fb.draw_text(value_x, py + 24, "kui", ink, true);
         } else {
             draw_icon_32(fb, left_x - 2, py + 21, IconKind::KuiLogo);

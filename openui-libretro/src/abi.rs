@@ -6,6 +6,7 @@ use std::sync::Mutex;
 
 pub const WIDTH: usize = 640;
 pub const HEIGHT: usize = 480;
+const GET_SYSTEM_DIRECTORY: u32 = 9;
 const SET_PIXEL_FORMAT: u32 = 10;
 const XRGB8888: u32 = 1;
 const SET_KEYBOARD_CALLBACK: u32 = 12;
@@ -96,7 +97,23 @@ pub extern "C" fn retro_api_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn retro_init() {
-    crate::gfx::icons::load_pack(include_bytes!("../../assets/icons/kui-icons.rgba"));
+    // The desktop receives this module from Limine. A frontend may instead
+    // provide it in its system directory. Keep one allocation across resets.
+    static ICONS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let Some(env) = CALLBACKS.lock().unwrap().environment else {
+        return;
+    };
+    let mut dir: *const c_char = std::ptr::null();
+    unsafe {
+        if !env(GET_SYSTEM_DIRECTORY, (&raw mut dir).cast()) || dir.is_null() {
+            return;
+        }
+        if let Ok(path) = CStr::from_ptr(dir).to_str() {
+            if let Ok(bytes) = std::fs::read(std::path::Path::new(path).join("se98.rgba")) {
+                crate::gfx::icons::load_compact_pack(ICONS.get_or_init(|| bytes));
+            }
+        }
+    }
 }
 
 #[no_mangle]

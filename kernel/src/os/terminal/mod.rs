@@ -790,7 +790,12 @@ impl Terminal {
         self.wat.epoch = epoch;
     }
 
-    fn row(fb: &mut Framebuffer, x: i32, y: i32, text: &str, color: u32) {
+    fn row(fb: &mut Framebuffer, x: i32, y: i32, text: &str, color: u32, style: crate::gfx::controls::ControlStyle) {
+        if style.is_compact() {
+            let ink = match color { PROMPT => style.bright(), DIM => style.palette.muted, _ => style.palette.text };
+            fb.draw_text(x,y,text,ink,false);
+            return;
+        }
         if color == PROMPT && text.starts_with("kui:") {
             if let Some((dir, cmd)) = text.split_once("$ ") {
                 fb.draw_text(x, y, "kui", PROMPT, false);
@@ -803,26 +808,29 @@ impl Terminal {
         }
         fb.draw_text(x, y, text, color, false);
     }
-    pub fn draw(&mut self, fb: &mut Framebuffer, r: Rect, active: bool, compact: bool) {
+    pub fn draw(&mut self, fb: &mut Framebuffer, r: Rect, active: bool, style: crate::gfx::controls::ControlStyle) {
+        let compact = style.is_compact();
         let face = fb.text_face();
         fb.set_text_face(if compact {
             TextFace::Terminal
         } else {
             TextFace::Bitmap
         });
-        self.draw_contents(fb, r, active, compact);
+        self.draw_contents(fb, r, active, style);
         fb.set_text_face(face);
     }
-    fn draw_contents(&mut self, fb: &mut Framebuffer, r: Rect, active: bool, compact: bool) {
-        let bg = if compact { 0x13171c } else { 0 };
-        fb.fill_rect(r.x, r.y, r.w, r.h, bg);
+    fn draw_contents(&mut self, fb: &mut Framebuffer, r: Rect, active: bool, style: crate::gfx::controls::ControlStyle) {
+        let compact = style.is_compact();
+        let bg = if compact {style.plot()} else {0};
+        if compact {style.well(fb,r,bg);} else {fb.fill_rect(r.x,r.y,r.w,r.h,bg);}
+        let pitch = if compact && self.screens.is_empty() {17} else {18};
         let cols = ((r.w - 20) / 8).max(1) as usize;
-        let rows = ((r.h - 16) / 18).max(2) as usize;
+        let rows = ((r.h - 16) / pitch).max(2) as usize;
         self.size = [
             rows as u16,
             cols as u16,
             (cols * 8) as u16,
-            (rows * 18) as u16,
+            (rows * pitch as usize) as u16,
         ];
         if self.paint_screen(fb, r, cols, rows, active, bg) {
             return;
@@ -840,8 +848,8 @@ impl Terminal {
             if i + n > start && i < end {
                 for j in start.saturating_sub(i)..n.min(end - i) {
                     let part = &s[j * cols..((j + 1) * cols).min(s.len())];
-                    Self::row(fb, x, y, part, *ink);
-                    y += 18;
+                    Self::row(fb, x, y, part, *ink,style);
+                    y += pitch;
                 }
             }
             i += n;
@@ -871,7 +879,7 @@ impl Terminal {
                     NORMAL
                 } else {
                     PROMPT
-                },
+                },style,
             );
             if self.reader.is_none() {
                 return;
@@ -890,7 +898,7 @@ impl Terminal {
                 Rect::new(left - 6, y, r.x + r.w - left + 2, 16),
                 &self.input,
                 NORMAL,
-                (0x435e72, 0xffffff),
+                if compact {style.edit_colors()} else {(0x435e72,0xffffff,NORMAL)},
                 Some(&self.edit),
                 active,
             );

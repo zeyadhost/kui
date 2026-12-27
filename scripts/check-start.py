@@ -6,17 +6,18 @@ import tempfile
 import time
 from pathlib import Path
 
-from compact_pixels import colour, symbol
+from compact_pixels import colour, icon
 
 boot = runpy.run_path("scripts/check-viewers.py")["boot"]
 out = Path("build/start").resolve()
 out.mkdir(exist_ok=True)
 devices = ("-device", "qemu-xhci,id=xhci", "-device", "usb-tablet,bus=xhci.0")
-focus, selected, hover, press = 0x006C65, 0xB9E4DB, 0xD5EEE8, 0x9BD6CA
+focus, selected, press = map(colour, ("ink", "accent", "press"))
+face, light, edge = map(colour, ("face", "light", "edge"))
 width, height = 1280, 720
-bottom = height - 36
-root = bottom - (11 * 28 + 3 * 8 + 8)
-power = bottom - (4 * 28 + 8 + 8)
+bottom = height - 30
+root = bottom - (11 * 23 + 3 * 8 + 6)
+power = bottom - (4 * 23 + 8 + 6)
 
 
 def capture(name):
@@ -31,12 +32,14 @@ def capture(name):
 
 
 def menu(pixel, top):
-    # One 288px perimeter, flush with the work area's bottom edge.
-    border = pixel(4, bottom - 1)
-    assert border != pixel(5, bottom - 2)
-    assert all(pixel(x, top) == border for x in range(4, 292))
-    assert all(pixel(x, y) == border for x in (4, 291) for y in range(top, bottom))
-    assert pixel(292, top) != border and pixel(4, top - 1) != border
+    # Both rings of the flush 206 px container, including corner ownership.
+    for n, (tl, br) in enumerate([(light, edge), (colour("highlight"), colour("shadow"))]):
+        left, right = 4+n, 209-n
+        first, last = top+n, bottom-1-n
+        assert all(pixel(x, first) == tl for x in range(left, right))
+        assert all(pixel(x, last) == br for x in range(left, right+1))
+        assert all(pixel(left, y) == tl and pixel(right, y) == br for y in range(first, last))
+    assert pixel(210, top) != light and pixel(4, top - 1) != light
 
 
 def move(x, y):
@@ -62,76 +65,77 @@ with tempfile.TemporaryDirectory() as folder:
     (temp / "state").write_bytes(b"kui-widget-state-v1\n".ljust(262144, b"\0"))
     with boot(temp, "start", captures=out, devices=devices, controls=True) as (keys, snap, rpc):
         initial = capture("00-desktop")
-        # Verify the visible ink, independently of the underlying cell origins.
-        for i in range(5):
-            top = 10 + 76*i
-            ink = [y for y in range(top, top+32)
-                   if any(initial(x, y) == 0xF6FCFA for x in range(36, 68))]
-            assert (min(ink), max(ink)) == (top+2, top+29), (i, ink)
-            # The first ink of all five Inter labels is 3 px below the 35 px origin.
-            label = [(y, initial(x, y)) for y in range(top+32, top+68) for x in range(4, 100)]
-            assert min(y for y, c in label if c >> 16 > 35) == top+35+3
-            assert all(c != 0 for _, c in label)
-        # A flat unboxed tray and a single top rule.
-        assert all(initial(x, bottom) == 0x748A8C for x in range(width))
-        assert all(initial(x, bottom + 4) == 0xDFE9E8 for x in range(1128, 1276))
-        assert initial(117, 26) == 0x254B50 and initial(117, 465) == 0xD5E2E1
-        assert initial(117, 456) == 0x126864
-        # The final scanline of every Run action is inside its client clip.
-        assert initial(670, 622) == 0x748A8C
+        for i, slot in enumerate((0, 1, 2, 3, 5, 4)):
+            top = 12 + 65*i
+            icon(initial, 36, top, slot, colour("desktop"), 32)
+            label = [(y, initial(x, y)) for y in range(top+32, top+65) for x in range(4, 100)]
+            assert min(y for y, c in label if c == focus) == top+39
+            assert all(c in (focus, colour("desktop")) for _, c in label)
+        assert all(initial(x, bottom) == light for x in range(width))
+        assert all(initial(x, bottom+1) == colour("highlight") for x in range(width))
+        assert all(initial(x, bottom+4) == colour("shadow") for x in range(1112, 1275))
+        assert initial(122, 26) == selected and initial(122, 418) == colour("inactive_title")
+        assert initial(117, 406) == colour("desktop")
+        assert initial(670, 565) == edge
         move(42, 702)
         button(True)
         held = capture("01-start-held")
-        assert held(10, 693) == press
+        assert held(10, 698) == press
         button(False)
         opened = capture("02-start-open")
         menu(opened, root)
-        for y in (root+38, root+66, bottom-26):
-            symbol(opened, 264, y, "ChevronRight", colour("muted"), padding=6)
-        for y, name in [(38, "Apps"), (66, "App"), (102, "Folder")]:
-            symbol(opened, 16, root+y, name, colour("ink"), padding=6)
-        assert opened(10, 693) == selected and opened(8, root + 18) != focus
+        for y in (root+26, root+49, root+257):
+            for i in range(5):
+                for j in range(23):
+                    assert (opened(194+i, y+j) == focus) == (7+i <= j < 16-i)
+        for y, slot in [(26, 8), (49, 9), (80, 7), (103, 6), (126, 14)]:
+            icon(opened, 13, root+y+3, slot, face)
+        assert opened(10, 698) == press and opened(10, root+6) != focus
         keys("down", "down", "down")
-        assert capture("03-open-file")(8, root + 110) == focus
+        assert capture("03-open-file")(10, root + 83) == focus
         keys("down")
-        assert capture("04-terminal")(8, root + 138) == focus
+        assert capture("04-terminal")(10, root + 106) == focus
 
         # Hover and hold Apps while keyboard focus remains on Terminal.
-        move(100, root + 46)
+        move(100, root + 37)
         over = capture("05-apps-hover")
-        assert over(200, root + 46) == hover and over(8, root + 138) == focus
+        assert over(200, root + 37) == selected and over(10, root + 106) == focus
         button(True)
         pressed = capture("06-apps-press")
-        assert pressed(200, root + 46) == press and pressed(8, root + 138) == focus
-        move(100, root + 74)
+        assert pressed(200, root + 37) == colour("checked") and pressed(10, root + 106) == focus
+        move(100, root + 60)
         button(False)
         canceled = capture("07-cancel-on-examples")
         menu(canceled, root)
-        assert canceled(8, root + 138) == focus
+        assert canceled(10, root + 106) == focus
 
-        click(100, root + 74)
-        examples = bottom - (12 * 28 + 8 + 8)
+        click(100, root + 60)
+        examples = bottom - (12 * 23 + 8 + 6)
         menu(capture("08-examples"), examples)
         click(100, examples + 18)
         restored = capture("09-back")
         menu(restored, root)
-        assert restored(200, root + 74) == selected
+        assert restored(200, root + 60) == selected
 
         keys("up", "right")
         apps = capture("10-apps")
-        top = next(y for y in range(bottom) if apps(4, y) == apps(4, bottom - 1))
+        top = next(y for y in range(bottom) if apps(4, y) == light)
         menu(apps, top)
         keys("left")
-        assert capture("11-back-apps")(8, root + 46) == focus
+        assert capture("11-back-apps")(10, root + 29) == focus
         keys("up", "up", "ret")
         actions = capture("12-power")
         menu(actions, power)
-        symbol(actions, 16, power+10, "ChevronLeft", colour("ink"), padding=6)
-        assert actions(8, power + 54) == focus
-        for i, name in enumerate(("Power", "Restart", "RestartDesktop")):
-            symbol(actions, 16, power+46+i*28, name, colour("ink"), padding=6)
+        icon(actions, 13, power+6, 11, face)
+        assert actions(10, power+37) == focus
+        def focused_row(x, y):
+            # The top dotted line shows through transparent pixels of the icon.
+            return focus if y == 0 and x % 2 else selected
+
+        for i, slot in enumerate((39, 40, 41)):
+            icon(actions, 13, power+37+i*23, slot, focused_row if i == 0 else face)
         keys("up", "ret")
-        assert capture("13-power-restored")(8, bottom - 18) == focus
+        assert capture("13-power-restored")(10, root + 260) == focus
         click(340, bottom - 18)
         assert capture("14-outside")(4, bottom - 1) == held(4, bottom - 1)
         move(42, 702)
@@ -140,14 +144,14 @@ with tempfile.TemporaryDirectory() as folder:
         button(False)
         assert capture("15-start-canceled")(4, bottom - 1) == held(4, bottom - 1)
         keys("meta_l", "up", "ret", "esc")
-        assert capture("16-escape-back")(8, bottom - 18) == focus
+        assert capture("16-escape-back")(10, root + 260) == focus
         keys("esc")
         assert capture("17-escape-closed")(4, bottom - 1) == held(4, bottom - 1)
         keys("meta_l", "up", "up", "ret")
         about = capture("18-about")
-        assert about(407, 250) == 0xEDF3F2
+        assert about(407, 250) == face
         keys("esc", "slash", "slash", *"linux", "spc", "slash", *"missing", "ret")
         feedback = capture("19-run-error")
-        symbol(feedback, 137, 573, "Error", colour("error"))
-        assert all(feedback(x, 622) == 0x006C65 for x in range(511, 599))
+        icon(feedback, 180, 474, 38, face)
+        assert all(feedback(x, 565) == edge for x in range(516, 604))
     print("Compact desktop, Start, input cancellation and Run feedback passed")

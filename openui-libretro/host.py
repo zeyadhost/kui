@@ -41,16 +41,16 @@ def save_png(path, rgb):
 # The sample exercises both TextField and Input, actions and the scrolled view.
 CHECK_FRAMES = 26
 GOLDENS = {
-    0: ("empty session", "e78ab9700186c34a98187566f81ae0faa440b86d7647710fbd700b7ae58edc38"),
-    1: ("drill name", "8d82550cc96fa15e1185f69f3211c0adde1d9a590b416300c337d21ce0401179"),
-    3: ("first hit", "b11b210cee210a6a6229ad9fcb6ea8e82033261eacac9f9fd1d1dc90764f6c89"),
-    6: ("one hit and one miss", "d79513cb23dec80f8ddab709b57d520813f2c8a91dee4c07af986b8da08e5a00"),
-    8: ("@Reset partial set", "6a8fa9977cf4c4fc230bb5f8f79ebf6fabf46203a66c22c171c320af48f29d08"),
-    10: ("practice cue", "910fccc37dc0bbf014238c8fe1ab2264323b8f76e6d9e8735d6d7e385221fe33"),
-    16: ("7 of 10, ready to log", "78b3c7c2d475735dadc10d68b7dc171d84dc28338df97c3f8444b510ba86e527"),
-    18: ("@Run, best 7 and count 1", "368d1a4c10e66cd85c7b8cf220184f95d1f64f25d7f2a65ad3fb69c70d89038f"),
-    21: ("4 of 6, new set", "2fb3c5b39b53fc9eaa092ccbe9b8e0048e56f637d4d834a493c2a672688ae772"),
-    23: ("last score after paging", "359ce5b42325678e89338cb6eb74ea577058414a2e9200e82afedae05f0617c9"),
+    0: ("empty session", "bece50d708b075eb165205e1ad94eee0a8d2ce07d91b2a9affbf004cf83c0ec7"),
+    1: ("drill name", "af3381c32c33aecba52c079de4c32a2370e4c80f3e8f157113d2333812930ae8"),
+    3: ("first hit", "4c2522ec17e95990e644de058be9cdf7a1423de19d161e798053baedc6270c9c"),
+    6: ("one hit and one miss", "4bc26fcdba3d6ea576e65462e2eede06e3826628a929b8831b8b4f264af8cbc8"),
+    8: ("@Reset partial set", "1d5f93c16635c651607625b840d2deb24dce6e4d41d2ffc08c2ca9116e1075c1"),
+    10: ("practice cue", "a9bd3d1625cd0da494c96d360309c02fd34978255f6d0d9ab750e11490a84c3d"),
+    16: ("7 of 10, ready to log", "2387cdb11475659d043f8bb0de79a40f301bf7ed60e7d78b8855d9b303da95b8"),
+    18: ("@Run, best 7 and count 1", "7b8f8ea781112cdbde4592aaf7ecf087ad670bc1169e7249ab244577b6a1d2e6"),
+    21: ("4 of 6, new set", "d7391f1006bd4e488980b87519666838fd5185d036c67c1026a52b2a052bc199"),
+    23: ("last score after paging", "aefbd9f9fe3d68ac533e4afc27e769533c9e3897675f38e7ebee535504bce6d4"),
 }
 
 
@@ -82,8 +82,13 @@ def run(core, content, out, frames, check):
         callbacks.append(signature(callback))  # keep trampolines alive until deinit
         api("set_" + name, None, signature)(callbacks[-1])
 
+    system_dir = os.fsencode(Path("build").resolve())
+
     def environment(command, data):
         nonlocal keyboard, pixel_format
+        if command == 9:
+            c.c_char_p.from_address(data).value = system_dir
+            return True
         if command == 10:
             pixel_format = c.c_int.from_address(data).value
             return pixel_format == 1

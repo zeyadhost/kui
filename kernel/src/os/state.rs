@@ -96,6 +96,13 @@ pub(super) enum WindowKind {
     Power(crate::drivers::power::Action),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NativeCanvas {
+    Fixed([i32; 2]),
+    // Files redraws to the viewport, so its previous frame never limits resizing.
+    Files,
+}
+
 pub(super) struct OsWindow {
     pub file_view: Option<super::files::FileView>,
     pub id: usize,
@@ -123,6 +130,8 @@ pub(super) struct OsWindow {
     pub fit_content: bool,
     pub auto_place: bool,
     pub borderless: bool,
+    // Compact clients that draw native bitmap controls request a 1:1 canvas.
+    pub native_canvas: Option<NativeCanvas>,
 }
 
 impl OsWindow {
@@ -153,6 +162,7 @@ impl OsWindow {
             fit_content: false,
             auto_place: true,
             borderless: false,
+            native_canvas: None,
         }
     }
 

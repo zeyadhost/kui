@@ -12,8 +12,9 @@ def mask(data, cutoff):
 chars = {mask(atlas[i:i+128], cutoff): chr(32+i//128)
          for i in range(0, len(atlas), 128) for cutoff in range(70, 126, 5)}
 
-def rows(image, width=304):
-    pixels = subprocess.check_output([shutil.which("magick") or "convert", str(image), "-crop", f"{width}x342+317+171",
+def rows(image, width=304, *, shell=None):
+    # The Compact shell uses 17 px lines. Full-screen VT clients use 18 px.
+    pixels = subprocess.check_output([shutil.which("magick") or "convert", str(image), "-crop", f"{width}x360+312+171",
                                       "+repage", "-depth", "8", "gray:-"])
     def cell(x, y):
         data = b"".join(pixels[i:i+8] for i in range(y*width+x, (y+16)*width+x, width))
@@ -22,4 +23,14 @@ def rows(image, width=304):
             bits = mask(data, 159) ^ int.from_bytes(bytes([1]) * 128, "big")
         best = min(chars, key=lambda m: (m ^ bits).bit_count())
         return chars[best] if (best ^ bits).bit_count() <= 3 else "?"
-    return ["".join(cell(x,y) for x in range(0,width,8)).rstrip() for y in range(0,342,18)]
+    def lines(pitch):
+        return ["".join(cell(x, y) for x in range(0, width, 8)).rstrip()
+                for y in range(0, 360 - 15, pitch)]
+
+    if shell is not None:
+        return lines(17 if shell else 18)
+    # A single session can switch between the shell and a full-screen VT.
+    # Choose one grid for the entire frame, independent of the expected text.
+    def recognized(rows):
+        return sum(ch not in " ?" for row in rows for ch in row)
+    return max((lines(17), lines(18)), key=recognized)

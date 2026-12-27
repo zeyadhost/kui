@@ -56,6 +56,22 @@ def region(frame, x, y, w, h):
     return b"".join(frame[(row*1280+x)*3:(row*1280+x+w)*3] for row in range(y, y+h))
 
 
+INK = bytes.fromhex("f3f5f6")
+FACE = bytes.fromhex("373b3f")
+EDGE = bytes.fromhex("0c0e10")
+
+
+def check_approve(frame):
+    # Approve has a one-pixel default border outside the raised face.
+    for y in (232, 255):
+        assert region(frame, 428, y, 88, 1) == EDGE * 88
+    for x in (428, 515):
+        assert region(frame, x, 232, 1, 24) == EDGE * 24
+    assert region(frame, 429, 233, 85, 1) == bytes.fromhex("777f85") * 85
+    assert region(frame, 434, 241, 4, 4) == FACE * 16
+    assert INK in region(frame, 446, 236, 50, 16)
+
+
 def click(x, y):
     rpc("input-send-event", events=[
         {"type": "abs", "data": {"axis": "x", "value": round(x * 32767 / 1279)}},
@@ -73,12 +89,13 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as u
               devices=devices, controls=True) as (keys, snap, rpc):
         uart.connect(str(temp / "uart"))
         send("KUI_SYNCED:1", "KUI_PONG")
-        view = 'root = Window("Notes", 480, 250, [Text("Document preview"), Text("[" + @Join(Query("sys.files", {}), ", ") + "]")])'
+        # This prefix keeps the listing on one line until the batch adds /a and /b.
+        view = 'root = Window("Notes", 480, 250, [Text("Document preview"), Text("Current files: [" + @Join(Query("sys.files", {}), ", ") + "]")])'
         # Rejected evaluation must never stage the preceding valid write.
         reply('root = Window("Partial", 440, 260, [Text("Visible")])',
               'save = FsWrite("/denied", "bad")', 'cycle = cycle')
         failed = pixels("evaluation-error")
-        assert bytes.fromhex("a03535") in region(failed, 174, 267, 400, 16)
+        assert INK in region(failed, 176, 257, 400, 16)
         keys("ret")
         snap("error-after-enter")
         assert "[REVIEW]" not in receipt() and "[VFS] Wrote /denied" not in receipt()
@@ -89,34 +106,36 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as u
         send("KUI_END")
         held = pixels("held")
         # The native Approve action and the document itself are visible.
-        assert region(held, 434, 241, 4, 4) == bytes.fromhex("006c65") * 16
-        assert len(set(region(held, 174, 91, 120, 16))) > 5
+        check_approve(held)
+        preview = region(held, 176, 96, 120, 16)
+        assert INK in preview and FACE in preview
         assert "[VFS] Wrote /note" not in receipt()
         keys("ret")
         wait_for("[REVIEW] Approved 1 change, applied 1")
         approved = pixels("approved")
-        assert region(held, 174, 91, 120, 16) == region(approved, 174, 91, 120, 16)
+        assert preview == region(approved, 176, 96, 120, 16)
         # Query("sys.files") gains the /note suffix only after approval.
-        assert region(held, 546, 115, 45, 16) != region(approved, 546, 115, 45, 16)
+        assert region(held, 574, 120, 45, 16) != region(approved, 574, 120, 45, 16)
         assert receipt().count("[VFS] Wrote /note") == 1
         reference = re.search(r"Approved 1 change, applied 1 \(([a-f0-9]{8})\)", receipt()).group(1)
         replay = f"[REVIEW] Already approved 1 change, not re-applied ({reference})"
         reply(view, write)
         wait_for(replay)
         duplicate = pixels("duplicate")
-        assert region(approved, 174, 91, 440, 90) == region(duplicate, 174, 91, 440, 90)
+        assert region(approved, 176, 96, 448, 90) == region(duplicate, 176, 96, 448, 90)
         assert receipt().count("[VFS] Wrote /note") == 1
         reply(view, write.replace("one", "two"))
         changed = pixels("changed")
-        assert region(changed, 434, 241, 4, 4) == bytes.fromhex("006c65") * 16
+        check_approve(changed)
         keys("esc")
         wait_for("[REVIEW] Discarded")
         discarded = pixels("discarded")
         # Discard replaces Ready and hides Save for this reply only.
-        ready = region(approved, 165, 180, 150, 18)
-        save = region(approved, 538, 143, 88, 28)
-        assert region(discarded, 165, 144, 150, 18) != ready
-        assert region(discarded, 538, 143, 88, 28) != save
+        ready = region(approved, 165, 189, 150, 18)
+        save = region(approved, 536, 148, 88, 24)
+        assert bytes.fromhex("c1c8cc") in ready and INK in save
+        assert region(discarded, 165, 157, 150, 18) != ready
+        assert region(discarded, 536, 148, 88, 24) != save
         assert "[REVIEW] Discarded" in receipt() and receipt().count("[VFS] Wrote /note") == 1
         reply(view, 'a = FsWrite("/a", "a")', 'b = FsWrite("/b", "b")')
         snap("multiple")
@@ -128,8 +147,9 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as u
         wait_for("[REVIEW] Approved 2 changes, applied 2")
         batch = pixels("batch")
         # The directory listing wraps to a second line after these writes.
-        assert region(batch, 165, 196, 150, 18) == ready
-        assert region(batch, 538, 159, 88, 28) == save
+        assert INK in region(batch, 176, 136, 448, 16)
+        assert region(batch, 165, 205, 150, 18) == ready
+        assert region(batch, 536, 164, 88, 24) == save
         assert receipt().count(replay) == 1
         assert "[VFS] Wrote /a" in receipt() and "[VFS] Wrote /b" in receipt()
         # A rejected write stays unapproved. Exercise both pointer actions.
