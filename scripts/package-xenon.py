@@ -130,6 +130,21 @@ Three ways to run it (all use XeLL):
 
 Artwork sources and notices are in artwork.zip. SE98 icons are licensed under GPL-2.0.
 
+Terminal storage
+  - The 192 MiB USB image includes a separate 64 MiB KUI_DATA partition.
+    Use a spare stick. Flashing the image erases existing data, including KUI_DATA.
+    Boot files and manually formatted USB volumes stay read-only.
+  - Type use data, then try create empty.txt, write note.txt Hello, cat note.txt,
+    rename note.txt saved.txt, ls, rm empty.txt. Type use boot to return.
+  - Quote names with spaces. Replacing or deleting requires confirm as the very
+    next command. Type cancel to abandon it. Deletion is permanent.
+  - Root files only. Use printable ASCII names up to 80 characters. The file
+    limit is 64 KiB. Terminal writes one line, up to 200 characters per command.
+  - The modification date 1980-01-01 means unknown.
+  - Keep the stick connected. After interruption, restart and run use data
+    before accessing the stick on another OS. Stop if recovery reports damage.
+    Keep backups. Hardware write caching and torn sectors can cause data loss.
+
 Controls
   - USB keyboard and USB mouse: plug in and use (left button clicks, keyboard types).
   - Wired Xbox 360 controller (USB):

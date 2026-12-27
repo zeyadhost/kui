@@ -471,4 +471,42 @@ mod writes {
         assert!(d.load("short.txt").is_none());
         d.check();
     }
+
+    #[test]
+    fn shell_requires_explicit_selection_and_immediate_confirmation() {
+        let mut b = usb_browser::Browser::new(Some(Box::new(Disk::fresh())));
+        let mut out = vec![];
+        for cmd in ["create x", "write x y", "rm x", "rename a b", "confirm"] {
+            assert!(b.command(cmd, 80, &mut out).is_err());
+        }
+        b.command("use data", 80, &mut out).unwrap();
+        b.command("write \"My file.txt\" hello", 80, &mut out)
+            .unwrap();
+        for cmd in [
+            "create ../a",
+            "create con.txt",
+            "create bad?",
+            "create \"My FILE.txt\"",
+            "create kui00001.txt",
+            "rm \"My file.txt\" extra",
+        ] {
+            assert!(b.command(cmd, 80, &mut out).is_err(), "{cmd}");
+        }
+        b.command("write kui00001.txt changed", 80, &mut out)
+            .unwrap();
+        assert!(out.iter().any(|s| s == "Replace My file.txt (5 bytes)?"));
+        b.command("cancel", 80, &mut out).unwrap();
+        assert!(b.command("confirm", 80, &mut out).is_err());
+        b.command("rm kui00001.txt", 80, &mut out).unwrap();
+        assert!(out.iter().any(|s| s == "Delete My file.txt (5 bytes)?"));
+        b.command("cat My file.txt", 80, &mut out).unwrap();
+        assert_eq!(out.last().unwrap(), "hello");
+        assert!(b.command("confirm", 80, &mut out).is_err());
+        b.command("rm kui00001.txt", 80, &mut out).unwrap();
+        b.cancel();
+        assert!(b.command("confirm", 80, &mut out).is_err());
+        b.command("rm kui00001.txt", 80, &mut out).unwrap();
+        b.command("confirm", 80, &mut out).unwrap();
+        assert!(b.command("cat My file.txt", 80, &mut out).is_err());
+    }
 }

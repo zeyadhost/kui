@@ -934,6 +934,9 @@ impl Shell {
     }
 
     fn close(&mut self, id: usize) {
+        if self.windows.iter().any(|w| w.id == id && w.kind == WinKind::Terminal) {
+            self.usb.cancel();
+        }
         let closing_wifi = self.windows.iter().any(|w| w.id == id && w.kind == WinKind::Wifi);
         self.windows.retain(|w| w.id != id);
         if closing_wifi {
@@ -1704,7 +1707,10 @@ impl Shell {
                 self.terminal_edit.reset(self.terminal_input.len());
                 true
             }
-            KeyEvent::Escape => true, // let global Escape unfocus
+            KeyEvent::Escape => {
+                self.usb.cancel();
+                true
+            }
             k => {
                 self.terminal_edit.key(&mut self.terminal_input, k, 200);
                 true
@@ -1718,7 +1724,10 @@ impl Shell {
         }
         let line = self.terminal_input.trim().to_string();
         self.terminal_lines.push(format!("$ {line}"));
-        if !line.is_empty() {
+        if line != "confirm" {
+            self.usb.cancel();
+        }
+        if !line.is_empty() && line != "confirm" {
             self.terminal_history.push(line.clone());
             self.terminal_hist_idx = self.terminal_history.len();
         }
@@ -1731,7 +1740,10 @@ impl Shell {
             "help" => {
                 for l in [
                     "help, version, sysinfo, mem, drivers, open <app>",
-                    "USB (read only): ls [path], cd [path], pwd, cat <file>, more",
+                    "USB: use boot (read only), use data (KUI_DATA only)",
+                    "ls [path], cd [path], pwd, cat <file>, more",
+                    "create <file>, write <file> <text>, rename <old> <new>",
+                    "rm <file>, confirm, cancel. Quote names with spaces.",
                     "plasma, synth, pulse, hardware, theme compact|classic",
                     "echo <text>, uptime, events, wifi, reboot, poweroff",
                 ] {
@@ -1752,7 +1764,7 @@ impl Shell {
                     self.terminal_lines.push(format!("  {d}"));
                 }
             }
-            _ if matches!(cmd.split(' ').next(), Some("ls" | "cd" | "cat" | "pwd" | "more")) => {
+            _ if matches!(cmd.split(' ').next(), Some("ls" | "cd" | "cat" | "pwd" | "more" | "use" | "create" | "write" | "rename" | "rm" | "confirm" | "cancel")) => {
                 let width = self.windows.iter().find(|w| w.kind == WinKind::Terminal)
                     .map_or(60, |w| ((w.rect.w - 32) / CHAR_W).max(1) as usize);
                 if let Err(msg) = self.usb.command(cmd, width, &mut self.terminal_lines) {

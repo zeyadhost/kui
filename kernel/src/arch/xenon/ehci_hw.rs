@@ -127,7 +127,7 @@ pub fn inventory() -> (Vec<String>, Option<Box<dyn super::fat32::Media>>) {
         let host = Rc::new(RefCell::new(host));
         if let Some(disk) = disk {
             storage = Some(Box::new(ehci::Storage { host: host.clone(), disk }));
-            lines.push(String::from("USB disk ready (read only). Type ls in Terminal."));
+            lines.push(String::from("USB boot volume read only. Type help in Terminal."));
         }
         if let Some(info) = radio {
             install_live_wifi(host, info);

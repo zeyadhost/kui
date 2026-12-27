@@ -621,6 +621,105 @@ mod qtest {
     }
 
     #[test]
+    #[ignore = "requires QEMU usb-storage, Python, dosfstools and mtools"]
+    fn write_fat32_usb() {
+        use std::fs;
+        use std::io::{Read, Seek, SeekFrom};
+        let dir = std::env::temp_dir().join(format!("kui-write-fat32-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let image = dir.join("test.img");
+        let boot_size = 128 << 20;
+        fs::File::create(&image)
+            .unwrap()
+            .set_len(boot_size)
+            .unwrap();
+        let scripts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts");
+        let setup = r#"
+import runpy, sys
+from pathlib import Path
+from xenon_data import add_data_partition
+p = Path(sys.argv[1])
+runpy.run_path("package-xenon.py")["write_mbr"](p)
+add_data_partition(p)
+"#;
+        assert!(Command::new("python3")
+            .current_dir(scripts)
+            .args(["-c", setup])
+            .arg(&image)
+            .status()
+            .unwrap()
+            .success());
+        let mut file = fs::File::open(&image).unwrap();
+        let mut mbr = [0; 512];
+        file.read_exact(&mut mbr).unwrap();
+        let (_vm, mut bus) = usb_guest(&dir);
+        let mut log = vec![];
+        let disk = ehci::probe(&mut bus, 0, &mut log)
+            .disk
+            .unwrap_or_else(|| panic!("{log:?}"));
+        let host = ehci::open_live_boxed(bus, [false; 32]).unwrap();
+        let media = ehci::Storage {
+            host: std::rc::Rc::new(std::cell::RefCell::new(host)),
+            disk,
+        };
+        let mut browser = usb_browser::Browser::new(Some(Box::new(media)));
+        let mut output = vec![];
+        assert!(browser
+            .command("write boot.txt no", 80, &mut output)
+            .is_err());
+        for cmd in [
+            "use data",
+            "create empty.txt",
+            "write memo.txt original",
+            "write memo.txt replacement",
+            "confirm",
+            "rename memo.txt \"My new document.txt\"",
+            "cat My new document.txt",
+            "rm empty.txt",
+            "confirm",
+            "ls",
+            "use boot",
+        ] {
+            browser
+                .command(cmd, 80, &mut output)
+                .unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        }
+        assert!(output.iter().any(|s| s == "replacement"));
+        assert!(browser.command("rm xenon.elf", 80, &mut output).is_err());
+        file.rewind().unwrap();
+        let mut buf = [0; 8192];
+        file.read_exact(&mut buf[..512]).unwrap();
+        assert_eq!(&buf[..512], &mbr);
+        let mut rest = (&mut file).take(boot_size - 512);
+        loop {
+            let n = rest.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            assert!(buf[..n].iter().all(|&b| b == 0));
+        }
+        file.seek(SeekFrom::Start(boot_size)).unwrap();
+        let part = dir.join("data.img");
+        std::io::copy(&mut file, &mut fs::File::create(&part).unwrap()).unwrap();
+        assert!(Command::new("fsck.fat")
+            .arg("-n")
+            .arg(&part)
+            .status()
+            .unwrap()
+            .success());
+        let read = |name: &str| {
+            Command::new("mtype")
+                .arg("-i")
+                .arg(&part)
+                .arg(name)
+                .output()
+                .unwrap()
+        };
+        assert_eq!(read("::/My new document.txt").stdout, b"replacement");
+        assert!(!read("::/memo.txt").status.success());
+        assert!(!read("::/empty.txt").status.success());
+    }
+    #[test]
     #[ignore = "requires QEMU usb-storage, mkfs.fat and mtools"]
     fn browse_fat32_usb() {
         use std::fs;
