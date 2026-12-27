@@ -857,6 +857,3 @@ pub fn sample_lab_openui_http() -> Vec<u8> {
     out.extend_from_slice(&body);
     out
 }
-
-
-
