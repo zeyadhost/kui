@@ -237,6 +237,7 @@ impl KuiOs {
         let x = r.x + 14;
         let y = r.y + 12;
         let w = r.w - 28;
+        let action_h = if c.style.is_compact() { 24 } else { 28 };
         let picker = &self.shell.picker;
         let Ok(disk) = &self.data else {
             fb.draw_text(x, y, "No readable data disk", p.text, true);
@@ -272,14 +273,18 @@ impl KuiOs {
             p.muted,
             false,
         );
+        if c.style.is_compact() {
+            c.style.well(fb, Rect::new(x,y+48,w-70,44),p.field_bg);
+        }
         for (i, name) in disk.names.iter().enumerate().skip(picker.first).take(2) {
             let row = Rect::new(x, y + 50 + (i - picker.first) as i32 * 31, w - 70, 28);
             let selected = name == &picker.name;
             let hit = HitKind::File(Target::Pick(i));
             if c.style.is_compact() {
+                let row = Rect::new(row.x+2, y+50+(i-picker.first) as i32*20, row.w-4, 20);
                 let state = c.input.state(fb, row, name, false);
                 c.style.row(fb, row, p.field_bg, selected, state);
-                fb.draw_text_clipped(row.x + 8, row.y + 6, row.w - 16, name, p.text, false);
+                fb.draw_text_clipped(row.x + 8, row.y + 2, row.w - 16, name, c.style.legible(p.text,if selected {p.accent} else {p.field_bg}), false);
                 c.add(fb, row, name, hit);
             } else {
                 c.button(fb, row, name, name, if selected { Primary } else { Normal }, Some(hit));
@@ -304,7 +309,7 @@ impl KuiOs {
             {
                 c.button(
                     fb,
-                    Rect::new(x + w - 64, y + 50 + i as i32 * 31, 64, 28),
+                    Rect::new(x + w - 64, y + 50 + i as i32 * 31, 64, action_h),
                     label,
                     label,
                     Normal,
@@ -361,7 +366,7 @@ impl KuiOs {
         let bottom = r.y + r.h - 43;
         c.button(
             fb,
-            Rect::new(x + w - 235, bottom, 140, 28),
+            Rect::new(x + w - 235, bottom, 140, action_h),
             if regrant {
                 "Grant access"
             } else {
@@ -373,7 +378,7 @@ impl KuiOs {
         );
         c.button(
             fb,
-            Rect::new(x + w - 87, bottom, 87, 28),
+            Rect::new(x + w - 87, bottom, 87, action_h),
             "Cancel",
             "cancel",
             Normal,
@@ -398,6 +403,8 @@ impl KuiOs {
         let y = r.y + 10;
         let w = r.w - 24;
         let bottom = r.y + r.h - 30;
+        let action_h = if c.style.is_compact() {24} else {26};
+        let (header_h,row_h) = if c.style.is_compact() {(20,20)} else {(24,22)};
         fb.draw_text_clipped(
             x,
             y,
@@ -409,7 +416,7 @@ impl KuiOs {
         let remove = |fb: &mut Framebuffer, c: &mut NativeControls| {
             c.button(
                 fb,
-                Rect::new(x + w - 124, bottom, 124, 26),
+                Rect::new(x + w - 124, bottom, 124, action_h),
                 "Remove viewer",
                 "remove",
                 Destructive,
@@ -449,7 +456,7 @@ impl KuiOs {
             x + 54,
             y + 27,
             w - 54 - if def.errors { 122 } else { 0 },
-            26,
+            action_h,
         );
         fb.draw_text(
             x,
@@ -473,7 +480,7 @@ impl KuiOs {
             field,
             app.filter(),
             p.text,
-            (p.accent, p.field_bg),
+            c.style.edit_colors(),
             editing.then_some(&self.shell.text_edit),
             pic_pit::uptime_ms() / 400 % 2 == 0,
         );
@@ -498,7 +505,7 @@ impl KuiOs {
         c.style.well(fb, table, p.field_bg);
         let inner = table.w - 4;
         let mut top = table.y + 2;
-        let count = ((table.h - 4 - if def.csv { 24 } else { 0 }) / 22).max(1) as usize;
+        let count = ((table.h - 4 - if def.csv { header_h } else { 0 }) / row_h).max(1) as usize;
         let len = rows.rows.len();
         let page = &rows.rows[view.offset.min(len)..(view.offset + count).min(len)];
         // Use a single set of measured column edges for headers and data.
@@ -521,18 +528,18 @@ impl KuiOs {
                 used += i64::from(*width);
                 let right = (used * i64::from(inner) / i64::from(total)) as i32;
                 edges.push(right);
-                let cell = Rect::new(x + 2 + edges[i], top, right - edges[i], 24);
+                let cell = Rect::new(x + 2 + edges[i], top, right - edges[i], header_h);
                 c.style.table_header(fb, cell, i + 1 == widths.len());
                 fb.draw_text_clipped(
                     cell.x + 6,
-                    top + 4,
+                    top + (header_h-16)/2,
                     cell.w - 12,
                     &rows.header[i],
                     p.text,
                     true,
                 );
             }
-            top += 24;
+            top += header_h;
         } else {
             edges.push(inner);
         }
@@ -540,7 +547,7 @@ impl KuiOs {
             for (j, value) in row.iter().enumerate() {
                 fb.draw_text_clipped(
                     x + 8 + edges[j],
-                    top + 3 + i as i32 * 22,
+                    top + (row_h-16)/2 + i as i32 * row_h,
                     edges[j + 1] - edges[j] - 12,
                     value,
                     p.text,
@@ -578,7 +585,7 @@ impl KuiOs {
             if view.offset > 0 || len > count {
                 c.button(
                     fb,
-                    Rect::new(x + w - 270 + 68 * i as i32, bottom, 62, 26),
+                    Rect::new(x + w - 270 + 68 * i as i32, bottom, 62, action_h),
                     label,
                     label,
                     Normal,

@@ -1888,6 +1888,7 @@ impl KuiOs {
                     WindowKind::Wat => 660,
                     WindowKind::Reddit => 600,
                     WindowKind::Files => 536,
+                    WindowKind::Surface(_) => win.native_canvas.map_or(320, |[w, _]| w + 8),
                     WindowKind::Viewer(_) => 480,
                     _ => 320,
                 };
@@ -1904,6 +1905,7 @@ impl KuiOs {
                     WindowKind::Wat => 420,
                     WindowKind::Reddit => 380,
                     WindowKind::Files => 320,
+                    WindowKind::Surface(_) => win.native_canvas.map_or(96, |[_, h]| h + 32),
                     WindowKind::Viewer(_) => 240,
                     WindowKind::System => system_inspector::MIN_HEIGHT,
                     _ => 96,

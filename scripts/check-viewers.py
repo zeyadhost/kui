@@ -137,39 +137,51 @@ def reopen(keys, index):
 
 def pixels(name, geometry):
     return subprocess.check_output([shutil.which("magick") or "convert", str(out / (name+".png")), "-crop", geometry,
-                                    "-depth", "8", "gray:-"])
+                                    "-depth", "8", "rgb:-"])
 
 
-def row_count(name, csv=False):
-    # Check actual ink in the first column, away from the mouse and search caret.
-    top = 249 + (24 if csv else 0)
-    data = pixels(name, f"60x176+345+{top}")
-    return sum(min(data[i:i+60*16]) < 140 for i in range(0, len(data), 60*22))
+def row_count(name, ink, csv=False):
+    # Inspect all complete 20 px rows in the recessed table, excluding the CSV header.
+    top = 244 + (20 if csv else 0)
+    rows = 12 if csv else 13
+    stride = 60 * 20 * 3
+    data = pixels(name, f"60x{20*rows}+339+{top}")
+    assert len(data) == rows * stride
+    return sum(ink in data[i:i+stride] for i in range(0, len(data), stride))
 
 
 def verify():
     from compact_pixels import colour
-    # Compare inside the file row and the primary Install viewer action.
-    def rgb(x, y):
-        data = subprocess.check_output([shutil.which("magick") or "convert", str(out/"02-grant.png"),
-                                        "-crop", f"1x1+{x}+{y}", "-depth", "8", "rgb:-"])
-        return int.from_bytes(data, "big")
 
-    selected, primary = rgb(700, 320), rgb(660, 450)
-    assert selected == colour("selection") and primary == colour("accent")
+    def rgb(name):
+        return colour(name).to_bytes(3, "big")
+
+    # The selected file has an accent fill. Install has a neutral raised face
+    # inside the single dark perimeter reserved for the default action.
+    ink = rgb("ink")
+    selected = pixels("02-grant", "1x1+700+305")
+    primary = pixels("02-grant", "1x1+660+466")
+    assert selected == rgb("accent") and primary == rgb("face")
     assert selected != primary
-    for scene, expected in [("03-log", 8), ("04-search", 6), ("05-errors", 1),
-                            ("11-log-offline", 1), ("07-csv", 8),
+    assert pixels("02-grant", "140x1+655+458") == rgb("edge") * 140
+    assert pixels("02-grant", "137x1+656+459") == rgb("highlight") * 137
+    assert ink in pixels("02-grant", "110x16+670+462")
+    for scene, expected in [("03-log", 13), ("04-search", 6), ("05-errors", 1),
+                            ("11-log-offline", 1), ("07-csv", 12),
                             ("08-filter", 4), ("12-csv-offline", 4),
                             ("15-regranted", 4)]:
-        actual = row_count(scene, "csv" in scene or scene in ("08-filter", "15-regranted"))
+        actual = row_count(scene, ink, "csv" in scene or scene in ("08-filter", "15-regranted"))
         assert actual == expected, (scene, actual, expected)
-    for a, b in [("05-errors", "11-log-offline"), ("08-filter", "12-csv-offline")]:
-        for bounds in ("600x209+340+246", "18x16+399+211"):
-            assert pixels(a, bounds) == pixels(b, bounds), (a, b, bounds)
+    # Compare the entire table and all the filter glyphs, stopping before the caret.
+    for a, b, width in [("05-errors", "11-log-offline", 17), ("08-filter", "12-csv-offline", 25)]:
+        for bounds in ("618x264+331+242", f"{width}x16+392+209"):
+            initial = pixels(a, bounds)
+            assert ink in initial and initial == pixels(b, bounds), (a, b, bounds)
+    locate = pixels("13-missing", "132x28+330+266")
+    assert ink in locate
     for scene in ("13-missing", "14-replaced", "17-other-still-blocked"):
-        assert pixels(scene, "132x28+336+266") == pixels("13-missing", "132x28+336+266")
-        assert min(pixels(scene, "230x90+350+330")) > 180
+        assert pixels(scene, "132x28+330+266") == locate
+        assert pixels(scene, "230x90+350+330") == rgb("face") * (230 * 90)
     requests = re.findall(r"^KUI_VIEWER:.*$", (out/"install.log").read_text(), re.MULTILINE)
     assert requests == ["KUI_VIEWER:1:log", "KUI_VIEWER:2:csv"], requests
     for label in ("offline", "missing", "replaced"):

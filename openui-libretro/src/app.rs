@@ -277,7 +277,7 @@ impl App {
             None
         };
         fb.fill_rect(0, 0, 640, TOP, p.face);
-        fb.fill_rect(0, 0, 640, 36, p.text);
+        fb.fill_rect(0, 0, 640, 36, p.title_active_l);
         fb.draw_text_clipped(
             MARGIN,
             10,
@@ -286,7 +286,7 @@ impl App {
             p.title_text,
             true,
         );
-        fb.draw_text(502, 10, "OpenUI   /   libretro", compact::SELECTION, false);
+        fb.draw_text(502, 10, "OpenUI   /   libretro", p.title_text, false);
         fb.fill_rect(0, TOP + VIEW, 640, HEIGHT as i32 - TOP - VIEW, p.face);
         style.rule(&mut fb, MARGIN, 448, 592);
         fb.draw_text(

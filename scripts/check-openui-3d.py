@@ -13,7 +13,7 @@ out.mkdir(parents=True, exist_ok=True)
 MAGICK = "magick" if subprocess.run(["sh", "-c", "command -v magick"], stdout=subprocess.DEVNULL).returncode == 0 else "convert"
 
 
-def crop(path, geometry="480x264+400+214"):
+def crop(path, geometry="480x270+400+222"):
     return subprocess.check_output([MAGICK, str(path), "-crop", geometry, "+repage", "-depth", "8", "rgb:-"])
 
 
@@ -90,7 +90,7 @@ def foreground_pixels(rgb):
 
 
 def terminal_text(snap, name):
-    return "\n".join(rows(snap(name)))
+    return "\n".join(rows(snap(name), shell=True))
 
 with tempfile.TemporaryDirectory() as tmp:
     temp = Path(tmp)
@@ -132,7 +132,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
         # The second slider is Explode assembly. Dragging near the right side
         # visibly separates the desk-fan groups through the scene program binding.
-        click(rpc, 842, 288)
+        click(rpc, 862, 288)
         time.sleep(.45)
         exploded = crop(snap("04-explode-slider"))
         assert changed(orbited, exploded) > 1400, "explode slider did not alter geometry"
@@ -172,7 +172,7 @@ with tempfile.TemporaryDirectory() as tmp:
         (out / "terminal-exit.txt").write_text(text)
 
         # The same launcher registration is exposed in the dock and Start > Apps.
-        click(rpc, 36, 398)
+        click(rpc, 48, 350)
         time.sleep(1.8)
         relaunched = crop(snap("10-launcher-reopen"))
         assert len(set(relaunched[i:i+3] for i in range(0, len(relaunched), 3))) > 45, "launcher did not reopen OpenUI 3D"

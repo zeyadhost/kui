@@ -42,6 +42,9 @@ impl KuiOs {
         }
         for (pid, name, custom_title, size, task_name) in live {
             let kind = WindowKind::Surface(pid);
+            let native_canvas = (self.chrome_style == crate::gfx::win95::ChromeStyle::Compact
+                && matches!(task_name.rsplit('/').next(), Some("files" | "openui3d")))
+                .then_some([size[0] as i32, size[1] as i32]);
             let borderless = surface::window_flags(pid) & surface::BORDERLESS != 0;
             let title = if custom_title {
                 name
@@ -57,6 +60,7 @@ impl KuiOs {
                     window.title = title.clone();
                 }
                 window.borderless = borderless;
+                window.native_canvas = native_canvas;
                 if borderless {
                     window.rect = self.area;
                     window.restore_rect = None;
@@ -80,6 +84,7 @@ impl KuiOs {
             };
             let mut win = self.create_window(kind, &title, rect);
             win.borderless = borderless;
+            win.native_canvas = native_canvas;
             self.shell.windows.push(win);
             self.shell.prompt_focused = false;
         }
@@ -88,6 +93,7 @@ impl KuiOs {
 
 pub(super) struct ClientState {
     pub teal: Option<u32>,
+    pub native_canvas: bool,
     pub focused: bool,
     pub pointer: Option<MouseState>,
     pub press: Option<(i32, i32)>,
@@ -108,7 +114,9 @@ pub(super) fn paint(fb: &mut Framebuffer, id: surface::Id, r: Rect, state: Clien
         height = h;
         let (w, h) = (w as i32, h as i32);
         let scale = (r.w / w).min(r.h / h);
-        let (dw, dh) = if scale > 0 {
+        let (dw, dh) = if state.native_canvas {
+            (w, h)
+        } else if scale > 0 {
             (w * scale, h * scale)
         } else if r.w * h < r.h * w {
             (r.w, (r.w * h / w).max(1))
@@ -119,7 +127,7 @@ pub(super) fn paint(fb: &mut Framebuffer, id: surface::Id, r: Rect, state: Clien
         let map = |x, y| [(x - area.x) * w / dw, (y - area.y) * h / dh];
         let pointer = state
             .pointer
-            .filter(|m| state.focused && area.contains(m.x, m.y))
+            .filter(|m| state.focused && r.contains(m.x, m.y) && area.contains(m.x, m.y))
             .map_or([-1, -1, 0], |m| {
                 let [x, y] = map(m.x, m.y);
                 [
@@ -130,7 +138,7 @@ pub(super) fn paint(fb: &mut Framebuffer, id: surface::Id, r: Rect, state: Clien
             });
         let press = state
             .press
-            .filter(|&(x, y)| state.focused && area.contains(x, y))
+            .filter(|&(x, y)| state.focused && r.contains(x, y) && area.contains(x, y))
             .map_or([-1, -1], |(x, y)| map(x, y));
         surface::Input {
             pointer,

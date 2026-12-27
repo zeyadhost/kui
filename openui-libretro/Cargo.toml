@@ -8,5 +8,6 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
+libm = "0.2"
 openui-core = { path = "../openui-core" }
 spin = "0.9"

@@ -287,6 +287,7 @@ version = "0.4.0"
 dependencies = [
  "aes-kw",
  "hmac",
+ "libm",
  "limine",
  "linked_list_allocator",
  "openui-core",

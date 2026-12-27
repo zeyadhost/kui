@@ -347,6 +347,9 @@ pub extern "C" fn _start() -> ! {
     if let Some(icons) = boot_asset(b"kui-icons.rgba") {
         gfx::icons::load_pack(icons);
     }
+    if let Some(icons) = boot_asset(b"se98.rgba") {
+        gfx::icons::load_compact_pack(icons);
+    }
     let mut desktop = KuiOs::new(
         pci_devs,
         fb.width,

@@ -1,78 +1,66 @@
 #!/usr/bin/env python3
-"""Build the Compact UI glyph atlases from the pinned Inter release."""
+"""Pack the pinned X.Org helvR12 and helvB12 BDFs at native resolution."""
 
 import argparse
 import hashlib
 import json
 import struct
+import tarfile
 from pathlib import Path
 
-from PIL import Image, ImageFont, features
-from PIL import __version__ as pillow_version
-
-SIZE = 13
-BASELINE = 12
-CODEPOINTS = [*range(0x20, 0x7F), 0xB0, 0xB7, 0xD7,
-              0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2026, 0x2212]
-ATLAS_DIR = Path(__file__).resolve().parents[1] / "assets/fonts/compact-ui"
-SOURCE = json.loads((ATLAS_DIR / "source.json").read_text())
+DIRECTORY = Path(__file__).resolve().parents[1] / "assets/fonts/helvetica"
+SOURCE = json.loads((DIRECTORY / "source.json").read_text())
+CODES = [*range(32, 127), 0xb0, 0xb7, 0xd7, 0x2013, 0x2014, 0x2018, 0x2019,
+         0x201c, 0x201d, 0x2022, 0x2026, 0x2212]
 
 
-def pack(source, weight):
-    font = ImageFont.truetype(str(source), SIZE, layout_engine=ImageFont.Layout.BASIC)
-    # The pinned file has optical size and weight axes, in that order.
-    font.set_variation_by_axes([14, weight])
-    digit_width = max(round(font.getlength(char)) for char in "0123456789")
-    records = bytearray()
+def pack(data):
+    glyphs = {}
+    for block in data.decode("ascii").split("\nSTARTCHAR ")[1:]:
+        head, bitmap = block.split("\nBITMAP\n")
+        props = dict(line.split(" ", 1) for line in head.splitlines()[1:])
+        code = int(props["ENCODING"])
+        if code not in CODES:
+            continue
+        advance = int(props["DWIDTH"].split()[0])
+        w, h, left, bottom = map(int, props["BBX"].split())
+        top = -bottom - h
+        rows = bitmap.split("ENDCHAR")[0].splitlines()
+        if len(rows) != h or not 0 <= 12 + top <= 12 + top + h <= 16:
+            raise ValueError(f"Invalid bounds for U+{code:04X}")
+        pixels = bytes(255 if int(row, 16) & (1 << (4 * len(row) - 1 - x)) else 0
+                       for row in rows for x in range(w))
+        glyphs[code] = (w, h, left, top, advance, pixels)
+
+    records = bytearray(struct.pack("<HBB", len(CODES), 12, 16))
     pixels = bytearray()
-
-    for code in CODEPOINTS:
-        char = chr(code)
-        advance = round(font.getlength(char))
-        mask, (left, top) = font.getmask2(char, mode="L", anchor="ls")
-        glyph = Image.frombytes("L", mask.size, bytes(mask))
-        bbox = glyph.getbbox()
-        if bbox:
-            glyph = glyph.crop(bbox)
-            left += bbox[0]
-            top += bbox[1]
-        else:
-            glyph = Image.new("L", (0, 0))
-            left = top = 0
-        if "0" <= char <= "9":
-            left += (digit_width - advance) // 2
-            advance = digit_width
-        if glyph.height and not 0 <= BASELINE + top <= BASELINE + top + glyph.height <= 16:
-            raise ValueError(f"U+{code:04X} does not fit the 16px line at baseline {BASELINE}")
-        records.extend(struct.pack("<HHBBbbB", code, len(pixels),
-                                   glyph.width, glyph.height, left, top, advance))
-        pixels.extend(glyph.tobytes())
-
-    # Header: count, pixels above the baseline, and nominal line height.
-    return struct.pack("<HBB", len(CODEPOINTS), BASELINE, 16) + records + pixels
+    for code in CODES:
+        if code not in glyphs:
+            raise ValueError(f"Missing U+{code:04X}")
+        *metrics, ink = glyphs[code]
+        records.extend(struct.pack("<HHBBbbB", code, len(pixels), *metrics))
+        pixels.extend(ink)
+    return records + pixels
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, epilog=f"Source: {SOURCE['source']}")
-    parser.add_argument("source", type=Path, help="InterVariable.ttf from Inter v4.1")
-    parser.add_argument("--out-dir", type=Path, default=ATLAS_DIR)
-    parser.add_argument("--check", action="store_true", help="compare with existing atlases")
+    parser = argparse.ArgumentParser(description=__doc__, epilog=SOURCE["source"])
+    parser.add_argument("archive", type=Path)
+    parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-
-    if hashlib.sha256(args.source.read_bytes()).hexdigest() != SOURCE["sha256"]:
-        parser.error("source is not the pinned Inter v4.1 InterVariable.ttf")
-    if pillow_version != SOURCE["pillow"] or features.version("freetype2") != SOURCE["freetype"]:
-        parser.error(f"reproducible builds require Pillow {SOURCE['pillow']} with FreeType {SOURCE['freetype']}")
-
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    for name, weight in (("regular", 400), ("semibold", 600)):
-        path = args.out_dir / f"{name}.atlas"
-        data = pack(args.source, weight)
-        if args.check:
-            if path.read_bytes() != data:
-                parser.error(f"atlas differs: {path}")
-        else:
-            path.write_bytes(data)
+    if hashlib.sha256(args.archive.read_bytes()).hexdigest() != SOURCE["sha256"]:
+        parser.error("Expected the pinned X.Org archive")
+    with tarfile.open(args.archive) as archive:
+        for name, style in (("helvR12.bdf", "regular"), ("helvB12.bdf", "bold")):
+            data = archive.extractfile(f"font-adobe-75dpi-1.0.4/{name}").read()
+            if hashlib.sha256(data).hexdigest() != SOURCE["files"][name]:
+                parser.error(f"Unexpected source for {name}")
+            atlas = DIRECTORY / f"{style}.atlas"
+            if args.check:
+                if atlas.read_bytes() != pack(data):
+                    parser.error(f"Atlas differs: {atlas}")
+            else:
+                atlas.write_bytes(pack(data))
 
 
 if __name__ == "__main__":

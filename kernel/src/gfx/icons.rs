@@ -27,7 +27,7 @@ pub enum IconKind {
     Speaker,
     Muted,
     Activity,
-    // KUIICON1 ends above. Compact-only symbols must never index that pack.
+    // Classic KUIICON1 ends above. Compact-only symbols must never index that pack.
     ChevronRight,
     ChevronLeft,
     Restart,
@@ -35,18 +35,125 @@ pub enum IconKind {
     Error,
     Warning,
     Apps,
+    Cube,
+    OpenFile,
+    Examples,
+    Clock,
+    Emacs,
+    Games,
+    Find,
+    Question,
+    Weather,
+    Issues,
+    Mixer,
+    Audio,
+    Controls,
+    Undo,
+    Report,
+    Wifi,
 }
 
-mod carbon;
+// The original kui Workstation Stack is part of the brand, outside SE98.
+const STACK_16: [u16; 16] = [
+    0x0000, 0x0180, 0x07e0, 0x1ff8, 0x7ffe, 0x1ff8, 0x07e0, 0x318c,
+    0x7c3e, 0x1ff8, 0x07e0, 0x318c, 0x7c3e, 0x1ff8, 0x07e0, 0x0180,
+];
+const STACK_32: [u32; 32] = [
+    0x00000000, 0x00018000, 0x0007e000, 0x001ff800,
+    0x007ffe00, 0x01ffff80, 0x07ffffe0, 0x1ffffff8,
+    0x3ffffffc, 0x0ffffff0, 0x03ffffc0, 0x00ffff00,
+    0x003ffc00, 0x060ff060, 0x1f83c1f8, 0x3fe007fc,
+    0x0ff81ff0, 0x03fe7fc0, 0x00ffff00, 0x003ffc00,
+    0x060ff060, 0x1f83c1f8, 0x3fe007fc, 0x0ff81ff0,
+    0x03fe7fc0, 0x00ffff00, 0x003ffc00, 0x000ff000,
+    0x0003c000, 0x00000000, 0x00000000, 0x00000000,
+];
+
+// Pair number in assets/icons/se98/origins.tsv, independent of the Classic ABI.
+const COMPACT_COUNT: usize = 65;
+static COMPACT_PACK: spin::Once<&'static [u8]> = spin::Once::new();
+
+fn compact_slot(kind: IconKind) -> Option<usize> {
+    use IconKind::*;
+    Some(match kind {
+        KuiLogo => return None,
+        Computer => 0,
+        RunPrompt => 1,
+        OpenUi => 2,
+        Events => 3,
+        Cube => 4,
+        Linux => 5,
+        Console => 6,
+        OpenFile => 7,
+        Apps => 8,
+        Examples => 9,
+        ChevronRight => 10,
+        ChevronLeft => 11,
+        Activity => 12,
+        Clock => 13,
+        Emacs => 14,
+        Games => 15,
+        Find => 16,
+        Question => 17,
+        Weather => 18,
+        Issues => 19,
+        Synth => 20,
+        Mixer => 21,
+        Shader => 22,
+        Theme => 23,
+        Audio => 24,
+        LinkUp | Watch => 25,
+        Stopwatch => 26,
+        App => 27,
+        Controls => 28,
+        Undo => 29,
+        Report => 30,
+        Gateway => 31,
+        Wifi => 32,
+        LinkDown => 33,
+        Speaker => 34,
+        Muted => 35,
+        Info => 36,
+        Warning => 37,
+        Error => 38,
+        Power => 39,
+        Restart => 40,
+        RestartDesktop => 41,
+        Folder => 45,
+    })
+}
+
+pub fn load_compact_pack(bytes: &'static [u8]) {
+    if let Some(data) = validated(bytes, COMPACT_COUNT) {
+        COMPACT_PACK.call_once(|| data);
+    }
+}
+
+fn draw_compact(fb: &mut Framebuffer, x: i32, y: i32, kind: IconKind, size: usize) {
+    if let Some(pixels) = COMPACT_PACK.get().and_then(|data| {
+        sprite(data, COMPACT_COUNT, compact_slot(kind)?, size)
+    }) {
+        draw_pixels(fb, x, y, pixels, size);
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
 pub fn symbol_16(fb: &mut Framebuffer, x: i32, y: i32, kind: IconKind, ink: u32) {
-    blit_mask(fb, x, y, carbon::small(kind), ink);
+    if kind == IconKind::KuiLogo {
+        blit_mask(fb, x, y, &STACK_16, ink);
+    } else {
+        draw_compact(fb, x, y, kind, 16);
+    }
 }
 
 pub fn symbol_32(fb: &mut Framebuffer, x: i32, y: i32, kind: IconKind, ink: u32) {
-    blit_mask(fb, x, y, carbon::large(kind), ink);
+    if kind == IconKind::KuiLogo {
+        blit_mask(fb, x, y, &STACK_32, ink);
+    } else {
+        draw_compact(fb, x, y, kind, 32);
+    }
 }
 
 // The low bit marks the left edge. Visit only inked pixels, leaving the
@@ -65,32 +172,43 @@ const PACK_MAGIC: &[u8; 8] = b"KUIICON1";
 const PACK_ICONS: usize = IconKind::Activity as usize + 1;
 static ICON_PACK: spin::Once<&'static [u8]> = spin::Once::new();
 
+fn validated(bytes: &[u8], count: usize) -> Option<&[u8]> {
+    let data = bytes.strip_prefix(PACK_MAGIC)?;
+    (data.len() == count * (16 * 16 + 32 * 32) * 4).then_some(data)
+}
+
 pub fn load_pack(bytes: &'static [u8]) {
-    if let Some(data) = bytes.strip_prefix(PACK_MAGIC) {
-        if data.len() == PACK_ICONS * (16 * 16 + 32 * 32) * 4 {
-            ICON_PACK.call_once(|| data);
-        }
+    if let Some(data) = validated(bytes, PACK_ICONS) {
+        ICON_PACK.call_once(|| data);
     }
 }
 
 fn pack_pixels(data: &[u8], kind: IconKind, size: usize) -> Option<&[u8]> {
-    if kind as usize >= PACK_ICONS {
+    sprite(data, PACK_ICONS, kind as usize, size)
+}
+
+fn sprite(data: &[u8], count: usize, slot: usize, size: usize) -> Option<&[u8]> {
+    if slot >= count || !matches!(size, 16 | 32) {
         return None;
     }
     let len = size * size * 4;
-    let base = if size == 32 { PACK_ICONS * 16 * 16 * 4 } else { 0 };
-    let start = base + kind as usize * len;
+    let base = if size == 32 { count * 16 * 16 * 4 } else { 0 };
+    let start = base + slot * len;
     data.get(start..start + len)
 }
 
 fn draw_pack(fb: &mut Framebuffer, x: i32, y: i32, kind: IconKind, size: usize) -> bool {
     let Some(data) = ICON_PACK.get() else { return false; };
     let Some(pixels) = pack_pixels(data, kind, size) else { return false; };
+    draw_pixels(fb, x, y, pixels, size);
+    true
+}
+
+fn draw_pixels(fb: &mut Framebuffer, x: i32, y: i32, pixels: &[u8], size: usize) {
     for (index, pixel) in pixels.chunks_exact(4).enumerate() {
         let color = u32::from_be_bytes([0, pixel[0], pixel[1], pixel[2]]);
         fb.blend_pixel(x + (index % size) as i32, y + (index / size) as i32, color, u32::from(pixel[3]));
     }
-    true
 }
 
 #[inline]
@@ -726,7 +844,7 @@ pub fn draw_icon_16(fb: &mut Framebuffer, x: i32, y: i32, kind: IconKind) {
         IconKind::Linux | IconKind::Stopwatch => &APP_16,
         IconKind::Watch | IconKind::Power | IconKind::Gateway | IconKind::LinkUp | IconKind::LinkDown | IconKind::Activity => &COMPUTER_16,
         IconKind::Speaker | IconKind::Muted => &SYNTH_16,
-        _ => return symbol_16(fb, x, y, kind, 0),
+        _ => &APP_16,
     };
     blit_sprite(fb, x, y, sprite);
 }
@@ -750,7 +868,7 @@ pub fn draw_icon_32(fb: &mut Framebuffer, x: i32, y: i32, kind: IconKind) {
         IconKind::Linux | IconKind::Stopwatch => &APP_32,
         IconKind::Watch | IconKind::Power | IconKind::Gateway | IconKind::LinkUp | IconKind::LinkDown | IconKind::Activity => &COMPUTER_32,
         IconKind::Speaker | IconKind::Muted => &SYNTH_32,
-        _ => return symbol_32(fb, x, y, kind, 0),
+        _ => &APP_32,
     };
     blit_sprite(fb, x, y, sprite);
 }

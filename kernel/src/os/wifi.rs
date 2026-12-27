@@ -401,7 +401,7 @@ impl Panel {
             bottom - 18,
             w,
             self.status,
-            if busy { p.accent } else { p.text },
+            if busy { c.style.bright() } else { p.text },
             false,
         );
         if self.details {
@@ -588,7 +588,7 @@ impl Panel {
                     top + 24 - height,
                     3,
                     height,
-                    if i < strength { p.accent } else { p.shadow },
+                    if i < strength { c.style.bright() } else { p.shadow },
                 );
             }
             fb.draw_text_clipped(x + 36, top + 8, w - 268, &label(row), p.text, true);

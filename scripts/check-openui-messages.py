@@ -65,7 +65,7 @@ with tempfile.TemporaryDirectory() as tmp:
         keys("esc", "slash", "slash", *"resume", "ret")
         snap("resumed")
         wait_line(out / "second.log", "[openui] message resumed")
-    echo = "125x16+174+147"
+    echo = "125x16+176+148"
     assert crop("original", echo) != crop("edited", echo)
     assert crop("edited", echo) == crop("resumed", echo)
     print("Fresh QEMU boot restored the edited value without COM1 or saved tools")
@@ -99,16 +99,16 @@ with tempfile.TemporaryDirectory() as tmp:
         snap("after")
 
     # Match the independently painted reference to the native status line.
-    # Chrome and content backgrounds differ, affecting antialiased edges.
+    # Native bitmap strokes must match across both backgrounds.
     def ink(bounds):
         raw = crop("failed", bounds)
-        return {i for i, red in enumerate(raw[::3]) if red < 110}
+        return {i for i, red in enumerate(raw[::3]) if red > 170}
 
-    expected = ink("230x16+174+115")
-    actual = ink("230x16+168+181")
-    assert expected and len(expected ^ actual) < len(expected) // 20
-    value = "45x16+174+91"
+    expected = ink("230x16+176+120")
+    actual = ink("230x16+170+190")
+    assert expected and expected == actual
+    value = "45x16+176+96"
     assert crop("before", value) != crop("after", value)
-    assert crop("after", value) == crop("after", "45x16+174+115")
-    assert crop("before", "85x16+174+139") != crop("after", "85x16+174+139")
+    assert crop("after", value) == crop("after", "45x16+176+120")
+    assert crop("before", "85x16+176+144") != crop("after", "85x16+176+144")
     print("Native query failure visible and @Run refreshed sys.info from 100 to 120 Hz")
