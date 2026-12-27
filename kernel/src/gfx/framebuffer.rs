@@ -480,6 +480,10 @@ impl Framebuffer {
 
     /// Renders integer-scaled 8x16 text (e.g., for boot screen banner).
     pub fn draw_text_scaled(&mut self, x: i32, y: i32, text: &str, color: u32, scale: i32) {
+        if self.text_face == TextFace::Compact {
+            self.draw_text(x, y, text, color, false);
+            return;
+        }
         let scale = scale.max(1);
         if matches!(
             self.text_face,

@@ -17,10 +17,10 @@ def clock_rows(path):
     pixels = subprocess.check_output([shutil.which("magick") or "convert", path,
                                       "-depth", "8", "gray:-"])
     def row(y):
-        ink = b"".join(pixels[j*1280+246:j*1280+361] for j in range(y, y+14))
-        assert min(ink) < 100, "Clock page did not render"
+        ink = b"".join(pixels[j*1280+234:j*1280+335] for j in range(y, y+16))
+        assert max(ink) > 220, "Clock page did not render"
         return ink
-    return tuple(row(y) for y in (118, 137, 156))
+    return tuple(row(y) for y in (112, 131, 150))
 
 
 def check_watch(temp, image):

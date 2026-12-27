@@ -5,7 +5,7 @@ use core::cell::Cell;
 use core::ops::Range;
 
 use crate::drivers::ps2::KeyEvent;
-use crate::gfx::{font::CHAR_H, typography::TextFace, Framebuffer, Rect};
+use crate::gfx::{controls::ControlStyle, font::CHAR_H, typography::TextFace, Framebuffer, Rect};
 
 #[derive(Default)]
 pub struct TextEdit {
@@ -129,20 +129,33 @@ impl TextEdit {
     }
 }
 
+impl ControlStyle {
+    /// Selection fill, selected ink and caret for native and generated editors.
+    pub fn edit_colors(self) -> (u32, u32, u32) {
+        let p = self.palette;
+        if self.is_compact() {
+            (p.accent, self.legible(p.text, p.accent), self.bright())
+        } else {
+            (p.accent, p.field_bg, p.text)
+        }
+    }
+}
+
 pub fn paint_field(
     fb: &mut Framebuffer,
     field: Rect,
     text: &str,
     ink: u32,
-    selection_colors: (u32, u32),
+    (selection, selected_ink, caret_ink): (u32, u32, u32),
     edit: Option<&TextEdit>,
     caret_on: bool,
 ) -> FieldView {
     let face = fb.text_face();
+    let pad = if face == TextFace::Compact { 7 } else { 6 };
     let view = Rect::new(
-        field.x + 6,
+        field.x + pad,
         field.y + (field.h - CHAR_H) / 2,
-        field.w - 12,
+        field.w - 2 * pad,
         CHAR_H,
     );
     let mut result = FieldView {
@@ -150,11 +163,21 @@ pub fn paint_field(
         face,
         scroll: 0,
     };
-    if view.w <= 0 {
+    let previous = fb.clip();
+    let clip = if face == TextFace::Compact {
+        let inner = Rect::new(field.x + 2, field.y + 2, field.w - 4, field.h - 4);
+        view.intersect(inner)
+            .and_then(|r| previous.map_or(Some(r), |p| p.intersect(r)))
+    } else {
+        previous.map_or(Some(view), |rect| rect.intersect(view))
+    };
+    if view.w <= 0 || clip.is_none() {
         return result;
     }
     let Some(edit) = edit else {
+        fb.set_clip(clip);
         fb.draw_text_clipped(view.x, view.y, view.w, text, ink, false);
+        fb.set_clip(previous);
         return result;
     };
 
@@ -170,11 +193,6 @@ pub fn paint_field(
     result.scroll = scroll;
     edit.scroll.set(scroll);
 
-    let previous = fb.clip();
-    let clip = previous.map_or(Some(view), |rect| rect.intersect(view));
-    if clip.is_none() {
-        return result;
-    }
     fb.set_clip(clip);
 
     let x = view.x - scroll;
@@ -184,22 +202,18 @@ pub fn paint_field(
     } else {
         let start = x + face.measure(&text[..range.start], false);
         let end = start + face.measure(&text[range.clone()], false);
-        fb.fill_rect(start, view.y, end - start, view.h, selection_colors.0);
+        fb.fill_rect(start, view.y, end - start, view.h, selection);
         fb.draw_text(x, view.y, &text[..range.start], ink, false);
-        fb.draw_text(
-            start,
-            view.y,
-            &text[range.clone()],
-            selection_colors.1,
-            false,
-        );
+        fb.draw_text(start, view.y, &text[range.clone()], selected_ink, false);
         fb.draw_text(end, view.y, &text[range.end..], ink, false);
     }
     if caret_on {
-        if face == TextFace::Terminal && range.is_empty() {
+        if face == TextFace::Compact {
+            fb.fill_rect(x + caret, view.y, 1, view.h, caret_ink);
+        } else if face == TextFace::Terminal && range.is_empty() {
             fb.fill_rect(x + caret, view.y + 1, 8, 15, ink);
             if let Some(ch) = text[edit.cursor..].chars().next() {
-                fb.draw_char(x + caret, view.y, ch, selection_colors.0, false);
+                fb.draw_char(x + caret, view.y, ch, selection, false);
             }
         } else if face == TextFace::Bitmap && range.is_empty() && edit.cursor == text.len() {
             fb.draw_char(x + caret, view.y, '_', ink, false);

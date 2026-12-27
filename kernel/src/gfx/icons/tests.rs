@@ -51,19 +51,60 @@ fn classic_pack_still_ends_at_activity_in_both_sizes() {
 }
 
 #[test]
-fn compact_symbols_use_only_ink_and_preserve_the_clip() {
-    // The real renderer writes to its back buffer. No frames are presented.
+fn compact_module_requires_valid_magic_length_and_slot() {
+    let mut data = vec![0; 8 + COMPACT_COUNT * 5120];
+    assert!(validated(&data, COMPACT_COUNT).is_none());
+    data[..8].copy_from_slice(PACK_MAGIC);
+    assert!(validated(&data[0..data.len() - 1], COMPACT_COUNT).is_none());
+    assert!(validated(&data, PACK_ICONS).is_none());
+    let data = validated(&data, COMPACT_COUNT).unwrap();
+    assert!(sprite(data, COMPACT_COUNT, 65, 16).is_none());
+    assert!(sprite(data, COMPACT_COUNT, 0, 24).is_none());
+    assert_eq!(compact_slot(KuiLogo), None);
+    for (kind, slot) in [
+        (Computer, 0),
+        (RunPrompt, 1),
+        (OpenUi, 2),
+        (Events, 3),
+        (Linux, 5),
+        (Console, 6),
+        (ChevronRight, 10),
+        (ChevronLeft, 11),
+        (Power, 39),
+        (Restart, 40),
+        (RestartDesktop, 41),
+        (Folder, 45),
+    ] {
+        assert_eq!(compact_slot(kind), Some(slot));
+    }
+}
+
+#[test]
+fn compact_symbols_preserve_transparency_colour_and_clip() {
     let mut fb = unsafe { Framebuffer::new(core::ptr::null_mut(), 40, 40, 40 * 4) };
-    let bg = 0xb9e4db;
+    let bg = 0x27514f;
+    let ink = 0x32d4c2;
     let clip = Rect::new(8, 7, 14, 17);
-    for (i, &kind) in SYMBOLS.iter().enumerate() {
-        let small = carbon::small(kind);
-        let large = carbon::large(kind);
-        for &other in &SYMBOLS[..i] {
-            assert_ne!(small, carbon::small(other));
-            assert_ne!(large, carbon::large(other));
+    // A synthetic external pack exercises offsets without embedding artwork.
+    let mut pack = vec![0; 8 + COMPACT_COUNT * 5120];
+    pack[..8].copy_from_slice(PACK_MAGIC);
+    for (size, base) in [(16, 8), (32, 8 + COMPACT_COUNT * 1024)] {
+        for slot in 0..COMPACT_COUNT {
+            let start = base + slot * size * size * 4;
+            for i in 0..size * size {
+                let pos = start + i * 4;
+                pack[pos..pos + 4].copy_from_slice(&[
+                    size as u8,
+                    slot as u8,
+                    33,
+                    if i % 3 == 0 { 0 } else { 255 },
+                ]);
+            }
         }
-        for (ink, clipped) in [(0x172f33, false), (0xf6fcfa, true)] {
+    }
+    load_compact_pack(Box::leak(pack.into_boxed_slice()));
+    for kind in SYMBOLS {
+        for clipped in [false, true] {
             fb.set_clip(clipped.then_some(clip));
             for size in [16, 32] {
                 fb.back.fill(bg);
@@ -72,21 +113,30 @@ fn compact_symbols_use_only_ink_and_preserve_the_clip() {
                 } else {
                     symbol_32(&mut fb, 4, 4, kind, ink);
                 }
-                assert!(fb.back.contains(&ink), "{kind:?}");
+                assert!(fb.back.iter().any(|&pixel| pixel != bg), "{kind:?}");
                 for (idx, &pixel) in fb.back.iter().enumerate() {
                     let x = idx as i32 % 40;
                     let y = idx as i32 / 40;
                     let inside = (4..4 + size).contains(&x) && (4..4 + size).contains(&y);
-                    let set = inside && (!clipped || clip.contains(x, y)) && {
+                    let mut expected = bg;
+                    if inside && (!clipped || clip.contains(x, y)) {
                         let row = (y - 4) as usize;
-                        let bits = if size == 16 {
-                            small[row] as u32
+                        if let Some(slot) = compact_slot(kind) {
+                            if ((y - 4) * size + x - 4) % 3 != 0 {
+                                expected = (size as u32) << 16 | (slot as u32) << 8 | 33;
+                            }
                         } else {
-                            large[row]
-                        };
-                        bits & (1 << (x - 4)) != 0
-                    };
-                    assert_eq!(pixel, if set { ink } else { bg }, "{kind:?} at {x},{y}");
+                            let bits = if size == 16 {
+                                STACK_16[row] as u32
+                            } else {
+                                STACK_32[row]
+                            };
+                            if bits & (1 << (x - 4)) != 0 {
+                                expected = ink;
+                            }
+                        }
+                    }
+                    assert_eq!(pixel, expected, "{kind:?} at {x},{y}");
                 }
             }
         }
@@ -94,41 +144,13 @@ fn compact_symbols_use_only_ink_and_preserve_the_clip() {
 }
 
 #[test]
-fn default_shortcuts_share_visible_bounds() {
+fn default_shortcuts_share_native_bounds() {
     let tokens = include_str!("../../../../DESIGN.md")
         .split("---")
         .nth(1)
         .unwrap();
-    for (name, len) in [
-        ("symbol", carbon::small(Computer).len()),
-        ("shortcut", carbon::large(Computer).len()),
-    ] {
+    for (name, len) in [("symbol", STACK_16.len()), ("shortcut", STACK_32.len())] {
         let line = format!("  {name}: {len}");
         assert!(tokens.lines().any(|s| s == line), "{name}");
     }
-    for kind in [Computer, RunPrompt, OpenUi, Events, Linux] {
-        let mask = carbon::large(kind);
-        assert_eq!(mask.iter().position(|&row| row != 0), Some(2), "{kind:?}");
-        assert_eq!(mask.iter().rposition(|&row| row != 0), Some(29), "{kind:?}");
-    }
-}
-
-#[test]
-fn small_prompt_cursor_power_stem_and_paired_chevrons_survive() {
-    let terminal = carbon::small(Console);
-    for (y, x) in [4, 5, 6, 5, 4].into_iter().enumerate() {
-        assert_ne!(terminal[y + 6] & (1 << x), 0);
-    }
-    assert_eq!(terminal[10] & 0x0f00, 0x0f00);
-    for &row in &carbon::small(Power)[1..8] {
-        assert_eq!(row & 0x180, 0x180);
-    }
-    assert_eq!(
-        &carbon::small(ChevronRight).map(u16::reverse_bits),
-        carbon::small(ChevronLeft)
-    );
-    assert_eq!(
-        &carbon::large(ChevronRight).map(u32::reverse_bits),
-        carbon::large(ChevronLeft)
-    );
 }

@@ -867,6 +867,10 @@ pub fn init() {
             }
         }
     }
+    if let Some(icons) = crate::boot_asset(b"se98.rgba") {
+        tree.publish("/usr/share/se98.rgba", Some(icons), FILE | 0o444)
+            .expect("Compact icon module");
+    }
     if let Some(bin) = crate::boot_asset(b"bin.tar").and_then(crate::bin_volume::mount) {
         crate::serial_println!("[vfs] /bin mounted read-only ({} entries)", bin.len());
         for (name, bytes) in bin {

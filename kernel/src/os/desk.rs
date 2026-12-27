@@ -344,7 +344,7 @@ impl Desk {
             field,
             &self.input,
             p.text,
-            (p.accent, p.field_bg),
+            c.style.edit_colors(),
             editing.then_some(&self.edit),
             pic_pit::uptime_ms() / 400 % 2 == 0,
         );
@@ -386,7 +386,7 @@ impl Desk {
             } else {
                 "No results. Edit the field to try another request."
             };
-            fb.draw_text_clipped(x, y + 94, w, msg, p.accent, true);
+            fb.draw_text_clipped(x, y + 94, w, msg, c.style.bright(), true);
             return;
         }
         let mut view = desk_view::View {

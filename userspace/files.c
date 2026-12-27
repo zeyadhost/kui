@@ -41,7 +41,7 @@ static int scan(void) {
 #include "files-window.h"
 
 static int key(void) {
-    if (graphical) return event(1);
+    if (graphical) return event(BROWSER);
     unsigned char c;
     return read(0, &c, 1) == 1 ? c : -1;
 }
@@ -90,7 +90,7 @@ static int prompt(const char *title, char *buf) {
         if (graphical) {
             prompt_line(title,buf);
             if (!publish()) return 0;
-            c=event(0);
+            c=event(PROMPT);
         } else {
             at(rows);
             printf("%s %s_", title, buf);
@@ -107,11 +107,15 @@ static int prompt(const char *title, char *buf) {
 static int preview(const char *file) {
     int fd = open(file, O_RDONLY);
     if (fd < 0) return -1;
-    unsigned char text[2048];
-    long n = read(fd, text, sizeof text);
+    unsigned char text[2049];
+    long n = read(fd, text, sizeof text-1);
     close(fd);
     if (n < 0) return -1;
-    if (graphical) {show_preview(file,text,n);return 0;}
+    if (graphical) {
+        text[n]=0;
+        show_preview(file,text,n);
+        return 0;
+    }
     fputs("\033[2J\033[H", stdout);
     int line = 1, col = 0;
     for (int j = 0; j < n && line < rows; j++) {

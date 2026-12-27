@@ -28,7 +28,7 @@ In v0.2.0, the ISO grew from 5.35 MB to 28.30 MB. Of the 14.75 MB in `/userspace
 
 ## Run from source
 
-Install Rust, QEMU, xorriso, Python 3, GNU make, binutils, GCC, curl, GNU tar, patch, xz, bzip2, flock and Git. OVMF is optional for UEFI. The first ISO build downloads checksum-pinned musl, BusyBox, TinyCC, glmark2, doomgeneric, Dropbear, mg, CPython and zlib sources plus the DOOM shareware archive. Later builds reuse `build/tools` and `build/doom/cache` until `make clean`. If a tool download fails, the build script removes its partial file before the next attempt.
+Install Rust, QEMU, xorriso, ImageMagick, Python 3, GNU make, binutils, GCC, curl, GNU tar, patch, xz, bzip2, flock and Git. OVMF is optional for UEFI. The first ISO build downloads checksum-pinned musl, BusyBox, TinyCC, glmark2, doomgeneric, Dropbear, mg, CPython and zlib sources plus the DOOM shareware archive. Later builds reuse `build/tools` and `build/doom/cache` until `make clean`. If a tool download fails, the build script removes its partial file before the next attempt.
 
 ```sh
 rustup target add x86_64-unknown-none
@@ -138,9 +138,11 @@ Monitor reports `unknown-component`, `wrong-arity` or `unexpected-token` with th
 
 ## Run a window in a libretro frontend
 
-The `openui-libretro` workspace member renders trusted local `.oui` programs with kui's Compact controls. It sends a 640×480 software framebuffer at 60 Hz. On Linux, build it and run the Python standard-library host from the repository root.
+The `openui-libretro` workspace member renders trusted local `.oui` programs with kui's Compact controls. The Python host uses `build/se98.rgba` for icons. Other frontends can load this file from their system directory. Packing requires ImageMagick. It sends a 640×480 software framebuffer at 60 Hz. On Linux, build it and run the Python standard-library host from the repository root.
 
 ```sh
+mkdir -p build
+python3 scripts/pack-se98.py build/se98.rgba
 cargo build --locked --release -p openui-libretro
 python3 openui-libretro/host.py target/release/libopenui_libretro.so --check
 python3 openui-libretro/host.py target/release/libopenui_libretro.so openui-libretro/practice.oui --frames 60 --out build/practice
@@ -797,7 +799,7 @@ The dynamic ABI supports freestanding programs. Static executables can use musl.
 
 ## Run the checks
 
-Run `make check` for the repository checks. See the [Contributor instructions](AGENTS.md) and [Teal workbench](DESIGN.md) for Compact controls and colour roles. Use `make icons` with librsvg and ImageMagick to regenerate icons. For the Compact font source and tool versions see [source.json](assets/fonts/compact-ui/source.json) and [pack-ui-font.py](scripts/pack-ui-font.py).
+Run `make check` for the repository checks. See the [Contributor instructions](AGENTS.md) and [Compact design](DESIGN.md) for Compact controls and colour roles. Use `make icons` with librsvg and ImageMagick to regenerate icons. For the Compact font source and tool versions see [source.json](assets/fonts/compact-ui/source.json) and [pack-ui-font.py](scripts/pack-ui-font.py).
 
 `make check-shell` tests the Terminal in QEMU with ImageMagick 7. `make check-python` tests native CPython, zipimport, persistent file I/O, subprocesses, select/poll, asyncio through the poll selector, sockets and `http.server` in the same environment. `make check-unix` exercises the expanded Unix command set, terminal pager input, capacity reporting and unsupported-option errors there too. `make check-emacs` verifies mg editing, saving, buffer switching and persistent `/home` recovery in QEMU. `make check-desktop` exercises Start, generated windows, Files and file viewers in QEMU. `make check-doom` proves interactive shareware DOOM gameplay, clean process exit and HD Audio PCM output in QEMU.
 
@@ -840,7 +842,12 @@ This repository’s [assets directory](assets/) is the canonical source for the 
 
 ## Licenses
 
-The kernel and the kui logo use [MIT](LICENSE). Compact uses [adapted IBM Carbon symbols](assets/icons/carbon/NOTICE) under [Apache-2.0](assets/icons/carbon/LICENSE). Classic Papirus artwork uses [GPL-3.0](assets/icons/papirus/LICENSE) and its [source catalog](assets/icons/catalog.tsv) lists the original icons. Inter glyph atlases use the [SIL Open Font License 1.1](assets/fonts/compact-ui/OFL.txt).
+The [Compact font proof](docs/compact/helvetica.png) uses X.Org’s bitmap Adobe Helvetica. The [Adobe Systems and Digital Equipment Corporation copyright and permission notice](assets/fonts/helvetica/COPYING) accompanies the [source record](assets/fonts/helvetica/source.json) here and on the ISO.
+
+Icons from SE98 are licensed under GPL-2.0, not MIT.
+See the [SE98 licence](assets/icons/se98/LICENSE) and [icon sources](assets/icons/se98/README.md) for the Compact artwork.
+
+The kernel and the kui logo use [MIT](LICENSE). Compact loads [native icon pairs](assets/icons/se98/README.md) as a separate Limine module. Adobe Helvetica carries the [Adobe and Digital Equipment notice](assets/fonts/helvetica/COPYING). Classic Papirus artwork uses [GPL-3.0](assets/icons/papirus/LICENSE) and its [source catalog](assets/icons/catalog.tsv) lists the original icons. Inter glyph atlases use the [SIL Open Font License 1.1](assets/fonts/compact-ui/OFL.txt).
 
 The probe build embeds the unmodified [Intel 8260 firmware](assets/firmware/iwl8260/source.json) under [Intel’s firmware license](assets/firmware/iwl8260/LICENCE.iwlwifi_firmware). The probe ISO includes the notice and metadata under `/firmware-source/iwl8260`. The normal build excludes this firmware.
 
