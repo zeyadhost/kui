@@ -347,7 +347,7 @@ fn usb_setup_packets_and_device_descriptor_are_little_endian() {
     let set_addr = usb_desc::SetupPacket::set_address(5);
     assert_eq!(set_addr.bytes, [0x00, 5, 5, 0, 0, 0, 0, 0]);
 
-    let boot_kbd = usb_desc::SetupPacket::hid_set_boot_protocol(2);
+    let boot_kbd = usb_desc::SetupPacket::hid_set_protocol(2, false);
     assert_eq!(boot_kbd.bytes, [0x21, 0x0B, 0, 0, 2, 0, 0, 0]);
 
     let mut dev = vec![0u8; 18];
@@ -447,6 +447,7 @@ fn build_hid_and_pad_config() -> Vec<u8> {
     cfg.extend_from_slice(&[7, 5, 0x81, 3, 8, 0, 8]);
     // Interface 1: HID boot mouse, 1 interrupt IN endpoint 0x82 MPS 4.
     cfg.extend_from_slice(&[9, 4, 1, 0, 1, 3, 1, 2, 0]);
+    cfg.extend_from_slice(&[9, 0x21, 0x11, 1, 0, 1, 0x22, 52, 0]);
     cfg.extend_from_slice(&[7, 5, 0x82, 3, 4, 0, 10]);
     // Interface 2: Xbox 360 controller subclass 0x5D, endpoints 0x83 IN, 0x04 OUT.
     cfg.extend_from_slice(&[9, 4, 2, 0, 2, 0xFF, 0x5D, 0x01, 0]);
@@ -630,20 +631,24 @@ fn cursor_polls_continue_between_paints_and_edges_dispatch_immediately() {
     let mut clock = xenos::DesktopClock::default();
     let up = (false, false, false);
     let down = (true, false, false);
-    assert!(clock.due(4, up, false));
+    assert!(clock.due(4, up, false, 0));
     clock.painted(4, 12, false);
-    assert!(!clock.due(16, up, false));
-    assert!(clock.due(20, down, false));
+    assert!(!clock.due(16, up, false, 0));
+    for byte in [1, 0xff] {
+        let tick = usb_hid::parse_mouse_report(&[0, 0, 0, byte]).unwrap();
+        assert!(clock.due(16, up, false, tick.wheel), "wheel-only poll was dropped");
+    }
+    assert!(clock.due(20, down, false, 0));
     clock.painted(20, 23, false);
-    assert!(!clock.due(24, down, false));
-    assert!(clock.due(36, down, false)); // live drag
+    assert!(!clock.due(24, down, false, 0));
+    assert!(clock.due(36, down, false, 0)); // live drag
     clock.painted(36, 39, false);
-    assert!(clock.due(40, up, false));
+    assert!(clock.due(40, up, false, 0));
     clock.painted(40, 100, true); // expensive VM frame
-    assert!(!clock.due(104, up, false));
-    assert!(clock.due(108, up, false));
+    assert!(!clock.due(104, up, false, 0));
+    assert!(clock.due(108, up, false, 0));
     clock.painted(108, 109, true);
-    assert!(clock.due(112, up, true)); // keyboard
+    assert!(clock.due(112, up, true, 0)); // keyboard
 }
 
 #[test]
@@ -779,4 +784,32 @@ fn xenon_probes_high_speed_radio_without_configuring_or_reading_strings() {
         |_| panic!()
     )
     .is_none());
+}
+
+#[test]
+fn wheel_report_protocol_requires_compatible_buttons_and_relative_axes() {
+    let config = usb_desc::parse_config_descriptor(&build_hid_and_pad_config()).unwrap();
+    let mouse = &config.interfaces[1];
+    assert_eq!(config.interfaces[0].hid_report_len, 0);
+    assert_eq!(mouse.hid_report_len, 52);
+    let get = usb_desc::SetupPacket::hid_report_descriptor(mouse.number, mouse.hid_report_len);
+    assert_eq!(get.bytes, [0x81, 6, 0, 0x22, 1, 0, 52, 0]);
+    assert_eq!(usb_desc::SetupPacket::hid_set_protocol(1, true).bytes, [0x21, 11, 1, 0, 1, 0, 0, 0]);
+    let desc = [
+        5, 1, 9, 2, 0xa1, 1, 9, 1, 0xa1, 0,
+        5, 9, 0x19, 1, 0x29, 3, 0x15, 0, 0x25, 1, 0x95, 3, 0x75, 1, 0x81, 2,
+        0x95, 1, 0x75, 5, 0x81, 1, 5, 1, 9, 0x30, 9, 0x31, 9, 0x38,
+        0x15, 0x81, 0x25, 0x7f, 0x75, 8, 0x95, 3, 0x81, 6, 0xc0, 0xc0,
+    ];
+    assert!(usb_hid::has_wheel_layout(&desc));
+    let mut separate = desc[..38].to_vec();
+    separate.extend([0x75, 8, 0x95, 2, 0x81, 6, 9, 0x38, 0x95, 1, 0x81, 6, 0xc0, 0xc0]);
+    assert!(usb_hid::has_wheel_layout(&separate));
+    for (index, value) in [(39, 0x32), (45, 16), (49, 2), (31, 0), (28, 0x85)] {
+        let mut bad = desc;
+        bad[index] = value;
+        assert!(!usb_hid::has_wheel_layout(&bad));
+    }
+    assert!(!usb_hid::has_wheel_layout(&desc[..49]));
+    assert_eq!(usb_hid::parse_mouse_report(&[0, 1, 2]).unwrap().wheel, 0);
 }

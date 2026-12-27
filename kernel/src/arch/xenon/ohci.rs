@@ -133,7 +133,7 @@ mod hw {
         enumerate, is_wired_pad, is_wireless_receiver, receiver_slots, EndpointInfo, SetupPacket, HID_CLASS,
     };
     use crate::arch::xenon::usb_hid::{
-        parse_mouse_report, KeyboardDecoder, PadInput,
+        has_wheel_layout, parse_mouse_report, KeyboardDecoder, PadInput,
     };
 
     const CACHE_LINE: usize = 128;
@@ -819,8 +819,15 @@ mod hw {
                             kind,
                             keyboard: KeyboardDecoder::new(),
                         };
-                        // Best-effort boot protocol and idle=0 so keyboards emit changes promptly.
-                        let _ = self.control_out_no_data(addr, mps0, low_speed, &SetupPacket::hid_set_boot_protocol(iface.number));
+                        let len = usize::from(iface.hid_report_len);
+                        let report = is_mouse && ep.max_packet >= 4 && (1..=512).contains(&len) && {
+                            let setup = SetupPacket::hid_report_descriptor(iface.number, iface.hid_report_len);
+                            let mut data = [0; 512];
+                            self.control_xfer(addr, mps0, low_speed, &setup, &mut data[..len]) == Ok(len)
+                                && has_wheel_layout(&data[..len])
+                        };
+                        let protocol = SetupPacket::hid_set_protocol(iface.number, report);
+                        let _ = self.control_out_no_data(addr, mps0, low_speed, &protocol);
                         let _ = self.control_out_no_data(addr, mps0, low_speed, &SetupPacket::hid_set_idle(iface.number));
                         bound = true;
                     }

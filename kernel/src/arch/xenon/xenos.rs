@@ -210,10 +210,10 @@ pub struct DesktopClock {
 }
 
 impl DesktopClock {
-    pub fn due(&mut self, now: u64, buttons: (bool, bool, bool), keys: bool) -> bool {
+    pub fn due(&mut self, now: u64, buttons: (bool, bool, bool), keys: bool, wheel: i32) -> bool {
         let edge = self.buttons != buttons;
         self.buttons = buttons;
-        edge || keys || now >= self.next_paint
+        edge || keys || wheel != 0 || now >= self.next_paint
     }
 
     pub fn painted(&mut self, start: u64, end: u64, animating: bool) {

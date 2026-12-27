@@ -60,10 +60,10 @@ The USB and DVD images include `artwork.zip` with the [SE98 licence](../assets/i
   - Clean original polling **USB OHCI 1.0a** stack for the two southbridge OHCI controllers, discovered via PCI config space (`0xD0120000` bus 1 dev 4 fn 0, `0xD0128000` bus 1 dev 5 fn 0) with BAR0 assignment into the secondary-bus MMIO window (`0xEA002000` / `0xEA004000`) when firmware did not assign it, PCI memory-space/bus-master enable, and legacy INTx disabled.
   - Big-endian PowerPC descriptor words are stored little-endian (`to_le()` / `u32::from_le()`); CSRs use matching little-endian conversion verified against Xenon emulator's PCI bridge. Every ED, TD, HCCA, and data buffer occupies whole 128-byte cache lines; cache flushes (`dcbst`) and invalidations (`dcbf`) never touch neighboring descriptors.
   - **Bounded timeouts everywhere** (hard iteration budgets plus timebase checks where available) and detection of non-DMA register stubs: boot and desktop never hang on missing hardware or emulator register stubs.
-  - USB chapter-9 enumeration (`GET_DESCRIPTOR`, `SET_ADDRESS`, `SET_CONFIGURATION`, best-effort HID `SET_PROTOCOL` boot and `SET_IDLE`), hot-plug detection and `STALL` recovery. Idle input endpoints stay armed between reports.
+  - USB chapter-9 enumeration (`GET_DESCRIPTOR`, `SET_ADDRESS`, `SET_CONFIGURATION`, best-effort HID `SET_PROTOCOL` and `SET_IDLE`), hot-plug detection and `STALL` recovery. Idle input endpoints stay armed between reports.
   - Devices supported:
     - **USB HID boot keyboards** (US layout, Shift, CapsLock, Ctrl+A select-all, Shift+arrows selection, arrows/Home/End/PgUp/PgDn/Delete, F1/F2/F3/F5, GUI key → Start menu, key-down edge tracking so held keys don't repeat-storm).
-    - **USB HID boot mice** (X/Y deltas, buttons, wheel deltas).
+    - **USB HID boot mice** use report mode when the descriptor specifies a button byte and signed 8-bit relative X, Y and wheel deltas without a report ID. Other layouts keep boot mode. Each wheel tick scrolls three rows under the pointer in Terminal, Event Recorder, the OpenUI monitor and overflowing Start menus. F1 captures the wheel for the boot log. Scrolling leaves keyboard focus in place. Running a command returns Terminal to the newest line.
     - **Wired Xbox 360 controllers** (`0x045E:0x028E`, PDP `0x1BAD:0xF900`, or interface subclass `0x5D`; Play & Charge `0x028F` excluded).
     - **Wireless Xbox 360 controllers** via Microsoft receivers (`0x045E:0x0291`, `0x02A9`, `0x02AA`, `0x0719`). Each of the four controller slots gets one startup query. The System footer counts USB hosts, receivers, pads, keyboards and mice. A wireless pad counts once kui receives its first input report.
   - Controller-to-desktop mapping:
@@ -72,7 +72,7 @@ The USB and DVD images include `artwork.zip` with the [SE98 licence](../assets/i
     - D-pad = arrow keys, `Start` = Start menu
 - **Sound (`sound.rs`):** non-blocking square-wave synthesizer on Xbox 360's 48 kHz s16 stereo audio DMA ring (`0xEA001600`, 64 KiB PCM ring and 32 descriptors placed in `.bss` below the 32 MiB audio DMA limit). Plays `Synth` piano keys, `audio.play` syscalls, and `Play Chord` (3-voice triad) with four voice mixing, and never blocks the UI waiting for ring space. Speaker mute toggle in the taskbar tray works.
 - **SMC UART (`uart.rs`):** bounded-timeout serial logging at `0xEA001014`/`0xEA001018` with `eieio`/`sync` barriers and full per-character budget so real 115200-baud timing never drops characters; cleanly disabled when UART status is absent (e.g. QEMU `-machine none`).
-- **Diagnostics & verification signals:** prints stage markers on SMC UART (`KUI-XELL-HANDOFF-PASS`, `KUI-XENOS-FB-PASS`, `KUI-DESKTOP-PASS`, `KUI-TEST-PASS`) after verifying scanout readback and the taskbar landmark pixel. On QEMU `-machine none` it runs a deterministic 4-checkpoint interactive script and writes RGB24 frames + `PASS` mailbox status for external verification.
+- **Diagnostics & verification signals:** prints stage markers on SMC UART (`KUI-XELL-HANDOFF-PASS`, `KUI-XENOS-FB-PASS`, `KUI-DESKTOP-PASS`, `KUI-TEST-PASS`) after verifying scanout readback and the taskbar landmark pixel. On QEMU `-machine none` it runs a deterministic 6-checkpoint interactive script and writes RGB24 frames + `PASS` mailbox status for external verification.
 
 ## Build
 
@@ -102,7 +102,8 @@ With the local Xenon/XeLL lab (`~/kui-artifacts/xell-lab`), `python3 scripts/che
    - Checkpoint 1: Start menu opened via a simulated mouse click on the Start button (asserts menu open).
    - Checkpoint 2: menu closed via `Escape`, then Plasma launched by a simulated mouse click on the Run dialog's Plasma quick button (asserts OpenUI Plasma window exists) plus animation ticks.
    - Checkpoint 3: Terminal opened and `help` + `Enter` typed via key events (asserts help output executed).
-   All four 1280x720 RGB24 frames are dumped from guest RAM via QMP and compared **byte-for-byte** against a native x86_64 host build of the same `shell.rs`/`gfx`/`ui` code ([scripts/xenon-host-ref.rs](../scripts/xenon-host-ref.rs)). Expected: `0` differing bytes on all four.
+   - Checkpoints 4 and 5 show 60 lines of Terminal history before and after one wheel-up tick with a stationary pointer. The first visible line moves from 40 to 37.
+   All six 1280x720 RGB24 frames are dumped from guest RAM via QMP and compared **byte-for-byte** against a native x86_64 host build of the same `shell.rs`/`gfx`/`ui` code ([scripts/xenon-host-ref.rs](../scripts/xenon-host-ref.rs)). Expected: `0` differing bytes on all six.
 2. **Xenon direct ELF boot** in the Xbox 360 emulator: FDT/heap/timebase/UART/USB init, live OpenUI runtime, scanout readback + taskbar landmark checks, and Xenos physical scanout dump (untiled BGRA → PNG, asserting rich color diversity and the Compact taskbar rule color).
 3. **XeLL-Reloaded 0.993 → `dvd0:/xenon.elf`** in Xenon: official XeLL second stage boots, mounts virtual optical media, loads the separate icon pack and ELF, hands off the FDT, and kui's interactive desktop runs onto Xenos scanout (`KUI-XELL-HANDOFF-PASS` through `KUI-TEST-PASS` + Xenos scanout PNG capture).
 

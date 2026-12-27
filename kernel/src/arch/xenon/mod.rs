@@ -125,7 +125,7 @@ fn write_rgb_bytes(dst: *mut u8, pixels: &[u32]) {
 
 fn run_qemu_reference(style: ChromeStyle, xenon_hw: bool, scanout: &mut xenos::XenosScanout) {
     let frames = shell::reference_script(REF_W as i32, REF_H as i32, style);
-    assert_eq!(frames.len(), 4);
+    assert_eq!(frames.len(), 6);
     for (i, frame) in frames.iter().enumerate() {
         assert_eq!(frame.len(), REF_W * REF_H);
         // Hash canonical RGB bytes (endian-independent), not native u32 bytes.
@@ -508,6 +508,7 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
             now_ms,
             (usb_poll.left, usb_poll.right, usb_poll.middle),
             !usb_poll.keys.is_empty(),
+            usb_poll.wheel,
         ) {
             continue;
         }
@@ -556,6 +557,7 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
                     right: usb_poll.right,
                     middle: usb_poll.middle,
                 },
+                wheel: usb_poll.wheel,
                 keys,
                 now_ms,
             },

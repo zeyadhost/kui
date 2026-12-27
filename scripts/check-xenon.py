@@ -25,7 +25,7 @@ REF_W = 1280
 REF_H = 720
 REF_FRAME_BYTES = REF_W * REF_H * 3
 QEMU_RGB_BASE = 0x0600_0000
-REF_LABELS = ("desktop", "start-menu", "plasma-click", "terminal")
+REF_LABELS = ("desktop", "start-menu", "plasma-click", "terminal", "wheel-latest", "wheel-older")
 
 
 def check_elf_header(elf_path: Path):
@@ -197,7 +197,7 @@ def run_qemu(elf_path: Path):
                     regs = rpc("human-monitor-command", **{"command-line": "info registers"})[:1600]
                     print(regs)
                     raise SystemExit(f"QEMU PowerPC 970 guest failed: mark={mark!r} detail={int.from_bytes(mark[4:], 'big')}")
-                data = mem(QEMU_RGB_BASE, 4 * REF_FRAME_BYTES)
+                data = mem(QEMU_RGB_BASE, len(REF_LABELS) * REF_FRAME_BYTES)
             finally:
                 if p.poll() is None:
                     rpc("quit")
@@ -215,7 +215,7 @@ def run_qemu(elf_path: Path):
         digest = hashlib.sha256(frame).hexdigest()[:16]
         rgb24_to_png(frame, REF_W, REF_H, out_dir / f"ref-{label}.png")
         print(f"PASS cross-arch {label:10} 1280x720 pixel-exact ({mismatches} byte diffs, sha256={digest})")
-    print(f"QEMU PowerPC 970 passed (4 x 1280x720 desktop checkpoints matched x86-64 host byte-for-byte in {time.monotonic() - start:.2f}s)")
+    print(f"QEMU PowerPC 970 passed ({len(REF_LABELS)} x 1280x720 desktop checkpoints matched x86-64 host byte-for-byte in {time.monotonic() - start:.2f}s)")
 
 
 def detile_xenos_to_rgb(tiled: bytes, width: int, height: int, stride_w: int) -> bytes:

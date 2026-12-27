@@ -54,8 +54,12 @@ impl SetupPacket {
         Self::new(0x00, REQ_SET_CONFIGURATION, u16::from(value), 0, 0)
     }
 
-    pub fn hid_set_boot_protocol(interface: u8) -> Self {
-        Self::new(0x21, REQ_SET_PROTOCOL, 0, u16::from(interface), 0)
+    pub fn hid_report_descriptor(interface: u8, length: u16) -> Self {
+        Self::new(0x81, REQ_GET_DESCRIPTOR, 0x2200, u16::from(interface), length)
+    }
+
+    pub fn hid_set_protocol(interface: u8, report: bool) -> Self {
+        Self::new(0x21, REQ_SET_PROTOCOL, u16::from(report), u16::from(interface), 0)
     }
 
     pub fn hid_set_idle(interface: u8) -> Self {
@@ -116,6 +120,7 @@ pub struct InterfaceInfo {
     pub class: u8,
     pub subclass: u8,
     pub protocol: u8,
+    pub hid_report_len: u16,
     pub endpoints: Vec<EndpointInfo>,
 }
 
@@ -295,8 +300,13 @@ pub fn parse_config_descriptor(bytes: &[u8]) -> Option<ConfigInfo> {
                 class: bytes[pos + 5],
                 subclass: bytes[pos + 6],
                 protocol: bytes[pos + 7],
+                hid_report_len: 0,
                 endpoints: Vec::new(),
             });
+        } else if kind == 0x21 && len >= 9 && bytes[pos + 5] > 0 && bytes[pos + 6] == 0x22 {
+            if let Some(iface) = interfaces.last_mut().filter(|i| i.class == HID_CLASS) {
+                iface.hid_report_len = u16::from_le_bytes([bytes[pos + 7], bytes[pos + 8]]);
+            }
         } else if kind == 5 && len >= 7 {
             if let Some(last) = interfaces.last_mut() {
                 let ep = EndpointInfo {

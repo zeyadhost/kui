@@ -170,6 +170,61 @@ pub struct MouseReport {
     pub middle: bool,
 }
 
+/// Boot protocol only guarantees buttons and X/Y. Use report protocol only
+/// when the descriptor puts relative X, Y and Wheel in bytes 1, 2 and 3.
+/// Mice with report IDs, packed axes or other layouts must stay in boot mode.
+pub fn has_wheel_layout(mut desc: &[u8]) -> bool {
+    if !desc.starts_with(&[0x05, 1, 0x09, 2, 0xa1, 1]) {
+        return false;
+    }
+    let (mut page, mut size, mut count) = (0, 0, 0);
+    let mut bits = 0usize;
+    let mut usages = Vec::new();
+    while let Some((&tag, rest)) = desc.split_first() {
+        let len = [0, 1, 2, 4][usize::from(tag & 3)];
+        if tag == 0xfe || rest.len() < len {
+            return false;
+        }
+        let (data, next) = rest.split_at(len);
+        desc = next;
+        match (tag, data) {
+            (0x05, [p]) => page = *p,
+            (0x75, [n]) => size = usize::from(*n),
+            (0x95, [n]) => count = usize::from(*n),
+            (0x09, [u]) => usages.push((page, *u)),
+            (0x81, [flags]) if bits < 32 => {
+                if count == 0 || size == 0 {
+                    return false;
+                }
+                if bits == 0 {
+                    if page != 9 || size != 1 || !(3..=8).contains(&count) || flags & 7 != 2 {
+                        return false;
+                    }
+                } else if bits < 8 {
+                    if flags & 1 == 0 || bits + size * count != 8 {
+                        return false;
+                    }
+                } else {
+                    let axes = [(1, 0x30), (1, 0x31), (1, 0x38)];
+                    let start = bits / 8 - 1;
+                    if size != 8 || flags & 7 != 6 || axes.get(start..start + count) != Some(&usages[..]) {
+                        return false;
+                    }
+                }
+                bits += size * count;
+            }
+            // Reject unsupported encodings of layout items, IDs and global push/pop.
+            _ if matches!(tag & 0xfc, 0x04 | 0x08 | 0x74 | 0x84 | 0x94 | 0xa4 | 0xb4)
+                || (tag & 0xfc == 0x80 && bits < 32) => return false,
+            _ => {}
+        }
+        if tag & 0x0c == 0 {
+            usages.clear(); // Local usages apply only to the next main item.
+        }
+    }
+    bits == 32
+}
+
 pub fn parse_mouse_report(report: &[u8]) -> Option<MouseReport> {
     if report.len() < 3 {
         return None;

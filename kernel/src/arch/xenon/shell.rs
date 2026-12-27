@@ -252,6 +252,7 @@ struct MenuEntry {
 struct ShellMenu {
     page: MenuPage,
     index: usize,
+    first: usize,
     keyboard: bool,
     pressed: Option<usize>,
 }
@@ -273,6 +274,21 @@ struct ShellWindow {
     pub pinned_name: Option<String>,
     pub body_text: String,
     oui: Option<OpenUiState>,
+    scrollback: usize,
+}
+
+const WHEEL_ROWS: i32 = 3;
+
+impl ShellWindow {
+    // Offset from the newest line. Clamp on every paint, including resize and clear.
+    fn history<'a>(&mut self, lines: &'a [String], rows: usize, wheel: i32) -> &'a [String] {
+        let limit = lines.len().saturating_sub(rows);
+        self.scrollback = self.scrollback.min(limit)
+            .saturating_add_signed(wheel.saturating_mul(WHEEL_ROWS) as isize)
+            .min(limit);
+        let end = lines.len() - self.scrollback;
+        &lines[end.saturating_sub(rows)..end]
+    }
 }
 
 struct SliderDrag {
@@ -634,6 +650,8 @@ struct WindowView {
 
 pub struct ShellInput {
     pub mouse: MouseState,
+    /// Relative USB detents for this frame, positive toward older lines.
+    pub wheel: i32,
     pub keys: Vec<KeyEvent>,
     pub now_ms: u64,
 }
@@ -841,6 +859,7 @@ impl Shell {
             pinned_name: None,
             body_text: String::new(),
             oui: None,
+            scrollback: 0,
         }
     }
 
@@ -1214,6 +1233,7 @@ impl Shell {
         });
 
         if self.boot_console.visible() {
+            self.boot_console.scroll_lines(input.wheel.saturating_mul(-WHEEL_ROWS));
             for key in &input.keys {
                 match key {
                     KeyEvent::Escape | KeyEvent::F1 => self.boot_console.navigate(Navigation::Close),
@@ -1270,14 +1290,14 @@ impl Shell {
         }
 
         let active = self.active_id();
-                let mut input_view: Option<WindowView> = None;
+        let mut input_view: Option<WindowView> = None;
         for i in 0..self.windows.len() {
             if self.windows[i].minimized {
                 continue;
             }
             let id = self.windows[i].id;
             let pointed = desktop_input && target_win == Some(id);
-            let view = self.draw_window(fb, i, mouse, active == Some(id), pointed, &hw);
+            let view = self.draw_window(fb, i, input, active == Some(id), pointed, &hw);
             if (down || up) && desktop_input && target_win == Some(id) {
                 input_view = Some(view);
             }
@@ -1299,7 +1319,7 @@ impl Shell {
         if let Some((title, src)) = self.wifi_bridge.take_fetched_oui() {
             self.launch_oui(&title, &src, None);
         }
-        self.draw_taskbar(fb, mouse, down, up, &hw);
+        self.draw_taskbar(fb, input, down, up, &hw);
     }
 
     fn wifi_connect_selected(&mut self) {
@@ -1687,6 +1707,9 @@ impl Shell {
     }
 
     fn run_terminal_command(&mut self) {
+        if let Some(win) = self.windows.iter_mut().find(|w| w.kind == WinKind::Terminal) {
+            win.scrollback = 0;
+        }
         let line = self.terminal_input.trim().to_string();
         self.terminal_lines.push(format!("$ {line}"));
         if !line.is_empty() {
@@ -2037,11 +2060,12 @@ impl Shell {
         &mut self,
         fb: &mut Framebuffer,
         index: usize,
-        mouse: MouseState,
+        frame: &ShellInput,
         active: bool,
         pointed: bool,
         hw: &ShellHardware,
     ) -> WindowView {
+        let mouse = frame.mouse;
         let style = self.chrome_style;
         let base = Win95Palette::default();
         let controls = ControlStyle::new(style, base);
@@ -2095,6 +2119,11 @@ impl Shell {
         };
         let mut hits: Vec<ShellHit> = Vec::new();
 
+        let wheel = if pointed && !mouse.left && self.pressed.is_none() && chrome.body.contains(mouse.x, mouse.y) {
+            frame.wheel
+        } else {
+            0
+        };
         fb.set_clip(Some(chrome.body));
         match kind {
             WinKind::System => {
@@ -2113,7 +2142,7 @@ impl Shell {
                 );
             }
             WinKind::Monitor => {
-                self.draw_console(fb, chrome.body, controls);
+                self.draw_console(fb, chrome.body, controls, index, wheel);
                 fb.set_clip(None);
                 let right_w = 88;
                 let left = Rect::new(
@@ -2167,7 +2196,7 @@ impl Shell {
                 }
             }
             WinKind::Events => {
-                self.draw_events(fb, chrome.body, controls, &mut input, &mut hits);
+                self.draw_events(fb, chrome.body, controls, &mut input, &mut hits, index, wheel);
                 fb.set_clip(None);
                 if chrome.statusbar.h > 0 {
                     let pane = Rect::new(status.x, status.y, (status.w - grip_space).max(0), status.h);
@@ -2175,7 +2204,7 @@ impl Shell {
                 }
             }
             WinKind::Terminal => {
-                self.draw_terminal(fb, chrome.body, active && self.menu.is_none(), controls);
+                self.draw_terminal(fb, chrome.body, active && self.menu.is_none(), controls, index, wheel);
             }
             WinKind::Wifi => {
                 self.draw_wifi(fb, chrome.body, controls, &mut input, &mut hits, active && self.menu.is_none());
@@ -2194,7 +2223,7 @@ impl Shell {
         WindowView { id, chrome, hits }
     }
 
-    fn draw_console(&self, fb: &mut Framebuffer, r: Rect, style: ControlStyle) {
+    fn draw_console(&mut self, fb: &mut Framebuffer, r: Rect, style: ControlStyle, index: usize, wheel: i32) {
         style.well(fb, r, if style.is_compact() { style.plot() } else { 0 });
         let (patch, driver, module, expr, window, normal) = if style.is_compact() {
             (style.bright(), style.palette.muted, style.bright(), style.bright(), style.palette.text, style.palette.muted)
@@ -2202,12 +2231,8 @@ impl Shell {
             (0xFFFF55, 0xFFAA55, 0x55FFFF, 0x55FF55, 0xAAAAFF, 0xC0C0C0)
         };
         let rows = ((r.h - 8) / CHAR_H).max(0) as usize;
-        for (i, line) in self
-            .hud_lines
-            .iter()
-            .skip(self.hud_lines.len().saturating_sub(rows))
-            .enumerate()
-        {
+        let lines = self.windows[index].history(&self.hud_lines, rows, wheel);
+        for (i, line) in lines.iter().enumerate() {
             let color = if line.contains("KernelPatch") {
                 patch
             } else if line.contains("HardwareDriver") {
@@ -2619,12 +2644,14 @@ impl Shell {
     }
 
     fn draw_events(
-        &self,
+        &mut self,
         fb: &mut Framebuffer,
         body: Rect,
         style: ControlStyle,
         input: &mut ControlInput<'_>,
         hits: &mut Vec<ShellHit>,
+        index: usize,
+        wheel: i32,
     ) {
         let p = style.palette;
         fb.fill_rect(body.x, body.y, body.w, body.h, p.face);
@@ -2632,13 +2659,13 @@ impl Shell {
         let row = Rect::new(body.x + pad, body.y + body.h - compact::ACTION_HEIGHT - 6, body.w - 2 * pad, compact::ACTION_HEIGHT);
         self.paint_button(fb, style, input, hits, Rect::new(row.x, row.y, 96, row.h), "Clear", "@clr-ev", ButtonRole::Normal, Some(ShellAction::ClearEvents));
         let rows_h = ((row.y - body.y - 12).max(CHAR_H) / CHAR_H) as usize;
-        let lines = &self.events;
-        for (i, line) in lines.iter().skip(lines.len().saturating_sub(rows_h)).enumerate() {
+        let lines = self.windows[index].history(&self.events, rows_h, wheel);
+        for (i, line) in lines.iter().enumerate() {
             fb.draw_mono_text_clipped(body.x + pad, body.y + 8 + i as i32 * CHAR_H, body.w - 2 * pad, line, p.text, false);
         }
     }
 
-    fn draw_terminal(&self, fb: &mut Framebuffer, r: Rect, active: bool, style: ControlStyle) {
+    fn draw_terminal(&mut self, fb: &mut Framebuffer, r: Rect, active: bool, style: ControlStyle, index: usize, wheel: i32) {
         let original_face = fb.text_face();
         if style.is_compact() {
             fb.set_text_face(TextFace::Terminal);
@@ -2647,8 +2674,8 @@ impl Shell {
         let pad = 8;
         let usable_h = (r.h - 38).max(CHAR_H);
         let rows = (usable_h / CHAR_H).max(1) as usize;
-        let total_lines = self.terminal_lines.len();
-        for (i, line) in self.terminal_lines.iter().skip(total_lines.saturating_sub(rows)).enumerate() {
+        let lines = self.windows[index].history(&self.terminal_lines, rows, wheel);
+        for (i, line) in lines.iter().enumerate() {
             fb.draw_mono_text_clipped(r.x + pad, r.y + pad + i as i32 * CHAR_H, r.w - 2 * pad, line, 0xD5EAE6, false);
         }
         let field = Rect::new(r.x + 4, r.y + r.h - 28, r.w - 8, 24);
@@ -3025,7 +3052,8 @@ impl Shell {
         fb.set_clip(previous);
     }
 
-    fn draw_taskbar(&mut self, fb: &mut Framebuffer, mouse: MouseState, down: bool, up: bool, hw: &ShellHardware) {
+    fn draw_taskbar(&mut self, fb: &mut Framebuffer, frame: &ShellInput, down: bool, up: bool, hw: &ShellHardware) {
+        let mouse = frame.mouse;
         let style = self.chrome_style;
         let compact_mode = style == ChromeStyle::Compact;
         let p = style.palette(Win95Palette::default());
@@ -3131,7 +3159,7 @@ impl Shell {
             self.toggle_start(true);
         }
         if self.menu.is_some() {
-            self.draw_start_menu(fb, mouse, down && !over_start, up);
+            self.draw_start_menu(fb, frame, down && !over_start, up);
         }
     }
 
@@ -3173,7 +3201,7 @@ impl Shell {
     fn toggle_start(&mut self, keyboard: bool) {
         self.pressed_start = false;
         self.menu = if self.menu.is_none() {
-            Some(ShellMenu { page: MenuPage::Start, index: 0, keyboard, pressed: None })
+            Some(ShellMenu { first: 0, page: MenuPage::Start, index: 0, keyboard, pressed: None })
         } else {
             None
         };
@@ -3240,7 +3268,7 @@ impl Shell {
                 .iter()
                 .position(|e| matches!(e.action, MenuAction::Page(p) if p == page))
                 .unwrap_or(0);
-            self.menu = Some(ShellMenu { page: MenuPage::Start, index, keyboard, pressed: None });
+            self.menu = Some(ShellMenu { first: 0, page: MenuPage::Start, index, keyboard, pressed: None });
         }
     }
 
@@ -3250,12 +3278,13 @@ impl Shell {
         menu.keyboard = true;
         let page = menu.page;
         let index = menu.index;
+        let first = menu.first;
         let entries = self.menu_entries(page);
         let len = entries.len().max(1);
         match key {
             KeyEvent::Up | KeyEvent::Down | KeyEvent::Tab => {
                 let step = if key == KeyEvent::Up { len - 1 } else { 1 };
-                self.menu = Some(ShellMenu { page, index: (index + step) % len, keyboard: true, pressed: None });
+                self.menu = Some(ShellMenu { page, first, index: (index + step) % len, keyboard: true, pressed: None });
             }
             KeyEvent::Enter => self.menu_action(&entries, index, true),
             KeyEvent::Right if entries.get(index).is_some_and(|e| matches!(e.action, MenuAction::Page(_))) => {
@@ -3275,7 +3304,7 @@ impl Shell {
             MenuAction::Back(page) => self.menu_back(page, keyboard),
             MenuAction::Page(page) => {
                 let first = usize::from(self.chrome_style == ChromeStyle::Compact);
-                self.menu = Some(ShellMenu { page, index: first, keyboard, pressed: None });
+                self.menu = Some(ShellMenu { first: 0, page, index: first, keyboard, pressed: None });
             }
             MenuAction::Window(WinKind::Info) => {
                 self.open_info("Open file", "Embedded OpenUI examples on this console:\n  plasma.oui, synth.oui, pulse.oui,\n  dashboard.oui, inspector.oui\n\nOpen them from Start -> Apps.");
@@ -3305,13 +3334,14 @@ impl Shell {
         }
     }
 
-    fn draw_start_menu(&mut self, fb: &mut Framebuffer, mouse: MouseState, down: bool, up: bool) {
+    fn draw_start_menu(&mut self, fb: &mut Framebuffer, frame: &ShellInput, down: bool, up: bool) {
+        let mouse = frame.mouse;
         let Some(menu) = self.menu.as_ref() else { return; };
         let entries = self.menu_entries(menu.page);
         let controls = ControlStyle::new(self.chrome_style, Win95Palette::default());
         let page = menu.page;
         let keyboard = menu.keyboard;
-        let index = menu.index.min(entries.len().saturating_sub(1));
+        let mut index = menu.index.min(entries.len().saturating_sub(1));
         let pressed_in = menu.pressed;
 
         // Port of launcher.rs MenuState::draw layout (identical geometry and dividers).
@@ -3332,7 +3362,8 @@ impl Shell {
         let groups = (0..entries.len()).filter(|&i| is_div(i)).count() as i32;
         let capacity = ((area.h - 2 * PAD) / ROW).max(1) as usize;
         let visible = entries.len().min(capacity);
-        let first = index.saturating_sub(visible - 1);
+        let max_first = entries.len() - visible;
+        let mut first = menu.first.min(max_first).clamp(index.saturating_sub(visible - 1), index);
         let rows_height = 2 * PAD + visible as i32 * ROW;
         let grouped = visible == entries.len() && rows_height + groups * GAP <= area.h;
         let height = (rows_height + if grouped { groups * GAP } else { 0 }).min(area.h);
@@ -3343,6 +3374,11 @@ impl Shell {
             WIDTH.min(area.w - 2 * margin),
             height,
         );
+
+        if frame.wheel != 0 && !mouse.left && !up && bounds.contains(mouse.x, mouse.y) {
+            first = first.saturating_add_signed(frame.wheel.saturating_mul(-WHEEL_ROWS) as isize).min(max_first);
+            index = index.clamp(first, first + visible - 1);
+        }
 
         let old_clip = fb.clip();
         fb.set_clip(Some(bounds));
@@ -3417,6 +3453,7 @@ impl Shell {
         if let Some(m) = self.menu.as_mut() {
             m.pressed = new_pressed;
             m.index = index;
+            m.first = first;
         }
 
         if down && !bounds.contains(mouse.x, mouse.y) {
@@ -3728,7 +3765,7 @@ pub fn reference_script(width: i32, height: i32, style: ChromeStyle) -> Vec<Vec<
 
     let idle_mouse = |x, y| MouseState { x, y, left: false, right: false, middle: false };
     let step = |shell: &mut Shell, fb: &mut Framebuffer, mouse: MouseState, keys: Vec<KeyEvent>, now_ms: u64| {
-        shell.render_and_interact(fb, &ShellInput { mouse, keys, now_ms }, hw.clone());
+        shell.render_and_interact(fb, &ShellInput { mouse, wheel: 0, keys, now_ms }, hw.clone());
     };
 
     // Checkpoint 0: default desktop settle.
@@ -3784,5 +3821,119 @@ pub fn reference_script(width: i32, height: i32, style: ChromeStyle) -> Vec<Vec<
     );
     frames.push(fb.back.clone());
 
+    // Checkpoints 4 and 5: stationary pointer, same time, only the wheel changes.
+    shell.terminal_lines = (1..=60).map(|n| format!("Terminal history line {n}")).collect();
+    let mut tick = ShellInput { mouse: idle_mouse(width / 2, height / 2), wheel: 0, keys: vec![], now_ms };
+    shell.render_and_interact(&mut fb, &tick, hw.clone());
+    frames.push(fb.back.clone());
+    tick.wheel = 1;
+    shell.render_and_interact(&mut fb, &tick, hw);
+    assert_eq!(shell.windows.last().unwrap().scrollback, 3);
+    frames.push(fb.back);
+
     frames
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::*;
+
+    fn render(shell: &mut Shell, fb: &mut Framebuffer, x: i32, y: i32, wheel: i32) {
+        let mouse = MouseState { x, y, left: false, right: false, middle: false };
+        let input = ShellInput { mouse, wheel, keys: vec![], now_ms: 6000 };
+        shell.render_and_interact(fb, &input, reference_hardware());
+    }
+
+    #[test]
+    fn terminal_wheel_moves_output_once_and_reverses() {
+        for style in [ChromeStyle::Compact, ChromeStyle::Classic] {
+            let mut fb = Framebuffer::offscreen(800, 600);
+            let mut shell = Shell::new(800, 600, style, reference_hardware(), BootConsole::new(&fb));
+            shell.windows.clear();
+            shell.open_shell(WinKind::Terminal);
+            shell.terminal_lines = (1..=60).map(|n| format!("row {n}")).collect();
+            render(&mut shell, &mut fb, 400, 300, 0);
+            // Compare the entire output and prompt. Parallel icon tests can
+            // install a pack that changes desktop and caption pixels mid-test.
+            let r = shell.windows[0].rect;
+            let terminal_pixels = |fb: &Framebuffer| {
+                fb.back.chunks_exact(fb.width as usize)
+                    .skip((r.y + 32) as usize)
+                    .take((r.h - 36) as usize)
+                    .flat_map(|row| &row[r.x as usize..(r.x + r.w) as usize])
+                    .copied().collect::<Vec<_>>()
+            };
+            let latest = terminal_pixels(&fb);
+            render(&mut shell, &mut fb, 400, 300, 1);
+            assert!(latest != terminal_pixels(&fb), "wheel-up left the terminal unchanged");
+            let older = terminal_pixels(&fb);
+            render(&mut shell, &mut fb, 400, 300, 0);
+            assert!(terminal_pixels(&fb) == older, "wheel tick repeated on idle frame");
+            render(&mut shell, &mut fb, 400, 300, -1);
+            assert!(terminal_pixels(&fb) == latest, "wheel-down did not restore the terminal");
+            render(&mut shell, &mut fb, 400, 300, -16);
+            assert!(terminal_pixels(&fb) == latest, "scrolled past the newest line");
+            render(&mut shell, &mut fb, 400, 300, 16);
+            let oldest = terminal_pixels(&fb);
+            render(&mut shell, &mut fb, 400, 300, 1);
+            assert!(terminal_pixels(&fb) == oldest, "scrolled past the oldest line");
+            shell.terminal_input = "version".into();
+            shell.run_terminal_command();
+            assert_eq!(shell.windows[0].scrollback, 0);
+        }
+    }
+
+    #[test]
+    fn wheel_targets_only_exposed_history_and_preserves_focus() {
+        let mut fb = Framebuffer::offscreen(800, 600);
+        let mut shell = Shell::new(800, 600, ChromeStyle::Compact, reference_hardware(), BootConsole::new(&fb));
+        shell.windows.clear();
+        shell.open_shell(WinKind::Events);
+        shell.open_shell(WinKind::Monitor);
+        shell.events = (0..64).map(|n| format!("event {n}")).collect();
+        shell.hud_lines = shell.events.clone();
+        let active = shell.active_id();
+        render(&mut shell, &mut fb, 500, 200, 2); // monitor covers events
+        render(&mut shell, &mut fb, 200, 200, 1); // exposed part of events
+        render(&mut shell, &mut fb, 500, 28, 1);  // monitor title
+        render(&mut shell, &mut fb, 500, 597, 1); // taskbar
+        assert_eq!(shell.active_id(), active);
+        assert_eq!(shell.windows[1].scrollback, 6);
+        assert_eq!(shell.windows[0].scrollback, 3);
+        shell.events.clear();
+        render(&mut shell, &mut fb, 200, 200, 0);
+        assert_eq!(shell.windows[0].scrollback, 0);
+        shell.windows[1].rect.h = 540;
+        shell.hud_lines.truncate(25);
+        render(&mut shell, &mut fb, 500, 200, 0);
+        assert_eq!(shell.windows[1].scrollback, 0);
+    }
+
+    #[test]
+    fn menu_and_boot_log_consume_wheel_without_scrolling_underneath() {
+        let mut fb = Framebuffer::offscreen(640, 240);
+        let mut shell = Shell::new(640, 240, ChromeStyle::Compact, reference_hardware(), BootConsole::new(&fb));
+        shell.windows.clear();
+        shell.open_shell(WinKind::Terminal);
+        for n in 0..40 {
+            shell.terminal_lines.push(format!("row {n}"));
+            shell.boot_console.record(format!("log {n}"));
+        }
+        shell.toggle_start(false);
+        render(&mut shell, &mut fb, 80, 100, -1);
+        assert_eq!(shell.menu.as_ref().unwrap().first, 3);
+        render(&mut shell, &mut fb, 400, 100, 1);
+        assert_eq!(shell.menu.as_ref().unwrap().first, 3);
+        render(&mut shell, &mut fb, 80, 100, 1);
+        assert_eq!(shell.menu.as_ref().unwrap().first, 0);
+        shell.toggle_start(false);
+        shell.boot_console.navigate(Navigation::Open);
+        render(&mut shell, &mut fb, 80, 100, 0);
+        let latest = fb.back.clone();
+        render(&mut shell, &mut fb, 80, 100, 1);
+        assert!(latest != fb.back);
+        render(&mut shell, &mut fb, 80, 100, -1);
+        assert!(latest == fb.back);
+        assert_eq!(shell.windows[0].scrollback, 0);
+    }
 }

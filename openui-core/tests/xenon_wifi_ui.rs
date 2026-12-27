@@ -147,7 +147,7 @@ impl WifiBridge for MockBridge {
 fn step(shell: &mut Shell, fb: &mut gfx::Framebuffer, keys: Vec<KeyEvent>) {
     let hw = shell::reference_hardware();
     let mouse = MouseState { x: 1200, y: 690, left: false, right: false, middle: false };
-    shell.render_and_interact(fb, &ShellInput { mouse, keys, now_ms: 5000 }, hw);
+    shell.render_and_interact(fb, &ShellInput { mouse, wheel: 0, keys, now_ms: 5000 }, hw);
 }
 
 fn open_via_run(shell: &mut Shell, _fb: &mut gfx::Framebuffer) {
