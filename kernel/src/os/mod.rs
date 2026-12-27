@@ -67,7 +67,7 @@ use events::DesktopEvent;
 use installed_apps::AppPreview;
 use launcher::MenuState;
 use setups::SetupPreview;
-use state::{KernelState, OsWindow, WindowKind};
+use state::{KernelState, NativeCanvas, OsWindow, WindowKind};
 use system_inspector::Inspector;
 
 const KERNEL_APP: &str = "system";
@@ -999,8 +999,8 @@ impl KuiOs {
         self.sync_offline_workspace();
         self.state.run_tasks(now);
         self.route_raw_input();
-        while let Some(key) = ps2::pop_key() {
-            self.handle_key(key);
+        while let Some((key, modifiers)) = ps2::pop_key_with_modifiers() {
+            self.handle_key(key, modifiers);
         }
     }
 
@@ -1650,7 +1650,7 @@ impl KuiOs {
         true
     }
 
-    fn handle_key(&mut self, key: KeyEvent) {
+    fn handle_key(&mut self, key: KeyEvent, modifiers: u8) {
         use crate::gfx::boot_console::Navigation;
         if let Some(popup) = &mut self.keys {
             if popup.key(key) { self.keys = None; }
@@ -1716,8 +1716,17 @@ impl KuiOs {
                 return;
             }
         }
-        if let Some(WindowKind::Surface(pid))=self.active_id().and_then(|id|self.shell.windows.iter().find(|w|w.id==id).map(|w|w.kind)) {
-            let code=match key {
+        if let Some(OsWindow { kind: WindowKind::Surface(pid), native_canvas, .. }) =
+            self.shell.windows.iter().rev().find(|w| !w.minimized)
+        {
+            let files = *native_canvas == Some(NativeCanvas::Files);
+            let code = match key {
+                KeyEvent::Control(n @ 1..=26) if files => Some(i32::from(n)),
+                KeyEvent::F2 if files => Some(0x10a),
+                KeyEvent::Left if files && modifiers & 4 != 0 => Some(0x110),
+                KeyEvent::Right if files && modifiers & 4 != 0 => Some(0x111),
+                KeyEvent::Enter if files && modifiers & 4 != 0 => Some(0x112),
+                KeyEvent::Tab if files && modifiers & 1 != 0 => Some(0x113),
                 KeyEvent::Escape=>Some(27),KeyEvent::Enter=>Some(13),KeyEvent::Tab=>Some(9),
                 KeyEvent::Up=>Some(0x101),KeyEvent::Down=>Some(0x102),
                 KeyEvent::Left=>Some(0x103),KeyEvent::Right=>Some(0x104),
@@ -1731,7 +1740,10 @@ impl KuiOs {
                 KeyEvent::Eof=>Some(4),
                 _=>None,
             };
-            if let Some(code)=code {crate::task::sched::tty::surface::key(pid,code);return}
+            if let Some(code) = code {
+                crate::task::sched::tty::surface::key(*pid, code);
+                return;
+            }
         }
         if let Some(run) = self.active_compact_run() {
             match key {
@@ -1888,7 +1900,11 @@ impl KuiOs {
                     WindowKind::Wat => 660,
                     WindowKind::Reddit => 600,
                     WindowKind::Files => 536,
-                    WindowKind::Surface(_) => win.native_canvas.map_or(320, |[w, _]| w + 8),
+                    WindowKind::Surface(_) => match win.native_canvas {
+                        Some(NativeCanvas::Files) => surface::FILES_MIN_WIDTH,
+                        Some(NativeCanvas::Fixed([w, _])) => w + 8,
+                        None => 320,
+                    },
                     WindowKind::Viewer(_) => 480,
                     _ => 320,
                 };
@@ -1905,7 +1921,11 @@ impl KuiOs {
                     WindowKind::Wat => 420,
                     WindowKind::Reddit => 380,
                     WindowKind::Files => 320,
-                    WindowKind::Surface(_) => win.native_canvas.map_or(96, |[_, h]| h + 32),
+                    WindowKind::Surface(_) => match win.native_canvas {
+                        Some(NativeCanvas::Files) => surface::FILES_MIN_HEIGHT,
+                        Some(NativeCanvas::Fixed([_, h])) => h + 32,
+                        None => 96,
+                    },
                     WindowKind::Viewer(_) => 240,
                     WindowKind::System => system_inspector::MIN_HEIGHT,
                     _ => 96,

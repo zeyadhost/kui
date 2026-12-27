@@ -48,7 +48,7 @@ pub struct MouseState {
 }
 
 struct InputState {
-    keys: [Option<KeyEvent>; 128],
+    keys: [Option<(KeyEvent, u8)>; 128],
     k_head: usize,
     k_tail: usize,
     raw_keys: [u32; 128],
@@ -117,10 +117,18 @@ impl InputState {
         }
     }
 
+    fn modifiers(&self) -> u8 {
+        (self.shift != 0) as u8
+            | ((self.ctrl != 0) as u8) << 1
+            | ((self.alt != 0) as u8) << 2
+            | self.usb_modifiers
+    }
+
     fn push_key(&mut self, ev: KeyEvent) {
         let next = (self.k_head + 1) % self.keys.len();
         if next != self.k_tail {
-            self.keys[self.k_head] = Some(ev);
+            // A modifier can be released before the next desktop frame.
+            self.keys[self.k_head] = Some((ev, self.modifiers()));
             self.k_head = next;
         }
     }
@@ -130,7 +138,7 @@ impl InputState {
         self.mouse.y = (self.mouse.y + dy).clamp(0, self.max_y);
     }
 
-    fn pop_key(&mut self) -> Option<KeyEvent> {
+    fn pop_key(&mut self) -> Option<(KeyEvent, u8)> {
         if self.k_head == self.k_tail {
             None
         } else {
@@ -510,7 +518,7 @@ pub fn clear_boot_keys() {
         let mut input = INPUT.lock();
         for slot in &mut input.keys {
             unsafe {
-                core::ptr::write_volatile(slot, Some(KeyEvent::Char('\0')));
+                core::ptr::write_volatile(slot, Some((KeyEvent::Char('\0'), 0)));
                 core::ptr::write_volatile(slot, None);
             }
         }
@@ -523,6 +531,10 @@ pub fn clear_boot_keys() {
 }
 
 pub fn pop_key() -> Option<KeyEvent> {
+    pop_key_with_modifiers().map(|(key, _)| key)
+}
+
+pub fn pop_key_with_modifiers() -> Option<(KeyEvent, u8)> {
     without_interrupts(|| INPUT.lock().pop_key())
 }
 
@@ -531,13 +543,7 @@ pub fn pop_raw_key() -> Option<u32> {
 }
 
 pub fn modifiers() -> u8 {
-    without_interrupts(|| {
-        let input = INPUT.lock();
-        (input.shift != 0) as u8
-            | ((input.ctrl != 0) as u8) << 1
-            | ((input.alt != 0) as u8) << 2
-            | input.usb_modifiers
-    })
+    without_interrupts(|| INPUT.lock().modifiers())
 }
 
 pub fn mouse_state() -> MouseState {
