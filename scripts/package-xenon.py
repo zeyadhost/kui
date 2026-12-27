@@ -73,13 +73,21 @@ def main() -> None:
         [
             "mkfs.fat", "-F", "32", "--offset", str(PART_START_LBA),
             "-S", str(SECTOR_SIZE), "-n", "KUI_XENON",
-            str(img), str(PART_SECTORS),
+            # mkfs.fat takes 1 KiB blocks even with -S 512 and a sector offset.
+            str(img), str(PART_SECTORS * SECTOR_SIZE // 1024),
         ],
         check=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
+    with img.open("rb") as source:
+        source.seek(PART_OFFSET_BYTES)
+        boot = source.read(SECTOR_SIZE)
+    sector_bytes = struct.unpack_from("<H", boot, 11)[0]
+    volume_sectors = struct.unpack_from("<I", boot, 32)[0]
+    if sector_bytes != SECTOR_SIZE or volume_sectors != PART_SECTORS:
+        raise SystemExit(f"FAT32 size mismatch: {volume_sectors} sectors of {sector_bytes} bytes")
     spec = f"{img}@@{PART_OFFSET_BYTES}"
     for file in files:
         subprocess.run(["mcopy", "-o", "-i", spec, file, f"::/{file.name}"], check=True)
