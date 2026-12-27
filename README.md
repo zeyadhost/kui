@@ -28,7 +28,7 @@ In v0.2.0, the ISO grew from 5.35 MB to 28.30 MB. Of the 14.75 MB in `/userspace
 
 ## Run from source
 
-Install Rust, QEMU, xorriso, Python 3, GNU make, binutils, GCC, curl, GNU tar, patch, xz, bzip2, flock and Git. OVMF is optional for UEFI. The first ISO build downloads checksum-pinned musl, BusyBox, TinyCC, glmark2, doomgeneric, Dropbear, mg, CPython and zlib sources plus the DOOM shareware archive. Later builds reuse `build/tools` and `build/doom/cache` until `make clean`. If a tool download fails, the build script removes its partial file before the next attempt.
+Install Rust, QEMU, xorriso, ImageMagick, Python 3, GNU make, binutils, GCC, curl, GNU tar, patch, xz, bzip2, flock and Git. OVMF is optional for UEFI. The first ISO build downloads checksum-pinned musl, BusyBox, TinyCC, glmark2, doomgeneric, Dropbear, mg, CPython and zlib sources plus the DOOM shareware archive. Later builds reuse `build/tools` and `build/doom/cache` until `make clean`. If a tool download fails, the build script removes its partial file before the next attempt.
 
 ```sh
 rustup target add x86_64-unknown-none
