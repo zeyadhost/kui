@@ -4,7 +4,7 @@
 Outputs under build/xenon-dist/:
   - xenon.elf, kboot.conf, se98.bin, artwork.zip for the first FAT32 USB volume.
   - kui-xenon.iso      Rock Ridge / Joliet ISO with /xenon.elf (burn to DVD or mount as ODD).
-  - kui-xenon-usb.img  Raw 128 MiB disk image: MBR + FAT32 partition holding xenon.elf.
+  - kui-xenon-usb.img  Raw 192 MiB disk image with boot and data FAT32 partitions.
                        Write directly to a USB stick (balenaEtcher / Rufus / dd) and boot XeLL.
 """
 
@@ -15,13 +15,14 @@ import struct
 import subprocess
 from pathlib import Path
 
+from xenon_data import add_data_partition
 from xenon_media import boot_files, make_dvd
 
 ROOT = Path(__file__).resolve().parent.parent
 
 PART_START_LBA = 2048
 SECTOR_SIZE = 512
-IMAGE_SECTORS = 262144  # 128 MiB raw image (large enough for unambiguous FAT32 cluster count)
+IMAGE_SECTORS = 262144  # 128 MiB before appending the data partition
 PART_SECTORS = IMAGE_SECTORS - PART_START_LBA
 PART_OFFSET_BYTES = PART_START_LBA * SECTOR_SIZE
 
@@ -98,6 +99,7 @@ def main() -> None:
     if "xenon" not in listing.lower():
         raise SystemExit(f"FAT32 verification failed: xenon.elf not listed in {img}\n{listing}")
 
+    add_data_partition(img)
     readme = out / "README-XBOX360.txt"
     readme.write_text(
         f"""kui on Xbox 360 (PowerPC64 Xenon) - bootable via XeLL

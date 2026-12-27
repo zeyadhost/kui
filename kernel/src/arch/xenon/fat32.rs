@@ -262,3 +262,6 @@ impl<'a> Volume<'a> {
         Ok(out)
     }
 }
+
+#[path = "fat32/write.rs"]
+pub mod write;
