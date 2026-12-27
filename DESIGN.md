@@ -194,7 +194,7 @@ Windows sit on a dark petrol desktop. Raised controls catch light from the upper
 
 ## Approval views
 
-All coordinates below are x, y, width, height on a 1280×720 framebuffer. These are review poses, not fixed launch positions. The sample graph, directory and shell session illustrate the states. See the [QEMU captures](docs/compact/after/).
+All coordinates below are x, y, width, height on a 1280×720 framebuffer. These are review poses, not fixed launch positions. The sample graph, directory and shell session illustrate the states. See the [QEMU captures](docs/compact/after/README.md).
 
 | Surface | Rectangle | State |
 | --- | --- | --- |
