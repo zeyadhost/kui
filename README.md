@@ -407,9 +407,13 @@ On a 512-byte-sector NVMe drive, kui also recognizes a dedicated GPT partition w
 
 Unmount and remount with `umount /home` and `mount /home`. Close open files first.
 
-Open `files` in the terminal or `files -g` in its own desktop window. Both accept an optional directory. In the window, click an entry to select it and click the selected entry to open it. Use Up to go to the parent and the toolbar for file operations.
+Open `files` in the terminal or `files -g` in a desktop window. Both accept an optional directory and default to `/home`.
 
-Use / to find the next match, S to sort by size or name and I for ownership and permissions. Enter opens a directory or previews a file. Backspace goes up. The keys `m`, `c`, `r`, `d` and `q` create a directory, copy, rename, delete and quit. Use `edit /home/notes` to write a text file. Ctrl+S saves it and Ctrl+Q exits.
+In the default Compact desktop, click an item to select it. Double-click or press Enter to open a folder or preview a regular file. Click a path segment to visit an ancestor, or use Ctrl+L to type a path. Alt+Left and Alt+Right step through history. Backspace goes up. Ctrl+F filters this folder. Click Name, Type or Size to sort. Switch between Details and Icons with 1 and 2, toggle Preview with P and refresh with Ctrl+R.
+
+Use M for a folder, Ctrl+N for an empty text file, F2 to rename, Alt+Enter for properties and Delete to remove a file or empty folder. F2 still toggles the OpenUI monitor outside Files. Cut, Copy and Paste use Ctrl+X, Ctrl+C and Ctrl+V inside the window. You can also paste from Edit or by right-clicking empty space. Moving across volumes is blocked. Choose **Copy here** to keep the original and make a separate copy. Copies support regular files and directories without links or devices. Confirm replacements and permanent deletions explicitly. Q closes the window.
+
+In terminal Files, use / to find the next match, S to sort by size or name and I for ownership and permissions. Enter opens a directory or previews a file. Backspace goes up. The keys `m`, `c`, `r`, `d` and `q` create a directory, copy, rename, delete and quit. Use `edit /home/notes` to write a text file. Ctrl+S saves it and Ctrl+Q exits.
 
 Both writable directories support hard links to owned regular files, symbolic links and second-resolution access, modification and change times. Try `ln notes backup`, `ln -s notes shortcut` and `readlink shortcut`. Hard links stay on one volume and share contents and permissions. The kernel follows up to 40 symbolic links and supports local executable scripts with a single ELF interpreter such as `#!/bin/sh`.
 

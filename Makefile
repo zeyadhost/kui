@@ -2,6 +2,8 @@
 
 check: test build check-libretro
 	mkdir -p build
+	cc -std=gnu11 -Wall -Wextra -Werror tests/files-ops.c -o build/test-files-ops
+	./build/test-files-ops
 	cc -std=gnu11 -Wall -Wextra -Werror scripts/test-monid.c -o build/test-monid
 	./build/test-monid
 	cc -std=gnu11 -Wall -Wextra -Werror scripts/test-desk-tools.c -o build/test-desk-tools

@@ -1,7 +1,8 @@
 /* The same Compact regular atlas and metrics as kernel/src/gfx/typography.rs.
    The first 95 records are printable ASCII, followed by 12 UI symbols. */
 enum { GLYPHS = 107, RECORD = 9, PIXELS = 4 + GLYPHS * RECORD };
-static unsigned char atlas[16384];
+static unsigned char regular_atlas[16384];
+static unsigned char *atlas = regular_atlas;
 
 static unsigned word_le(const unsigned char *p) {
     return p[0] | (p[1] << 8);
@@ -10,9 +11,9 @@ static unsigned word_le(const unsigned char *p) {
 static int load_atlas(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
-    size_t n = fread(atlas, 1, sizeof atlas, f);
+    size_t n = fread(atlas, 1, sizeof regular_atlas, f);
     fclose(f);
-    if (n < PIXELS || n == sizeof atlas || word_le(atlas) != GLYPHS ||
+    if (n < PIXELS || n == sizeof regular_atlas || word_le(atlas) != GLYPHS ||
         atlas[2] != 12 || atlas[3] != 16) return -1;
     for (int i=0; i<GLYPHS; i++) {
         const unsigned char *g = atlas + 4 + i * RECORD;
@@ -61,7 +62,7 @@ static void paint_glyph(int x, int y, const unsigned char *g, unsigned ink,
     for (int j=0; j<g[5]; j++)
         for (int i=0; i<g[4]; i++)
             if (*p++ && x+i >= left && x+i < right &&
-                (unsigned)(x+i) < W && (unsigned)(y+j) < H)
+                (unsigned)(x+i) < (unsigned)W && (unsigned)(y+j) < (unsigned)H)
                 canvas[y+j][x+i] = ink;
 }
 

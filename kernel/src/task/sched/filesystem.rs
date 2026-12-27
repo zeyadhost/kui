@@ -472,8 +472,16 @@ impl Scheduler {
                     files.cwd = p;
                     Ok(0)
                 }
+                // Files publishes only the source and destination the user saw.
+                0x4b09 => {
+                    let src = files.walk(at, &string(img, a)?, false)?;
+                    let dst = files.walk(at, &string(img, b)?, false)?;
+                    home::with(|fs| fs.rename_checked(&src, &dst, uid, c, d))?;
+                    Ok(0)
+                }
                 82 | 264 | 316 => {
-                    if nr == 316 && e != 0 {
+                    const RENAME_NOREPLACE: u64 = 1;
+                    if nr == 316 && e & !RENAME_NOREPLACE != 0 {
                         return Err(EINVAL);
                     }
                     let (s, t) = if nr == 82 {
@@ -481,10 +489,7 @@ impl Scheduler {
                     } else {
                         (path(a, b)?, path(c, d)?)
                     };
-                    home::with(|fs| {
-                        fs.rename(&s, &t, uid)?;
-                        fs.sync()
-                    })?;
+                    home::with(|fs| fs.rename_at(&s, &t, uid, nr == 316 && e == RENAME_NOREPLACE))?;
                     Ok(0)
                 }
                 83 | 258 => {
