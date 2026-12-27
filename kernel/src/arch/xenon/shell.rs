@@ -687,6 +687,7 @@ pub struct Shell {
     hud_status: String,
     events: Vec<String>,
     boot_console: BootConsole,
+    usb: super::usb_browser::Browser,
     terminal_lines: Vec<String>,
     terminal_input: String,
     terminal_edit: TextEdit,
@@ -741,6 +742,7 @@ impl Shell {
             hud_status: "Idle".into(),
             events: Vec::new(),
             boot_console: console,
+            usb: super::usb_browser::Browser::new(None),
             terminal_lines: vec![
                 format!("kui {} for Xbox 360 (powerpc64-be)", env!("CARGO_PKG_VERSION")),
                 "Type 'help' for commands. OpenUI apps run natively on PowerPC.".into(),
@@ -781,6 +783,10 @@ impl Shell {
     #[allow(dead_code)] // Public Wi-Fi window entry point used by tests and external callers.
     pub fn open_wifi_window(&mut self) {
         self.open_shell(WinKind::Wifi);
+    }
+
+    pub fn set_storage(&mut self, media: Option<alloc::boxed::Box<dyn super::fat32::Media>>) {
+        self.usb = super::usb_browser::Browser::new(media);
     }
 
     pub fn set_wifi_bridge(&mut self, bridge: alloc::boxed::Box<dyn WifiBridge>) {
@@ -1724,7 +1730,8 @@ impl Shell {
             "clear" => self.terminal_lines.clear(),
             "help" => {
                 for l in [
-                    "help, version, sysinfo, mem, drivers, ls, open <app>",
+                    "help, version, sysinfo, mem, drivers, open <app>",
+                    "USB (read only): ls [path], cd [path], pwd, cat <file>, more",
                     "plasma, synth, pulse, hardware, theme compact|classic",
                     "echo <text>, uptime, events, wifi, reboot, poweroff",
                 ] {
@@ -1740,9 +1747,16 @@ impl Shell {
             "mem" => {
                 self.terminal_lines.push(format!("heap {} / {} KiB", self.boot_hardware.heap_used_kb, self.boot_hardware.heap_cap_kb));
             }
-            "drivers" | "ls" => {
+            "drivers" => {
                 for d in &self.boot_hardware.drivers {
                     self.terminal_lines.push(format!("  {d}"));
+                }
+            }
+            _ if matches!(cmd.split(' ').next(), Some("ls" | "cd" | "cat" | "pwd" | "more")) => {
+                let width = self.windows.iter().find(|w| w.kind == WinKind::Terminal)
+                    .map_or(60, |w| ((w.rect.w - 32) / CHAR_W).max(1) as usize);
+                if let Err(msg) = self.usb.command(cmd, width, &mut self.terminal_lines) {
+                    self.terminal_lines.push(format!("USB: {msg}"));
                 }
             }
             "uptime" => self.terminal_lines.push(format!("up {} s", self.now_ms / 1000)),

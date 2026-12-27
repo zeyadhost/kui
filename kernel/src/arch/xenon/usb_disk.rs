@@ -1,9 +1,9 @@
 //! Read-only, single-LUN SCSI transparent / USB bulk-only transport.
-//! Only examine the capacity and sector zero. Never select a disk by its port.
+//! Keep the validated capacity and command sequence for bounded READ(10) calls.
 use super::usb_desc::ConfigInfo;
 use alloc::{format, string::String};
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct Pipes {
     input: u8,
     output: u8,
@@ -63,7 +63,7 @@ impl<F: FnMut(u8, &mut [u8]) -> Option<usize>> Disk<F> {
         if cdb.is_empty() || cdb.len() > 16 || bytes.len() > 512 {
             return Err("unsupported command");
         }
-        self.tag += 1;
+        self.tag = self.tag.wrapping_add(1);
         let tag_bytes = self.tag.to_le_bytes();
         let mut cbw = [0; 31];
         cbw[..4].copy_from_slice(b"USBC");
@@ -86,7 +86,7 @@ impl<F: FnMut(u8, &mut [u8]) -> Option<usize>> Disk<F> {
                 .min(512);
             // USB Mass Storage BOT: on a failed command the device may skip the
             // data stage and send the CSW immediately.
-            if n >= 13 && &scratch[..4] == b"USBS" && scratch[4..8] == tag_bytes {
+            if n == 13 && &scratch[..4] == b"USBS" && scratch[4..8] == tag_bytes {
                 csw.copy_from_slice(&scratch[..13]);
                 got_csw = true;
             } else {
@@ -98,8 +98,7 @@ impl<F: FnMut(u8, &mut [u8]) -> Option<usize>> Disk<F> {
             }
         }
         if !got_csw {
-            let n_csw = (self.transfer)(self.endpoints.input, &mut csw)
-                .ok_or("bad status")?;
+            let n_csw = (self.transfer)(self.endpoints.input, &mut csw).ok_or("bad status")?;
             if n_csw < 13 {
                 return Err("bad status");
             }
@@ -127,11 +126,45 @@ impl<F: FnMut(u8, &mut [u8]) -> Option<usize>> Disk<F> {
     }
 }
 
+#[derive(Debug)]
+pub struct Device {
+    pub sectors: u32,
+    endpoints: Pipes,
+    tag: u32,
+}
+
+impl Device {
+    pub fn read(
+        &mut self,
+        lba: u32,
+        out: &mut [u8; 512],
+        transfer: impl FnMut(u8, &mut [u8]) -> Option<usize>,
+    ) -> Result<()> {
+        if lba >= self.sectors {
+            return Err("Sector outside USB disk");
+        }
+        let mut disk = Disk {
+            endpoints: self.endpoints,
+            tag: self.tag,
+            transfer,
+        };
+        let mut cdb = [0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+        cdb[2..6].copy_from_slice(&lba.to_be_bytes());
+        let result = disk.read_command(&cdb, out);
+        self.tag = disk.tag;
+        if matches!(result, Ok(true)) {
+            Ok(())
+        } else {
+            Err("USB disk read failed")
+        }
+    }
+}
+
 pub fn inspect(
     endpoints: Pipes,
     transfer: impl FnMut(u8, &mut [u8]) -> Option<usize>,
     mut delay_ms: impl FnMut(u64),
-) -> Result<String> {
+) -> Result<(String, Device)> {
     let mut disk = Disk {
         endpoints,
         tag: 0,
@@ -178,8 +211,12 @@ pub fn inspect(
     } else {
         "none"
     };
-    Ok(format!(
-        "{} MiB, sector 0 read, signature {sig}",
-        (last + 1) / 2048
+    Ok((
+        format!("{} MiB, sector 0 read, signature {sig}", (last + 1) / 2048),
+        Device {
+            sectors: last + 1,
+            endpoints,
+            tag: disk.tag,
+        },
     ))
 }

@@ -1,7 +1,8 @@
 //! Boot-time high-speed USB on Xenon. One asynchronous queue per controller.
 //! No periodic schedule, hubs, split transactions or interrupts.
 use super::usb_desc::{self, SetupPacket};
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, rc::Rc, string::String, vec::Vec};
+use core::cell::RefCell;
 
 const CMD: usize = 0;
 const STATUS: usize = 4;
@@ -91,19 +92,57 @@ pub trait Bus {
 pub struct Host<'a, B> {
     bus: &'a mut B,
     op: usize,
-    ctrl_index: usize,
     stuck: bool,
     // Per-endpoint-address data toggle (OUT and IN of the same number kept apart).
     bulk_toggles: [bool; 32],
-    found_radio: Option<BootRadioInfo>,
+    found: Devices,
     pub last_bulk_token: u32,
     pub last_bulk_sts: u32,
+}
+
+#[derive(Default)]
+pub struct Devices {
+    pub radio: Option<BootRadioInfo>,
+    pub disk: Option<BootDisk>,
+}
+
+pub struct BootDisk {
+    addr: u8,
+    device: super::usb_disk::Device,
+    toggles: [bool; 32],
+}
+
+// Disk commands and background polling run sequentially on the desktop thread.
+// Share one live queue so a failed schedule halt is visible to every device.
+pub type LiveHost<B> = Rc<RefCell<Host<'static, B>>>;
+
+pub struct Storage<B: 'static> {
+    pub host: LiveHost<B>,
+    pub disk: BootDisk,
+}
+
+impl<B: Bus> super::fat32::Media for Storage<B> {
+    fn sectors(&self) -> u32 {
+        self.disk.device.sectors
+    }
+
+    fn read(&mut self, lba: u32, out: &mut [u8; 512]) -> Result<(), &'static str> {
+        let mut host = self.host.try_borrow_mut().map_err(|_| "USB controller busy")?;
+        let disk = &mut self.disk;
+        // A shared controller can have two devices with the same endpoint
+        // numbers. The data toggles belong to the device, not to the queue.
+        core::mem::swap(&mut host.bulk_toggles, &mut disk.toggles);
+        let result = disk.device.read(lba, out, |ep, data| {
+            host.bulk_xfer(disk.addr, ep, 512, 500, data)
+        });
+        core::mem::swap(&mut host.bulk_toggles, &mut disk.toggles);
+        result
+    }
 }
 
 /// Information handed to the live Wi-Fi manager after boot-time bring-up.
 /// All fields are owned so the EHCI bus can be re-opened for live polling.
 pub struct BootRadioInfo {
-    pub ctrl_index: usize,
     pub device_addr: u8,
     pub cmd_out: u8,
     pub cmd_in: u8,
@@ -450,10 +489,15 @@ impl<B: Bus> Host<'_, B> {
                     B::delay,
                 )
             };
-            log.push(format!(
-                "  disk (read only): {}",
-                result.as_deref().unwrap_or_else(|e| e)
-            ));
+            match result {
+                Ok((summary, device)) => {
+                    log.push(format!("  disk (read only): {summary}"));
+                    if self.found.disk.is_none() {
+                        self.found.disk = Some(BootDisk { addr, device, toggles: self.bulk_toggles });
+                    }
+                }
+                Err(e) => log.push(format!("  disk (read only): {e}")),
+            }
         }
         if dev.vid == super::wifi::VENDOR_ID && dev.pid == super::wifi::PRODUCT_ID {
             let data_eps = super::wifi::data_endpoints(&cfg);
@@ -467,8 +511,7 @@ impl<B: Bus> Host<'_, B> {
                     };
                     if summary.running {
                         if let Some((d_out, d_in)) = data_eps {
-                            self.found_radio = Some(BootRadioInfo {
-                                ctrl_index: self.ctrl_index,
+                            self.found.radio = Some(BootRadioInfo {
                                 device_addr: addr,
                                 cmd_out: out_ep,
                                 cmd_in: in_ep,
@@ -505,7 +548,7 @@ fn residual(buf: &[u8], td: usize) -> Option<usize> {
     (token & 0xfc == 0).then_some(((token >> 16) & 0x7fff) as usize)
 }
 
-pub fn probe(bus: &mut impl Bus, index: usize, log: &mut Vec<String>) -> Option<BootRadioInfo> {
+pub fn probe(bus: &mut impl Bus, index: usize, log: &mut Vec<String>) -> Devices {
     let caps = bus.read(0);
     let op = (caps & 0xff) as usize;
     let ports = (bus.read(4) & 15) as usize;
@@ -519,21 +562,20 @@ pub fn probe(bus: &mut impl Bus, index: usize, log: &mut Vec<String>) -> Option<
         log.push(format!(
             "ehci{index}: caps={caps:08x} ports={ports}, skipped"
         ));
-        return None;
+        return Devices::default();
     }
     let mut host = Host {
         bus,
         op,
-        ctrl_index: index,
         stuck: false,
         bulk_toggles: [false; 32],
-        found_radio: None,
+        found: Devices::default(),
         last_bulk_token: 0,
         last_bulk_sts: 0,
     };
     if let Err(e) = host.start(ports) {
         log.push(format!("ehci{index}: {e}"));
-        return None;
+        return Devices::default();
     }
     let mut found = 0;
     let mut connected: u8 = 0;
@@ -544,6 +586,7 @@ pub fn probe(bus: &mut impl Bus, index: usize, log: &mut Vec<String>) -> Option<
         }
         if host.high_speed(port) {
             found += 1;
+            host.bulk_toggles.fill(false);
             let name = format!("ehci{index}.{} HS", i + 1);
             if !host.device((i + 1) as u8, &name, log) {
                 // Don't leave a failed device at address zero during the next reset.
@@ -558,19 +601,19 @@ pub fn probe(bus: &mut impl Bus, index: usize, log: &mut Vec<String>) -> Option<
                 log.push(format!(
                     "ehci{index}: queue or port timeout, returned to OHCI"
                 ));
-                return None;
+                return Devices::default();
             }
         }
     }
     log.push(format!(
         "ehci{index}: {ports} ports, connected={connected:02x}, {found} high-speed"
     ));
-    host.found_radio.take()
+    host.found
 }
 
 /// Re-open an already running EHCI controller for non-blocking live I/O without
 /// resetting ports or endpoints. Restores the bulk data toggles exported from probe.
-pub fn open_live_boxed<B: Bus + 'static>(bus: B, ctrl_index: usize, toggles: [bool; 32]) -> Option<Host<'static, B>> {
+pub fn open_live_boxed<B: Bus + 'static>(bus: B, toggles: [bool; 32]) -> Option<Host<'static, B>> {
     let leaked: &'static mut B = alloc::boxed::Box::leak(alloc::boxed::Box::new(bus));
     let caps = leaked.read(0);
     let op = (caps & 0xff) as usize;
@@ -583,10 +626,9 @@ pub fn open_live_boxed<B: Bus + 'static>(bus: B, ctrl_index: usize, toggles: [bo
     Some(Host {
         bus: leaked,
         op,
-        ctrl_index,
         stuck: false,
         bulk_toggles: toggles,
-        found_radio: None,
+        found: Devices::default(),
         last_bulk_token: 0,
         last_bulk_sts: 0,
     })

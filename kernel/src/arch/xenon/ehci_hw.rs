@@ -5,8 +5,8 @@ use super::{
     ohci::pci_mmio,
     timebase, wifi, wifi_net,
 };
-use alloc::{format, string::String, vec::Vec};
-use core::{arch::asm, cell::UnsafeCell, ptr};
+use alloc::{boxed::Box, format, rc::Rc, string::String, vec::Vec};
+use core::{arch::asm, cell::{RefCell, UnsafeCell}, ptr};
 
 #[repr(align(4096))]
 struct Page([u8; DMA_BYTES]);
@@ -88,7 +88,8 @@ impl Bus for Xenon {
 
 /// Called once on the primary hardware thread, before OHCI starts.
 /// Each function keeps its own queue page even if it fails to stop.
-pub fn inventory() -> Vec<String> {
+pub fn inventory() -> (Vec<String>, Option<Box<dyn super::fat32::Media>>) {
+    let mut storage: Option<Box<dyn super::fat32::Media>> = None;
     let mut lines = Vec::new();
     for (i, (cfg, expected_id, expected_bar)) in [
         (0xd012_1000, 0x5805_1414, 0xea00_3000),
@@ -112,20 +113,32 @@ pub fn inventory() -> Vec<String> {
             regs: pci_mmio(bar as usize),
             page,
         };
-        let found_radio = ehci::probe(&mut bus, i, &mut lines);
-        if let Some(info) = found_radio {
-            let has_live = unsafe { (*LIVE_WIFI.0.get()).is_some() };
-            if !has_live {
-                install_live_wifi(bus, info);
-            }
+        let devices = ehci::probe(&mut bus, i, &mut lines);
+        let radio = devices.radio.filter(|_| unsafe { (*LIVE_WIFI.0.get()).is_none() });
+        let disk = devices.disk.filter(|_| storage.is_none());
+        if radio.is_none() && disk.is_none() {
+            continue;
+        }
+        let toggles = radio.as_ref().map_or([false; 32], |info| info.toggles);
+        let Some(host) = ehci::open_live_boxed(bus, toggles) else {
+            lines.push(format!("ehci{i}: controller unavailable for live I/O"));
+            continue;
+        };
+        let host = Rc::new(RefCell::new(host));
+        if let Some(disk) = disk {
+            storage = Some(Box::new(ehci::Storage { host: host.clone(), disk }));
+            lines.push(String::from("USB disk ready (read only). Type ls in Terminal."));
+        }
+        if let Some(info) = radio {
+            install_live_wifi(host, info);
         }
     }
-    lines
+    (lines, storage)
 }
 
 // Live Wi-Fi radio session driven from the single-threaded desktop loop.
 struct LiveWifi {
-    host: ehci::Host<'static, Xenon>,
+    host: ehci::LiveHost<Xenon>,
     mgr: wifi_net::WifiNetManager,
     addr: u8,
 }
@@ -136,11 +149,7 @@ unsafe impl Sync for LiveSlot {}
 
 static LIVE_WIFI: LiveSlot = LiveSlot(UnsafeCell::new(None));
 
-fn install_live_wifi(bus: Xenon, info: ehci::BootRadioInfo) {
-    let Some(host) = ehci::open_live_boxed(bus, info.ctrl_index, info.toggles) else {
-        crate::xenon_println!("[kui-xenon] wifi: could not reopen EHCI controller for live polling");
-        return;
-    };
+fn install_live_wifi(host: ehci::LiveHost<Xenon>, info: ehci::BootRadioInfo) {
     let mgr = wifi_net::WifiNetManager::new(
         info.mac,
         info.cmd_out,
@@ -189,7 +198,7 @@ pub fn poll_live_wifi(now_ms: u64) {
     unsafe {
         if let Some(live) = (*LIVE_WIFI.0.get()).as_mut() {
             let LiveWifi { host, mgr, addr } = live;
-            let mut bus = EhLiveBus { host, addr: *addr };
+            let mut bus = EhLiveBus { host: &mut host.borrow_mut(), addr: *addr };
             mgr.poll(&mut bus, now_ms);
         }
     }
@@ -208,7 +217,7 @@ pub fn live_disconnect(now_ms: u64) {
     unsafe {
         if let Some(live) = (*LIVE_WIFI.0.get()).as_mut() {
             let LiveWifi { host, mgr, addr } = live;
-            let mut bus = EhLiveBus { host, addr: *addr };
+            let mut bus = EhLiveBus { host: &mut host.borrow_mut(), addr: *addr };
             mgr.disconnect(&mut bus, now_ms);
         }
     }
@@ -218,7 +227,7 @@ pub fn live_ping_gateway(now_ms: u64) -> Result<(), &'static str> {
     unsafe {
         if let Some(live) = (*LIVE_WIFI.0.get()).as_mut() {
             let LiveWifi { host, mgr, addr } = live;
-            let mut bus = EhLiveBus { host, addr: *addr };
+            let mut bus = EhLiveBus { host: &mut host.borrow_mut(), addr: *addr };
             mgr.ping_gateway(now_ms, &mut bus)
         } else {
             Err("Wi-Fi radio not running")
@@ -230,7 +239,7 @@ pub fn live_start_fetch(url: &str, now_ms: u64) -> Result<(), &'static str> {
     unsafe {
         if let Some(live) = (*LIVE_WIFI.0.get()).as_mut() {
             let LiveWifi { host, mgr, addr } = live;
-            let mut bus = EhLiveBus { host, addr: *addr };
+            let mut bus = EhLiveBus { host: &mut host.borrow_mut(), addr: *addr };
             mgr.start_fetch(url, now_ms, &mut bus)
         } else {
             Err("Wi-Fi radio not running")

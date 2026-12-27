@@ -1,6 +1,10 @@
 //! USB 2.0 transport tests. The optional qtest run uses a disposable VM and no host devices.
 #![allow(dead_code)]
 extern crate alloc;
+#[path = "../../kernel/src/arch/xenon/fat32.rs"]
+mod fat32;
+#[path = "../../kernel/src/arch/xenon/usb_browser.rs"]
+mod usb_browser;
 #[path = "../../kernel/src/arch/xenon/ehci.rs"]
 mod ehci;
 #[path = "../../kernel/src/arch/xenon/usb_desc.rs"]
@@ -191,7 +195,8 @@ fn disk_transport_handles_skipped_data_csw_and_rejects_bad_csw() {
             assert!(result.is_err(), "bad CSW {inject:?} accepted: {result:?}");
             assert!(!saw_read10, "sector 0 read after bad READ CAPACITY");
         } else {
-            let text = result.unwrap();
+            let (text, disk) = result.unwrap();
+            assert_eq!(disk.sectors, 4096);
             assert!(text.contains("sector 0 read, signature 55aa"), "{text}");
             assert!(saw_read10);
             assert!(capacity_calls >= 2, "skipped CSW path must retry capacity");
@@ -516,19 +521,10 @@ mod qtest {
         mixed_bus(false, false);
     }
 
-    fn mixed_bus(truncated: bool, boot_rom: bool) {
-        let dir = std::env::temp_dir().join(format!(
-            "kui-ehci-{}-{}",
-            std::process::id(),
-            boot_rom as u8 * 2 + truncated as u8
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn usb_guest(dir: &std::path::Path) -> (Guest, Controller) {
         let mut bios = [0; 65536];
         bios[65520..65524].copy_from_slice(&[0xfa, 0xf4, 0xeb, 0xfd]); // cli, hlt, jmp back
         std::fs::write(dir.join("idle.bin"), bios).unwrap();
-        let mut disk = vec![0; 2 * 1024 * 1024];
-        disk[510..512].copy_from_slice(&[0x55, 0xaa]);
-        std::fs::write(dir.join("test.img"), &disk).unwrap();
         let mut vm = Guest(
             Command::new("qemu-system-x86_64")
                 .current_dir(&dir)
@@ -563,7 +559,7 @@ mod qtest {
                 ])
                 .spawn()
                 .unwrap(),
-            dir.clone(),
+            dir.to_owned(),
         );
         let mut socket = None;
         for _ in 0..100 {
@@ -595,6 +591,65 @@ mod qtest {
         ] {
             bus.cmd(cmd);
         }
+        (vm, bus)
+    }
+
+    #[test]
+    #[ignore = "requires QEMU usb-storage, mkfs.fat and mtools"]
+    fn browse_fat32_usb() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("kui-usb-fat32-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let image = dir.join("test.img");
+        fs::File::create(&image).unwrap().set_len(64 << 20).unwrap();
+        let text = "Read only USB storage on Xenon.\n".repeat(50);
+        fs::write(dir.join("input"), &text).unwrap();
+        for (tool, args) in [
+            ("mkfs.fat", vec!["-F", "32", "test.img"]),
+            ("mmd", vec!["-i", "test.img", "::/Demo files"]),
+            ("mcopy", vec!["-i", "test.img", "input", "::/Demo files/Read this document.txt"]),
+        ] {
+            assert!(Command::new(tool).current_dir(&dir).args(args).status().unwrap().success());
+        }
+        let original = fs::read(&image).unwrap();
+        let (_vm, mut bus) = usb_guest(&dir);
+        let mut log = vec![];
+        let devices = ehci::probe(&mut bus, 0, &mut log);
+        let disk = devices.disk.unwrap_or_else(|| panic!("USB disk missing: {log:?}"));
+        let host = ehci::open_live_boxed(bus, [false; 32]).unwrap();
+        let mut media = ehci::Storage { host: std::rc::Rc::new(std::cell::RefCell::new(host)), disk };
+        let mut fs = fat32::Volume::mount(&mut media).unwrap();
+        let root = fs.list("/").unwrap();
+        assert_eq!(root[0].name, "Demo files");
+        let entries = fs.list("/Demo files").unwrap();
+        assert_eq!(entries[0].name, "Read this document.txt");
+        let alias = format!("/{}/{}", root[0].alias.as_ref().unwrap(), entries[0].alias.as_ref().unwrap());
+        assert_eq!(fs.read_file("/DEMO FILES/Read this document.txt").unwrap(), text.as_bytes());
+        assert_eq!(fs.read_file(&alias).unwrap(), text.as_bytes());
+        assert!(fs.read_file("/Demo files/missing").is_err());
+        let mut browser = usb_browser::Browser::new(Some(Box::new(media)));
+        let mut output = vec![];
+        for cmd in ["ls", "cd Demo files", "pwd", "cat Read this document.txt", "cd ..", "pwd"] {
+            browser.command(cmd, 80, &mut output).unwrap();
+        }
+        assert_eq!(output[2], "/Demo files");
+        assert_eq!(output[3], "/Demo files");
+        assert_eq!(output[4..54], text.lines().collect::<Vec<_>>());
+        assert_eq!(output.last().unwrap(), "/");
+        assert!(fs::read(image).unwrap() == original, "USB disk changed during read");
+    }
+
+    fn mixed_bus(truncated: bool, boot_rom: bool) {
+        let dir = std::env::temp_dir().join(format!(
+            "kui-ehci-{}-{}",
+            std::process::id(),
+            boot_rom as u8 * 2 + truncated as u8
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut disk = vec![0; 2 * 1024 * 1024];
+        disk[510..512].copy_from_slice(&[0x55, 0xaa]);
+        std::fs::write(dir.join("test.img"), &disk).unwrap();
+        let (vm, mut bus) = usb_guest(&dir);
         let peer = UnixStream::connect(dir.join("wireless")).unwrap();
         let responder = std::thread::spawn(move || radio(peer, truncated, boot_rom));
         Controller::delay(500); // usb-redir attach debounce
@@ -921,12 +976,12 @@ mod qtest {
             println!("=== boot Wi-Fi on EHCI (key api {key_api_major}) ===\n{}", boot_log.join("\n"));
             assert!(boot_log.iter().any(|x| x.contains("booted flash firmware")), "radio did not boot flash: {boot_log:#?}");
             assert!(boot_log.iter().any(|x| x.contains("disk (read only): 2 MiB, sector 0 read, signature 55aa")), "disk failed alongside Wi-Fi: {boot_log:#?}");
-            let info = boot_info.expect("boot radio info must be exported for live Wi-Fi manager");
+            let info = boot_info.radio.expect("boot radio info must be exported for live Wi-Fi manager");
             assert_eq!(info.key_api_major, key_api_major, "key API version parsed from GET_HW_SPEC TLV");
             assert_eq!(info.mac, wifi_sim::OUR_MAC);
 
             // Re-open EHCI for live Wi-Fi network manager WITHOUT resetting controller or ports.
-            let mut host = ehci::open_live_boxed(bus, info.ctrl_index, info.toggles)
+            let mut host = ehci::open_live_boxed(bus, info.toggles)
                 .expect("live EHCI host must open cleanly after probe");
             let t_start = Instant::now();
             let now_fn = || t_start.elapsed().as_millis() as u64;

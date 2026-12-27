@@ -3,6 +3,7 @@
 mod crypto;
 mod ehci;
 mod ehci_hw;
+mod fat32;
 mod http;
 mod net;
 pub mod fdt;
@@ -13,6 +14,7 @@ pub mod sound;
 pub mod timebase;
 pub mod uart;
 pub mod usb_desc;
+mod usb_browser;
 mod usb_disk;
 pub mod usb_hid;
 mod wifi;
@@ -410,7 +412,7 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
 
     // Claim high-speed ports first. Low/full-speed devices and empty ports
     // go to the companion before OHCI starts polling the receiver and HID.
-    let high_speed = ehci_hw::inventory();
+    let (high_speed, storage) = ehci_hw::inventory();
     let usb_status = ohci::init(timebase_hz);
     crate::xenon_println!(
         "[kui-xenon] usb: controllers ok={}, ports={}, devices={} (kbd={}, mouse={}, pad={})",
@@ -469,6 +471,7 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
         )
     };
     let mut desktop = Shell::new(fb.width, fb.height, style, make_live_hw(ram_bytes, cpu_total, style, &model, fb_mode.base, xell_handoff, 0, &usb_status, &wifi_text, wifi_ready), console);
+    desktop.set_storage(storage);
     desktop.set_wifi_bridge(alloc::boxed::Box::new(XenonWifiBridge));
 
     let boot_tb = timebase::now();

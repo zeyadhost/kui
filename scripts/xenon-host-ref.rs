@@ -6,6 +6,10 @@
 //! The resulting RGB frames are compared byte-for-byte against PowerPC QEMU.
 
 extern crate alloc;
+#[path = "__KUI_ROOT__/kernel/src/arch/xenon/fat32.rs"]
+mod fat32;
+#[path = "__KUI_ROOT__/kernel/src/arch/xenon/usb_browser.rs"]
+mod usb_browser;
 
 use std::path::Path;
 

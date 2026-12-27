@@ -1,6 +1,10 @@
 //! Host UI tests for the native Wi-Fi window in `shell.rs` using a mock bridge.
 #![allow(dead_code, unexpected_cfgs)]
 extern crate alloc;
+#[path = "../../kernel/src/arch/xenon/fat32.rs"]
+mod fat32;
+#[path = "../../kernel/src/arch/xenon/usb_browser.rs"]
+mod usb_browser;
 
 use std::cell::RefCell;
 use std::rc::Rc;
