@@ -86,9 +86,9 @@ impl KernelHost for View<'_> {
             let (tone, pick, detail) = match best {
                 Some((rain, date, high, condition)) => (
                     "success",
-                    format!("Lowest rain chance within limits   /   {date}"),
+                    format!("{date} (lowest rain chance)"),
                     format!(
-                        "{condition}   |   {high} C high   |   {rain}% chance of precipitation"
+                        "{condition}, high {high} C, {rain}% chance of rain"
                     ),
                 ),
                 None => (
@@ -145,7 +145,7 @@ impl KernelHost for View<'_> {
             ("heading", text(heading)),
             ("detail", text(detail)),
             ("hint", text(hint)),
-            ("note", text("Up / Down to browse")),
+            ("note", text("Use arrow keys to browse")),
             (
                 "position",
                 text(format!("{} of {}", self.index + 1, rows.len())),
@@ -190,10 +190,10 @@ impl KernelHost for View<'_> {
                     *comments as i64,
                     format!("{} selected", self.selected.count_ones()),
                     format!(
-                        "{}  /  {state}{}",
+                        "{}   {state}{}",
                         if *is_pr { "PR" } else { "Issue" },
                         if self.selected & (1 << i) != 0 {
-                            "  /  selected"
+                            " (selected)"
                         } else {
                             ""
                         }

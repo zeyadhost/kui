@@ -822,15 +822,14 @@ impl Shell {
         if name == "linux-demo" {
             self.open_info(
                 "Linux Program",
-                "x86-64 Linux ELF programs run on PC CPUs only.\n\nThis console runs PowerPC64 natively. All OpenUI apps, the desktop shell, sound, and USB input are native PowerPC code.",
+                "This program cannot run on this device.",
             );
             return;
         }
         if name == "openui3d" {
-            // OpenUI 3D on x86 uses Ring-3 + OpenGL; offer the native OpenUI Plasma/Dashboard suite.
             self.open_info(
                 "OpenUI 3D",
-                "The PC OpenUI 3D viewer requires x86-64 userland + OpenGL.\n\nNative OpenUI examples (Plasma, Synth, Pulse, Hardware) are available in Start -> Apps.",
+                "OpenUI 3D is unavailable on this device.",
             );
             return;
         }
@@ -933,7 +932,7 @@ impl Shell {
             "hardware" | "inspector" => self.launch_example("dashboard"),
             "dashboard" => self.launch_example("dashboard"),
             "workers" => self.launch_example("inspector"),
-            "/stopwatch" | "stopwatch" => self.open_info("Stopwatch", "Native stopwatch on PowerPC timebase is tracked in the Clock tab of System."),
+            "/stopwatch" | "stopwatch" => self.open_info("Stopwatch", "Open the Clock tab in System to see uptime."),
             "theme" | "classic" => {
                 self.chrome_style = ChromeStyle::Classic;
             }
@@ -941,7 +940,7 @@ impl Shell {
             "help" | "/help" => self.open_shell(WinKind::Terminal),
             "wifi" | "wireless" => self.open_shell(WinKind::Wifi),
             _ if cmd.starts_with('/') => {
-                self.open_info("Command", "Commands for the PC assistant are not connected on PowerPC. Try 'plasma', 'synth', 'hardware', 'pulse', or 'theme'.");
+                self.open_info("Command", "Assistant unavailable. Type 'help' for commands.");
             }
             _ => {
                 // Look for an embedded OpenUI example by label or exact OpenUI Window source.
@@ -1258,16 +1257,16 @@ impl Shell {
 
         let mut y = body.y + 6;
         let busy_tag = if st.busy { " (busy)" } else { "" };
-        fb.draw_text_clipped(x, y, w, &alloc::format!("Wi-Fi: {}{} — {}", st.phase, busy_tag, st.detail), p.text, false);
+        fb.draw_text_clipped(x, y, w, &alloc::format!("{}{}  {}", st.phase, busy_tag, st.detail), p.text, false);
         y += lh + 4;
         let link_tag = alloc::format!(
-            "L2 {} / port {}",
+            "Link {}, port {}",
             if st.l2_connected { "up" } else { "down" },
             if st.authorized { "open" } else { "locked" }
         );
         let ping_part = if !st.ping_note.is_empty() { st.ping_note.clone() } else if st.connected { String::from("IP lease active") } else { String::new() };
         let net_line = alloc::format!(
-            "{} | IP {} | GW {} | DNS {} {}",
+            "{}   IP {}   Gateway {}   DNS {} {}",
             link_tag, st.ip_text, st.gateway_text, st.dns_text, ping_part
         );
         fb.draw_text_clipped(x, y, w, &net_line, p.muted, false);
@@ -1300,7 +1299,7 @@ impl Shell {
             hits.push(ShellHit { rect: r, kind: ShellAction::WifiSelect(idx) });
         }
         if aps.is_empty() {
-            fb.draw_text_clipped(list_rect.x + 8, list_rect.y + 8, list_rect.w - 16, "No networks listed yet — press Rescan (radio firmware must have booted at startup).", p.muted, false);
+            fb.draw_text_clipped(list_rect.x + 8, list_rect.y + 8, list_rect.w - 16, "No networks found. Select Rescan to try again.", p.muted, false);
         }
         y += list_h + 8;
 
@@ -1504,14 +1503,14 @@ impl Shell {
                     self.terminal_lines.line(NORMAL, l);
                 }
             }
-            "version" => self.terminal_lines.line(NORMAL, &format!("kui {} powerpc64-be (Xbox 360 Xenon)", env!("CARGO_PKG_VERSION"))),
+            "version" => self.terminal_lines.line(NORMAL, &format!("kui {}", env!("CARGO_PKG_VERSION"))),
             "sysinfo" => {
                 self.terminal_lines.line(NORMAL, &format!("CPU: Xenon PPE ({} threads), RAM {} MiB", self.boot_hardware.cpu_total, self.boot_hardware.ram_mib));
                 self.terminal_lines.line(NORMAL, &format!("FB: {}x{} @ {:#x}", self.area.w, self.area.h, self.boot_hardware.fb_base));
                 self.terminal_lines.line(NORMAL, &format!("USB: {}", self.boot_hardware.usb_text));
             }
             "mem" => {
-                self.terminal_lines.line(NORMAL, &format!("heap {} / {} KiB", self.boot_hardware.heap_used_kb, self.boot_hardware.heap_cap_kb));
+                self.terminal_lines.line(NORMAL, &format!("Heap: {} of {} KiB used", self.boot_hardware.heap_used_kb, self.boot_hardware.heap_cap_kb));
             }
             "drivers" => {
                 for d in &self.boot_hardware.drivers {
@@ -1840,8 +1839,7 @@ impl Shell {
                     fb,
                     pane,
                     &format!(
-                        "USB {}   |   {} drivers   {} VM modules",
-                        hw.usb_text, self.oui_ctx.drivers.len(), self.oui_ctx.modules.len()
+                        "{} USB ports connected", hw.usb_connected
                     ),
                     style,
                     &chrome_p,
@@ -1859,7 +1857,7 @@ impl Shell {
                 );
                 let right = Rect::new(left.x + left.w + 3, status.y, right_w, status.h);
                 status_pane(fb, left, &self.hud_status, style, &chrome_p);
-                counter_pane(fb, right, &format!("{} lines", self.hud_lines.len()), style, &chrome_p);
+                counter_pane(fb, right, &builtins::line_count(self.hud_lines.len()), style, &chrome_p);
             }
             WinKind::Run => {
                 self.draw_prompt(fb, chrome.body, active, controls, &mut input, &mut hits);
@@ -1893,12 +1891,6 @@ impl Shell {
                     if yy > chrome.body.y + chrome.body.h - 34 {
                         break;
                     }
-                }
-                if chrome.statusbar.h > 0 {
-                    fb.set_clip(None);
-                    let pane = Rect::new(status.x, status.y, (status.w - grip_space).max(0), status.h);
-                    status_pane(fb, pane, "PowerPC64 native", style, &chrome_p);
-                    fb.set_clip(Some(chrome.body));
                 }
             }
             WinKind::Events => {
@@ -2184,12 +2176,6 @@ impl Shell {
         if ver_x >= value_x + 56 {
             fb.draw_text(ver_x, py + 26, version, ink, false);
         }
-        fb.draw_text_clipped(value_x, py + 44, value_w, "Rust kernel", secondary, false);
-        let arch = "powerpc64";
-        let arch_x = right_x - fb.text_width(arch, false);
-        if arch_x >= value_x + fb.text_width("Rust kernel ", false) {
-            fb.draw_text(arch_x, py + 44, arch, secondary, false);
-        }
 
         fb.fill_rect(left_x, py + 70, rule_w, 2, heavy_rule);
         fb.draw_text(left_x, py + 82, "Processor", secondary, false);
@@ -2382,7 +2368,7 @@ impl Shell {
                     style,
                     content,
                     y + 27,
-                    &format!("{:.2} MiB allocated / {} MiB capacity", used_kb as f64 / 1024.0, hw.heap_cap_kb / 1024),
+                    &format!("{:.2} of {} MiB used", used_kb as f64 / 1024.0, hw.heap_cap_kb / 1024),
                 );
                 let history = &self.oui_ctx.samples();
                 let graph_y = y + 51;
@@ -2451,20 +2437,16 @@ impl Shell {
                     content,
                     content.y + 24,
                     &[
-                        ("Ethernet", if hw.link_up { "Link up".into() } else { "Link down (unconfigured)".into() }),
-                        ("Network stack", "Not enabled on PowerPC yet".into()),
+                        ("Ethernet", if hw.link_up { "Connected".into() } else { "Disconnected".into() }),
                         ("Wi-Fi", hw.wifi_text.clone()),
-                        ("USB host", hw.usb_text.clone()),
-                        ("USB ports", format!("{} connected / {} total", hw.usb_connected, hw.usb_ports)),
                     ],
                 );
-                sys_line(fb, style, content, content.y + 160, "Keyboards, mice and Xbox 360 controllers are polled over OHCI.");
                 self.sys_button_row(
                     fb,
                     style,
                     input,
                     hits,
-                    Rect::new(content.x, content.y + 186, content.w.min(320), compact::ACTION_HEIGHT),
+                    Rect::new(content.x, content.y + 96, content.w.min(320), compact::ACTION_HEIGHT),
                     &[("Wi-Fi networks...", "@sys-wifi-btn", ShellAction::OpenShellKind(WinKind::Wifi))],
                 );
             }
@@ -2478,17 +2460,16 @@ impl Shell {
                     &[
                         ("Model", if hw.fdt_model.is_empty() { "Xbox 360".into() } else { hw.fdt_model.clone() }),
                         ("Architecture", "PowerPC64 big-endian".into()),
-                        ("Display", format!("Xenos {}x{} (32x32 tiled)", fb.width, fb.height)),
-                        ("Framebuffer", format!("{:#010x}", hw.fb_base)),
-                        ("Boot path", if hw.boot_from_xell { "XeLL Reloaded (ELF32)".into() } else { "Direct ELF".into() }),
+                        ("Display", format!("{}x{}", fb.width, fb.height)),
+                        ("USB ports", format!("{} of {} connected", hw.usb_connected, hw.usb_ports)),
                     ],
                 );
                 style.rule(fb, content.x, content.y + 156, content.w);
                 sys_title(fb, style, content, content.y + 164, "Input controls");
                 for (i, l) in [
-                    "USB keyboard/mouse and Xbox 360 pads: plug and use.",
-                    "Controller: left stick moves, A clicks, X right-clicks.",
-                    "B / Back = Esc, Start = Start menu, Y = Run dialog.",
+                    "Move the pointer with the left stick.",
+                    "Press A to click or X to right-click.",
+                    "B or Back cancels. Y opens Run.",
                 ]
                 .iter()
                 .enumerate()
@@ -2497,7 +2478,7 @@ impl Shell {
                 }
             }
             4 => {
-                sys_title(fb, style, content, content.y, "OpenUI and quick actions");
+                sys_title(fb, style, content, content.y, "OpenUI");
                 sys_properties(
                     fb,
                     style,
@@ -2542,7 +2523,6 @@ impl Shell {
                     content.y + 24,
                     &[
                         ("Clock", hw.clock_hms.clone()),
-                        ("Source", "PowerPC 64-bit timebase".into()),
                         ("Uptime", format!("{} s", self.now_ms / 1000)),
                     ],
                 );
@@ -2720,12 +2700,12 @@ impl Shell {
                 self.menu = Some(ShellMenu::new(page, first, keyboard));
             }
             MenuAction::Window(WinKind::Info) => {
-                self.open_info("Open file", "Embedded OpenUI examples on this console:\n  plasma.oui, synth.oui, pulse.oui,\n  dashboard.oui, inspector.oui\n\nOpen them from Start -> Apps.");
+                self.open_info("Open file", "Choose an app from the Start menu.");
             }
             MenuAction::Window(kind) => self.open_shell(kind),
             MenuAction::App(app) => match app {
-                "emacs" => self.open_info("GNU Emacs", "GNU Emacs on x86 runs inside kui's Linux userland ABI (ELF64).\n\nPowerPC cannot execute x86-64 ELF binaries natively; native PowerPC terminal and OpenUI apps are available from Start."),
-                "gateway" => self.open_info("Gateway setup", "The PC Gateway bridge uses x86 userland helpers over a serial socket.\n\nOn Xbox 360, native OpenUI programs can be launched directly from Start -> Apps."),
+                "emacs" => self.open_info("GNU Emacs", "Emacs is unavailable on this device."),
+                "gateway" => self.open_info("Gateway setup", "Gateway setup is unavailable on this device."),
                 _ => self.open_app(app),
             },
             MenuAction::Example(slug) => self.launch_example(slug),
@@ -2733,7 +2713,7 @@ impl Shell {
                 if s.contains("linux") {
                     self.open_app("linux-demo");
                 } else {
-                    self.open_info("Offline Desk", "All OpenUI apps run directly on PowerPC without network access.");
+                    self.open_info("Offline Desk", "Choose an app from the Start menu.")
                 }
             }
             MenuAction::RestartDesktop => self.restart_shell(),

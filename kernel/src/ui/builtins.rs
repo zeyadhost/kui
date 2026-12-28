@@ -15,6 +15,9 @@ pub enum Shortcut {
     App(String),
 }
 pub type Shortcuts = Vec<(Shortcut, String, IconKind)>;
+pub fn line_count(n: usize) -> String {
+    alloc::format!("{n} {}", if n == 1 { "line" } else { "lines" })
+}
 pub fn shortcuts() -> Shortcuts {
     vec![
         (

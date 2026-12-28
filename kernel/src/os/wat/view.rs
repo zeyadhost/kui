@@ -151,18 +151,10 @@ impl Panel {
         fb.set_text_face(TextFace::WatTitle);
         fb.draw_text_scaled(x + 7, y + 17, "wat?", INK, 1);
         fb.set_text_face(TextFace::WatMono);
-        fb.draw_text_clipped(
-            x + logo_w + 18,
-            y + 19,
-            190,
-            "Field notes",
-            MUTED,
-            false,
-        );
         let source = if self.success {
-            format!("{} / exit {} -> 0", self.source, self.facts.status)
+            format!("{}   Exit {} then 0", self.source, self.facts.status)
         } else {
-            format!("{} / exit {}", self.source, self.facts.status)
+            format!("{}   Exit {}", self.source, self.facts.status)
         };
         fb.draw_text(
             x + width - fb.text_width(&source, false),

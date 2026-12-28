@@ -86,18 +86,12 @@ impl KuiOs {
         if ver_x >= value_x + 56 {
             fb.draw_text(ver_x, py + 26, version, ink, false);
         }
-        fb.draw_text_clipped(value_x, py + 44, value_w, "Rust kernel", secondary, false);
-        let arch = "x86-64";
-        let arch_x = right_x - fb.text_width(arch, false);
-        if arch_x >= value_x + fb.text_width("Rust kernel ", false) {
-            fb.draw_text(arch_x, py + 44, arch, secondary, false);
-        }
 
         fb.fill_rect(left_x, py + 70, rule_w, 2, heavy_rule);
 
         let smp = smp::info();
         let cpu = cpu_model();
-        let online = format!("{}/{} online", smp.online_cpus, smp.total_cpus);
+        let online = format!("{} of {} online", smp.online_cpus, smp.total_cpus);
         fb.draw_text(left_x, py + 82, "Processor", secondary, false);
         fb.draw_text_clipped(value_x, py + 82, value_w, &cpu, ink, false);
         fb.draw_text_clipped(value_x, py + 101, value_w, &online, secondary, false);

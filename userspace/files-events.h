@@ -158,7 +158,7 @@ static void activate(int cmd) {
             if (st.st_mtime > 0 && gmtime_r(&st.st_mtime, &tm))
                 strftime(date, sizeof date, "\nModified   %d %b %Y, %H:%M UTC", &tm);
             snprintf(notice, sizeof notice,
-                     "%s\n%s    ·    %ld bytes\nMode %04o    Owner %u    Group %u%s", path,
+                     "%s\n%s (%ld bytes)\nMode %04o    Owner %u    Group %u%s", path,
                      type_of(i), i->size, (unsigned)st.st_mode & 07777, st.st_uid, st.st_gid, date);
         } else {
             char detail[64] = "Only empty folders can be deleted.";
@@ -512,7 +512,7 @@ static int files_desktop(void) {
         if (dirty) {
             if (strcmp(prev, cwd)) {
                 strcpy(prev, cwd);
-                snprintf(title, sizeof title, "%s — Files",
+                snprintf(title, sizeof title, "Files (%s)",
                          cwd[1] ? strrchr(cwd, '/') + 1 : "File System");
                 kui_window_title(0, title);
             }

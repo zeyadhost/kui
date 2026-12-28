@@ -39,9 +39,9 @@ impl Search {
         self.submitted = self.query.trim().into();
         if let Some(pid) = task::sched::monid_job("--reddit", self.submitted.as_bytes()) {
             self.job = Some((pid, pic_pit::uptime_ms() + 45_000));
-            self.status = "Checking the fixed price and searching Reddit...".into();
+            self.status = "Searching Reddit...".into();
         } else {
-            self.status = "Could not start /bin/monid.".into();
+            self.status = "Could not start the search.".into();
         }
     }
 
@@ -203,10 +203,10 @@ impl Search {
             }
         }
         let label = if self.posts.is_empty() {
-            "ScrapeCreators  /  Reddit".into()
+            "Reddit".into()
         } else {
             format!(
-                "{}-{} of {} posts   |   PgUp / PgDn",
+                "{}-{} of {} posts   PgUp and PgDn",
                 self.first + 1,
                 last,
                 self.posts.len()
@@ -238,7 +238,7 @@ fn results(result: &JobOutput) -> Option<(Vec<Post>, String)> {
         _ => return None,
     };
     let cost = header.next()?.parse::<u32>().ok()?;
-    let bytes = header.next()?.parse::<usize>().ok()?;
+    header.next()?.parse::<usize>().ok()?;
     let mut posts = Vec::new();
     for line in lines {
         let mut fields = line.split('\t');
@@ -254,6 +254,6 @@ fn results(result: &JobOutput) -> Option<(Vec<Post>, String)> {
     }
     Some((
         posts,
-        format!("{label} $0.{cost:06}   |   HTTP 200   |   {bytes} bytes   |   By relevance"),
+        format!("{label} $0.{cost:06}   Sorted by relevance"),
     ))
 }

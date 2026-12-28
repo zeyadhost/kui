@@ -131,7 +131,7 @@ impl AppLayout {
                      input = TextField(\"Standard input\", $input)\n\
                      buttons = Buttons([{buttons}, Button(\"Clear input\", @Reset($input))], \"row\")\n\
                      app = Query(\"sys.linux-text\", {{}}, {{}})\n\
-                     status = Row([Stat(\"Input length\", @Len($input) + \" characters\"), Stat(\"Linux x86-64\", app.status, app.command)])\n\
+                     status = Row([Stat(\"Input length\", @Len($input) + \" characters\"), Stat(\"Status\", app.status, app.command)])\n\
                      log = LogView(app.lines, \"Program output\")\n"
                 )
             }

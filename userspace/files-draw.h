@@ -562,11 +562,11 @@ static void footer(void) {
             else if (!current())
                 strcpy(buf, "No selection");
             else if (current()->folder)
-                strcpy(buf, "1 selected    ·    Folder");
+                strcpy(buf, "1 folder selected");
             else {
                 char size[48];
                 bytes_text(current()->size, size);
-                snprintf(buf, sizeof buf, "1 selected    ·    %s", size);
+                snprintf(buf, sizeof buf, "1 selected (%s)", size);
             }
         } else if (capacity_known) {
             unsigned long long hundredths = remaining * 100 / 1048576;

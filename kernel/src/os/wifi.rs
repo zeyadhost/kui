@@ -83,7 +83,7 @@ impl Panel {
             self.status = if rows.is_empty() {
                 "No visible networks. Try scanning again."
             } else {
-                "Up / Down to select. Enter for details."
+                "Choose a network and press Enter for details."
             };
         }
         self.current = current;
@@ -161,7 +161,7 @@ impl Panel {
             }
             Action::Back => {
                 self.dismiss();
-                self.status = "Up / Down to select. Enter for details.";
+                self.status = "Choose a network and press Enter for details.";
             }
             Action::Reveal if self.editable() => self.reveal = !self.reveal,
             Action::Connect if self.editable() => {
@@ -426,8 +426,8 @@ impl Panel {
             };
             detail(
                 0,
-                "Band / channel",
-                &format!("{band}  /  {}", row.identity.channel),
+                "Band and channel",
+                &format!("{band}, channel {}", row.identity.channel),
             );
             detail(1, "Signal", &format!("{} dBm", row.dbm));
             detail(
@@ -526,7 +526,7 @@ impl Panel {
                 x + w - 264,
                 y + 6,
                 90,
-                &format!("{}-{end} / {total}", first + 1),
+                &format!("{}-{end} of {total}", first + 1),
                 p.text,
                 false,
             );

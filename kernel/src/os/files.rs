@@ -324,7 +324,7 @@ impl KuiOs {
                 y + 132,
                 w,
                 &format!(
-                    "{}   /   {}",
+                    "{} ({})",
                     v.title,
                     if v.csv {
                         "Table and filter"
@@ -409,7 +409,7 @@ impl KuiOs {
             x,
             y,
             w,
-            &format!("/{}    ·    Read only", app.name()),
+            &format!("/{} (read only)", app.name()),
             p.text,
             true,
         );
