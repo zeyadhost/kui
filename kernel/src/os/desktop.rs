@@ -3,7 +3,7 @@ use crate::input::MouseState;
 
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
+use crate::ui::builtins::{self, Shortcut};
 use alloc::vec::Vec;
 
 use openui_core::apps::{LINUX_TOOL_ID, STOPWATCH_ID, WATCH_ID};
@@ -636,11 +636,7 @@ impl KuiOs {
     }
 
     pub(super) fn desktop_icons(&mut self, fb: &mut Framebuffer, mouse: MouseState, click: bool) {
-        let mut entries = vec![
-            (String::from(KERNEL_APP), String::from("System"), IconKind::Computer),
-            ("run".into(), "Run".into(), IconKind::RunPrompt),
-            ("openui".into(), "OpenUI".into(), IconKind::OpenUi),
-        ];
+        let mut entries = builtins::shortcuts();
         for name in self.apps() {
             if name != KERNEL_APP {
                 let icon = self
@@ -648,106 +644,25 @@ impl KuiOs {
                     .get(&name)
                     .copied()
                     .unwrap_or_else(|| app_icon(&name));
-                let label = self.app_title(&name).into();
-                entries.push((name, label, icon));
+                let label = String::from(self.app_title(&name));
+                let icon = if self.chrome_style == ChromeStyle::Compact { compact_app_icon(&label, icon) } else { icon };
+                entries.push((Shortcut::App(name), label, icon));
             }
         }
-        let compact = self.chrome_style == ChromeStyle::Compact;
         let p = self.chrome_style.palette(self.palette());
         let controls = ControlStyle::new(self.chrome_style,p);
         let ink = controls.legible(p.text,p.desktop);
-        let pitch = if compact && entries.iter().all(|(_,t,_)| fb.text_width(t,false)<=94) { compact::SHORTCUT_PITCH } else { 76 };
-        let rows = ((self.area.h - 12) / pitch).max(1);
-        for (i, (name, label, icon)) in entries.into_iter().enumerate() {
-            let x = 4 + i as i32 / rows * 100;
-            let y = (if compact {12} else {10}) + i as i32 % rows * pitch;
-            let cell = Rect::new(x,y-4,96,pitch);
-            let over = cell.contains(mouse.x,mouse.y);
-            if compact {
-                icons::symbol_32(fb, x + 32, y, compact_app_icon(&label, icon), ink);
-            } else {
-                draw_icon_32(fb, x + 32, y, icon);
-            }
-            let mut remaining = label.as_str();
-            for line in 0..2 {
-                if remaining.is_empty() {
-                    break;
-                }
-                let width = if self.chrome_style == ChromeStyle::Compact {
-                    let fit = fb.text_face().fitting_prefix(remaining, 94, false);
-                    if fit < remaining.len() {
-                        remaining[..fit].rfind(' ').filter(|&n| n > 0).unwrap_or(fit)
-                    } else {
-                        fit
-                    }
-                } else {
-                    let first = remaining.char_indices().nth(12).map_or(remaining.len(), |(i, _)| i);
-                    if remaining.is_ascii() && remaining.len() > 12 {
-                        remaining[..=first].rfind(' ').filter(|&n| n > 0).unwrap_or(first)
-                    } else {
-                        first
-                    }
-                };
-                let (text, rest) = remaining.split_at(width);
-                remaining = rest.trim_start();
-                let tx = x + (96 - fb.text_width(text, false)) / 2;
-                let ty = y + (if compact {36} else {35}) + line * CHAR_H;
-                if compact && over {
-                    fb.fill_rect(tx-1,ty,fb.text_width(text,false)+2,CHAR_H,
-                        if mouse.left { controls.press() } else { controls.hover() });
-                }
-                if !compact {
-                    fb.draw_text(tx + 1, ty + 1, text, 0, false);
-                }
-                fb.draw_text(tx, ty, text, if compact { ink } else { 0xFFFFFF }, false);
-            }
-            if click && if compact { over } else { Rect::new(x, y, 96, 68).contains(mouse.x, mouse.y) } {
-                match i {
-                    0 => self.open_app(KERNEL_APP),
-                    1 => self.open_shell(WindowKind::Run),
-                    2 => self.open_shell(WindowKind::Monitor),
-                    _ => self.open_app(&name),
-                }
-            }
+        match builtins::draw_shortcuts(fb, self.area, controls, entries, mouse, click, ink, true) {
+            Some(Shortcut::Run) => self.open_shell(WindowKind::Run),
+            Some(Shortcut::Monitor) => self.open_shell(WindowKind::Monitor),
+            Some(Shortcut::App(name)) => self.open_app(&name),
+            None => {}
         }
     }
 
     fn draw_console(&self, fb: &mut Framebuffer, r: Rect, style: ControlStyle) {
-        style.well(fb, r, if style.is_compact() { style.plot() } else { 0 });
-        let (patch, driver, module, expr, window, normal) = if style.is_compact() {
-            (style.bright(), style.palette.muted, style.bright(), style.bright(), style.palette.text, style.palette.muted)
-        } else {
-            (0xFFFF55, 0xFFAA55, 0x55FFFF, 0x55FF55, 0xAAAAFF, 0xC0C0C0)
-        };
-        let rows = ((r.h - 8) / CHAR_H).max(0) as usize;
-        for (i, line) in self
-            .shell.hud_lines
-            .iter()
-            .skip(self.shell.hud_lines.len().saturating_sub(rows))
-            .enumerate()
-        {
-            let color = if line.contains("KernelPatch") {
-                patch
-            } else if line.contains("HardwareDriver") {
-                driver
-            } else if line.contains("KernelModule") {
-                module
-            } else if line.trim_start().starts_with('$') {
-                expr
-            } else if line.contains("Window") {
-                window
-            } else {
-                normal
-            };
-            fb.draw_mono_text_clipped(
-                r.x + 6,
-                r.y + 4 + i as i32 * CHAR_H,
-                r.w - 12,
-                line,
-                color,
-                false,
-            );
-        }
+        let start = self.shell.hud_lines.len().saturating_sub(builtins::monitor_rows(r));
+        builtins::monitor(fb, r, style, &self.shell.hud_lines[start..]);
     }
 
     fn draw_prompt(

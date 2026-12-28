@@ -19,10 +19,11 @@ use crate::drivers::pcspeaker;
 use crate::input::{KeyEvent, MouseState};
 use crate::gfx::boot_console::{BootConsole, Navigation};
 use crate::gfx::controls::{
-    compact, compact_tab_rects, dialog_actions, trailing_action, ButtonRole, ControlInput,
+    compact, compact_tab_rects, trailing_action, ButtonRole, ControlInput,
     ControlState, ControlStyle,
 };
 use crate::gfx::font::{CHAR_H, CHAR_W};
+use crate::ui::builtins::{self, Shortcut};
 use crate::ui::desktop::{pane_label, TaskLayout};
 use crate::gfx::icons::{self, draw_icon_32, symbol_16, symbol_32, IconKind};
 use crate::gfx::typography::TextFace;
@@ -1990,30 +1991,8 @@ impl Shell {
     }
 
     fn draw_console(&mut self, fb: &mut Framebuffer, r: Rect, style: ControlStyle, index: usize, wheel: i32) {
-        style.well(fb, r, if style.is_compact() { style.plot() } else { 0 });
-        let (patch, driver, module, expr, window, normal) = if style.is_compact() {
-            (style.bright(), style.palette.muted, style.bright(), style.bright(), style.palette.text, style.palette.muted)
-        } else {
-            (0xFFFF55, 0xFFAA55, 0x55FFFF, 0x55FF55, 0xAAAAFF, 0xC0C0C0)
-        };
-        let rows = ((r.h - 8) / CHAR_H).max(0) as usize;
-        let lines = self.wm.windows[index].history(&self.hud_lines, rows, wheel);
-        for (i, line) in lines.iter().enumerate() {
-            let color = if line.contains("KernelPatch") {
-                patch
-            } else if line.contains("HardwareDriver") {
-                driver
-            } else if line.contains("KernelModule") {
-                module
-            } else if line.trim_start().starts_with('$') {
-                expr
-            } else if line.contains("Window") {
-                window
-            } else {
-                normal
-            };
-            fb.draw_mono_text_clipped(r.x + 6, r.y + 4 + i as i32 * CHAR_H, r.w - 12, line, color, false);
-        }
+        let lines = self.wm.windows[index].history(&self.hud_lines, builtins::monitor_rows(r), wheel);
+        builtins::monitor(fb, r, style, lines);
     }
 
     fn draw_prompt(
@@ -2302,24 +2281,22 @@ impl Shell {
         input: &mut ControlInput<'_>,
         hits: &mut Vec<ShellHit>,
     ) {
-        let p = style.palette;
         let text = match action {
             PowerAction::Shutdown => "Shut down this computer?",
             PowerAction::Restart => "Restart this computer?",
         };
-        let compact_mode = style.is_compact();
-        let x = if compact_mode { compact::DIALOG_PAD } else { 14 };
-        fb.draw_text_clipped(body.x + x, body.y + 12, body.w - 2 * x, text, p.text, compact_mode);
-        fb.draw_text(body.x + x, body.y + 34, "Press Y to confirm or Esc to cancel.", p.text, false);
-        let [confirm, cancel] = if compact_mode {
-            let y = body.y + body.h - compact::ACTION_HEIGHT - 4;
-            dialog_actions(Rect::new(body.x + x, y, body.w - 2 * x, compact::ACTION_HEIGHT))
-        } else {
-            let confirm = Rect::new(body.x + body.w - 249, body.y + body.h - 32, 114, 25);
-            [confirm, Rect::new(body.x + body.w - 126, confirm.y, 112, 25)]
+        let mut controls = crate::ui::native_controls::NativeControls {
+            style, input: *input, hits: Vec::new(),
         };
-        self.paint_button(fb, style, input, hits, confirm, action.label(), "confirm", ButtonRole::Destructive, Some(ShellAction::ConfirmPower));
-        self.paint_button(fb, style, input, hits, cancel, "Cancel", "cancel", ButtonRole::Primary, Some(ShellAction::Close));
+        controls.power_dialog(fb, body, action.label(), text, true, None);
+        for hit in controls.hits {
+            let kind = match hit.kind {
+                HitKind::ConfirmPower => ShellAction::ConfirmPower,
+                HitKind::Close => ShellAction::Close,
+                _ => continue,
+            };
+            hits.push(ShellHit { rect: hit.rect, kind });
+        }
     }
 
     fn draw_events(
@@ -2374,11 +2351,7 @@ impl Shell {
     }
 
     fn desktop_icons(&mut self, fb: &mut Framebuffer, mouse: MouseState, click: bool) {
-        let mut entries: Vec<(String, String, IconKind)> = vec![
-            ("system".into(), "System".into(), IconKind::Computer),
-            ("run".into(), "Run".into(), IconKind::RunPrompt),
-            ("openui".into(), "OpenUI".into(), IconKind::OpenUi),
-        ];
+        let mut entries = builtins::shortcuts();
         for name in ["events", "linux-demo", "openui3d"] {
             let icon = if self.chrome_style == ChromeStyle::Compact && name == "openui3d" {
                 IconKind::Cube
@@ -2386,71 +2359,16 @@ impl Shell {
                 app_icon(name)
             };
             let label = app_title(name).to_string();
-            entries.push((name.to_string(), label, icon));
+            entries.push((Shortcut::App(name.into()), label, icon));
         }
-        let compact_mode = self.chrome_style == ChromeStyle::Compact;
         let p = self.chrome_style.palette(Win95Palette::default());
+        let controls = ControlStyle::new(self.chrome_style, p);
         let ink = if luma(p.desktop) < 140 { 0xF6FCFA } else { 0x172F33 };
-        let pitch = if compact_mode && entries.iter().all(|(_, t, _)| fb.text_width(t, false) <= 94) { compact::SHORTCUT_PITCH } else { 76 };
-        let rows = ((self.area.h - 12) / pitch).max(1);
-        let mut clicked_action: Option<u32> = None;
-        for (i, (name, label, icon)) in entries.into_iter().enumerate() {
-            let x = 4 + i as i32 / rows * 100;
-            let y = 10 + i as i32 % rows * pitch;
-            if compact_mode {
-                symbol_32(fb, x + 32, y, icon, ink);
-            } else {
-                draw_icon_32(fb, x + 32, y, icon);
-            }
-            let mut remaining = label.as_str();
-            for line in 0..2 {
-                if remaining.is_empty() {
-                    break;
-                }
-                let width = if compact_mode {
-                    let fit = fb.text_face().fitting_prefix(remaining, 94, false);
-                    if fit < remaining.len() {
-                        remaining[..fit].rfind(' ').filter(|&n| n > 0).unwrap_or(fit)
-                    } else {
-                        fit
-                    }
-                } else {
-                    let first = remaining.char_indices().nth(12).map_or(remaining.len(), |(i, _)| i);
-                    if remaining.is_ascii() && remaining.len() > 12 {
-                        remaining[..=first].rfind(' ').filter(|&n| n > 0).unwrap_or(first)
-                    } else {
-                        first
-                    }
-                };
-                let (text, rest) = remaining.split_at(width);
-                remaining = rest.trim_start();
-                let tx = x + (96 - fb.text_width(text, false)) / 2;
-                let ty = y + 35 + line as i32 * CHAR_H;
-                if !compact_mode {
-                    fb.draw_text(tx + 1, ty + 1, text, 0, false);
-                }
-                fb.draw_text(tx, ty, text, if compact_mode { ink } else { 0xFFFFFF }, false);
-            }
-            if click && Rect::new(x, y, 96, 68).contains(mouse.x, mouse.y) {
-                clicked_action = Some(match i {
-                    0 => 1,
-                    1 => 2,
-                    2 => 3,
-                    3 => 4,
-                    4 => 5,
-                    _ => 6,
-                });
-            }
-            let _ = name;
-        }
-        match clicked_action {
-            Some(1) => self.open_app("system"),
-            Some(2) => self.open_shell(WinKind::Run),
-            Some(3) => self.open_shell(WinKind::Monitor),
-            Some(4) => self.open_app("events"),
-            Some(5) => self.open_app("linux-demo"),
-            Some(6) => self.open_app("openui3d"),
-            _ => {}
+        match builtins::draw_shortcuts(fb, self.area, controls, entries, mouse, click, ink, false) {
+            Some(Shortcut::Run) => self.open_shell(WinKind::Run),
+            Some(Shortcut::Monitor) => self.open_shell(WinKind::Monitor),
+            Some(Shortcut::App(name)) => self.open_app(&name),
+            None => {}
         }
     }
 
