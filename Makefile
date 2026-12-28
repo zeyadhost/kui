@@ -248,3 +248,14 @@ check-xenon: xenon
 
 check-xenon-all: xenon
 	python3 scripts/check-xenon.py --mode all
+
+# Run on the build host. The local Xenon/XeLL lab is not needed for CI.
+.PHONY: all-targets check-all check-xenon-usb
+all-targets: iso xenon-package
+
+# Serialize ISO builders and QEMU tests even when invoked with -j.
+.NOTPARALLEL: check-all
+check-all: check check-desktop check-fat check-kernel check-xenon check-xenon-usb xenon-package
+
+check-xenon-usb:
+	cargo test --locked -p openui-core --test xenon_ehci -- --ignored --test-threads=1

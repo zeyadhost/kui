@@ -14,13 +14,21 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: rustup target add x86_64-unknown-none
-      - run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 xorriso imagemagick ovmf lua5.4 openssh-client
+      - run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 xorriso imagemagick ovmf lua5.4 openssh-client dosfstools mtools fdisk
       - run: make check
       - run: lua5.4 openui-lua/test.lua
-      - run: make check-desktop
+      - run: make check-desktop check-fat
       - run: python3 scripts/check-ssh.py
       - run: make check-kernel
       - run: KUI_NO_ACPI=1 KUI_NO_AVX=1 python3 scripts/check-kernel.py
       - run: make check-install
       - run: python3 scripts/check-power.py
       - run: python3 scripts/check-boot.py
+
+  xenon:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup component add rust-src
+      - run: sudo apt-get update && sudo apt-get install -y clang lld llvm qemu-system-ppc qemu-system-x86 imagemagick xorriso dosfstools mtools
+      - run: make check-xenon check-xenon-usb xenon-package
