@@ -23,7 +23,8 @@ use crate::gfx::controls::{
     ControlState, ControlStyle,
 };
 use crate::gfx::font::{CHAR_H, CHAR_W};
-use crate::gfx::icons::{self, draw_icon_16, draw_icon_32, symbol_16, symbol_32, IconKind};
+use crate::ui::desktop::{pane_label, TaskLayout};
+use crate::gfx::icons::{self, draw_icon_32, symbol_16, symbol_32, IconKind};
 use crate::gfx::typography::TextFace;
 use crate::gfx::win95::{
     draw_desktop, draw_resize_grip, draw_window_frame, luma,
@@ -1798,33 +1799,7 @@ fn kind_label(kind: WinKind) -> &'static str {
     }
 }
 
-fn app_icon(name: &str) -> IconKind {
-    let name = name.to_ascii_lowercase();
-    if name.contains("linux") || name == "text tools" {
-        IconKind::Linux
-    } else if name.contains("event") {
-        IconKind::Events
-    } else if ["stopwatch", "rescue"].iter().any(|key| name.contains(key)) {
-        IconKind::Stopwatch
-    } else if ["network", "offline"].iter().any(|key| name.contains(key)) {
-        IconKind::Watch
-    } else if ["terminal", "console"].iter().any(|key| name.contains(key)) {
-        IconKind::Console
-    } else if ["synth", "audio", "speaker", "mixer"].iter().any(|key| name.contains(key)) {
-        IconKind::Synth
-    } else if ["plasma", "shader", "canvas", "vm"].iter().any(|key| name.contains(key)) {
-        IconKind::Shader
-    } else if ["theme", "palette"].iter().any(|key| name.contains(key)) {
-        IconKind::Theme
-    } else if ["kernel", "system", "hardware", "inspector", "monitor", "about"]
-        .iter()
-        .any(|key| name.contains(key))
-    {
-        IconKind::Computer
-    } else {
-        IconKind::App
-    }
-}
+use crate::ui::desktop::app_icon;
 
 fn app_title(id: &str) -> &'static str {
     match id {
@@ -1860,17 +1835,6 @@ fn dialog_icon(fb: &mut Framebuffer, x: i32, y: i32, icon: IconKind, style: Cont
     } else {
         draw_icon_32(fb, x, y, icon);
     }
-}
-
-fn pane_label(fb: &mut Framebuffer, r: Rect, label: &str, pal: &Win95Palette) {
-    fb.draw_text_clipped(
-        r.x + 5,
-        r.y + (r.h - CHAR_H) / 2,
-        r.w - 10,
-        label,
-        pal.text,
-        false,
-    );
 }
 
 fn status_pane(fb: &mut Framebuffer, r: Rect, label: &str, style: ChromeStyle, pal: &Win95Palette) {
@@ -2966,105 +2930,16 @@ impl Shell {
         let compact_mode = style == ChromeStyle::Compact;
         let p = style.palette(Win95Palette::default());
         let y = self.area.h;
-        let controls = ControlStyle::new(style, p);
-        let start = controls.taskbar_frame(fb, y);
-        let row_y = start.y;
-        let row_h = start.h;
-        let open = self.menu.is_some();
-        let over_start = start.contains(mouse.x, mouse.y);
-        if down && compact_mode {
-            self.wm.pressed_start = over_start;
-        }
-        let held = compact_mode && self.wm.pressed_start && mouse.left && over_start;
-        style.draw_task_button(fb, start, &p, open && !compact_mode, !mouse.left && over_start, held || (compact_mode && open));
-        let offset = i32::from(open || held);
-        let start_y = start.y + (start.h - CHAR_H) / 2 + offset;
-        if compact_mode {
-            symbol_16(fb, start.x + 6 + offset, start_y, IconKind::KuiLogo, controls.bright());
-        } else {
-            draw_icon_16(fb, start.x + 6 + offset, start_y, IconKind::KuiLogo);
-        }
-        fb.draw_text(
-            start.x + (if compact_mode {31} else {29}) + offset,
-            start_y,
-            "Start",
-            p.text,
-            true,
-        );
-
-        let tray_width = if compact_mode { 164 } else { 150 };
-        let tray = Rect::new(fb.width - tray_width - if compact_mode { 4 } else { 3 }, row_y, tray_width, row_h);
-        let tab_x = if compact_mode { 92 } else { start.x + start.w + 5 };
-
-        let mut ids: Vec<usize> = self.wm.windows.iter().map(|w| w.id).collect();
-        ids.sort_unstable();
-        let active = self.active_id();
-        let widget_x = tray.x;
-        let width = ((widget_x - tab_x - 3).max(0) / ids.len().max(1) as i32).min(156);
-        for (i, id) in ids.into_iter().enumerate() {
-            let r = Rect::new(tab_x + i as i32 * width, row_y, (width - 2).max(0), row_h);
-            if r.w == 0 {
-                break;
-            }
-            let Some(win) = self.wm.windows.iter().find(|w| w.id == id) else { continue; };
-            let selected = active == Some(id) && !win.minimized;
-            let over = r.contains(mouse.x, mouse.y);
-            let held = mouse.left && over && self.wm.pressed_task == Some(id);
-            style.draw_task_button(fb, r, &p, selected, over && !mouse.left, held);
-            if selected && !compact_mode {
-                for yy in (r.y + 3..r.y + r.h - 3).step_by(2) {
-                    for xx in (r.x + 3 + (yy / 2 % 2)..r.x + r.w - 3).step_by(2) {
-                        fb.put_pixel(xx, yy, p.light);
-                    }
-                }
-            }
-            let icon = window_icon(style, win.kind, &win.title, win.pinned_name.as_deref());
-            let icon_only = compact_mode && r.w < 44;
-            let mut label_x = r.x + 4;
-            if r.w >= 34 || (icon_only && r.w >= 18) {
-                let icon_x = if icon_only { r.x + (r.w - 16) / 2 } else { r.x + 4 };
-                let icon_y = r.y + (r.h - 16) / 2;
-                if compact_mode {
-                    let ink = if win.minimized { p.muted } else if selected { p.accent } else { p.text };
-                    symbol_16(fb, icon_x, icon_y, icon, ink);
-                } else {
-                    draw_icon_16(fb, icon_x, icon_y, icon);
-                }
-                label_x = r.x + 23;
-            }
-            if !icon_only {
-                let label_y = if compact_mode { r.y + (r.h - CHAR_H) / 2 } else { r.y + 4 };
-                fb.draw_text_clipped(
-                    label_x,
-                    label_y,
-                    (r.x + r.w - label_x - 4 - i32::from(selected)).max(0),
-                    &win.title,
-                    if compact_mode && win.minimized { p.muted } else { p.text },
-                    selected,
-                );
-            }
-            if down && over {
-                self.wm.pressed_task = Some(id);
-                self.menu = None;
-            } else if up && over && self.wm.pressed_task == Some(id) {
-                if active == Some(id) && !win.minimized {
-                    self.wm.minimize(id);
-                } else {
-                    self.focus(id);
-                }
-                self.menu = None;
-            }
-        }
-        if up {
-            self.wm.pressed_task = None;
+        let bar = self.wm.taskbar(fb, y, style, p, mouse, down, up, self.menu.is_some(), 0);
+        let (tray, over_start) = (bar.tray, bar.over_start);
+        if self.wm.tasks(fb, &bar, tray.x, TaskLayout::Fixed, |win| {
+            window_icon(style, win.kind, &win.title, win.pinned_name.as_deref())
+        }) {
+            self.menu = None;
         }
         self.draw_tray(fb, tray, mouse, down && self.menu.is_none(), hw, &p);
-        if compact_mode && up && core::mem::take(&mut self.wm.pressed_start) {
-            if over_start {
-                self.toggle_start(false);
-            }
-        } else if !compact_mode && down && over_start {
-            self.toggle_start(true);
+        if bar.toggle {
+            self.toggle_start(!compact_mode);
         }
         if self.menu.is_some() {
             self.draw_start_menu(fb, frame, down && !over_start, up);

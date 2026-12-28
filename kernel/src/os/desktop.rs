@@ -15,7 +15,8 @@ use crate::arch::pic_pit;
 use crate::drivers::{battery, pcspeaker, rtc};
 use crate::gfx::controls::{Bevel, compact, dialog_actions, trailing_action, ButtonRole, ControlInput, ControlStyle};
 use crate::gfx::font::{CHAR_H, CHAR_W};
-use crate::gfx::icons::{self, draw_icon_16, draw_icon_32, IconKind};
+use crate::ui::desktop::{pane_label, TaskLayout};
+use crate::gfx::icons::{self, draw_icon_32, IconKind};
 use crate::gfx::win95::{
     draw_resize_grip, draw_window_frame,
     CaptionInput, ChromeStyle, Win95Palette, WindowChromeRects, WindowFooter,
@@ -30,40 +31,7 @@ pub(super) struct WindowView {
     pub hits: Vec<HitTarget>,
 }
 
-pub(super) fn app_icon(name: &str) -> IconKind {
-    let name = name.to_ascii_lowercase();
-    if name.contains("linux") || name == "text tools" {
-        IconKind::Linux
-    } else if name.contains("event") {
-        IconKind::Events
-    } else if ["stopwatch", "rescue"].iter().any(|key| name.contains(key)) {
-        IconKind::Stopwatch
-    } else if ["network", "offline"].iter().any(|key| name.contains(key)) {
-        IconKind::Watch
-    } else if ["terminal", "console"].iter().any(|key| name.contains(key)) {
-        IconKind::Console
-    } else if ["synth", "audio", "speaker", "mixer"]
-        .iter()
-        .any(|key| name.contains(key))
-    {
-        IconKind::Synth
-    } else if ["plasma", "shader", "canvas", "vm"]
-        .iter()
-        .any(|key| name.contains(key))
-    {
-        IconKind::Shader
-    } else if ["theme", "palette"].iter().any(|key| name.contains(key)) {
-        IconKind::Theme
-    } else if ["kernel", "system", "hardware", "inspector", "monitor", "about"]
-        .iter()
-        .any(|key| name.contains(key))
-    {
-        IconKind::Computer
-    } else {
-        IconKind::App
-    }
-}
-
+pub(super) use crate::ui::desktop::app_icon;
 pub(super) fn compact_app_icon(label: &str, fallback: IconKind) -> IconKind {
     use IconKind::*;
     match label.to_ascii_lowercase().as_str() {
@@ -159,17 +127,6 @@ fn counter_pane(fb: &mut Framebuffer, r: Rect, label: &str, style: ChromeStyle, 
         let x = r.x + 5 + width - fb.text_width(label, false).min(width);
         fb.draw_text_clipped(x, r.y + (r.h - CHAR_H) / 2, width, label, pal.text, false);
     }
-}
-
-fn pane_label(fb: &mut Framebuffer, r: Rect, label: &str, pal: &Win95Palette) {
-    fb.draw_text_clipped(
-        r.x + 5,
-        r.y + (r.h - CHAR_H) / 2,
-        r.w - 10,
-        label,
-        pal.text,
-        false,
-    );
 }
 
 pub(super) use crate::ui::native_controls::NativeControls;
@@ -885,37 +842,10 @@ impl KuiOs {
         let compact = style == ChromeStyle::Compact;
         let p = style.palette(self.palette());
         let y = self.area.h;
-        let controls = ControlStyle::new(style, p);
-        let start = controls.taskbar_frame(fb, y);
-        let row_y = start.y;
-        let row_h = start.h;
-        let open = self.shell.menu.is_some();
-        let over_start = start.contains(m.x, m.y);
-        if down && compact {
-            self.shell.wm.pressed_start = over_start;
-        }
-        let held = compact && self.shell.wm.pressed_start && m.left && over_start;
-        style.draw_task_button(fb, start, &p, open && !compact, !m.left && over_start, held || (compact && open));
-        let offset = i32::from(open || held);
-        let start_y = start.y + (start.h - CHAR_H) / 2 + offset;
-        if compact {
-            icons::symbol_16(fb, start.x + 6 + offset, start_y, IconKind::KuiLogo, controls.bright());
-        } else {
-            draw_icon_16(fb, start.x + 6 + offset, start_y, IconKind::KuiLogo);
-        }
-        fb.draw_text(
-            start.x + (if compact {31} else {29}) + offset,
-            start_y,
-            "Start",
-            p.text,
-            true,
-        );
-
-        // 6px end margins and gutters, three icons, a two-tone etched rule, and eight clock digits.
         let battery = battery::reading();
-        let tray_width = (if compact {164} else {150}) + if battery.is_some() { 48 } else { 0 };
-        let tray = Rect::new(fb.width - tray_width - if compact {4} else {3}, row_y, tray_width, row_h);
-        let tab_x = if compact {92} else {start.x + start.w + 5};
+        let bar = self.shell.wm.taskbar(fb, y, style, p, m, down, up, self.shell.menu.is_some(), if battery.is_some() { 48 } else { 0 });
+        let (tray, tab_x, over_start) = (bar.tray, bar.tab_x, bar.over_start);
+        let (row_y, row_h) = (tray.y, tray.h);
         let watch_width = if self.state.installed_apps.get(WATCH_ID).is_some() {
             124.min((tray.x - tab_x - 96).max(0))
         } else {
@@ -939,85 +869,15 @@ impl KuiOs {
             style.draw_inset(fb, pane, &p);
             pane_label(fb, pane, &format!("{}: {}", widget.label(), widget.value), &p);
         }
-        let mut ids: Vec<_> = self.shell.wm.windows.iter().map(|w| w.id).collect();
-        ids.sort_unstable();
-        let active = self.active_id();
-        let n = ids.len().max(1) as i64;
-        let space = i64::from((widget_x-tab_x-3).max(0));
-        let edge = |i: usize| if compact {
-            ((i as i64 * space.min(n*154) + n/2)/n) as i32
-        } else { (i as i64 * (space/n).min(156)) as i32 };
-        for (i, id) in ids.into_iter().enumerate() {
-            let r = Rect::new(tab_x+edge(i),row_y,(edge(i+1)-edge(i)-if compact {3} else {2}).max(0),row_h);
-            if r.w == 0 {
-                break;
-            }
-            let Some(win) = self.shell.wm.windows.iter().find(|w| w.id == id) else {
-                continue;
-            };
-            let selected = active == Some(id);
-            let over = r.contains(m.x, m.y);
-            let held = m.left && over && self.shell.wm.pressed_task == Some(id);
-            style.draw_task_button(fb, r, &p, selected, over && !m.left, held);
-            if selected && !compact {
-                for yy in (r.y + 3..r.y + r.h - 3).step_by(2) {
-                    for xx in (r.x + 3 + (yy / 2 % 2)..r.x + r.w - 3).step_by(2) {
-                        fb.put_pixel(xx, yy, p.light);
-                    }
-                }
-            }
-            let icon = window_icon(style, win);
-            let shift = i32::from(compact && (selected || held));
-            let icon_only = compact && r.w < 44;
-            let mut label_x = r.x + 4;
-            if r.w >= 34 || icon_only {
-                let icon_x = if icon_only { r.x + (r.w - 16) / 2 } else { r.x + if compact {6} else {4} };
-                let icon_y = r.y + (r.h - 16) / 2;
-                if compact {
-                    fb.set_clip(Some(r));
-                    icons::symbol_16(fb, icon_x+shift, icon_y+shift, icon, controls.bright());
-                    fb.set_clip(None);
-                } else {
-                    draw_icon_16(fb, icon_x, icon_y, icon);
-                }
-                label_x = r.x + if compact {27+shift} else {23};
-            }
-            if !icon_only {
-                let label_y = if compact { r.y + (r.h - CHAR_H) / 2 + shift } else { r.y + 4 };
-                fb.draw_text_clipped(
-                    label_x,
-                    label_y,
-                    r.x + r.w - label_x - 4 - i32::from(selected),
-                    &win.title,
-                    if compact && win.minimized { p.muted } else { p.text },
-                    selected,
-                );
-            }
-            if down && over {
-                self.shell.wm.pressed_task = Some(id);
-                self.shell.menu = None;
-            } else if up && over && self.shell.wm.pressed_task == Some(id) {
-                if selected {
-                    self.shell.wm.minimize(id);
-                } else {
-                    self.focus(id);
-                }
-                self.shell.menu = None;
-            }
-        }
-        if up {
-            self.shell.wm.pressed_task = None;
+        if self.shell.wm.tasks(fb, &bar, widget_x, TaskLayout::Distributed, |win| window_icon(style, win)) {
+            self.shell.menu = None;
         }
         self.draw_tray(fb, tray, m, down, battery, &p);
         if watch_clicked {
             self.open_installed_app(WATCH_ID);
         }
-        if compact && up && core::mem::take(&mut self.shell.wm.pressed_start) {
-            if over_start {
-                self.toggle_start_pointer();
-            }
-        } else if !compact && down && over_start {
-            self.toggle_start();
+        if bar.toggle {
+            if compact { self.toggle_start_pointer(); } else { self.toggle_start(); }
         }
         if self.shell.menu.is_some() {
             self.draw_start_menu(fb, m, down && !over_start, up);
