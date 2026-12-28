@@ -329,7 +329,7 @@ ipptool -tv -d filetype=image/pwg-raster -f receipt.pwg "$uri" print-job.test
 
 Press **F3** or choose **Start → Terminal**. Try `ls /bin`, `echo "hello kui" | uppercase`, or `sleep 30 &` followed by `jobs` and `fg PID`. Type `help` to list commands.
 
-Both desktop targets use the [shared Rust terminal](kernel/src/ui/terminal/mod.rs). Commands wrap in the grid. Up and Down recall up to 64 commands and restore an unfinished draft. Use Page Up, Page Down or the wheel over the terminal to browse up to 512 lines of shell output. Compact uses JetBrains Mono and Classic uses the bitmap face.
+Both desktop targets use the [shared Rust terminal](kernel/src/ui/terminal/mod.rs). Commands wrap in the grid. Up and Down recall up to 64 commands and restore an unfinished draft. Use Page Up, Page Down, the mouse wheel or the scrollbar to browse up to 2,048 lines of shell output. Compact uses native 8×16 Terminus bitmaps. Classic keeps its original bitmap face.
 
 The [VT screen](kernel/src/ui/terminal/vt.rs) uses Alacritty’s no_std `vte` parser for interactive program output. It supports cursor movement, scrolling regions, alternate screens, indexed and RGB colours. Cells display printable ASCII. Unsupported characters in the VT stream use a single `?` cell. Clipboard and device control strings have no handlers.
 
@@ -868,6 +868,8 @@ The [kui website](https://github.com/zeyadhost/kui-website) has its own reposito
 This repository’s [assets directory](assets/) is the canonical source for the light and dark `kui-wordmark-*.svg` banners and their 2× PNGs. Update them here first, then copy all four files unchanged to the website.
 
 ## Licenses
+
+The Compact terminal uses [Terminus 4.49](https://deb.debian.org/debian/pool/main/x/xfonts-terminus/xfonts-terminus_4.49.orig.tar.gz) under the [SIL Open Font License 1.1](assets/fonts/terminus/OFL.txt). [pack-terminus.py](scripts/pack-terminus.py) extracts printable ASCII from the regular and bold BDF files.
 
 The terminal uses [vte](https://github.com/alacritty/vte), arrayvec and memchr under their MIT terms. Their [notices](assets/terminal-LICENSES) ship in the PC ISO and the Xbox media’s `artwork.zip`.
 

@@ -169,12 +169,16 @@ impl TextFace {
     }
 }
 
-pub(super) fn terminal_glyph(ch: char) -> Glyph {
-    const CELLS: &[u8; 95 * 128] = include_bytes!("../../../assets/fonts/terminal/regular.atlas");
+pub(super) fn terminal_glyph(ch: char, bold: bool) -> Glyph {
+    let cells: &[u8; 95 * 128] = if bold {
+        include_bytes!("../../../assets/fonts/terminus/bold.atlas")
+    } else {
+        include_bytes!("../../../assets/fonts/terminus/regular.atlas")
+    };
     let code = if (' '..='~').contains(&ch) { ch } else { '?' };
     let start = (code as usize - 32) * 128;
     Glyph {
-        pixels: &CELLS[start..start + 128],
+        pixels: &cells[start..start + 128],
         width: 8, height: 16, left: 0, top: 0, advance: 8,
     }
 }

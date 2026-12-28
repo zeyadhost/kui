@@ -15,6 +15,9 @@ def verify(root):
     for name in ("COPYING", "source.json"):
         path = Path("assets/fonts/helvetica") / name
         assert path.read_bytes() == (root / "font-source" / path).read_bytes(), path
+    for name in ("OFL.txt", "regular.atlas", "bold.atlas"):
+        path = Path("assets/fonts/terminus") / name
+        assert path.read_bytes() == (root / "font-source" / path).read_bytes(), path
     assert (root / "icon-source/LICENSE").read_bytes() == Path("LICENSE").read_bytes()
     boot = root / "boot"
     config = (boot / "limine/limine.conf").read_text()

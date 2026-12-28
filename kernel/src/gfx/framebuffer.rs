@@ -393,7 +393,7 @@ impl Framebuffer {
 
     fn draw_atlas_glyph(&mut self, x: i32, y: i32, ch: char, color: u32, semibold: bool) -> i32 {
         let glyph = if self.text_face == TextFace::Terminal {
-            typography::terminal_glyph(ch)
+            typography::terminal_glyph(ch, semibold)
         } else {
             typography::glyph(self.text_face, ch, semibold)
         };
@@ -545,7 +545,7 @@ impl Framebuffer {
             let mut pen = x;
             for ch in text.chars().take_while(|&ch| ch != '\n') {
                 let g = if self.text_face == TextFace::Terminal {
-                    typography::terminal_glyph(ch)
+                    typography::terminal_glyph(ch, false)
                 } else {
                     typography::glyph(self.text_face, ch, false)
                 };
