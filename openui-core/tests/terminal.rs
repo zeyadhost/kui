@@ -1,2 +1,2 @@
-#[path = "../../kernel/src/os/terminal/vt.rs"]
+#[path = "../../kernel/src/ui/terminal/vt.rs"]
 mod vt;

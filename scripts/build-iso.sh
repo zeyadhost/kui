@@ -52,6 +52,7 @@ rm -rf "$ISO_ROOT"
 mkdir -p "$ISO_ROOT/boot/limine" "$ISO_ROOT/EFI/BOOT"
 
 cp "$KERNEL_ELF" "$ISO_ROOT/boot/kui-kernel"
+cp assets/terminal-LICENSES "$ISO_ROOT/"
 build_program() {
   cc -Os -march=x86-64 -mno-avx -mgeneral-regs-only -fno-builtin -fno-stack-protector -fno-pie \
     -fno-asynchronous-unwind-tables -nostdlib -static -no-pie -Wl,-z,separate-code \

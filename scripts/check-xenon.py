@@ -101,6 +101,7 @@ edition = "2021"
 [dependencies]
 openui-core = {{ path = "{ROOT / 'openui-core'}" }}
 spin = "0.9"
+vte = {{ version = "0.15.0", default-features = false }}
 libm = "0.2"
 """
     )

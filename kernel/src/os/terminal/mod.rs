@@ -1,7 +1,7 @@
 //! Desktop end of the raw and canonical TTY. The userspace shell supplies
 //! running PIDs for display and input routing.
 mod raw;
-mod vt;
+use crate::ui::terminal::vt;
 use crate::input::KeyEvent;
 use crate::task::sched::tty::{self, protocol::*};
 use crate::{
@@ -284,7 +284,7 @@ impl Terminal {
                 if let Some((_, screen)) = self.screens.iter_mut().find(|(pid, _)| *pid == id) {
                     screen.feed(b);
                     if !screen.active {
-                        self.screens.retain(|(pid, _)| *pid != id);
+                        self.finish_screen(id);
                     }
                     continue;
                 }
