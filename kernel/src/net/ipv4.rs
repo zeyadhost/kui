@@ -58,6 +58,17 @@ pub fn pseudo_header_sum(src_ip: [u8; 4], dst_ip: [u8; 4], protocol: u8, length:
     sum
 }
 
+/// A complete transport checksum, including the IPv4 pseudo-header.
+/// When the segment already contains its checksum, zero means valid.
+pub fn transport_checksum(src: [u8; 4], dst: [u8; 4], protocol: u8, segment: &[u8]) -> u16 {
+    let sum = pseudo_header_sum(src, dst, protocol, segment.len() as u16);
+    checksum_finish(checksum_partial(sum, segment))
+}
+
+pub fn is_same_subnet(a: [u8; 4], b: [u8; 4], mask: [u8; 4]) -> bool {
+    (u32::from_be_bytes(a) ^ u32::from_be_bytes(b)) & u32::from_be_bytes(mask) == 0
+}
+
 // ---------------------------------------------------------------------------
 // IPv4
 // ---------------------------------------------------------------------------
@@ -115,13 +126,25 @@ pub fn build_ipv4(
     id: u16,
     payload: &[u8],
 ) -> Vec<u8> {
+    build_ipv4_packet(src, dst, protocol, id, true, payload)
+}
+
+/// DHCP broadcasts on Xenon clear DF, regular traffic sets it.
+pub fn build_ipv4_packet(
+    src: [u8; 4],
+    dst: [u8; 4],
+    protocol: u8,
+    id: u16,
+    dont_fragment: bool,
+    payload: &[u8],
+) -> Vec<u8> {
     let total_len = (20 + payload.len()) as u16;
     let mut pkt = Vec::with_capacity(total_len as usize);
     pkt.push(0x45); // Version 4, IHL 5 (20 bytes)
     pkt.push(0x00); // DSCP / ECN
     pkt.extend_from_slice(&total_len.to_be_bytes());
     pkt.extend_from_slice(&id.to_be_bytes());
-    pkt.extend_from_slice(&0x4000u16.to_be_bytes()); // Don't Fragment
+    pkt.extend_from_slice(&(if dont_fragment { 0x4000u16 } else { 0 }).to_be_bytes());
     pkt.push(64); // TTL
     pkt.push(protocol);
     pkt.extend_from_slice(&0u16.to_be_bytes()); // Checksum placeholder
@@ -236,8 +259,7 @@ pub fn build_udp(
     pkt.extend_from_slice(&0u16.to_be_bytes()); // checksum placeholder
     pkt.extend_from_slice(payload);
 
-    let sum = pseudo_header_sum(src_ip, dst_ip, IP_PROTO_UDP, length);
-    let mut csum = checksum_finish(checksum_partial(sum, &pkt));
+    let mut csum = transport_checksum(src_ip, dst_ip, IP_PROTO_UDP, &pkt);
     if csum == 0 {
         csum = 0xFFFF;
     }
@@ -265,7 +287,9 @@ pub struct DhcpMessage {
     pub dns: [u8; 4],
 }
 
-fn build_dhcp_base(mac: [u8; 6], xid: u32) -> Vec<u8> {
+/// BOOTREQUEST through the magic cookie. The client supplies its lease
+/// address and flags, then appends its own option list.
+pub fn build_dhcp_base(mac: [u8; 6], xid: u32, ciaddr: [u8; 4], broadcast: bool) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(300);
     pkt.push(1); // op = BOOTREQUEST
     pkt.push(1); // htype = Ethernet
@@ -273,8 +297,9 @@ fn build_dhcp_base(mac: [u8; 6], xid: u32) -> Vec<u8> {
     pkt.push(0); // hops
     pkt.extend_from_slice(&xid.to_be_bytes());
     pkt.extend_from_slice(&0u16.to_be_bytes()); // secs
-    pkt.extend_from_slice(&0x8000u16.to_be_bytes()); // flags = BROADCAST
-    pkt.extend_from_slice(&[0u8; 16]); // ciaddr, yiaddr, siaddr, giaddr
+    pkt.extend_from_slice(&(if broadcast { 0x8000u16 } else { 0 }).to_be_bytes());
+    pkt.extend_from_slice(&ciaddr);
+    pkt.extend_from_slice(&[0u8; 12]); // yiaddr, siaddr, giaddr
     pkt.extend_from_slice(&mac);
     pkt.extend_from_slice(&[0u8; 10]); // chaddr padding
     pkt.extend_from_slice(&[0u8; 192]); // sname + file
@@ -284,7 +309,7 @@ fn build_dhcp_base(mac: [u8; 6], xid: u32) -> Vec<u8> {
 
 /// Builds a DHCPv4 DISCOVER payload (UDP 68 -> 67).
 pub fn build_dhcp_discover(mac: [u8; 6], xid: u32) -> Vec<u8> {
-    let mut pkt = build_dhcp_base(mac, xid);
+    let mut pkt = build_dhcp_base(mac, xid, [0; 4], true);
     // Option 53: DHCP Message Type = DISCOVER
     pkt.extend_from_slice(&[53, 1, DHCP_DISCOVER]);
     // Option 55: Parameter Request List = Subnet(1), Router(3), DNS(6)
@@ -304,7 +329,7 @@ pub fn build_dhcp_request(
     requested_ip: [u8; 4],
     server_id: [u8; 4],
 ) -> Vec<u8> {
-    let mut pkt = build_dhcp_base(mac, xid);
+    let mut pkt = build_dhcp_base(mac, xid, [0; 4], true);
     // Option 53: DHCP Message Type = REQUEST
     pkt.extend_from_slice(&[53, 1, DHCP_REQUEST]);
     // Option 50: Requested IP Address
@@ -325,6 +350,24 @@ pub fn build_dhcp_request(
     pkt
 }
 
+/// Iterate over complete BOOTP options. Both clients consume the valid
+/// prefix on truncation but enforce their own option lengths and defaults.
+pub fn dhcp_options(mut bytes: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    core::iter::from_fn(move || loop {
+        let (&code, rest) = bytes.split_first()?;
+        match code {
+            0 => bytes = rest,
+            255 => return None,
+            _ => {
+                let (&len, data) = rest.split_first()?;
+                let value = data.get(..usize::from(len))?;
+                bytes = &data[value.len()..];
+                return Some((code, value));
+            }
+        }
+    })
+}
+
 /// Parses a DHCPv4 BOOTREPLY message and extracts options 53, 1, 3, 6, 51 and 54.
 pub fn parse_dhcp(data: &[u8]) -> Option<DhcpMessage> {
     if data.len() < 240 || data[0] != 2 {
@@ -343,25 +386,8 @@ pub fn parse_dhcp(data: &[u8]) -> Option<DhcpMessage> {
     let mut router = [0, 0, 0, 0];
     let mut dns = [0, 0, 0, 0];
 
-    let mut pos = 240usize;
-    while pos < data.len() {
-        let opt = data[pos];
-        pos += 1;
-        if opt == 0 {
-            continue;
-        }
-        if opt == 255 {
-            break;
-        }
-        if pos >= data.len() {
-            break;
-        }
-        let len = data[pos] as usize;
-        pos += 1;
-        if pos + len > data.len() {
-            break;
-        }
-        let val = &data[pos..pos + len];
+    for (opt, val) in dhcp_options(&data[240..]) {
+        let len = val.len();
         match opt {
             51 if len == 4 => lease_seconds = Some(u32::from_be_bytes(val.try_into().ok()?)),
             53 if len >= 1 => msg_type = val[0],
@@ -374,7 +400,6 @@ pub fn parse_dhcp(data: &[u8]) -> Option<DhcpMessage> {
             54 if len >= 4 => server_id.copy_from_slice(&val[0..4]),
             _ => {}
         }
-        pos += len;
     }
 
     if msg_type == 0 {
