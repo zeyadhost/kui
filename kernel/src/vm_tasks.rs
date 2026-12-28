@@ -55,6 +55,14 @@ impl Edit {
     }
 }
 
+enum Outcome {
+    Value(i32),
+    Skipped,
+    Fault,
+    #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+    KeepLastOnFault,
+}
+
 struct Task {
     name: String,
     module: String,
@@ -63,7 +71,8 @@ struct Task {
     paused: bool,
     last_tick: u64,
     runs: u64,
-    result: Option<Result<i32, VmError>>,
+    last: Option<i32>,
+    fault: bool,
 }
 
 #[derive(Default)]
@@ -98,7 +107,8 @@ impl Scheduler {
             paused: false,
             last_tick: now,
             runs: 0,
-            result: None,
+            last: None,
+            fault: false,
         };
         if let Some(task) = self.tasks.iter_mut().find(|t| t.name == next.name) {
             *task = next;
@@ -111,7 +121,8 @@ impl Scheduler {
         self.revision += 1;
         for task in self.tasks.iter_mut().filter(|t| t.module == module) {
             task.revision = self.revision;
-            task.result = None;
+            task.last = None;
+            task.fault = false;
         }
     }
 
@@ -121,14 +132,35 @@ impl Scheduler {
         timer_hz: u32,
         mut run: impl FnMut(&str, i32) -> Option<Result<i32, VmError>>,
     ) {
+        self.dispatch(now, timer_hz, |module, step, _| match run(module, step) {
+            Some(Ok(n)) => Outcome::Value(n),
+            Some(Err(_)) => Outcome::Fault,
+            None => Outcome::Skipped,
+        });
+    }
+
+    fn dispatch(
+        &mut self,
+        now: u64,
+        timer_hz: u32,
+        mut run: impl FnMut(&str, i32, u64) -> Outcome,
+    ) {
         for task in &mut self.tasks {
             let period = (timer_hz / task.hz.max(1)).max(1);
-            if task.paused || now.saturating_sub(task.last_tick) < u64::from(period) {
+            let elapsed = now.saturating_sub(task.last_tick);
+            if task.paused || elapsed < u64::from(period) {
                 continue;
             }
             task.last_tick = now;
-            task.result = run(&task.module, task.runs.wrapping_add(1) as i32);
-            if task.result.is_some() {
+            let outcome = run(&task.module, task.runs.wrapping_add(1) as i32, elapsed);
+            task.fault = !matches!(outcome, Outcome::Value(_) | Outcome::Skipped);
+            task.last = match outcome {
+                Outcome::Value(n) => Some(n),
+                #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+                Outcome::KeepLastOnFault => task.last,
+                _ => None,
+            };
+            if !matches!(outcome, Outcome::Skipped) {
                 task.runs += 1;
             }
         }
@@ -155,14 +187,8 @@ impl Scheduler {
             ("hz", Value::Num(t.hz.into())),
             ("runs", Value::Num(t.runs as f64)),
             ("paused", Value::Bool(t.paused)),
-            (
-                "last",
-                match &t.result {
-                    Some(Ok(n)) => Value::Num((*n).into()),
-                    _ => Value::Null,
-                },
-            ),
-            ("fault", Value::Bool(matches!(t.result, Some(Err(_))))),
+            ("last", t.last.map_or(Value::Null, |n| Value::Num(n.into()))),
+            ("fault", Value::Bool(t.fault)),
         ])
     }
 
@@ -235,5 +261,52 @@ impl Scheduler {
                 Ok(Value::Bool(true))
             }
         }
+    }
+}
+
+// Only the offline host has synchronous task controls. Keep them unavailable to
+// the connected kernel, where edits require a reviewed revision.
+#[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+impl Scheduler {
+    pub fn entries(&self) -> impl Iterator<Item = (&str, u32)> {
+        self.tasks.iter().map(|t| (t.name.as_str(), t.hz))
+    }
+
+    pub fn install(&mut self, name: String, module: String, hz: u32) {
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.name == name) {
+            self.revision += 1;
+            t.revision = self.revision;
+            t.module = module;
+            t.hz = hz;
+        } else {
+            self.schedule(name, module, hz, 0);
+        }
+    }
+
+    pub fn control(&mut self, name: &str, op: Operation) {
+        let Some(t) = self.tasks.iter_mut().find(|t| t.name == name) else {
+            return;
+        };
+        self.revision += 1;
+        t.revision = self.revision;
+        match op {
+            Operation::Pause => t.paused = true,
+            Operation::Resume => t.paused = false,
+            Operation::Rate(hz) => t.hz = hz,
+            Operation::Stop => self.tasks.retain(|t| t.name != name),
+        }
+    }
+
+    /// The offline ABI supplies elapsed ticks and retains the last successful
+    /// result across faults, including attempts to run an absent module.
+    pub fn poll_elapsed(
+        &mut self,
+        now: u64,
+        timer_hz: u32,
+        mut run: impl FnMut(&str, i32) -> Option<i32>,
+    ) {
+        self.dispatch(now, timer_hz, |module, _, elapsed| {
+            run(module, elapsed as i32).map_or(Outcome::KeepLastOnFault, Outcome::Value)
+        });
     }
 }

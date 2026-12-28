@@ -28,6 +28,8 @@ mod drivers {
 mod gfx;
 #[path = "../../kernel/src/ui/mod.rs"]
 mod ui;
+#[path = "../../kernel/src/vm_tasks.rs"]
+mod vm_tasks;
 #[path = "../../kernel/src/arch/xenon/shell.rs"]
 mod shell;
 

@@ -2,7 +2,7 @@
 use alloc::{format, string::String, vec::Vec};
 use openui_core::approval::{PayloadId, Pending};
 
-use super::vm_tasks::Edit;
+use crate::vm_tasks::Edit;
 use super::{HitKind, KeyEvent, KuiOs};
 use openui_core::tools::ReviewCall;
 

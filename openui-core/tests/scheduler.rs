@@ -1,5 +1,5 @@
 extern crate alloc;
-#[path = "../../kernel/src/os/vm_tasks.rs"]
+#[path = "../../kernel/src/vm_tasks.rs"]
 mod vm_tasks;
 use openui_core::{
     approval::Approvals, tools::Status, KernelHost, Runtime, StreamingParser, Value, VmError,
@@ -218,4 +218,33 @@ fn pulse_stream_only_proposes_a_module_and_task_after_completion() {
     );
     assert!(frame.new_mutations.iter().all(|m| m.needs_approval()));
     assert_eq!(frame.root.unwrap().kind, "Window");
+}
+
+#[test]
+fn offline_tasks_keep_elapsed_time_and_previous_value_across_faults() {
+    use vm_tasks::Operation;
+    let mut tasks = running();
+    tasks.poll_elapsed(49, 100, |_, _| panic!("early dispatch"));
+    tasks.poll_elapsed(51, 100, |module, dt| {
+        assert_eq!((module, dt), ("interval", 51));
+        Some(27)
+    });
+    let review = tasks.propose("task.stop", &args(2.), 100).unwrap();
+    tasks.control("pulse", Operation::Pause);
+    tasks.install("pulse".into(), "other".into(), 5);
+    assert!(tasks.apply(review, 52, 100, |_| panic!()).is_err());
+    tasks.poll_elapsed(100, 100, |_, _| panic!("resumed on install"));
+    tasks.control("pulse", Operation::Resume);
+    tasks.poll_elapsed(102, 100, |module, dt| {
+        assert_eq!((module, dt), ("other", 51));
+        None
+    });
+    let row = tasks.detail("pulse");
+    assert_eq!(row.get_field("runs"), Value::Num(2.));
+    assert_eq!(row.get_field("last"), Value::Num(27.));
+    assert_eq!(row.get_field("fault"), Value::Bool(true));
+    tasks.control("pulse", Operation::Rate(4));
+    assert_eq!(tasks.entries().next(), Some(("pulse", 4)));
+    tasks.control("pulse", Operation::Stop);
+    assert_eq!(tasks.count(), 0);
 }

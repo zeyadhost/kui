@@ -278,23 +278,13 @@ impl ShellWindow {
 
 use crate::ui::wm::{Desktop, Dispatch, SliderDrag};
 
-#[derive(Clone)]
-struct VmTask {
-    name: String,
-    module: String,
-    hz: u32,
-    runs: u64,
-    paused: bool,
-    last: Option<f64>,
-    fault: bool,
-    last_tick: u32,
-}
+use crate::vm_tasks::{Operation, Scheduler};
 
 struct OuiContext {
     modules: BTreeMap<String, KuiVm>,
     custom_syscalls: BTreeMap<String, KuiVm>,
     drivers: Vec<String>,
-    tasks: Vec<VmTask>,
+    tasks: Scheduler,
     heap_history: Vec<f64>,
     heap_sample_count: usize,
 }
@@ -305,7 +295,7 @@ impl OuiContext {
             modules: BTreeMap::new(),
             custom_syscalls: BTreeMap::new(),
             drivers,
-            tasks: Vec::new(),
+            tasks: Scheduler::default(),
             heap_history: vec![used_kb.max(1) as f64; 24],
             heap_sample_count: 0,
         }
@@ -323,24 +313,6 @@ impl OuiContext {
         &self.heap_history[self.heap_history.len().saturating_sub(self.heap_sample_count)..]
     }
 
-    fn task_index(&self, name: &str) -> Option<usize> {
-        self.tasks.iter().position(|t| t.name == name)
-    }
-
-    fn task_detail(&self, name: &str) -> Value {
-        let Some(t) = self.tasks.iter().find(|t| t.name == name) else {
-            return Value::object_from(vec![("present", Value::Bool(false))]);
-        };
-        Value::object_from(vec![
-            ("present", Value::Bool(true)),
-            ("module", Value::Str(t.module.clone())),
-            ("hz", Value::Num(t.hz.into())),
-            ("runs", Value::Num(t.runs as f64)),
-            ("paused", Value::Bool(t.paused)),
-            ("last", t.last.map_or(Value::Null, Value::Num)),
-            ("fault", Value::Bool(t.fault)),
-        ])
-    }
 }
 
 /// OpenUI host callbacks backed by live Xenon telemetry.
@@ -375,7 +347,7 @@ impl KernelHost for XenonHost<'_> {
                 ("irqs", Value::Num(0.0)),
                 ("drivers", Value::Num(self.context.drivers.len() as f64)),
                 ("modules", Value::Num(self.context.modules.len() as f64)),
-                ("tasks", Value::Num(self.context.tasks.len() as f64)),
+                ("tasks", Value::Num(self.context.tasks.count() as f64)),
                 ("speaker_hz", Value::Num(pcspeaker::current_hz() as f64)),
             ])),
             "sys.hw" => Some(Value::object_from(vec![
@@ -392,13 +364,13 @@ impl KernelHost for XenonHost<'_> {
             ])),
             "sys.task" => {
                 let name = args.get_field("name").as_str().unwrap_or("").to_string();
-                Some(self.context.task_detail(&name))
+                Some(self.context.tasks.detail(&name))
             }
             "sys.tasks" => Some(Value::Array(
                 self.context
                     .tasks
-                    .iter()
-                    .map(|t| Value::Str(format!("{} ({})", t.name, t.hz)))
+                    .entries()
+                    .map(|(name,hz)| Value::Str(format!("{name} ({hz})")))
                     .collect(),
             )),
             "sys.pci" => {
@@ -459,44 +431,22 @@ impl KernelHost for XenonHost<'_> {
                 pcspeaker::stop_all();
                 Value::Bool(true)
             }
-            "task.pause" => {
-                if let Some(n) = args.get_field("name").as_str().and_then(|n| self.context.task_index(n)) {
-                    self.context.tasks[n].paused = true;
-                }
-                Value::Bool(true)
-            }
-            "task.resume" => {
-                if let Some(n) = args.get_field("name").as_str().and_then(|n| self.context.task_index(n)) {
-                    self.context.tasks[n].paused = false;
-                }
-                Value::Bool(true)
-            }
-            "task.rate" => {
-                let hz = args.get_field("hz").as_i64().clamp(1, 100) as u32;
-                if let Some(n) = args.get_field("name").as_str().and_then(|n| self.context.task_index(n)) {
-                    self.context.tasks[n].hz = hz;
-                }
-                Value::Bool(true)
-            }
-            "task.stop" => {
-                if let Some(n) = args.get_field("name").as_str() {
-                    self.context.tasks.retain(|t| t.name != n);
+            "task.pause" | "task.resume" | "task.rate" | "task.stop" => {
+                if let Some(task) = args.get_field("name").as_str() {
+                    let op = match name {
+                        "task.pause" => Operation::Pause,
+                        "task.resume" => Operation::Resume,
+                        "task.rate" => Operation::Rate(args.get_field("hz").as_i64().clamp(1, 100) as u32),
+                        _ => Operation::Stop,
+                    };
+                    self.context.tasks.control(task, op);
                 }
                 Value::Bool(true)
             }
             "proc.spawn" => {
                 let name = args.get_field("name").as_str().unwrap_or("worker").to_string();
-                if self.context.tasks.iter().all(|t| t.name != name) {
-                    self.context.tasks.push(VmTask {
-                        name,
-                        module: String::new(),
-                        hz: 1,
-                        runs: 0,
-                        paused: false,
-                        last: None,
-                        fault: false,
-                        last_tick: (self.now_ms / 10) as u32,
-                    });
+                if self.context.tasks.entries().all(|(task, _)| task != name) {
+                    self.context.tasks.schedule(name, String::new(), 1, self.now_ms / 10);
                 }
                 Value::Bool(true)
             }
@@ -559,21 +509,7 @@ fn apply_mutations(
                 }
             }
             KernelMutation::KernelTask { name, hz, module } => {
-                if let Some(i) = context.task_index(&name) {
-                    context.tasks[i].hz = hz.clamp(1, 100);
-                    context.tasks[i].module = module;
-                } else {
-                    context.tasks.push(VmTask {
-                        name: name.clone(),
-                        module,
-                        hz: hz.clamp(1, 100),
-                        runs: 0,
-                        paused: false,
-                        last: None,
-                        fault: false,
-                        last_tick: 0,
-                    });
-                }
+                context.tasks.install(name.clone(), module, hz.clamp(1, 100));
                 hud_lines.push(format!("KernelTask({name})"));
             }
             KernelMutation::Theme { bg, surface, accent, text } => {
@@ -763,7 +699,7 @@ impl Shell {
         self.wm.text_focus = None;
         self.wm.control_focus = None;
         self.oui_ctx.modules.clear();
-        self.oui_ctx.tasks.clear();
+        self.oui_ctx.tasks = Scheduler::default();
         self.hud_lines.clear();
         self.hud_status = "Desktop restarted".into();
         self.open_default_windows();
@@ -1069,39 +1005,19 @@ impl Shell {
         self
             .oui_ctx
             .record_heap(hw.heap_used_kb);
-        let now_ticks = (self.now_ms / 10) as u32;
-        let mut to_run: Vec<(usize, String)> = Vec::new();
-        for (i, t) in self.oui_ctx.tasks.iter().enumerate() {
-            if !t.paused && t.hz > 0 && now_ticks.wrapping_sub(t.last_tick) >= (100 / t.hz).max(1) {
-                to_run.push((i, t.module.clone()));
-            }
-        }
-        for (i, modname) in to_run {
-            let mut host = NullCanvasHost;
-            let result: Result<i32, ()> = if let Some(vm) = self.oui_ctx.modules.get_mut(&modname) {
-                let dt = (now_ticks.wrapping_sub(self.oui_ctx.tasks[i].last_tick)) as i32;
-                vm.run(&[("w", 1), ("h", 1), ("t", now_ticks as i32), ("p", dt), ("mx", 0), ("my", 0)], &mut host, 20_000)
-                    .map_err(|_| ())
-            } else {
-                Err(())
-            };
-            self.oui_ctx.tasks[i].last_tick = now_ticks;
-            self.oui_ctx.tasks[i].runs += 1;
-            match result {
-                Ok(v) => {
-                    self.oui_ctx.tasks[i].last = Some(f64::from(v));
-                    self.oui_ctx.tasks[i].fault = false;
-                }
-                Err(()) => {
-                    self.oui_ctx.tasks[i].fault = true;
-                }
-            }
-        }
+        let now_ticks = self.now_ms / 10;
+        let modules = &mut self.oui_ctx.modules;
+        self.oui_ctx.tasks.poll_elapsed(now_ticks, 100, |module, dt| {
+            modules.get_mut(module)?.run(
+                &[("w", 1), ("h", 1), ("t", now_ticks as i32), ("p", dt), ("mx", 0), ("my", 0)],
+                &mut NullCanvasHost, 20_000,
+            ).ok()
+        });
         hw
     }
 
     pub fn animating(&self) -> bool {
-        !self.oui_ctx.tasks.is_empty()
+        self.oui_ctx.tasks.count() != 0
             || self.wm.windows.iter().any(|w| !w.minimized && w.kind == WinKind::OpenUi)
     }
 
@@ -2754,7 +2670,7 @@ impl Shell {
                     content.y + 24,
                     &[
                         ("VM modules", format!("{}", self.oui_ctx.modules.len())),
-                        ("VM tasks", format!("{}", self.oui_ctx.tasks.len())),
+                        ("VM tasks", format!("{}", self.oui_ctx.tasks.count())),
                     ],
                 );
                 let y0 = content.y + 96;

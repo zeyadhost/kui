@@ -58,6 +58,8 @@ mod gfx;
 
 #[path = "__KUI_ROOT__/kernel/src/ui/mod.rs"]
 mod ui;
+#[path = "__KUI_ROOT__/kernel/src/vm_tasks.rs"]
+mod vm_tasks;
 
 #[path = "__KUI_ROOT__/kernel/src/arch/xenon/shell.rs"]
 mod shell;

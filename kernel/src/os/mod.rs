@@ -25,7 +25,6 @@ pub(crate) mod system_inspector;
 mod system_windows;
 mod setups;
 mod state;
-mod vm_tasks;
 #[cfg(feature = "lab-https")]
 pub(crate) mod wifi;
 mod terminal;

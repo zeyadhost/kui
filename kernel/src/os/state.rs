@@ -20,7 +20,7 @@ use openui_core::parser::StreamingParser;
 use openui_core::themes::{ThemeDefinition, ThemeHistory};
 use openui_core::vm::{HostCall, KuiVm};
 use openui_core::widgets::{WidgetCommand, WidgetRegistry};
-use super::vm_tasks::{Edit, Scheduler};
+use crate::vm_tasks::{Edit, Scheduler};
 use openui_core::Value;
 
 use super::desktop_store::{DesktopSave, DesktopStore, DesktopView, SetupUndo};
