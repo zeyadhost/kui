@@ -389,6 +389,9 @@ pub fn draw(
         fb.set_clip(clip);
     }
     fb.set_text_face(face);
+    // Clients query TIOCGWINSZ before their first escape sequence. The
+    // denser shell layout would advertise a row the VT cannot display.
+    let view = View::new(r, style, true);
     [
         view.rows as u16,
         view.cols as u16,
@@ -445,6 +448,38 @@ mod tests {
     }
 
     #[test]
+    fn tty_size_before_first_escape_matches_the_full_screen_grid() {
+        let mut fb = Framebuffer::offscreen(676, 376);
+        let bounds = Rect::new(0, 0, 676, 376);
+        let style = ControlStyle::new(ChromeStyle::Compact, Win95Palette::default());
+        let mut paint = |screen| {
+            let prompt = Prompt {
+                prefix: "$ ",
+                shell: true,
+                editor: None,
+            };
+            draw(
+                &mut fb,
+                bounds,
+                style,
+                true,
+                &Transcript::default(),
+                prompt,
+                &mut 0,
+                screen,
+            )
+        };
+        let initial = paint(None);
+        let mut vt = Screen::new(initial[1] as usize, initial[0] as usize);
+        for b in format!("\x1b[{};1HNew file", initial[0]).bytes() {
+            vt.feed(b);
+        }
+        assert_eq!(initial, paint(Some(&mut vt)));
+        assert_eq!(initial, [20, 82, 656, 360]);
+        assert_eq!(vt.cells[19 * vt.width].byte, b'N');
+    }
+
+    #[test]
     fn cursor_wrap_and_reflow_use_real_font_cells_and_restore_clip() {
         let mut editor = Editor::default();
         editor.replace("abcdef".into());
@@ -470,8 +505,12 @@ mod tests {
                         shell: true,
                         editor: if echo { Some(&editor) } else { None },
                     };
-                    let size = draw(&mut fb, bounds, style, active, &log, prompt, &mut 0, None);
-                    assert_eq!(size, [4, width as u16, width as u16 * 8, 4 * pitch as u16]);
+                    draw(&mut fb, bounds, style, active, &log, prompt, &mut 0, None);
+                    let view = View::new(bounds, style, false);
+                    assert_eq!(
+                        (view.rows, view.cols, view.pitch),
+                        (4, width as usize, pitch)
+                    );
                     assert_eq!(fb.clip(), Some(clip));
                     assert!(fb.text_face() == face);
                     let x = 15 + col * 8;
