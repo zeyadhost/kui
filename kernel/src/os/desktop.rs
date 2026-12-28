@@ -13,13 +13,13 @@ use super::launcher::DEMOS;
 use super::{state::WindowKind, KuiOs, KERNEL_APP};
 use crate::arch::pic_pit;
 use crate::drivers::{battery, pcspeaker, rtc};
-use crate::gfx::controls::{Bevel, compact, dialog_actions, trailing_action, ButtonRole, ControlInput, ControlStyle};
+use crate::gfx::controls::{Bevel, compact, dialog_actions, trailing_action, ButtonRole, ControlStyle};
 use crate::gfx::font::{CHAR_H, CHAR_W};
 use crate::ui::desktop::{pane_label, TaskLayout};
 use crate::gfx::icons::{self, draw_icon_32, IconKind};
 use crate::gfx::win95::{
-    draw_resize_grip, draw_window_frame,
-    CaptionInput, ChromeStyle, Win95Palette, WindowChromeRects, WindowFooter,
+    draw_resize_grip,
+    ChromeStyle, Win95Palette, WindowChromeRects, WindowFooter,
 };
 use crate::gfx::{Framebuffer, Rect};
 use crate::ui::renderer::{estimate_height, render_node, HitKind, HitTarget, RenderCtx};
@@ -209,57 +209,25 @@ impl KuiOs {
         let chrome_p = style.palette(base);
         let win = &self.shell.wm.windows[index];
         let id = win.id;
-        let press = self.shell.wm.pressed
-            .filter(|(w, _, _)| *w == id && pointed)
-            .map(|(_, x, y)| (x, y));
-        let borderless_surface = win.borderless && matches!(win.kind, WindowKind::Surface(_));
-        let chrome = if borderless_surface {
-            let zero = Rect::new(0, 0, 0, 0);
-            WindowChromeRects {
-                titlebar: zero,
-                body: win.rect,
-                statusbar: zero,
-                btn_min: zero,
-                btn_max: zero,
-                btn_close: zero,
-                resize_grip: None,
-            }
-        } else {
-            draw_window_frame(
-                fb,
-                win.rect,
-                &win.title,
-                window_icon(style, win),
-                active,
-                win.restore_rect.is_some(),
-                win.streaming,
-                match win.kind {
-                    WindowKind::Surface(_) | WindowKind::Terminal | WindowKind::Files | WindowKind::Viewer(_) => WindowFooter::ResizeOnly,
-                    #[cfg(feature = "lab-https")]
-                    WindowKind::Wifi => WindowFooter::None,
-                    WindowKind::About | WindowKind::Wat | WindowKind::Desk(_) | WindowKind::Reddit => WindowFooter::None,
-                    WindowKind::Run | WindowKind::Power(_) | WindowKind::Gateway
-                        if controls.is_compact() => WindowFooter::ResizeOnly,
-                    _ => WindowFooter::Status,
-                },
-                style,
-                &base,
-                CaptionInput {
-                    pointer: pointed.then_some((mouse.x, mouse.y)),
-                    press: press.filter(|_| mouse.left),
-                    button_down: mouse.left,
-                },
-            )
+        let focus = win.focused_control(&self.shell.wm.control_focus, active, self.shell.menu.is_some());
+        let input = self.shell.wm.controls(win, mouse, pointed, focus);
+        let borderless = win.borderless && matches!(win.kind, WindowKind::Surface(_));
+        let footer = match win.kind {
+            WindowKind::Surface(_) | WindowKind::Terminal | WindowKind::Files | WindowKind::Viewer(_) => WindowFooter::ResizeOnly,
+            #[cfg(feature = "lab-https")]
+            WindowKind::Wifi => WindowFooter::None,
+            WindowKind::About | WindowKind::Wat | WindowKind::Desk(_) | WindowKind::Reddit => WindowFooter::None,
+            WindowKind::Run | WindowKind::Power(_) | WindowKind::Gateway
+                if controls.is_compact() => WindowFooter::ResizeOnly,
+            _ => WindowFooter::Status,
         };
+        let chrome = win.draw(fb, window_icon(style, win), active, win.streaming,
+            (!borderless).then_some(footer), style, &base, input);
         let status = chrome.statusbar;
         let status_button_h = if controls.is_compact() { 18 } else { 16 };
-        let pointer = pointed.then_some((mouse.x, mouse.y));
-        let focus = self.shell.wm.control_focus.as_ref()
-            .filter(|(window, _)| *window == id && active && self.shell.menu.is_none())
-            .map(|(_, key)| key.as_str());
         let mut native = NativeControls {
             style: controls,
-            input: ControlInput { pointer, press, down: mouse.left, focus },
+            input,
             hits: Vec::new(),
         };
         let grip_space = chrome.resize_grip.map_or(0, |rect| rect.w);

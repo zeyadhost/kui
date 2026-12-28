@@ -1,9 +1,6 @@
-//! Interactive `kui` desktop shell for Xbox 360 (and host reference rendering).
-//!
-//! Uses kui's real `gfx` chrome, `ControlStyle`, OpenUI renderer (`render_node`),
-//! `TextEdit`, font atlases, and icon pack. Initial window geometry, desktop
-//! icons, taskbar, Start menu, and Run dialog mirror `KuiOs` (`crate::os`) so the
-//! desktop at boot is 1:1 with the x86_64 ISO's default Compact desktop.
+//! Xenon services and application dispatch for the shared desktop.
+//! Boot, media, telemetry and the offline command set are platform-specific.
+//! Window policy, frame painting, launcher and built-in views live in ui.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -28,8 +25,8 @@ use crate::ui::desktop::{pane_label, TaskLayout};
 use crate::gfx::icons::{self, draw_icon_32, symbol_16, symbol_32, IconKind};
 use crate::gfx::typography::TextFace;
 use crate::gfx::win95::{
-    draw_desktop, draw_resize_grip, draw_window_frame, luma,
-    CaptionInput, ChromeStyle, Win95Palette, WindowChromeRects, WindowFooter,
+    draw_desktop, draw_resize_grip, luma,
+    ChromeStyle, Win95Palette, WindowChromeRects, WindowFooter,
 };
 use crate::gfx::{Framebuffer, Rect};
 use crate::ui::renderer::{estimate_height, render_node, HitKind, HitTarget, RenderCtx};
@@ -1838,52 +1835,21 @@ impl Shell {
         let controls = ControlStyle::new(style, base);
         let p = controls.palette;
         let chrome_p = style.palette(base);
-        let id = self.wm.windows[index].id;
-        let press = self.wm
-            .pressed
-            .filter(|(w, _, _)| *w == id && pointed)
-            .map(|(_, x, y)| (x, y));
-
-        let (title, kind, rect, is_max, pinned_name) = {
-            let w = &self.wm.windows[index];
-            (w.title.clone(), w.kind, w.rect, w.restore_rect.is_some(), w.pinned_name.clone())
-        };
+        let win = &self.wm.windows[index];
+        let id = win.id;
+        let kind = win.kind;
+        let focus = win.focused_control(&self.wm.control_focus, active, self.menu.is_some()).map(String::from);
+        let mut input = self.wm.controls(win, mouse, pointed, focus.as_deref());
         let footer = match kind {
             WinKind::Terminal => WindowFooter::ResizeOnly,
             WinKind::About | WinKind::Info => WindowFooter::None,
             WinKind::Run | WinKind::Power(_) if controls.is_compact() => WindowFooter::ResizeOnly,
             _ => WindowFooter::Status,
         };
-        let chrome = draw_window_frame(
-            fb,
-            rect,
-            &title,
-            window_icon(style, kind, &title, pinned_name.as_deref()),
-            active,
-            is_max,
-            false,
-            footer,
-            style,
-            &base,
-            CaptionInput {
-                pointer: pointed.then_some((mouse.x, mouse.y)),
-                press: press.filter(|_| mouse.left),
-                button_down: mouse.left,
-            },
-        );
+        let icon = window_icon(style, kind, &win.title, win.pinned_name.as_deref());
+        let chrome = win.draw(fb, icon, active, false, Some(footer), style, &base, input);
         let status = chrome.statusbar;
         let grip_space = chrome.resize_grip.map_or(0, |r| r.w);
-        let focus_key: Option<String> = self.wm
-            .control_focus
-            .as_ref()
-            .filter(|(window, _)| *window == id && active && self.menu.is_none())
-            .map(|(_, key)| key.clone());
-        let mut input = ControlInput {
-            pointer: pointed.then_some((mouse.x, mouse.y)),
-            press,
-            down: mouse.left,
-            focus: focus_key.as_deref(),
-        };
         let mut hits: Vec<ShellHit> = Vec::new();
 
         let wheel = if pointed && !mouse.left && self.wm.pressed.is_none() && chrome.body.contains(mouse.x, mouse.y) {

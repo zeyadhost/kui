@@ -1,6 +1,15 @@
 //! Window policy shared by every desktop. Applications own their payloads and
 //! resource teardown. Compositors supply pointer constraints and presentation.
-use crate::gfx::Rect;
+use crate::gfx::{
+    controls::ControlInput,
+    icons::IconKind,
+    win95::{
+        draw_window_frame, CaptionButton, CaptionInput, ChromeStyle, Win95Palette,
+        WindowChromeRects, WindowFooter,
+    },
+    Framebuffer, Rect,
+};
+use crate::input::MouseState;
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 use core::ops::DerefMut;
 use openui_core::Value;
@@ -24,6 +33,62 @@ impl Frame {
             minimized: false,
             pinned_name: None,
         }
+    }
+}
+
+impl Frame {
+    pub fn focused_control<'a>(
+        &self,
+        focus: &'a Option<(usize, String)>,
+        active: bool,
+        menu_open: bool,
+    ) -> Option<&'a str> {
+        focus
+            .as_ref()
+            .filter(|(window, _)| *window == self.id && active && !menu_open)
+            .map(|(_, key)| key.as_str())
+    }
+
+    pub fn draw(
+        &self,
+        fb: &mut Framebuffer,
+        icon: IconKind,
+        active: bool,
+        streaming: bool,
+        footer: Option<WindowFooter>,
+        style: ChromeStyle,
+        base: &Win95Palette,
+        input: ControlInput<'_>,
+    ) -> WindowChromeRects {
+        let Some(footer) = footer else {
+            let zero = Rect::new(0, 0, 0, 0);
+            return WindowChromeRects {
+                titlebar: zero,
+                body: self.rect,
+                statusbar: zero,
+                btn_min: zero,
+                btn_max: zero,
+                btn_close: zero,
+                resize_grip: None,
+            };
+        };
+        draw_window_frame(
+            fb,
+            self.rect,
+            &self.title,
+            icon,
+            active,
+            self.restore_rect.is_some(),
+            streaming,
+            footer,
+            style,
+            base,
+            CaptionInput {
+                pointer: input.pointer,
+                press: input.press.filter(|_| input.down),
+                button_down: input.down,
+            },
+        )
     }
 }
 
@@ -201,9 +266,6 @@ pub fn center(area: Rect, width: i32, height: i32) -> Rect {
     )
 }
 
-use crate::gfx::win95::{CaptionButton, WindowChromeRects};
-use crate::input::MouseState;
-
 pub enum Dispatch {
     Body,
     Consumed,
@@ -219,6 +281,25 @@ pub fn constrain(mouse: Point, offset: Point, min: Point, max: Point) -> Point {
 }
 
 impl<W: Window> Desktop<W> {
+    /// Resolve pointer capture once for both the caption and client controls.
+    pub fn controls<'a>(
+        &self,
+        win: &W,
+        mouse: MouseState,
+        pointed: bool,
+        focus: Option<&'a str>,
+    ) -> ControlInput<'a> {
+        ControlInput {
+            pointer: pointed.then_some((mouse.x, mouse.y)),
+            press: self
+                .pressed
+                .filter(|(id, _, _)| *id == win.id && pointed)
+                .map(|(_, x, y)| (x, y)),
+            down: mouse.left,
+            focus,
+        }
+    }
+
     pub fn pointer(
         &mut self,
         id: usize,
