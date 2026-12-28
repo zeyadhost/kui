@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package a standard kui ISO and native QMP screenshots. Never publish."""
+"""Package kui boot media and native QMP screenshots. Never publish."""
 import argparse
 import hashlib
 import json
@@ -17,6 +17,8 @@ REPOSITORY = "github.com/zeyadhost/kui"
 # limine-bootloader/limine v9.x-binary. Pin both the EFI image and installer.
 LIMINE_COMMIT = "ee5d29cd0a8034612dcd1df3f00052480db785c5"
 SCENES = ("desktop.png", "start.png", "terminal.png")
+XBOX_FILES = ("xenon.elf", "kboot.conf", "se98.bin", "artwork.zip",
+              "kui-xenon.iso", "kui-xenon-usb.img", "README-XBOX360.txt")
 
 
 def digest(path):
@@ -47,8 +49,31 @@ def capture(iso, folder):
         raise SystemExit("Missing, invalid or duplicate QEMU screenshots")
 
 
+def includes_xbox(tag):
+    return tuple(map(int, tag.removeprefix("v").split("."))) >= (0, 5, 0)
+
+
 def names(tag):
-    return sorted(f"kui-{tag}-{suffix}" for suffix in ("x86_64.iso", "desktop.png", "captures.zip"))
+    suffixes = ["x86_64.iso", "desktop.png", "captures.zip"]
+    if includes_xbox(tag):
+        suffixes.append("xbox360.zip")
+    return sorted(f"kui-{tag}-{suffix}" for suffix in suffixes)
+
+
+def package_xbox(source, target, commit):
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in XBOX_FILES:
+            archive.write(source / name, name)
+        archive.writestr("COMMIT.txt", commit + "\n")
+
+
+def verify_xbox(path, commit):
+    with zipfile.ZipFile(path) as archive:
+        if (sorted(archive.namelist()) != sorted((*XBOX_FILES, "COMMIT.txt"))
+                or any(not entry.file_size for entry in archive.infolist())
+                or archive.read("COMMIT.txt") != (commit + "\n").encode()
+                or archive.testzip()):
+            raise SystemExit("Incomplete, damaged or mismatched Xbox 360 archive")
 
 
 def capture_notes(image, commit):
@@ -88,7 +113,7 @@ def _verify_contents(folder, tag):
     if set(folder.iterdir()) != {folder / name for name in (*expected, manifest.name)}:
         raise SystemExit(f"Unexpected files in {folder}")
     if manifest.read_bytes() != "".join(f"{digest(folder/name)}  {name}\n" for name in expected).encode():
-        raise SystemExit("SHA256SUMS must cover all three release assets with matching digests")
+        raise SystemExit("SHA256SUMS must cover all release assets with matching digests")
     with zipfile.ZipFile(folder / f"kui-{tag}-captures.zip") as archive:
         if set(archive.namelist()) != {*SCENES, "README.txt"} or archive.testzip():
             raise SystemExit("Incomplete or damaged captures archive")
@@ -98,6 +123,8 @@ def _verify_contents(folder, tag):
         commit = re.search(r"^kui commit ([0-9a-f]{40})$", notes, re.MULTILINE)
         if not commit or notes != capture_notes(folder / f"kui-{tag}-x86_64.iso", commit[1]):
             raise SystemExit("Missing or inconsistent build record in captures ZIP")
+    if includes_xbox(tag):
+        verify_xbox(folder / f"kui-{tag}-xbox360.zip", commit[1])
     # A publisher must have every file. Only downloaders use --ignore-missing.
     subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=folder, check=True)
     return commit[1]
@@ -204,6 +231,8 @@ def build_release(commit, tag, target):
                 shutil.copyfile(src, root / src)
         pinned_limine(root)
         subprocess.run(["./scripts/build-iso.sh"], cwd=root, env=release_env(), check=True)
+        if includes_xbox(tag):
+            subprocess.run(["make", "xenon-package"], cwd=root, env=release_env(), check=True)
         package(root / "build/kui.iso", tag, target, commit)
 
 
@@ -225,6 +254,8 @@ def package(iso, tag, dest, commit):
             archive.writestr("README.txt", capture_notes(image, commit))
             for name in SCENES:
                 archive.write(work / name, name)
+        if includes_xbox(tag):
+            package_xbox(iso.parent / "xenon-dist", bundle / f"kui-{tag}-xbox360.zip", commit)
         (bundle / "SHA256SUMS").write_text(
             "".join(f"{digest(bundle/name)}  {name}\n" for name in names(tag))
         )

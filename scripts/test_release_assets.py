@@ -231,6 +231,39 @@ class BundleTests(unittest.TestCase):
                     release["check_upload"](tag, staged, draft)
                 self.assertTrue(previous.exists())
 
+    def test_xbox_release_uses_same_commit_and_requires_all_media(self):
+        tag, commit = "v0.5.0", "a" * 40
+        name = f"kui-{tag}-xbox360.zip"
+        self.assertIn(name, release["names"](tag))
+        self.assertEqual(len(release["names"]("v0.4.0")), 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "media"
+            source.mkdir()
+            for filename in release["XBOX_FILES"]:
+                (source / filename).write_text(filename)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            archive = bundle / name
+            release["package_xbox"](source, archive, commit)
+            write_bundle(bundle, tag, commit)
+            self.assertEqual(release["verify"](bundle, tag), commit)
+            release["package_xbox"](source, archive, "b" * 40)
+            write_bundle(bundle, tag, commit)
+            with self.assertRaisesRegex(SystemExit, "Xbox 360"):
+                release["verify"](bundle, tag)
+            with zipfile.ZipFile(archive, "w") as partial:
+                partial.writestr("COMMIT.txt", commit + "\n")
+                for filename in release["XBOX_FILES"]:
+                    if filename != "se98.bin":
+                        partial.write(source / filename, filename)
+            write_bundle(bundle, tag, commit)
+            with self.assertRaisesRegex(SystemExit, "Xbox 360"):
+                release["verify"](bundle, tag)
+            archive.unlink()
+            with self.assertRaisesRegex(SystemExit, "Missing or empty"):
+                release["verify"](bundle, tag)
+
     def test_incomplete_upload(self):
         tag = "v0.0.0"
         with tempfile.TemporaryDirectory() as tmp:

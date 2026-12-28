@@ -4,6 +4,28 @@ Notable changes to kui follow [Keep a Changelog 1.1.0](https://keepachangelog.co
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
+kui now boots on both x86-64 PCs and Xbox 360 consoles with XeLL. The PC ISO and the experimental Xbox 360 archive are [separate downloads](https://github.com/zeyadhost/kui/releases/tag/v0.5.0).
+
+### Added
+
+- On PC, choose **Start → GNU Emacs** to open GNU Emacs 30.1 in kui’s X11 server. The Terminal commands `emacs` and `mg` still start OpenBSD mg. ([#89](https://github.com/zeyadhost/kui/pull/89))
+- On Xbox 360, boot from USB or DVD through XeLL. Use a controller, keyboard or mouse to open Terminal, Run and the built-in OpenUI apps. Terminal can browse FAT32 volumes and create, rename or delete files on the dedicated `KUI_DATA` partition. The boot volume stays read-only. ([#92](https://github.com/zeyadhost/kui/pull/92))
+- Xenon runs six bundled PowerPC programs in private address spaces. Try `say hello | upper`, or start `copy &` and use `jobs`, `fg`, `wait` and `kill`. The new `save` command creates files up to 64 KiB and refuses to overwrite existing names. ([#98](https://github.com/zeyadhost/kui/pull/98))
+
+### Changed
+
+- Compact uses charcoal frames, teal focus and selection, bitmap Helvetica and SE98 icons. Classic remains available. ([#93](https://github.com/zeyadhost/kui/pull/93))
+- The graphical file manager on PC adds Places, navigation history, editable breadcrumbs, filtering, sortable columns, an icon view and a preview pane. It asks before replacing or deleting files. Copy works across volumes. Move stays on one volume. ([#94](https://github.com/zeyadhost/kui/pull/94))
+- Applications can read mouse wheel movement through the window input API. ([#90](https://github.com/zeyadhost/kui/pull/90))
+- Both desktops share window management, input, the OpenUI scheduler and the FAT32 reader. `make all-targets` builds PC and Xbox 360 media from one checkout. ([#96](https://github.com/zeyadhost/kui/pull/96))
+- Terminal has a draggable scrollbar and a shared screen model. Compact uses native 8×16 Terminus glyphs. On PC, resizing a running editor updates its grid, and quitting restores the shell output. ([#97](https://github.com/zeyadhost/kui/pull/97))
+
+### Upgrade notes
+
+Back up persistent home images before upgrading. The [Xbox 360 guide](docs/xbox360.md) covers the new boot files and storage layout. Writing the USB image erases the entire target drive, including any existing `KUI_DATA` partition. This version has been tested in the Xenon emulator. Verification on a physical console is still pending.
+
 ## [0.4.0] - 2026-12-20
 
 Type `/pulse` in Run to watch kui schedule a task in its bytecode VM. Approve the module and task, then switch from 2 Hz to 10 Hz. The window shows how many calls have run and how many timer ticks elapsed between them. Pause the task and the counter holds still. You can try this offline on the standard ISO. (`53fb561`, [#66](https://github.com/zeyadhost/kui/pull/66))
@@ -193,7 +215,8 @@ The boot ISO grew from 5.35 MB to 28.30 MB. The sources, licenses and build inpu
 - Compact tables keep descenders visible. Text fields align the caret, selection, and horizontal scrolling with the displayed glyphs.
 - In Compact Run, Enter submits and Esc cancels. Keyboard focus is distinct from the default action, and the resize grip and separate action targets remain usable in narrow windows.
 
-[Unreleased]: https://github.com/zeyadhost/kui/compare/v0.4.0...main
+[Unreleased]: https://github.com/zeyadhost/kui/compare/v0.5.0...main
+[0.5.0]: https://github.com/zeyadhost/kui/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/zeyadhost/kui/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/zeyadhost/kui/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/zeyadhost/kui/compare/v0.2.0...v0.2.1

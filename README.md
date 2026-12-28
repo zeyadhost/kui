@@ -6,19 +6,25 @@
   </picture>
 </p>
 
-kui is an experimental x86-64 Rust kernel with a framebuffer desktop. It reads OpenUI Lang, draws the controls and connects them to kernel data.
+kui is an experimental operating system with a Rust kernel and a desktop for x86-64 PCs and Xbox 360. It reads OpenUI Lang, draws the controls and connects them to kernel data.
 
-[Release v0.4.0](https://github.com/zeyadhost/kui/releases/tag/v0.4.0) · [Download the x86-64 ISO for BIOS and UEFI](https://github.com/zeyadhost/kui/releases/download/v0.4.0/kui-v0.4.0-x86_64.iso) · [SHA256SUMS](https://github.com/zeyadhost/kui/releases/download/v0.4.0/SHA256SUMS)
+[Release v0.5.0](https://github.com/zeyadhost/kui/releases/tag/v0.5.0) · [PC ISO for BIOS and UEFI](https://github.com/zeyadhost/kui/releases/download/v0.5.0/kui-v0.5.0-x86_64.iso) · [Xbox 360 ZIP for XeLL](https://github.com/zeyadhost/kui/releases/download/v0.5.0/kui-v0.5.0-xbox360.zip) · [SHA256SUMS](https://github.com/zeyadhost/kui/releases/download/v0.5.0/SHA256SUMS)
 
-Save the ISO and `SHA256SUMS` in the same directory. Run `sha256sum -c --ignore-missing SHA256SUMS` there and look for `kui-v0.4.0-x86_64.iso: OK` before booting. Limine starts Compact by default. You can also choose Classic.
+Save your download and `SHA256SUMS` in the same directory. Run `sha256sum -c --ignore-missing SHA256SUMS` and check that the file you downloaded shows `OK`.
 
-## Try v0.4.0
+## Try v0.5.0
 
-Open **Start → Run** and type [`/pulse`](#edit-a-running-vm-task). Review the task, start it, then switch from 2 Hz to 10 Hz. You can watch the interval shrink offline. The [changelog](CHANGELOG.md#040---2026-12-20) covers all 25 pull requests merged since v0.3.0.
+- On **PC**, press **F3**, type `files -g` and use **Ctrl+L** to enter a path. Try **Start → GNU Emacs** for the graphical editor or `mg` for the Terminal editor.
+- On **Xbox 360**, follow the [XeLL boot guide](docs/xbox360.md) and try `say hello | upper` in Terminal. The port is experimental. **Writing the USB image erases the target drive.**
+- In **Start → Run**, type [`/pulse`](#edit-a-running-vm-task) on PC or `pulse` on Xbox 360. Start the task and switch from 2 Hz to 10 Hz to watch its timing change offline.
+
+The [changelog](CHANGELOG.md#050---2026-12-28) covers all eight pull requests merged since v0.4.0.
+
+### More to try on PC
 
 - Press **F3** and try `cd /home/sketch` with a folder that doesn't exist. Type [`wat`](#ask-wat-about-a-failed-command) to review a fix. Wat's v0.1.7 notebook uses Shantell Sans, Geist Mono and drawn Marks symbols. You choose whether to create the directory and retry.
 - Try [`python3`](#run-python-3-in-terminal), edit a file with `mg`, or pipe `seq 100` into [`more`](#unix-command-set). [SSH and SCP](#ssh-into-kui) use public keys and stay off until you start Dropbear.
-- Run [`openui3d`](docs/openui-3d.md) to take apart the desk fan, or start [DOOM shareware](#doom-shareware). On the host, [OpenUI mode for GNU Emacs](openui-emacs/README.md) can preview a window. Try the updated [libretro drill](#run-a-window-in-a-libretro-frontend) or the [Lua Pomodoro and Time ledger samples](#openui-in-lua-54). On Xbox 360 (PowerPC64 Xenon), [boot kui through XeLL](docs/xbox360.md) from a USB stick or DVD.
+- Run [`openui3d`](docs/openui-3d.md) to take apart the desk fan, or start [DOOM shareware](#doom-shareware). On the host, [OpenUI mode for GNU Emacs](openui-emacs/README.md) can preview a window. Try the updated [libretro drill](#run-a-window-in-a-libretro-frontend) or the [Lua Pomodoro and Time ledger samples](#openui-in-lua-54).
 - In Run, [`/keys`](#save-a-monid-or-nebius-key) sets up direct DeepSeek requests through Nebius or Monid's [Reddit search](#search-reddit-with-monid), [weather planner, compiler help and issue desk](#plan-a-day-look-up-a-compiler-error-or-triage-a-repository). Requests can spend credit.
 - The standard ISO includes [Gateway pairing](#openui-gateway) and [receipt printing](#print-a-session-receipt). [Intel 8260 Wi-Fi](#intel-8260-probe-and-experimental-desktop-mode) needs a separate build and tagged home. Use `make desktop-usb` for the UEFI stick or `make wifi-probe` for a custom desktop entry with a tagged NVMe partition. The Wi-Fi window lists up to 64 access points and checks the selected channel against board and firmware limits. **F1** shows where DHCP stopped. After a clean disconnect, press **R** to rescan and enter the passphrase again.
 
@@ -760,7 +766,7 @@ The Wi-Fi window opens and scans automatically. With the existing `wifi-wpa2=pro
 
 After `make iso`, run `python3 scripts/check-gateway.py --desktop-panel` with the Gateway test dependencies. QEMU uses a separate tagged USB home, synthetic beacons and a simulated radio with a local Gateway. It saves redacted window captures in `build/wifi-panel/`. The fixture reads synthetic board and region data, selects channel 40 at 20 MHz, changes both halves of the simulated PCI BAR across resets and exercises repeated scans after failed joins. It checks the tray icon through DHCP, disconnect and rejoin, then sends a Run request immediately after pairing. It also checks the F1 report when the client exits mid-request.
 
-The v0.4.0 desktop path still needs a Latitude 5450 test from Wi-Fi join through pairing to a complete Gateway reply. An earlier build (`c0f14881`) reached pairing on channel 9 but stopped before the first reply. A [previous lab boot](docs/evidence/2026-12-16-wifi-online-latitude.md) obtained a lease on 5 GHz channel 40.
+The desktop path still needs a Latitude 5450 test from Wi-Fi join through pairing to a complete Gateway reply. An earlier build (`c0f14881`) reached pairing on channel 9 but stopped before the first reply. A [previous lab boot](docs/evidence/2026-12-16-wifi-online-latitude.md) obtained a lease on 5 GHz channel 40.
 
 The desktop Wi-Fi icon follows the radio link and DHCP lease. Pairing saves a key. Each Run request starts a fresh Gateway client and HTTPS connection. If a request stops, press **F1**, then **End**. The `gateway:` rows show the last stage, client exit or fault, and network state when the desktop processed the event. Check for a nearby `wifi: Intel 8260 offline` line.
 
@@ -852,11 +858,11 @@ Run `make check-power` to open the Power menu in disposable QEMU guests and veri
 
 ## Prepare a release
 
-From a clean checkout of the release tag, run `make release-assets` with Python 3, QEMU and the ISO build tools installed. This builds the standard ISO from the tagged commit in a private directory, boots it to capture Compact, and stages the ISO, desktop PNG, captures ZIP and `SHA256SUMS` together in `build/release/<tag>/`. The captures ZIP records the kui commit, pinned Limine revision and ISO hash. The build ignores local `KUI_*` overrides, including `KUI_BIN_DIR`. Move any previous bundle aside before rebuilding.
+From a clean checkout of the release tag, run `make release-assets` with Python 3, QEMU, the ISO build tools and the [Xenon toolchain](docs/xbox360.md) installed. The build uses a private copy of the tagged source and boots the PC ISO to capture Compact. From v0.5.0, `build/release/<tag>/` contains the PC ISO, desktop PNG, captures ZIP, Xbox 360 ZIP and `SHA256SUMS`. The Xbox archive includes the matching commit ID, XeLL boot files, USB image, DVD ISO and artwork licences. The captures ZIP records the kui commit, pinned Limine revision and ISO hash. The build ignores local `KUI_*` overrides, including `KUI_BIN_DIR`. Move any previous bundle aside before rebuilding.
 
 Run `make verify-release-assets` locally and inspect the screenshots. Both remote checks, `make verify-release-upload` and `make verify-published-release`, require GitHub CLI 2.54 or newer. Check `gh --version` and sign in to GitHub before running them.
 
-Push the release tag and upload all four files to a draft on `github.com/zeyadhost/kui`. Run `make verify-release-upload` immediately before publishing. The check resolves the GitHub tag to the recorded commit and checks the draft and asset IDs before and after downloading. It streams each asset through SHA-256 without writing it to disk and stops at the first byte beyond the staged size, even when the GitHub CLI omits digest metadata. Keep the draft unpublished if verification fails.
+Push the release tag and upload all staged files to a draft on `github.com/zeyadhost/kui`. Run `make verify-release-upload` immediately before publishing. The check resolves the GitHub tag to the recorded commit and checks the draft and asset IDs before and after downloading. It streams each asset through SHA-256 without writing it to disk and stops at the first byte beyond the staged size, even when the GitHub CLI omits digest metadata. Keep the draft unpublished if verification fails.
 
 Keep one editor in charge from verification through publication. The check cannot lock the draft. A change after verification could go public when you click Publish. If anyone edits the draft or you lose track of its state, verify again before publishing.
 
