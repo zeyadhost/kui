@@ -3110,6 +3110,21 @@ mod wheel_tests {
     }
 
     #[test]
+    fn terminal_history_never_replays_confirmation() {
+        let fb = Framebuffer::offscreen(800, 600);
+        let mut shell = Shell::new(800, 600, ChromeStyle::Compact, reference_hardware(), BootConsole::new(&fb));
+        shell.open_shell(WinKind::Terminal);
+        for line in ["help", "confirm"] {
+            shell.terminal.replace(line.into());
+            assert!(shell.terminal_key(KeyEvent::Enter));
+        }
+        shell.terminal_key(KeyEvent::Up);
+        assert_eq!(shell.terminal.text, "help");
+        shell.terminal_key(KeyEvent::Escape);
+        assert!(shell.terminal.text.is_empty());
+    }
+
+    #[test]
     fn terminal_wheel_moves_output_once_and_reverses() {
         for style in [ChromeStyle::Compact, ChromeStyle::Classic] {
             let mut fb = Framebuffer::offscreen(800, 600);

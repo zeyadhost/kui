@@ -138,16 +138,19 @@ fn mbr_ranges_and_fat_geometry_are_bounded() {
 fn terminal_navigation_errors_and_paging() {
     let mut output = vec![];
     let mut browser = usb_browser::Browser::new(None);
+    assert_eq!(browser.prompt(), "xenon $ ");
     assert!(browser.command("ls", 40, &mut output).is_err());
     let mut disk = image();
     let data = disk.0.get_mut(&584).unwrap();
     data[..220].copy_from_slice("x\n".repeat(110).as_bytes());
     let mut browser = usb_browser::Browser::new(Some(Box::new(disk)));
+    assert_eq!(browser.prompt(), "boot:/ $ ");
     for cmd in ["cd ../../docs", "pwd"] {
         browser.command(cmd, 40, &mut output).unwrap();
     }
     assert!(browser.command("cd missing", 40, &mut output).is_err());
     browser.command("pwd", 40, &mut output).unwrap();
+    assert_eq!(browser.prompt(), "boot:/docs $ ");
     assert_eq!(output, ["/docs", "/docs", "/docs"]);
     output.clear();
     browser.command("cat test.txt", 40, &mut output).unwrap();
@@ -480,6 +483,7 @@ mod writes {
             assert!(b.command(cmd, 80, &mut out).is_err());
         }
         b.command("use data", 80, &mut out).unwrap();
+        assert_eq!(b.prompt(), "data:/ $ ");
         b.command("write \"My file.txt\" hello", 80, &mut out)
             .unwrap();
         for cmd in [

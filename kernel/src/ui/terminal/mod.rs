@@ -396,3 +396,92 @@ pub fn draw(
         (view.rows as i32 * view.pitch) as u16,
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gfx::win95::{ChromeStyle, Win95Palette};
+
+    #[test]
+    fn history_keeps_the_draft_and_edits_only_the_selection() {
+        let mut edit = Editor::default();
+        for n in 0..80 {
+            edit.remember(&format!("echo {n}"));
+        }
+        edit.remember("echo 79");
+        assert_eq!(edit.history.len(), 64);
+        edit.replace("draft".into());
+        edit.key(KeyEvent::Up, 200);
+        assert_eq!(edit.text, "echo 79");
+        edit.key(KeyEvent::Down, 200);
+        assert_eq!(edit.text, "draft");
+        edit.key(KeyEvent::SelectLeft, 200);
+        edit.key(KeyEvent::Char('s'), 200);
+        assert_eq!(edit.take(), "drafs");
+        edit.key(KeyEvent::Down, 200);
+        assert!(edit.text.is_empty());
+    }
+
+    #[test]
+    fn transcript_bounds_literal_output_and_preserves_vt_colours() {
+        let mut log = Transcript::default();
+        log.line(NORMAL, "expired");
+        for _ in 0..MAX_LINES {
+            log.line(DIM, "test");
+        }
+        log.line(NORMAL, "\x1b[2Jtext");
+        assert!(!log.contains("expired") && log.contains(" [2Jtext"));
+        let mut s = Screen::new(8, 2);
+        for &b in b"\x1b[31mR\x1b[32mG" {
+            s.feed(b);
+        }
+        log.finish(&s);
+        assert_eq!(log.len(), MAX_LINES);
+        let Line::Styled(cells) = log.0.back().unwrap() else {
+            panic!()
+        };
+        assert_ne!(cells[0].ink, cells[1].ink);
+        assert_eq!(cells.len(), 2);
+    }
+
+    #[test]
+    fn cursor_wrap_and_reflow_use_real_font_cells_and_restore_clip() {
+        let mut editor = Editor::default();
+        editor.replace("abcdef".into());
+        let mut log = Transcript::default();
+        log.line(NORMAL, "history");
+        for chrome in [ChromeStyle::Compact, ChromeStyle::Classic] {
+            let style = ControlStyle::new(chrome, Win95Palette::default());
+            let pitch = if style.is_compact() { 17 } else { 18 };
+            let cursor = if style.is_compact() {
+                style.bright()
+            } else {
+                NORMAL
+            };
+            let mut fb = Framebuffer::offscreen(180, 120);
+            let clip = Rect::new(4, 4, 170, 108);
+            fb.set_clip(Some(clip));
+            let face = fb.text_face();
+            for (width, row, col) in [(8, 2, 0), (16, 1, 8)] {
+                let bounds = Rect::new(5, 5, 20 + width * 8, 16 + 4 * pitch);
+                let mut paint = |active, echo| {
+                    let prompt = Prompt {
+                        prefix: "$ ",
+                        shell: true,
+                        editor: if echo { Some(&editor) } else { None },
+                    };
+                    let size = draw(&mut fb, bounds, style, active, &log, prompt, &mut 0, None);
+                    assert_eq!(size, [4, width as u16, width as u16 * 8, 4 * pitch as u16]);
+                    assert_eq!(fb.clip(), Some(clip));
+                    assert!(fb.text_face() == face);
+                    let x = 15 + col * 8;
+                    let y = 13 + row * pitch;
+                    (1..16).all(|dy| fb.back[((y + dy) * 180 + x) as usize] == cursor)
+                };
+                assert!(paint(true, true));
+                assert!(!paint(false, true));
+                assert!(!paint(true, false));
+            }
+        }
+    }
+}
