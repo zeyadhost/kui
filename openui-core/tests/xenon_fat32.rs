@@ -510,3 +510,75 @@ mod writes {
         assert!(b.command("cat My file.txt", 80, &mut out).is_err());
     }
 }
+
+#[test]
+fn shared_reader_preserves_wide_partition_offsets_and_import_limits() {
+    use fat32::storage::{Directory, ReadSector, Reader};
+    const START: u64 = u32::MAX as u64 + 17;
+    struct Partition(Image);
+    impl ReadSector for Partition {
+        fn read_sector(&mut self, lba: u64, out: &mut Sector) -> fat32::Result<()> {
+            assert!((START..START + 70000).contains(&lba));
+            self.0.read((lba - START) as u32, out)
+        }
+    }
+    let disk = image();
+    let boot = disk.0[&0];
+    let mut disk = Partition(disk);
+    let policy = |max_sectors| Directory {
+        max_sectors,
+        max_name_bytes: 64,
+        strict: true,
+    };
+    assert!(Reader::open(&mut disk, START, 69999, &boot, 64).is_err());
+    assert!(Reader::open(&mut disk, u64::MAX - 1, 70000, &boot, 64).is_err());
+    let mut reader = Reader::open(&mut disk, START, 70000, &boot, 64).unwrap();
+    assert!(reader.entries::<5>(reader.root, policy(1)).is_err());
+    let entries = reader.entries::<5>(reader.root, policy(2)).unwrap();
+    assert_eq!(entries[0].name, "docs");
+    let files = reader.entries::<5>(entries[0].cluster, policy(1)).unwrap();
+    let bytes = reader
+        .read(files[0].cluster, files[0].size as usize)
+        .unwrap();
+    assert_eq!(&bytes[511..], b"AZZZZZ");
+}
+
+#[test]
+fn imports_reject_corrupt_names_that_the_interactive_browser_skips() {
+    use fat32::storage::{Directory, Reader};
+    let mut disk = image();
+    disk.0.get_mut(&583).unwrap()[0] = b'/';
+    let list = Volume::mount(&mut disk).unwrap().list("/docs").unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].name, "empty.txt");
+    let boot = disk.0[&0];
+    let mut reader = Reader::open(&mut disk as &mut dyn Media, 0, 70000, &boot, 64).unwrap();
+    let policy = Directory {
+        max_sectors: 64,
+        max_name_bytes: 64,
+        strict: true,
+    };
+    assert!(reader.entries::<5>(3, policy).is_err());
+}
+
+#[test]
+fn selected_second_fat_takes_precedence_over_a_damaged_first_copy() {
+    let Image(mut raw) = image();
+    let mut boot = raw.remove(&0).unwrap();
+    boot[16] = 2;
+    boot[40] = 0x81; // Mirroring disabled, second FAT active.
+    let mut relocated = Image(
+        raw.into_iter()
+            .map(|(lba, bytes)| (lba + 550, bytes))
+            .collect(),
+    );
+    relocated.0.insert(0, boot);
+    relocated.0.insert(32, [0; 512]);
+    let bytes = Volume::mount(&mut relocated)
+        .unwrap()
+        .read_file("/docs/test.txt")
+        .unwrap();
+    assert_eq!(&bytes[511..], b"AZZZZZ");
+    relocated.0.get_mut(&0).unwrap()[40] = 0x80;
+    assert!(Volume::mount(&mut relocated).unwrap().list("/").is_err());
+}
