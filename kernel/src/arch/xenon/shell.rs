@@ -584,6 +584,7 @@ pub struct Shell {
     boot_console: BootConsole,
     usb: super::usb_browser::Browser,
     terminal_lines: Transcript,
+    terminal_bar: terminal::Scrollbar,
     terminal: Editor,
     clock_offset_secs: i64,
     now_ms: u64,
@@ -624,13 +625,8 @@ impl Shell {
             events: Vec::new(),
             boot_console: console,
             usb: super::usb_browser::Browser::new(None),
-            terminal_lines: {
-                let mut log = Transcript::default();
-                log.line(NORMAL, &format!("kui Terminal  /  Xbox 360 Xenon  /  {}", env!("CARGO_PKG_VERSION")));
-                log.line(DIM, "Type 'help' for commands. OpenUI apps run natively on PowerPC.");
-                log.line(NORMAL, "");
-                log
-            },
+            terminal_lines: Transcript::welcome(),
+            terminal_bar: terminal::Scrollbar::default(),
             terminal: Editor::default(),
             clock_offset_secs: 0,
             now_ms: 0,
@@ -1914,7 +1910,7 @@ impl Shell {
                 }
             }
             WinKind::Terminal => {
-                self.draw_terminal(fb, chrome.body, active && self.menu.is_none(), controls, index, wheel);
+                self.draw_terminal(fb, chrome.body, active && self.menu.is_none(), controls, index, wheel, input);
             }
             WinKind::Wifi => {
                 self.draw_wifi(fb, chrome.body, controls, &mut input, &mut hits, active && self.menu.is_none());
@@ -2264,11 +2260,11 @@ impl Shell {
         }
     }
 
-    fn draw_terminal(&mut self, fb: &mut Framebuffer, r: Rect, active: bool, style: ControlStyle, index: usize, wheel: i32) {
+    fn draw_terminal(&mut self, fb: &mut Framebuffer, r: Rect, active: bool, style: ControlStyle, index: usize, wheel: i32, input: ControlInput<'_>) {
         let scroll = &mut self.wm.windows[index].scrollback;
         *scroll = scroll.saturating_add_signed(wheel.saturating_mul(WHEEL_ROWS) as isize);
         let prompt = Prompt { prefix: &self.usb.prompt(), shell: true, editor: Some(&self.terminal) };
-        terminal::draw(fb, r, style, active, &self.terminal_lines, prompt, scroll, None);
+        terminal::draw(fb, r, style, active, &self.terminal_lines, prompt, scroll, &mut self.terminal_bar, input, None);
     }
 
     fn desktop_icons(&mut self, fb: &mut Framebuffer, mouse: MouseState, click: bool) {

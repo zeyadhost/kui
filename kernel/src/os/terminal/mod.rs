@@ -112,6 +112,7 @@ pub(super) struct Terminal {
     editor: Editor,
     pending: VecDeque<KeyEvent>,
     lines: Transcript,
+    bar: terminal::Scrollbar,
     scroll: usize,
     jobs: Vec<Job>,
     screens: Vec<(u32, vt::Screen)>,
@@ -133,7 +134,8 @@ impl Terminal {
             cwd: "/".into(),
             editor: Editor::default(),
             pending: VecDeque::new(),
-            lines: Transcript::default(),
+            lines: Transcript::welcome(),
+            bar: terminal::Scrollbar::default(),
             scroll: 0,
             jobs: Vec::new(),
             screens: Vec::new(),
@@ -285,7 +287,7 @@ impl Terminal {
                 32..=126 => line.push(b as char),
                 _ => continue,
             }
-            if b == b'\n' || line.len() >= 1024 {
+            if b == b'\n' || line.len() >= terminal::LINE_LIMIT {
                 let row = core::mem::take(line);
                 self.print(
                     if err { ERROR } else { NORMAL },
@@ -722,7 +724,7 @@ impl Terminal {
         self.wat.epoch = epoch;
     }
 
-    pub fn draw(&mut self, fb: &mut Framebuffer, r: Rect, active: bool, style: ControlStyle, wheel: i32) {
+    pub fn draw(&mut self, fb: &mut Framebuffer, r: Rect, active: bool, style: ControlStyle, wheel: i32, input: crate::gfx::controls::ControlInput<'_>) {
         let foreground = self.jobs.iter().find(|job| !job.background);
         let screen = foreground.and_then(|job| {
             self.screens.iter_mut().find(|(pid, _)| *pid == job.id()).map(|(_, s)| s)
@@ -736,6 +738,6 @@ impl Terminal {
             shell: foreground.is_none(),
             editor: echo.then_some(&self.editor),
         };
-        self.size = terminal::draw(fb, r, style, active, &self.lines, prompt, &mut self.scroll, screen);
+        self.size = terminal::draw(fb, r, style, active, &self.lines, prompt, &mut self.scroll, &mut self.bar, input, screen);
     }
 }

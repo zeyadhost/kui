@@ -3,6 +3,7 @@
 pub mod vt;
 
 use super::text_edit::TextEdit;
+use crate::gfx::controls::{ButtonRole, ControlInput, ControlState};
 use crate::gfx::{controls::ControlStyle, typography::TextFace, Framebuffer, Rect};
 use crate::input::KeyEvent;
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
@@ -13,7 +14,106 @@ pub const PROMPT: u32 = 0x83c7ab;
 pub const ERROR: u32 = 0xffab98;
 pub const DIM: u32 = 0x9eb8ca;
 const HISTORY: usize = 64;
-const MAX_LINES: usize = 512;
+const MAX_LINES: usize = 2048;
+pub const LINE_LIMIT: usize = 8192;
+const BAR: i32 = 16;
+
+#[derive(Default)]
+pub struct Scrollbar {
+    pressed: bool,
+    grab: Option<i32>,
+}
+
+impl Scrollbar {
+    fn paint(
+        &mut self,
+        fb: &mut Framebuffer,
+        body: Rect,
+        style: ControlStyle,
+        input: ControlInput<'_>,
+        offset: &mut usize,
+        total: usize,
+        page: usize,
+    ) {
+        let x = body.x + body.w - BAR - 2;
+        let top = body.y + 2;
+        // Reserve the lower right corner for the window's resize grip.
+        let bottom = body.y + body.h - 2 * BAR - 2;
+        let track = Rect::new(x, top + BAR, BAR, bottom - top - BAR);
+        if track.h <= BAR || body.w < 2 * BAR {
+            return;
+        }
+        let max = total.saturating_sub(page);
+        *offset = (*offset).min(max);
+        let height = if max == 0 {
+            track.h
+        } else {
+            (track.h as usize * page / total).clamp(BAR as usize, track.h as usize - 1) as i32
+        };
+        let travel = track.h - height;
+        let thumb = |scroll: usize| {
+            Rect::new(
+                x,
+                track.y + ((max - scroll) * travel as usize / max.max(1)) as i32,
+                BAR,
+                height,
+            )
+        };
+        let up = Rect::new(x, top, BAR, BAR);
+        let down = Rect::new(x, bottom, BAR, BAR);
+        if !input.down || max == 0 {
+            *self = Self::default();
+        } else if let Some((px, py)) = input.press {
+            if !self.pressed {
+                self.pressed = true;
+                let grip = thumb(*offset);
+                if grip.contains(px, py) {
+                    self.grab = Some(py - grip.y);
+                } else if up.contains(px, py) || down.contains(px, py) || track.contains(px, py) {
+                    let step = if track.contains(px, py) { page } else { 1 };
+                    *offset = if py < grip.y {
+                        (*offset + step).min(max)
+                    } else {
+                        offset.saturating_sub(step)
+                    };
+                }
+            }
+            if let (Some(grab), Some((_, py))) = (self.grab, input.pointer) {
+                if py != grab + thumb(*offset).y {
+                    let pos = (py - grab - track.y).clamp(0, travel) as usize;
+                    *offset = max - (pos * max + travel as usize / 2) / travel as usize;
+                }
+            }
+        }
+        fb.fill_rect(x, track.y, BAR, track.h, style.palette.shadow);
+        if max != 0 {
+            style.button(
+                fb,
+                thumb(*offset),
+                "",
+                ButtonRole::Normal,
+                ControlState {
+                    hovered: self.grab.is_some(),
+                    ..Default::default()
+                },
+            );
+        }
+        for (rect, dir, disabled) in [(up, 1, *offset == max), (down, -1, *offset == 0)] {
+            let state = input.state(fb, rect, "", disabled);
+            style.button(fb, rect, "", ButtonRole::Normal, state);
+            let shift = i32::from(state.pressed);
+            for i in 0..4 {
+                fb.fill_rect(
+                    x + 7 - i + shift,
+                    rect.y + 7 + (i - 1) * dir + shift,
+                    1 + 2 * i,
+                    1,
+                    style.ink(disabled),
+                );
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Editor {
@@ -104,6 +204,15 @@ fn literal(c: char) -> u8 {
     }
 }
 impl Transcript {
+    pub fn welcome() -> Self {
+        let mut lines = Self::default();
+        lines.line(
+            NORMAL,
+            &format!("kui Terminal {}", env!("CARGO_PKG_VERSION")),
+        );
+        lines.line(DIM, "Type 'help' for commands.");
+        lines
+    }
     fn append(&mut self, line: Line) {
         if self.0.len() == MAX_LINES {
             self.0.pop_front();
@@ -133,8 +242,8 @@ impl Transcript {
         } else {
             0
         };
-        for start in (0..clean.len().max(1)).step_by(1024) {
-            let end = (start + 1024).min(clean.len());
+        for start in (0..clean.len().max(1)).step_by(LINE_LIMIT) {
+            let end = (start + LINE_LIMIT).min(clean.len());
             self.append(Line::Text {
                 ink,
                 text: clean[start..end].into(),
@@ -186,7 +295,7 @@ impl View {
             x: r.x + 10,
             y: r.y + 8,
             pitch,
-            cols: ((r.w - 20) / 8).clamp(1, 300) as usize,
+            cols: ((r.w - 20 - BAR) / 8).clamp(1, 300) as usize,
             rows: ((r.h - 16) / pitch).clamp(1, 120) as usize,
             bg: if style.is_compact() { style.plot() } else { 0 },
             style,
@@ -264,6 +373,9 @@ impl View {
         lines: &Transcript,
         prompt: Prompt<'_>,
         scroll: &mut usize,
+        bar: &mut Scrollbar,
+        body: Rect,
+        input_state: ControlInput<'_>,
         active: bool,
     ) {
         let cols = self.cols;
@@ -279,15 +391,20 @@ impl View {
         let live_cells = (prefix + input.chars().count()).max(cursor.map_or(0, |c| c + 1));
         let live_rows = live_cells.max(1).div_ceil(cols);
         let output_rows: usize = lines.0.iter().map(|l| l.rows(cols)).sum();
-        let capacity = self.rows.saturating_sub(1);
+        let capacity = self.rows.saturating_sub(live_rows);
+        bar.paint(
+            fb,
+            body,
+            self.style,
+            input_state,
+            scroll,
+            output_rows,
+            capacity,
+        );
         *scroll = (*scroll).min(output_rows.saturating_sub(capacity));
         let browsing = *scroll != 0;
-        let end = output_rows - *scroll;
-        let start = end.saturating_sub(if browsing {
-            capacity
-        } else {
-            self.rows.saturating_sub(live_rows)
-        });
+        let start = output_rows.saturating_sub(capacity + *scroll);
+        let end = (start + self.rows).min(output_rows);
         let mut row = 0;
         for line in &lines.0 {
             if row >= end {
@@ -312,10 +429,6 @@ impl View {
         }
         let base = (end - start) * cols;
         if browsing {
-            let status = format!("{} rows back   PgDn to return", scroll);
-            for (i, b) in status.bytes().take(cols).enumerate() {
-                self.cell(fb, base + i, self.text_cell(b, DIM, 0, 0), false, false);
-            }
             return;
         }
         // If a command spans more than the entire viewport, pan by whole
@@ -360,6 +473,8 @@ pub fn draw(
     lines: &Transcript,
     prompt: Prompt<'_>,
     scroll: &mut usize,
+    bar: &mut Scrollbar,
+    input: ControlInput<'_>,
     screen: Option<&mut Screen>,
 ) -> [u16; 4] {
     let view = View::new(r, style, screen.is_some());
@@ -378,13 +493,14 @@ pub fn draw(
             fb.fill_rect(r.x, r.y, r.w, r.h, view.bg);
         }
         if let Some(s) = screen {
+            bar.paint(fb, r, style, input, scroll, 0, view.rows);
             s.resize(view.cols, view.rows);
             let cursor = s.y * s.width + s.x.min(s.width - 1);
             for (i, &cell) in s.cells.iter().enumerate() {
                 view.cell(fb, i, cell, false, active && s.visible && i == cursor);
             }
         } else {
-            view.shell(fb, lines, prompt, scroll, active);
+            view.shell(fb, lines, prompt, scroll, bar, r, input, active);
         }
         fb.set_clip(clip);
     }
@@ -403,6 +519,12 @@ pub fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+    const IDLE: ControlInput<'static> = ControlInput {
+        pointer: None,
+        press: None,
+        down: false,
+        focus: None,
+    };
     use crate::gfx::win95::{ChromeStyle, Win95Palette};
 
     #[test]
@@ -466,6 +588,8 @@ mod tests {
                 &Transcript::default(),
                 prompt,
                 &mut 0,
+                &mut Scrollbar::default(),
+                IDLE,
                 screen,
             )
         };
@@ -475,7 +599,7 @@ mod tests {
             vt.feed(b);
         }
         assert_eq!(initial, paint(Some(&mut vt)));
-        assert_eq!(initial, [20, 82, 656, 360]);
+        assert_eq!(initial, [20, 80, 640, 360]);
         assert_eq!(vt.cells[19 * vt.width].byte, b'N');
     }
 
@@ -498,14 +622,25 @@ mod tests {
             fb.set_clip(Some(clip));
             let face = fb.text_face();
             for (width, row, col) in [(8, 2, 0), (16, 1, 8)] {
-                let bounds = Rect::new(5, 5, 20 + width * 8, 16 + 4 * pitch);
+                let bounds = Rect::new(5, 5, 20 + BAR + width * 8, 16 + 4 * pitch);
                 let mut paint = |active, echo| {
                     let prompt = Prompt {
                         prefix: "$ ",
                         shell: true,
                         editor: if echo { Some(&editor) } else { None },
                     };
-                    draw(&mut fb, bounds, style, active, &log, prompt, &mut 0, None);
+                    draw(
+                        &mut fb,
+                        bounds,
+                        style,
+                        active,
+                        &log,
+                        prompt,
+                        &mut 0,
+                        &mut Scrollbar::default(),
+                        IDLE,
+                        None,
+                    );
                     let view = View::new(bounds, style, false);
                     assert_eq!(
                         (view.rows, view.cols, view.pitch),
