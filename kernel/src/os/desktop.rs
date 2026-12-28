@@ -278,7 +278,11 @@ impl KuiOs {
                     wheel: if active && self.shell.menu.is_none() { wheel } else { 0 },
                 },
             ),
-            WindowKind::Terminal => self.terminal.draw(fb, chrome.body, active && self.shell.menu.is_none(), controls),
+            WindowKind::Terminal => {
+                let scroll = pointed && self.shell.menu.is_none() && !mouse.left
+                    && self.shell.wm.pressed.is_none() && chrome.body.contains(mouse.x, mouse.y);
+                self.terminal.draw(fb, chrome.body, active && self.shell.menu.is_none(), controls, if scroll { wheel } else { 0 });
+            }
             WindowKind::Monitor => {
                 self.draw_console(fb, chrome.body, controls);
                 fb.set_clip(None);
