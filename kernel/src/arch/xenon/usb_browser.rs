@@ -23,6 +23,14 @@ impl Browser {
         }
     }
 
+    pub fn prompt(&self) -> String {
+        if self.media.is_none() {
+            return "xenon $ ".into();
+        }
+        let volume = if self.data { "data" } else { "boot" };
+        format!("{volume}:{} $ ", self.cwd)
+    }
+
     pub fn cancel(&mut self) {
         self.confirmation = None;
     }
