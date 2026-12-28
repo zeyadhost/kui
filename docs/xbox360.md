@@ -183,19 +183,16 @@ Unit tests in [openui-core/tests/xenon.rs](../openui-core/tests/xenon.rs) cover 
 
 ## Running on a physical Xbox 360
 
-You need a console that already boots **XeLL** (e.g. XeLL-Reloaded on a JTAG/RGH console). Nothing is flashed to NAND by this project.
+Use a console that already boots **XeLL**. Extract the Xbox 360 ZIP from the [kui release](https://github.com/zeyadhost/kui/releases/latest) or run `make xenon-package` in a [source checkout](build.md).
 
-1. Run `make xenon-package` (or download the PR's preview assets).
-2. Choose a medium:
-   - **FAT32 USB stick**. Copy `xenon.elf`, `kboot.conf`, `se98.bin` and `artwork.zip` to the root of the first FAT32 partition. The supplied USB entry uses `uda0:/`. If XeLL lists another device, change both prefixes in the configuration. The DVD entry uses `dvd0:/`.
-   - **Flash-ready USB image:** write `kui-xenon-usb.img` to a USB stick with balenaEtcher / Rufus (DD image) / `dd` (erases the stick). It has a standard MBR, a FAT32 LBA (`0x0C`) partition at LBA 2048, and all four files in the root directory. A second 64 MiB FAT32 partition holds KUI_DATA. Plug into Xbox 360 and boot XeLL.
-   - **DVD:** burn `kui-xenon.iso` as an image to DVD-R and boot XeLL — XeLL loads `dvd0:/xenon.elf` automatically (this exact DVD path is tested end-to-end in Xenon).
-   - **TFTP / network:** serve `xenon.elf` as XeLL's boot file over TFTP (XeLL fetches `xenon.elf` over TFTP by default).
-3. Display & controls:
-   - On HDMI or component-HD cables, XeLL typically selects **1280x720**, giving the exact ISO desktop geometry. On VGA it selects **1024x768**, and on composite/SD **640x480** (windows clamp via `fit_rect` just like `KuiOs`). The driver never changes XeLL's negotiated display mode — it draws directly into XeLL's active Xenos framebuffer.
-   - Plug a USB keyboard/mouse and/or connect a wired Xbox 360 controller (or power on a wireless controller paired with the console's internal receiver). Input is polled immediately once the desktop appears.
-   - SMC UART logs (`115200` or SMC debug UART) print `kui 0.5.0 PowerPC64 BE kernel` and `KUI-DESKTOP-PASS` on successful desktop start.
-   - If hardware ever needs a reset, power-cycle the console normally; nothing persistent is modified.
+Choose one boot method.
+
+- **Existing FAT32 USB drive**. Copy `xenon.elf`, `kboot.conf`, `se98.bin` and `artwork.zip` to the root of the first FAT32 partition. If XeLL lists the drive under a name other than `uda0:/`, change both paths in `kboot.conf`.
+- **USB image**. **Flashing erases the entire drive, including any previous kui files.** Write `kui-xenon-usb.img` to a spare USB drive with balenaEtcher or Rufus in DD mode. This option includes a writable 64 MiB `KUI_DATA` partition. Leave the drive connected while kui is running.
+- **DVD**. Burn `kui-xenon.iso` as a disc image onto a DVD-R and insert it before starting XeLL.
+- **TFTP**. If XeLL is configured for network boot, serve `xenon.elf` as its boot file.
+
+Connect a USB keyboard and mouse or an Xbox 360 controller. Start XeLL. The desktop uses the display mode XeLL selected. Open **Start → Run** and type `pulse` to try a local example.
 
 ## Source layout
 
@@ -205,7 +202,7 @@ You need a console that already boots **XeLL** (e.g. XeLL-Reloaded on a JTAG/RGH
 - [kernel/src/ui/mod.rs](../kernel/src/ui/mod.rs), [kernel/src/ui/renderer.rs](../kernel/src/ui/renderer.rs), [kernel/src/ui/native_controls.rs](../kernel/src/ui/native_controls.rs) — shared OpenUI node renderer and extracted `NativeControls` (x86-only items gated so `ui/` compiles cleanly on both architectures without touching x86 behavior).
 - [kernel/src/arch/xenon/entry.S](../kernel/src/arch/xenon/entry.S), [kernel/linker-xenon.ld](../kernel/linker-xenon.ld) — entry/handoff/MSR setup and ELF layout.
 - [kernel/src/arch/xenon/mod.rs](../kernel/src/arch/xenon/mod.rs) — boot orchestration, QEMU reference mailbox runner, live interactive desktop loop, and SMC power actions.
-- [kernel/src/arch/xenon/shell.rs](../kernel/src/arch/xenon/shell.rs) — console services, System tabs, Terminal, Event Recorder, OpenUI app host and deterministic reference script. The [shared desktop](../README.md#where-to-change-shared-behavior) owns window policy, Start, Run and the taskbar.
+- [kernel/src/arch/xenon/shell.rs](../kernel/src/arch/xenon/shell.rs) — console services, System tabs, Terminal, Event Recorder, OpenUI app host and deterministic reference script. The [shared desktop](architecture.md#shared-code) owns window policy, Start, Run and the taskbar.
 - [kernel/src/arch/xenon/xenos.rs](../kernel/src/arch/xenon/xenos.rs), [mm.rs](../kernel/src/arch/xenon/mm.rs), [fdt.rs](../kernel/src/arch/xenon/fdt.rs), [timebase.rs](../kernel/src/arch/xenon/timebase.rs), [uart.rs](../kernel/src/arch/xenon/uart.rs) — platform primitives.
 - [kernel/src/arch/xenon/ohci.rs](../kernel/src/arch/xenon/ohci.rs), [ehci.rs](../kernel/src/arch/xenon/ehci.rs), [ehci_hw.rs](../kernel/src/arch/xenon/ehci_hw.rs), [usb_desc.rs](../kernel/src/arch/xenon/usb_desc.rs), [usb_hid.rs](../kernel/src/arch/xenon/usb_hid.rs), [usb_disk.rs](../kernel/src/arch/xenon/usb_disk.rs), [wifi.rs](../kernel/src/arch/xenon/wifi.rs), [wifi_net.rs](../kernel/src/arch/xenon/wifi_net.rs), [wpa2.rs](../kernel/src/arch/xenon/wpa2.rs), [crypto.rs](../kernel/src/arch/xenon/crypto.rs), [net.rs](../kernel/src/arch/xenon/net.rs), [http.rs](../kernel/src/arch/xenon/http.rs), [sound.rs](../kernel/src/arch/xenon/sound.rs) — USB OHCI and EHCI stacks, HID/Xbox controller decoders, USB disk access with isolated FAT32 writes, Marvell 88W8786U Wi-Fi bring-up, WPA2 association and IPv4/TCP/HTTP networking, and non-blocking audio synthesizer.
 - [scripts/build-xenon.sh](../scripts/build-xenon.sh), [scripts/check-xenon.py](../scripts/check-xenon.py), [scripts/package-xenon.py](../scripts/package-xenon.py) — build, verification, and USB/DVD packaging.
