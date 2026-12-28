@@ -101,3 +101,19 @@ fn rejects_malformed_or_unsafe_images() {
         assert!(Image::load(&b).is_err(), "offset {at}, value {v}");
     }
 }
+
+#[test]
+fn syscall_strings_check_each_page_and_stop_before_the_guard() {
+    let mut image = Image::load(&executable()).unwrap();
+    let end = BASE + 2 * PAGE;
+    image
+        .buffer(end - 4, 4, true)
+        .unwrap()
+        .copy_from_slice(b"ok!\0");
+    assert_eq!(image.c_string(end - 4, 3), Ok("ok!"));
+    assert_eq!(image.c_string(end - 4, 2), Err(-36));
+    image.buffer(end - 1, 1, true).unwrap()[0] = 1;
+    assert_eq!(image.c_string(end - 4, 10), Err(-14));
+    assert_eq!(image.c_string(usize::MAX, 10), Err(-14));
+    assert_eq!(image.c_string(BASE - 1, 10), Err(-14));
+}

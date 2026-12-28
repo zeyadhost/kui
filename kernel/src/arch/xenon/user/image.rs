@@ -121,6 +121,21 @@ impl Image {
         unsafe { core::slice::from_raw_parts_mut(self.pages.as_mut_ptr().cast(), PAGES * PAGE) }
     }
 
+    // Stop at the first NUL even if the following page is unmapped.
+    pub fn c_string(&mut self, addr: usize, max: usize) -> Result<&str, i64> {
+        let mut offset = 0;
+        while offset <= max {
+            let p = addr.checked_add(offset).ok_or(-14)?;
+            let n = (PAGE - p % PAGE).min(max + 1 - offset);
+            if let Some(end) = self.buffer(p, n, false)?.iter().position(|b| *b == 0) {
+                return core::str::from_utf8(self.buffer(addr, offset + end, false)?)
+                    .map_err(|_| -22);
+            }
+            offset += n;
+        }
+        Err(-36)
+    }
+
     pub fn buffer(&mut self, addr: usize, n: usize, write: bool) -> Result<&mut [u8], i64> {
         let start = addr.checked_sub(BASE).ok_or(-14)?;
         let end = start.checked_add(n).ok_or(-14)?;
