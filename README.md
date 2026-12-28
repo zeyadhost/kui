@@ -801,6 +801,25 @@ The dynamic ABI supports freestanding programs. Static executables can use musl.
 | IPC | 64 descriptors per table, local scatter/gather I/O, reference-counted pipes, dup/dup2/dup3, per-descriptor close-on-exec, shared append and nonblocking status with fcntl, local stream, datagram and sequenced-packet socket pairs. Private System V queues support typed send/receive and removal. Each process can hold eight queues of up to 16 messages of 1 KiB each. |
 | Signals | Simple handlers with a userspace restorer, interruptible waits, default termination and ignore. Stop and continue work across process groups within a terminal job. Ordinary signals target the same thread group or direct children. Signal masks, pending queries and up to eight nested handlers are supported. Full POSIX signal frames remain unsupported. |
 
+## Build both desktops
+
+From the same checkout on an x86-64 Linux host, install the [Xenon toolchain and packaging tools](docs/xbox360.md) alongside the PC build dependencies. Run `rustup component add rust-src` for the PowerPC standard library build.
+
+- `make all-targets` builds `build/kui.iso`, `build/kui-xenon.elf` and XeLL DVD and USB media under `build/xenon-dist/`.
+- `make check-all` runs repository, x86 desktop, FAT import and kernel checks, compares six PowerPC QEMU frames with the host renderer, runs the USB emulation tests and packages Xenon media. Install QEMU for x86 and PowerPC, ImageMagick, dosfstools, mtools and sfdisk.
+- `make check-xenon-all` adds direct ELF and XeLL boots in the [local Xenon emulator lab](docs/xbox360.md). CI runs the portable QEMU tests.
+
+### Where to change shared behavior
+
+| Concern | Common code | Host responsibilities |
+| --- | --- | --- |
+| Windows, focus and input | [Window manager](kernel/src/ui/wm.rs), [events and HID keys](kernel/src/input.rs) | Compositing, device queues and client size limits |
+| Desktop and apps | [Taskbar](kernel/src/ui/desktop.rs), [Start](kernel/src/ui/launcher.rs), [Run](kernel/src/ui/run.rs), [built-in views](kernel/src/ui/builtins.rs), [OpenUI renderer](kernel/src/ui/renderer.rs) | Installed commands, services, telemetry and app dispatch |
+| Background work and memory | [VM scheduler](kernel/src/vm_tasks.rs), [heap](kernel/src/heap.rs) | Clock, interrupt masking, memory map and native process support |
+| Media and networking | [FAT32 reader](kernel/src/storage/fat32.rs), [Ethernet](kernel/src/net/eth.rs), [IPv4](kernel/src/net/ipv4_wire.rs), [TCP](kernel/src/net/segment.rs) | Device transport, write permissions, network queues and connection policy |
+
+Both builds compile the common source directly. A change there takes effect after rebuilding each target. The [PC host](kernel/src/os/mod.rs) and [Xbox host](kernel/src/arch/xenon/shell.rs) supply different services. Xbox runs the in-kernel console and OpenUI VM. Native process isolation, Linux executables and PTYs are PC-only.
+
 ## Run the checks
 
 Run `make check` for the repository checks. See the [Contributor instructions](AGENTS.md) and [Compact design](DESIGN.md) for Compact controls and colour roles. Use `make icons` with librsvg and ImageMagick to regenerate icons. For the Compact font source and tool versions see [source.json](assets/fonts/compact-ui/source.json) and [pack-ui-font.py](scripts/pack-ui-font.py).

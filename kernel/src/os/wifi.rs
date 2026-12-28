@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! Native desktop-only Wi-Fi controls. Credentials never enter the Run
 //! editor, an OpenUI variable, a window title, or the saved desktop.
+use crate::input::KeyEvent;
 use super::{desktop::NativeControls, KuiOs, WindowKind};
 use crate::{
-    drivers::{pci::PciDevice, ps2::KeyEvent},
+    drivers::pci::PciDevice,
     gfx::{
         controls::{compact, ButtonRole, ControlState},
         Framebuffer, Rect,
@@ -45,7 +46,7 @@ pub(super) struct Panel {
 
 impl KuiOs {
     pub(super) fn wifi_active(&self) -> bool {
-        self.shell
+        self.shell.wm
             .windows
             .iter()
             .rev()

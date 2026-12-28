@@ -723,3 +723,61 @@ fn malformed_and_truncated_frames_never_panic() {
         let _ = stack.drain_events();
     }
 }
+
+#[test]
+fn packet_layouts_preserve_xenon_options_and_checksums() {
+    let mut stack = NetworkStack::new(OUR_MAC, 0x1234);
+    let mut tx = Vec::new();
+    stack.dhcp_start(0, &mut tx);
+    let discover = tx.pop().unwrap();
+    // DHCP has zero identification/flags, and the BOOTP broadcast bit is set.
+    assert_eq!(&discover[18..22], &[0; 4]);
+    assert_eq!(&discover[34..38], &[0, 68, 0, 67]);
+    assert_eq!(&discover[52..54], &[0x80, 0]);
+    assert_eq!(ip_checksum(&discover[14..34]), 0);
+
+    stack.ip = CLIENT_IP;
+    stack.netmask = [255, 255, 255, 0];
+    assert!(stack.start_ping(GW_IP, 1, &mut tx));
+    assert_eq!(
+        tx.pop().unwrap(),
+        make_arp([255; 6], OUR_MAC, 1, OUR_MAC, CLIENT_IP, [0; 6], GW_IP)
+    );
+    let arp = make_arp(OUR_MAC, GW_MAC, 2, GW_MAC, GW_IP, OUR_MAC, CLIENT_IP);
+    stack.on_ethernet(&arp, 2, &mut tx);
+    let ping = tx.pop().unwrap();
+    assert_eq!(&ping[18..22], &[0x12, 0x34, 0x40, 0]);
+    assert_eq!(ip_checksum(&ping[14..34]), 0);
+    assert_eq!(ip_checksum(&ping[34..]), 0);
+    assert_eq!(&ping[42..], &(1u8..=24).collect::<Vec<_>>());
+
+    stack.tcp_connect(GW_IP, 80, 3, &mut tx).unwrap();
+    let syn = tx.pop().unwrap();
+    // This stack sends a plain 20-byte SYN. The PCI client advertises MSS.
+    assert_eq!(syn.len(), 14 + 20 + 20);
+    assert_eq!(&syn[46..48], &[0x50, 0x02]);
+    assert_eq!(tcp_csum(CLIENT_IP, GW_IP, &syn[34..]), 0);
+}
+
+#[test]
+fn vlan_udp_ignores_padding_but_rejects_corrupted_payload() {
+    let mut stack = NetworkStack::new(OUR_MAC, 42);
+    stack.ip = CLIENT_IP;
+    let slot = stack.udp_open(4242).unwrap();
+    let mut tx = Vec::new();
+    let mut udp = vec![0, 53, 0x10, 0x92, 0, 11, 0, 0, 1, 2, 3];
+    let mut pseudo = Vec::from(GW_IP);
+    pseudo.extend_from_slice(&CLIENT_IP);
+    pseudo.extend_from_slice(&[0, 17, 0, 11]);
+    pseudo.extend_from_slice(&udp);
+    put_be16(&mut udp, 6, ip_checksum(&pseudo));
+    udp.extend_from_slice(&[88, 99]);
+    let mut frame = wrap_ip(GW_MAC, OUR_MAC, GW_IP, CLIENT_IP, 17, &udp);
+    frame.splice(12..12, [0x81, 0, 0, 42]);
+    frame.extend_from_slice(&[0; 16]);
+    stack.on_ethernet(&frame, 0, &mut tx);
+    assert_eq!(stack.udp_recv(slot), Some((GW_IP, 53, vec![1, 2, 3])));
+    frame[18 + 20 + 8] ^= 1;
+    stack.on_ethernet(&frame, 1, &mut tx);
+    assert!(stack.udp_recv(slot).is_none());
+}

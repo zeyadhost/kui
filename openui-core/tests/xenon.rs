@@ -1,5 +1,8 @@
 #![allow(dead_code)]
 
+#[path = "../../kernel/src/input.rs"]
+mod input;
+
 #[path = "../../kernel/src/gfx"]
 mod gfx {
     pub mod font;
@@ -493,7 +496,7 @@ fn usb_config_descriptor_walks_interfaces_endpoints_and_guards_bad_lengths() {
 
 #[test]
 fn hid_keyboard_decodes_shift_caps_ctrl_arrows_and_key_edges() {
-    use usb_hid::InputKey::*;
+    use input::KeyEvent::*;
     let mut kbd = usb_hid::KeyboardDecoder::new();
 
     // Press 'a' (0x04): emits 'a' once; holding it emits nothing more.
@@ -552,8 +555,8 @@ fn hid_mouse_and_xbox360_pads_decode_reports_and_map_edges() {
     assert!(p.start && p.dpad_up && p.a && p.lb && !p.b);
     assert_eq!((p.lt, p.rt, p.lx, p.ly), (128, 255, 16384, -16384));
     let keys = usb_hid::map_pad_to_keys(&usb_hid::PadState::default(), &p);
-    assert!(keys.contains(&usb_hid::InputKey::Super));
-    assert!(keys.contains(&usb_hid::InputKey::Up));
+    assert!(keys.contains(&input::KeyEvent::Super));
+    assert!(keys.contains(&input::KeyEvent::Up));
     // Holding the same buttons next poll must not re-fire edge keys.
     assert!(usb_hid::map_pad_to_keys(&p, &p).is_empty());
 
@@ -575,7 +578,8 @@ fn hid_mouse_and_xbox360_pads_decode_reports_and_map_edges() {
 
 #[test]
 fn wireless_pad_retains_motion_and_emits_start_only_on_press() {
-    use usb_hid::{InputKey, PadInput};
+    use input::KeyEvent;
+    use usb_hid::PadInput;
     let mut pad = PadInput::default();
     let mut keys = Vec::new();
     let report = [
@@ -590,12 +594,12 @@ fn wireless_pad_retains_motion_and_emits_start_only_on_press() {
     assert!(held.start && held.a);
     assert_eq!(pad.motion(100), (0, 0));
     assert_eq!(pad.motion(110), (16, 16));
-    assert_eq!(keys, [InputKey::Super]);
+    assert_eq!(keys, [KeyEvent::Super]);
     pad.feed(&[8, 0x40], true, &mut keys);
     assert!(pad.state.is_none());
     assert_eq!(pad.motion(112), (0, 0));
     pad.feed(&report, true, &mut keys);
-    assert_eq!(keys, [InputKey::Super, InputKey::Super]);
+    assert_eq!(keys, [KeyEvent::Super, KeyEvent::Super]);
 }
 
 #[test]

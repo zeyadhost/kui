@@ -20,7 +20,7 @@ use openui_core::parser::StreamingParser;
 use openui_core::themes::{ThemeDefinition, ThemeHistory};
 use openui_core::vm::{HostCall, KuiVm};
 use openui_core::widgets::{WidgetCommand, WidgetRegistry};
-use super::vm_tasks::{Edit, Scheduler};
+use crate::vm_tasks::{Edit, Scheduler};
 use openui_core::Value;
 
 use super::desktop_store::{DesktopSave, DesktopStore, DesktopView, SetupUndo};
@@ -105,12 +105,8 @@ pub(super) enum NativeCanvas {
 
 pub(super) struct OsWindow {
     pub file_view: Option<super::files::FileView>,
-    pub id: usize,
+    pub frame: crate::ui::wm::Frame,
     pub kind: WindowKind,
-    pub title: String,
-    pub rect: Rect,
-    pub restore_rect: Option<Rect>,
-    pub minimized: bool,
     pub parser: StreamingParser,
     pub runtime: Runtime,
     pub raw_source: String,
@@ -122,7 +118,6 @@ pub(super) struct OsWindow {
     pub review: Option<Review>,
     pub outcome: Outcome,
     pub widget_preview: Option<String>,
-    pub pinned_name: Option<String>,
     pub installed_id: Option<String>,
     pub edit_app: Option<String>,
     pub expect_control: bool,
@@ -134,16 +129,23 @@ pub(super) struct OsWindow {
     pub native_canvas: Option<NativeCanvas>,
 }
 
+impl core::ops::Deref for OsWindow {
+    type Target = crate::ui::wm::Frame;
+    fn deref(&self) -> &Self::Target { &self.frame }
+}
+impl core::ops::DerefMut for OsWindow {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.frame }
+}
+impl crate::ui::wm::Window for OsWindow {
+    fn is_run(&self) -> bool { self.kind == WindowKind::Run }
+}
+
 impl OsWindow {
     pub fn new(id: usize, kind: WindowKind, title: &str, rect: Rect) -> Self {
         Self {
-            id,
-            file_view: None,
+            frame: crate::ui::wm::Frame::new(id, title, rect),
             kind,
-            title: title.into(),
-            rect,
-            restore_rect: None,
-            minimized: false,
+            file_view: None,
             parser: StreamingParser::new(),
             runtime: Runtime::new(),
             raw_source: String::new(),
@@ -154,7 +156,6 @@ impl OsWindow {
             review: None,
             outcome: Outcome::None,
             widget_preview: None,
-            pinned_name: None,
             installed_id: None,
             edit_app: None,
             expect_control: false,
@@ -220,7 +221,7 @@ impl OsWindow {
 
     pub(super) fn ensure_review_space(&mut self, area: Rect) {
         if self.review.is_some() {
-            let rect = self.restore_rect.as_mut().unwrap_or(&mut self.rect);
+            let rect = self.frame.restore_rect.as_mut().unwrap_or(&mut self.frame.rect);
             rect.w = rect.w.max(super::mutations::MIN_WIDTH).min(area.w);
             rect.h = (rect.h + super::mutations::HEIGHT).max(super::mutations::MIN_HEIGHT).min(area.h);
             rect.x = rect.x.clamp(0, area.w - rect.w);

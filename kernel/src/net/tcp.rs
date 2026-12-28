@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::arch::pic_pit::{ticks, uptime_ms};
-use crate::net::ipv4::{checksum_finish, checksum_partial, pseudo_header_sum, IP_PROTO_TCP};
+use crate::net::ipv4::IP_PROTO_TCP;
 
 pub const TCP_FIN: u8 = 0x01;
 pub const TCP_SYN: u8 = 0x02;
@@ -20,51 +20,6 @@ const TCP_MAX_RESPONSE_BYTES: usize = 65536;
 const TCP_IDLE_DONE_MS: u64 = 350;
 
 static ISN_COUNTER: AtomicU32 = AtomicU32::new(0x1357_2468);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TcpHeader {
-    pub src_port: u16,
-    pub dst_port: u16,
-    pub seq: u32,
-    pub ack: u32,
-    pub data_offset: u8,
-    pub flags: u8,
-    pub window: u16,
-    pub checksum: u16,
-}
-
-/// Parses a TCP segment and returns `(header, payload)`.
-pub fn parse_tcp(data: &[u8]) -> Option<(TcpHeader, &[u8])> {
-    if data.len() < 20 {
-        return None;
-    }
-    let src_port = u16::from_be_bytes([data[0], data[1]]);
-    let dst_port = u16::from_be_bytes([data[2], data[3]]);
-    let seq = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-    let ack = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
-    let data_offset = data[12] >> 4;
-    let header_len = (data_offset as usize) * 4;
-    if header_len < 20 || header_len > data.len() {
-        return None;
-    }
-    let flags = data[13];
-    let window = u16::from_be_bytes([data[14], data[15]]);
-    let checksum = u16::from_be_bytes([data[16], data[17]]);
-
-    Some((
-        TcpHeader {
-            src_port,
-            dst_port,
-            seq,
-            ack,
-            data_offset,
-            flags,
-            window,
-            checksum,
-        },
-        &data[header_len..],
-    ))
-}
 
 /// Builds a TCP segment with a complete IPv4 pseudo-header checksum.
 /// Automatically attaches an MSS=1460 option on SYN segments.
@@ -80,35 +35,10 @@ pub fn build_tcp(
     window: u16,
     payload: &[u8],
 ) -> Vec<u8> {
-    let include_mss = (flags & TCP_SYN) != 0;
-    let header_len = if include_mss { 24usize } else { 20usize };
-    let data_offset_words = (header_len / 4) as u8;
-    let total_len = (header_len + payload.len()) as u16;
-
-    let mut seg = Vec::with_capacity(total_len as usize);
-    seg.extend_from_slice(&src_port.to_be_bytes());
-    seg.extend_from_slice(&dst_port.to_be_bytes());
-    seg.extend_from_slice(&seq.to_be_bytes());
-    seg.extend_from_slice(&ack.to_be_bytes());
-    seg.push(data_offset_words << 4);
-    seg.push(flags);
-    seg.extend_from_slice(&window.to_be_bytes());
-    seg.extend_from_slice(&0u16.to_be_bytes()); // checksum placeholder
-    seg.extend_from_slice(&0u16.to_be_bytes()); // urgent pointer
-
-    if include_mss {
-        // TCP Option: Kind=2 (MSS), Length=4, Value=1460 (0x05B4)
-        seg.extend_from_slice(&[0x02, 0x04, 0x05, 0xB4]);
-    }
-
-    seg.extend_from_slice(payload);
-
-    let pseudo = pseudo_header_sum(src_ip, dst_ip, IP_PROTO_TCP, total_len);
-    let csum = checksum_finish(checksum_partial(pseudo, &seg));
-    let csum_bytes = csum.to_be_bytes();
-    seg[16] = csum_bytes[0];
-    seg[17] = csum_bytes[1];
-    seg
+    let mss = (flags & TCP_SYN != 0).then_some(1460);
+    super::segment::build_segment(
+        src_ip, dst_ip, src_port, dst_port, seq, ack, flags, window, mss, payload,
+    )
 }
 
 /// Performs a full RFC-793 TCP client exchange:

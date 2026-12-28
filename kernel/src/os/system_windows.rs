@@ -6,8 +6,8 @@ use crate::{
     arch::{pic_pit, smp},
     drivers::{battery, power, touchpad},
     gfx::{
-        controls::{compact, dialog_actions, gateway_footer, ButtonRole, ControlStyle},
-        icons::{draw_icon_32, symbol_16, symbol_32, IconKind},
+        controls::{compact, gateway_footer, ButtonRole, ControlStyle},
+        icons::{draw_icon_32, symbol_32, IconKind},
         Framebuffer, Rect,
     },
     mm::allocator,
@@ -17,7 +17,7 @@ use crate::{
 impl KuiOs {
     pub(super) fn active_power_window(&self) -> Option<(usize, power::Action)> {
         let window = self
-            .shell
+            .shell.wm
             .windows
             .iter()
             .rev()
@@ -215,47 +215,13 @@ impl KuiOs {
         action: power::Action,
         controls: &mut NativeControls<'_>,
     ) {
-        let p = controls.style.palette;
         let enabled = action.available();
-        let text = if let Some(error) = self.shell.power_error {
-            error
-        } else if !enabled {
-            "ACPI shutdown is unavailable on this machine."
-        } else {
-            match action {
-                power::Action::Shutdown => "Shut down this computer?",
-                power::Action::Restart => "Restart this computer?",
-            }
+        let error = self.shell.power_error.or_else(|| (!enabled).then_some("ACPI shutdown is unavailable on this machine."));
+        let question = match action {
+            power::Action::Shutdown => "Shut down this computer?",
+            power::Action::Restart => "Restart this computer?",
         };
-        let compact = controls.style.is_compact();
-        let failed = self.shell.power_error.is_some() || !enabled;
-        let x = if compact { compact::DIALOG_PAD } else { 14 };
-        let mut offset = x;
-        if compact && failed {
-            symbol_16(fb, body.x + x, body.y + 12, IconKind::Error, p.err);
-            offset += 20;
-        }
-        fb.draw_text_clipped(body.x + offset, body.y + 12, body.w - offset - x, text,
-            if compact && failed { p.err } else { p.text }, compact);
-        if enabled && self.shell.power_error.is_none() {
-            fb.draw_text(
-                body.x + x,
-                body.y + 34,
-                "Press Y to confirm or Esc to cancel.",
-                p.text,
-                false,
-            );
-        }
-        let [confirm, cancel] = if compact {
-            let y = body.y + body.h - compact::ACTION_HEIGHT - 4;
-            dialog_actions(Rect::new(body.x + x, y, body.w - 2 * x, compact::ACTION_HEIGHT))
-        } else {
-            let confirm = Rect::new(body.x + body.w - 249, body.y + body.h - 32, 114, 25);
-            [confirm, Rect::new(body.x + body.w - 126, confirm.y, 112, 25)]
-        };
-        controls.button(fb, confirm, action.label(), "confirm", ButtonRole::Destructive,
-            enabled.then_some(HitKind::ConfirmPower));
-        controls.button(fb, cancel, "Cancel", "cancel", ButtonRole::Primary, Some(HitKind::Close));
+        controls.power_dialog(fb, body, action.label(), question, enabled, error);
     }
 }
 

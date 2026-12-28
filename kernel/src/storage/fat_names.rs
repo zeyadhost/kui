@@ -1,20 +1,20 @@
 //! FAT directory names shared by the read-only import and Xenon readers.
 use alloc::{string::String, vec::Vec};
 
-pub(super) fn word(b: &[u8], n: usize) -> u16 {
+pub(crate) fn word(b: &[u8], n: usize) -> u16 {
     u16::from_le_bytes([b[n], b[n + 1]])
 }
 
 // Long entries precede the alias in reverse ordinal order. Trust them only
 // when the complete chain is present and its checksum matches the alias.
 #[derive(Default)]
-pub(super) struct LongName<const SLOTS: u8> {
+pub(crate) struct LongName<const SLOTS: u8> {
     expected: u8,
     checksum: u8,
     units: Vec<u16>,
 }
 impl<const SLOTS: u8> LongName<SLOTS> {
-    pub(super) fn part(&mut self, e: &[u8]) {
+    pub(crate) fn part(&mut self, e: &[u8]) {
         let ordinal = e[0] & 0x3f;
         if e[0] & 0x40 != 0 && (1..=SLOTS).contains(&ordinal) {
             self.expected = ordinal;
@@ -39,7 +39,7 @@ impl<const SLOTS: u8> LongName<SLOTS> {
             self.units[self.expected as usize * 13 + i] = word(e, offset);
         }
     }
-    pub(super) fn finish(self, item: &[u8]) -> Option<String> {
+    pub(crate) fn finish(self, item: &[u8]) -> Option<String> {
         let checksum = item[..11]
             .iter()
             .fold(0u8, |c, &b| c.rotate_right(1).wrapping_add(b));
@@ -66,7 +66,7 @@ fn valid(name: &str) -> bool {
             .chars()
             .any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
 }
-pub(super) fn short_name(item: &[u8]) -> Option<String> {
+pub(crate) fn short_name(item: &[u8]) -> Option<String> {
     let short = core::str::from_utf8(&item[..11]).ok()?;
     if !short.is_ascii() {
         return None;

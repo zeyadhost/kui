@@ -34,3 +34,7 @@ test = true
 [[example]]
 name = "openui-check"
 test = true
+
+[[example]]
+name = "xenon-host-ref"
+path = "../scripts/xenon-host-ref.rs"

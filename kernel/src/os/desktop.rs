@@ -1,26 +1,27 @@
 //! Desktop shell painting. Hit tests use the same rectangles as the painted controls.
+use crate::input::MouseState;
 
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
+use crate::ui::builtins::{self, Shortcut};
 use alloc::vec::Vec;
 
 use openui_core::apps::{LINUX_TOOL_ID, STOPWATCH_ID, WATCH_ID};
 use openui_core::system_change::SystemChange;
 
 use super::launcher::DEMOS;
-use super::{state::WindowKind, KuiOs, RunFeedback, KERNEL_APP};
+use super::{state::WindowKind, KuiOs, KERNEL_APP};
 use crate::arch::pic_pit;
-use crate::drivers::{battery, pcspeaker, ps2::MouseState, rtc};
-use crate::gfx::controls::{Bevel, compact, dialog_actions, trailing_action, ButtonRole, ControlInput, ControlStyle};
+use crate::drivers::{battery, pcspeaker, rtc};
+use crate::gfx::controls::{Bevel, compact, dialog_actions, trailing_action, ButtonRole, ControlStyle};
 use crate::gfx::font::{CHAR_H, CHAR_W};
-use crate::gfx::icons::{self, draw_icon_16, draw_icon_32, IconKind};
+use crate::ui::desktop::{pane_label, TaskLayout};
+use crate::gfx::icons::{self, draw_icon_32, IconKind};
 use crate::gfx::win95::{
-    draw_resize_grip, draw_window_frame,
-    CaptionInput, ChromeStyle, Win95Palette, WindowChromeRects, WindowFooter,
+    draw_resize_grip,
+    ChromeStyle, Win95Palette, WindowChromeRects, WindowFooter,
 };
 use crate::gfx::{Framebuffer, Rect};
-use crate::ui::text_edit::paint_field;
 use crate::ui::renderer::{estimate_height, render_node, HitKind, HitTarget, RenderCtx};
 
 pub(super) struct WindowView {
@@ -29,40 +30,7 @@ pub(super) struct WindowView {
     pub hits: Vec<HitTarget>,
 }
 
-pub(super) fn app_icon(name: &str) -> IconKind {
-    let name = name.to_ascii_lowercase();
-    if name.contains("linux") || name == "text tools" {
-        IconKind::Linux
-    } else if name.contains("event") {
-        IconKind::Events
-    } else if ["stopwatch", "rescue"].iter().any(|key| name.contains(key)) {
-        IconKind::Stopwatch
-    } else if ["network", "offline"].iter().any(|key| name.contains(key)) {
-        IconKind::Watch
-    } else if ["terminal", "console"].iter().any(|key| name.contains(key)) {
-        IconKind::Console
-    } else if ["synth", "audio", "speaker", "mixer"]
-        .iter()
-        .any(|key| name.contains(key))
-    {
-        IconKind::Synth
-    } else if ["plasma", "shader", "canvas", "vm"]
-        .iter()
-        .any(|key| name.contains(key))
-    {
-        IconKind::Shader
-    } else if ["theme", "palette"].iter().any(|key| name.contains(key)) {
-        IconKind::Theme
-    } else if ["kernel", "system", "hardware", "inspector", "monitor", "about"]
-        .iter()
-        .any(|key| name.contains(key))
-    {
-        IconKind::Computer
-    } else {
-        IconKind::App
-    }
-}
-
+pub(super) use crate::ui::desktop::app_icon;
 pub(super) fn compact_app_icon(label: &str, fallback: IconKind) -> IconKind {
     use IconKind::*;
     match label.to_ascii_lowercase().as_str() {
@@ -160,17 +128,6 @@ fn counter_pane(fb: &mut Framebuffer, r: Rect, label: &str, style: ChromeStyle, 
     }
 }
 
-fn pane_label(fb: &mut Framebuffer, r: Rect, label: &str, pal: &Win95Palette) {
-    fb.draw_text_clipped(
-        r.x + 5,
-        r.y + (r.h - CHAR_H) / 2,
-        r.w - 10,
-        label,
-        pal.text,
-        false,
-    );
-}
-
 pub(super) use crate::ui::native_controls::NativeControls;
 
 impl NativeControls<'_> {
@@ -238,9 +195,9 @@ impl KuiOs {
         pointed: bool,
     ) -> WindowView {
         // Do not let a palette supplied by the same reply hide native consent.
-        let trusted = self.shell.windows[index].review.is_some() || matches!(self.shell.windows[index].kind, WindowKind::Wat | WindowKind::Reddit | WindowKind::Desk(_));
+        let trusted = self.shell.wm.windows[index].review.is_some() || matches!(self.shell.wm.windows[index].kind, WindowKind::Wat | WindowKind::Reddit | WindowKind::Desk(_));
         #[cfg(feature = "lab-https")]
-        let trusted = trusted || self.shell.windows[index].kind == WindowKind::Wifi;
+        let trusted = trusted || self.shell.wm.windows[index].kind == WindowKind::Wifi;
         let base = if trusted {
             Win95Palette::default()
         } else {
@@ -250,59 +207,27 @@ impl KuiOs {
         let controls = ControlStyle::new(style, base);
         let p = controls.palette;
         let chrome_p = style.palette(base);
-        let win = &self.shell.windows[index];
+        let win = &self.shell.wm.windows[index];
         let id = win.id;
-        let press = self.shell.pressed
-            .filter(|(w, _, _)| *w == id && pointed)
-            .map(|(_, x, y)| (x, y));
-        let borderless_surface = win.borderless && matches!(win.kind, WindowKind::Surface(_));
-        let chrome = if borderless_surface {
-            let zero = Rect::new(0, 0, 0, 0);
-            WindowChromeRects {
-                titlebar: zero,
-                body: win.rect,
-                statusbar: zero,
-                btn_min: zero,
-                btn_max: zero,
-                btn_close: zero,
-                resize_grip: None,
-            }
-        } else {
-            draw_window_frame(
-                fb,
-                win.rect,
-                &win.title,
-                window_icon(style, win),
-                active,
-                win.restore_rect.is_some(),
-                win.streaming,
-                match win.kind {
-                    WindowKind::Surface(_) | WindowKind::Terminal | WindowKind::Files | WindowKind::Viewer(_) => WindowFooter::ResizeOnly,
-                    #[cfg(feature = "lab-https")]
-                    WindowKind::Wifi => WindowFooter::None,
-                    WindowKind::About | WindowKind::Wat | WindowKind::Desk(_) | WindowKind::Reddit => WindowFooter::None,
-                    WindowKind::Run | WindowKind::Power(_) | WindowKind::Gateway
-                        if controls.is_compact() => WindowFooter::ResizeOnly,
-                    _ => WindowFooter::Status,
-                },
-                style,
-                &base,
-                CaptionInput {
-                    pointer: pointed.then_some((mouse.x, mouse.y)),
-                    press: press.filter(|_| mouse.left),
-                    button_down: mouse.left,
-                },
-            )
+        let focus = win.focused_control(&self.shell.wm.control_focus, active, self.shell.menu.is_some());
+        let input = self.shell.wm.controls(win, mouse, pointed, focus);
+        let borderless = win.borderless && matches!(win.kind, WindowKind::Surface(_));
+        let footer = match win.kind {
+            WindowKind::Surface(_) | WindowKind::Terminal | WindowKind::Files | WindowKind::Viewer(_) => WindowFooter::ResizeOnly,
+            #[cfg(feature = "lab-https")]
+            WindowKind::Wifi => WindowFooter::None,
+            WindowKind::About | WindowKind::Wat | WindowKind::Desk(_) | WindowKind::Reddit => WindowFooter::None,
+            WindowKind::Run | WindowKind::Power(_) | WindowKind::Gateway
+                if controls.is_compact() => WindowFooter::ResizeOnly,
+            _ => WindowFooter::Status,
         };
+        let chrome = win.draw(fb, window_icon(style, win), active, win.streaming,
+            (!borderless).then_some(footer), style, &base, input);
         let status = chrome.statusbar;
         let status_button_h = if controls.is_compact() { 18 } else { 16 };
-        let pointer = pointed.then_some((mouse.x, mouse.y));
-        let focus = self.shell.control_focus.as_ref()
-            .filter(|(window, _)| *window == id && active && self.shell.menu.is_none())
-            .map(|(_, key)| key.as_str());
         let mut native = NativeControls {
             style: controls,
-            input: ControlInput { pointer, press, down: mouse.left, focus },
+            input,
             hits: Vec::new(),
         };
         let grip_space = chrome.resize_grip.map_or(0, |rect| rect.w);
@@ -324,8 +249,8 @@ impl KuiOs {
             WindowKind::Wifi => self.wifi.draw(fb, chrome.body, &mut native, active),
             WindowKind::Desk(tool) => {
                 let app = &mut self.desks[tool.slot()];
-                app.draw(fb, chrome.body, &mut native, active, &mut self.shell.windows[index]);
-                if let Some(review) = &self.shell.windows[index].review {
+                app.draw(fb, chrome.body, &mut native, active, &mut self.shell.wm.windows[index]);
+                if let Some(review) = &self.shell.wm.windows[index].review {
                     native.hits.clear();
                     let h = super::mutations::HEIGHT;
                     let panel = Rect::new(chrome.body.x, chrome.body.y + chrome.body.h - h, chrome.body.w, h);
@@ -347,7 +272,7 @@ impl KuiOs {
                     teal: (controls.is_compact() && base == Win95Palette::default()).then_some(p.face),
                     focused: active && self.shell.menu.is_none(),
                     pointer: pointed.then_some(mouse),
-                    press: self.shell.pressed
+                    press: self.shell.wm.pressed
                         .filter(|(window, _, _)| *window == id && mouse.left)
                         .map(|(_, x, y)| (x, y)),
                     wheel: if active && self.shell.menu.is_none() { wheel } else { 0 },
@@ -519,24 +444,24 @@ impl KuiOs {
                 let result = if partial {
                     Ok(None)
                 } else {
-                    self.shell.windows[index].evaluate(&mut self.state).map(|r| r.root)
+                    self.shell.wm.windows[index].evaluate(&mut self.state).map(|r| r.root)
                 };
                 if let Ok(Some(root)) = &result {
-                    let win = &self.shell.windows[index];
+                    let win = &self.shell.wm.windows[index];
                     if win.fit_content && !streaming && win.restore_rect.is_none() {
                         let height = estimate_height(root, body.w, fb.text_face()) + win.rect.h - body.h + 4;
                         let minimum = if reviewing { super::mutations::MIN_HEIGHT } else { 96 };
                         let fitted = Rect::new(win.rect.x, win.rect.y, win.rect.w, height.max(minimum));
-                        self.shell.windows[index].rect = if win.auto_place {
+                        self.shell.wm.windows[index].rect = if win.auto_place {
                             self.place_app(fitted)
                         } else {
                             self.fit_rect(fitted)
                         };
-                        self.shell.windows[index].fit_content = false;
+                        self.shell.wm.windows[index].fit_content = false;
                     }
                 }
                 let root = if partial {
-                    self.shell.windows[index].stream_root.as_ref()
+                    self.shell.wm.windows[index].stream_root.as_ref()
                 } else {
                     result.as_ref().ok().and_then(Option::as_ref)
                 };
@@ -551,10 +476,10 @@ impl KuiOs {
                         // Never resolve a Canvas by name in a failed preview,
                         // even if another program later replaces the module.
                         modules: (!partial).then_some(&mut self.state.modules),
-                        active_tabs: &self.shell.active_tabs,
+                        active_tabs: &self.shell.wm.active_tabs,
                         ticks: pic_pit::ticks() as u32,
                         window_id: id,
-                        focused_text: self.shell.text_focus.as_ref()
+                        focused_text: self.shell.wm.text_focus.as_ref()
                             .filter(|(window, _)| *window == id && active && self.shell.menu.is_none())
                             .map(|(_, name)| (name.as_str(), &self.shell.text_edit)),
                     };
@@ -575,7 +500,7 @@ impl KuiOs {
                     native.hits.clear();
                 }
                 let mut review_hint = None;
-                if let Some(review) = &self.shell.windows[index].review {
+                if let Some(review) = &self.shell.wm.windows[index].review {
                     // Only native review controls receive input while the tree is a preview.
                     native.hits.clear();
                     fb.set_clip(Some(chrome.body));
@@ -650,7 +575,7 @@ impl KuiOs {
                         (classic_button.x - status.x - 4).max(40)
                     };
                     let pane = Rect::new(status.x, status.y, text_width, status.h);
-                    let notice = self.shell.windows[index].runtime.tool_notice();
+                    let notice = self.shell.wm.windows[index].runtime.tool_notice();
                     let label = if let Some(notice) = notice.as_deref() {
                         notice
                     } else if streaming {
@@ -679,11 +604,7 @@ impl KuiOs {
     }
 
     pub(super) fn desktop_icons(&mut self, fb: &mut Framebuffer, mouse: MouseState, click: bool) {
-        let mut entries = vec![
-            (String::from(KERNEL_APP), String::from("System"), IconKind::Computer),
-            ("run".into(), "Run".into(), IconKind::RunPrompt),
-            ("openui".into(), "OpenUI".into(), IconKind::OpenUi),
-        ];
+        let mut entries = builtins::shortcuts();
         for name in self.apps() {
             if name != KERNEL_APP {
                 let icon = self
@@ -691,106 +612,25 @@ impl KuiOs {
                     .get(&name)
                     .copied()
                     .unwrap_or_else(|| app_icon(&name));
-                let label = self.app_title(&name).into();
-                entries.push((name, label, icon));
+                let label = String::from(self.app_title(&name));
+                let icon = if self.chrome_style == ChromeStyle::Compact { compact_app_icon(&label, icon) } else { icon };
+                entries.push((Shortcut::App(name), label, icon));
             }
         }
-        let compact = self.chrome_style == ChromeStyle::Compact;
         let p = self.chrome_style.palette(self.palette());
         let controls = ControlStyle::new(self.chrome_style,p);
         let ink = controls.legible(p.text,p.desktop);
-        let pitch = if compact && entries.iter().all(|(_,t,_)| fb.text_width(t,false)<=94) { compact::SHORTCUT_PITCH } else { 76 };
-        let rows = ((self.area.h - 12) / pitch).max(1);
-        for (i, (name, label, icon)) in entries.into_iter().enumerate() {
-            let x = 4 + i as i32 / rows * 100;
-            let y = (if compact {12} else {10}) + i as i32 % rows * pitch;
-            let cell = Rect::new(x,y-4,96,pitch);
-            let over = cell.contains(mouse.x,mouse.y);
-            if compact {
-                icons::symbol_32(fb, x + 32, y, compact_app_icon(&label, icon), ink);
-            } else {
-                draw_icon_32(fb, x + 32, y, icon);
-            }
-            let mut remaining = label.as_str();
-            for line in 0..2 {
-                if remaining.is_empty() {
-                    break;
-                }
-                let width = if self.chrome_style == ChromeStyle::Compact {
-                    let fit = fb.text_face().fitting_prefix(remaining, 94, false);
-                    if fit < remaining.len() {
-                        remaining[..fit].rfind(' ').filter(|&n| n > 0).unwrap_or(fit)
-                    } else {
-                        fit
-                    }
-                } else {
-                    let first = remaining.char_indices().nth(12).map_or(remaining.len(), |(i, _)| i);
-                    if remaining.is_ascii() && remaining.len() > 12 {
-                        remaining[..=first].rfind(' ').filter(|&n| n > 0).unwrap_or(first)
-                    } else {
-                        first
-                    }
-                };
-                let (text, rest) = remaining.split_at(width);
-                remaining = rest.trim_start();
-                let tx = x + (96 - fb.text_width(text, false)) / 2;
-                let ty = y + (if compact {36} else {35}) + line * CHAR_H;
-                if compact && over {
-                    fb.fill_rect(tx-1,ty,fb.text_width(text,false)+2,CHAR_H,
-                        if mouse.left { controls.press() } else { controls.hover() });
-                }
-                if !compact {
-                    fb.draw_text(tx + 1, ty + 1, text, 0, false);
-                }
-                fb.draw_text(tx, ty, text, if compact { ink } else { 0xFFFFFF }, false);
-            }
-            if click && if compact { over } else { Rect::new(x, y, 96, 68).contains(mouse.x, mouse.y) } {
-                match i {
-                    0 => self.open_app(KERNEL_APP),
-                    1 => self.open_shell(WindowKind::Run),
-                    2 => self.open_shell(WindowKind::Monitor),
-                    _ => self.open_app(&name),
-                }
-            }
+        match builtins::draw_shortcuts(fb, self.area, controls, entries, mouse, click, ink, true) {
+            Some(Shortcut::Run) => self.open_shell(WindowKind::Run),
+            Some(Shortcut::Monitor) => self.open_shell(WindowKind::Monitor),
+            Some(Shortcut::App(name)) => self.open_app(&name),
+            None => {}
         }
     }
 
     fn draw_console(&self, fb: &mut Framebuffer, r: Rect, style: ControlStyle) {
-        style.well(fb, r, if style.is_compact() { style.plot() } else { 0 });
-        let (patch, driver, module, expr, window, normal) = if style.is_compact() {
-            (style.bright(), style.palette.muted, style.bright(), style.bright(), style.palette.text, style.palette.muted)
-        } else {
-            (0xFFFF55, 0xFFAA55, 0x55FFFF, 0x55FF55, 0xAAAAFF, 0xC0C0C0)
-        };
-        let rows = ((r.h - 8) / CHAR_H).max(0) as usize;
-        for (i, line) in self
-            .shell.hud_lines
-            .iter()
-            .skip(self.shell.hud_lines.len().saturating_sub(rows))
-            .enumerate()
-        {
-            let color = if line.contains("KernelPatch") {
-                patch
-            } else if line.contains("HardwareDriver") {
-                driver
-            } else if line.contains("KernelModule") {
-                module
-            } else if line.trim_start().starts_with('$') {
-                expr
-            } else if line.contains("Window") {
-                window
-            } else {
-                normal
-            };
-            fb.draw_mono_text_clipped(
-                r.x + 6,
-                r.y + 4 + i as i32 * CHAR_H,
-                r.w - 12,
-                line,
-                color,
-                false,
-            );
-        }
+        let start = self.shell.hud_lines.len().saturating_sub(builtins::monitor_rows(r));
+        builtins::monitor(fb, r, style, &self.shell.hud_lines[start..]);
     }
 
     fn draw_prompt(
@@ -800,83 +640,16 @@ impl KuiOs {
         active: bool,
         controls: &mut NativeControls<'_>,
     ) {
-        let style = controls.style;
-        let p = style.palette;
-        let pad = if style.is_compact() { compact::DIALOG_PAD } else { 10 };
-        let x0 = r.x + pad;
-        let w = r.w - pad * 2;
-        let mut y = r.y + 8;
-        if style.is_compact() {
-            dialog_icon(fb, x0+2, r.y+16, IconKind::RunPrompt, style);
-            fb.draw_text_clipped(x0+48, r.y+13, w-48, "What should kui build or change?", p.text, true);
-            if self.shell.run_feedback.is_none() {
-                fb.draw_text_clipped(x0+48,r.y+34,w-48,"Describe a tool or enter a command.",p.muted,false);
-            }
-        } else {
-            draw_icon_32(fb, x0, y, IconKind::RunPrompt);
-            fb.draw_text_clipped(x0 + 42, y + 8, w - 42,
-                "Type what you want kui to build or change.", p.text, false);
-        }
-        y += 40;
-
-        let input = if style.is_compact() {
-            Rect::new(x0, r.y+60, w, 26)
-        } else {
-            fb.draw_text(x0, y + 5, "Open:", p.text, false);
-            Rect::new(x0 + 48, y, w - 48, 25)
-        };
-        let mut state = controls.input.state(fb, input, "@input", false);
-        let editing = active && self.shell.prompt_focused
-            && (!style.is_compact() || self.shell.menu.is_none());
-        state.focused |= editing;
-        style.field(fb, input, state);
-        let placeholder = self.shell.prompt_input.is_empty() && !editing;
-        let shown = if placeholder {
-            if style.is_compact() { "" } else { "e.g. a synth, a plasma shader, a clock" }
-        } else {
-            &self.shell.prompt_input
-        };
-        let caret_on = pic_pit::uptime_ms() / 400 % 2 == 0;
-        let view = paint_field(
-            fb, input, shown, if placeholder { p.muted } else { p.text },
-            style.edit_colors(), editing.then_some(&self.shell.prompt_edit), caret_on,
-        );
-        controls.add(fb, input, "@input", HitKind::RunInput(view));
-        let [submit, cancel] = if style.is_compact() {
-            if let Some(feedback) = self.shell.run_feedback {
-                let ty = r.y+34;
-                let (icon, ink, feedback) = match feedback {
-                    RunFeedback::Waiting(text) => (IconKind::Info, p.text, text),
-                    RunFeedback::Error(text) => (IconKind::Error, p.err, text),
-                };
-                icons::symbol_16(fb, x0+48, ty, icon, ink);
-                fb.draw_text_clipped(x0 + 68, ty, w - 68, feedback, ink, false);
-            }
-            let y = r.y + r.h - compact::ACTION_HEIGHT - 14;
-            dialog_actions(Rect::new(x0, y, w, compact::ACTION_HEIGHT))
-        } else {
-            let cancel = Rect::new(x0 + w - 72, y + 35, 72, 24);
-            [Rect::new(cancel.x - 78, cancel.y, 72, 24), cancel]
-        };
-
-        let quick_w = (submit.x - x0 - 12).max(0);
-        let gap = if style.is_compact() { 4 } else { 5 };
-        let each = ((quick_w - gap * 3) / 4).min(if style.is_compact() {83} else {i32::MAX});
-        let demos = &DEMOS[..4];
-        let quick_fit = if style.is_compact() {
-            demos.iter().all(|(label, _, _)| fb.text_width(label, false) + 12 <= each)
-        } else {
-            each >= 48
-        };
-        if quick_fit {
-            for (i, (label, _, _)) in demos.iter().enumerate() {
-                let rect = Rect::new(x0 + i as i32 * (each + gap), submit.y, each, submit.h);
-                controls.button(fb, rect, label, label, ButtonRole::Normal, Some(HitKind::RunExample(i)));
-            }
-        }
-        let can_submit = !style.is_compact() || !self.shell.prompt_input.trim().is_empty();
-        controls.button(fb, submit, if style.is_compact() { "Run" } else { "OK" }, "submit", ButtonRole::Primary, can_submit.then_some(HitKind::RunSubmit));
-        controls.button(fb, cancel, "Cancel", "cancel", ButtonRole::Normal, Some(HitKind::Close));
+        crate::ui::run::Prompt {
+            text: &self.shell.prompt_input,
+            edit: &self.shell.prompt_edit,
+            focused: active && self.shell.wm.prompt_focused,
+            menu_open: self.shell.menu.is_some(),
+            feedback: self.shell.run_feedback.as_ref(),
+            now_ms: pic_pit::uptime_ms() as u64,
+            demos: DEMOS.first_chunk().unwrap(),
+            icon_ink: controls.style.bright(),
+        }.draw(fb, r, controls);
     }
 
     pub(super) fn taskbar(&mut self, fb: &mut Framebuffer, m: MouseState, down: bool, up: bool) {
@@ -884,37 +657,10 @@ impl KuiOs {
         let compact = style == ChromeStyle::Compact;
         let p = style.palette(self.palette());
         let y = self.area.h;
-        let controls = ControlStyle::new(style, p);
-        let start = controls.taskbar_frame(fb, y);
-        let row_y = start.y;
-        let row_h = start.h;
-        let open = self.shell.menu.is_some();
-        let over_start = start.contains(m.x, m.y);
-        if down && compact {
-            self.shell.pressed_start = over_start;
-        }
-        let held = compact && self.shell.pressed_start && m.left && over_start;
-        style.draw_task_button(fb, start, &p, open && !compact, !m.left && over_start, held || (compact && open));
-        let offset = i32::from(open || held);
-        let start_y = start.y + (start.h - CHAR_H) / 2 + offset;
-        if compact {
-            icons::symbol_16(fb, start.x + 6 + offset, start_y, IconKind::KuiLogo, controls.bright());
-        } else {
-            draw_icon_16(fb, start.x + 6 + offset, start_y, IconKind::KuiLogo);
-        }
-        fb.draw_text(
-            start.x + (if compact {31} else {29}) + offset,
-            start_y,
-            "Start",
-            p.text,
-            true,
-        );
-
-        // 6px end margins and gutters, three icons, a two-tone etched rule, and eight clock digits.
         let battery = battery::reading();
-        let tray_width = (if compact {164} else {150}) + if battery.is_some() { 48 } else { 0 };
-        let tray = Rect::new(fb.width - tray_width - if compact {4} else {3}, row_y, tray_width, row_h);
-        let tab_x = if compact {92} else {start.x + start.w + 5};
+        let bar = self.shell.wm.taskbar(fb, y, style, p, m, down, up, self.shell.menu.is_some(), if battery.is_some() { 48 } else { 0 });
+        let (tray, tab_x, over_start) = (bar.tray, bar.tab_x, bar.over_start);
+        let (row_y, row_h) = (tray.y, tray.h);
         let watch_width = if self.state.installed_apps.get(WATCH_ID).is_some() {
             124.min((tray.x - tab_x - 96).max(0))
         } else {
@@ -938,85 +684,15 @@ impl KuiOs {
             style.draw_inset(fb, pane, &p);
             pane_label(fb, pane, &format!("{}: {}", widget.label(), widget.value), &p);
         }
-        let mut ids: Vec<_> = self.shell.windows.iter().map(|w| w.id).collect();
-        ids.sort_unstable();
-        let active = self.active_id();
-        let n = ids.len().max(1) as i64;
-        let space = i64::from((widget_x-tab_x-3).max(0));
-        let edge = |i: usize| if compact {
-            ((i as i64 * space.min(n*154) + n/2)/n) as i32
-        } else { (i as i64 * (space/n).min(156)) as i32 };
-        for (i, id) in ids.into_iter().enumerate() {
-            let r = Rect::new(tab_x+edge(i),row_y,(edge(i+1)-edge(i)-if compact {3} else {2}).max(0),row_h);
-            if r.w == 0 {
-                break;
-            }
-            let Some(win) = self.shell.windows.iter().find(|w| w.id == id) else {
-                continue;
-            };
-            let selected = active == Some(id);
-            let over = r.contains(m.x, m.y);
-            let held = m.left && over && self.shell.pressed_task == Some(id);
-            style.draw_task_button(fb, r, &p, selected, over && !m.left, held);
-            if selected && !compact {
-                for yy in (r.y + 3..r.y + r.h - 3).step_by(2) {
-                    for xx in (r.x + 3 + (yy / 2 % 2)..r.x + r.w - 3).step_by(2) {
-                        fb.put_pixel(xx, yy, p.light);
-                    }
-                }
-            }
-            let icon = window_icon(style, win);
-            let shift = i32::from(compact && (selected || held));
-            let icon_only = compact && r.w < 44;
-            let mut label_x = r.x + 4;
-            if r.w >= 34 || icon_only {
-                let icon_x = if icon_only { r.x + (r.w - 16) / 2 } else { r.x + if compact {6} else {4} };
-                let icon_y = r.y + (r.h - 16) / 2;
-                if compact {
-                    fb.set_clip(Some(r));
-                    icons::symbol_16(fb, icon_x+shift, icon_y+shift, icon, controls.bright());
-                    fb.set_clip(None);
-                } else {
-                    draw_icon_16(fb, icon_x, icon_y, icon);
-                }
-                label_x = r.x + if compact {27+shift} else {23};
-            }
-            if !icon_only {
-                let label_y = if compact { r.y + (r.h - CHAR_H) / 2 + shift } else { r.y + 4 };
-                fb.draw_text_clipped(
-                    label_x,
-                    label_y,
-                    r.x + r.w - label_x - 4 - i32::from(selected),
-                    &win.title,
-                    if compact && win.minimized { p.muted } else { p.text },
-                    selected,
-                );
-            }
-            if down && over {
-                self.shell.pressed_task = Some(id);
-                self.shell.menu = None;
-            } else if up && over && self.shell.pressed_task == Some(id) {
-                if selected {
-                    self.minimize(id);
-                } else {
-                    self.focus(id);
-                }
-                self.shell.menu = None;
-            }
-        }
-        if up {
-            self.shell.pressed_task = None;
+        if self.shell.wm.tasks(fb, &bar, widget_x, TaskLayout::Distributed, |win| window_icon(style, win)) {
+            self.shell.menu = None;
         }
         self.draw_tray(fb, tray, m, down, battery, &p);
         if watch_clicked {
             self.open_installed_app(WATCH_ID);
         }
-        if compact && up && core::mem::take(&mut self.shell.pressed_start) {
-            if over_start {
-                self.toggle_start_pointer();
-            }
-        } else if !compact && down && over_start {
-            self.toggle_start();
+        if bar.toggle {
+            if compact { self.toggle_start_pointer(); } else { self.toggle_start(); }
         }
         if self.shell.menu.is_some() {
             self.draw_start_menu(fb, m, down && !over_start, up);

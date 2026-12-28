@@ -6,7 +6,8 @@ use super::{
     wpa::{Credentials, MAX_PASSPHRASE, PASSPHRASE_ERROR},
     Log, Timer,
 };
-use crate::drivers::ps2::{self, KeyEvent};
+use crate::drivers::ps2;
+use crate::input::KeyEvent;
 use alloc::vec::Vec;
 use core::arch::x86_64::{__cpuid, _rdrand64_step};
 use zeroize::{Zeroize, Zeroizing};

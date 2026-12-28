@@ -30,7 +30,7 @@ use core::panic::PanicInfo;
 use core::ptr;
 use core::sync::atomic::Ordering;
 
-use crate::drivers::ps2::{KeyEvent, MouseState};
+use crate::input::MouseState;
 use crate::gfx::boot_console::BootConsole;
 use crate::gfx::win95::ChromeStyle;
 use crate::gfx::Framebuffer;
@@ -73,37 +73,6 @@ fn panic(info: &PanicInfo) -> ! {
     crate::xenon_println!("KUI-TEST-FAIL");
     write_qemu_status(*b"FAIL", line as u32);
     park_forever();
-}
-
-fn map_input_key(key: usb_hid::InputKey) -> KeyEvent {
-    use usb_hid::InputKey::*;
-    match key {
-        Char(c) => KeyEvent::Char(c),
-        Control(v) => KeyEvent::Control(v),
-        Backspace => KeyEvent::Backspace,
-        Enter => KeyEvent::Enter,
-        Escape => KeyEvent::Escape,
-        Tab => KeyEvent::Tab,
-        Up => KeyEvent::Up,
-        Down => KeyEvent::Down,
-        Left => KeyEvent::Left,
-        Right => KeyEvent::Right,
-        Home => KeyEvent::Home,
-        End => KeyEvent::End,
-        Delete => KeyEvent::Delete,
-        SelectLeft => KeyEvent::SelectLeft,
-        SelectRight => KeyEvent::SelectRight,
-        SelectHome => KeyEvent::SelectHome,
-        SelectEnd => KeyEvent::SelectEnd,
-        SelectAll => KeyEvent::SelectAll,
-        PageUp => KeyEvent::PageUp,
-        F1 => KeyEvent::F1,
-        F2 => KeyEvent::F2,
-        F3 => KeyEvent::F3,
-        PageDown => KeyEvent::PageDown,
-        Super => KeyEvent::Super,
-        F5 => KeyEvent::F5,
-    }
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -283,7 +252,7 @@ fn make_live_hw(
     wifi_text: &str,
     wifi_ready: bool,
 ) -> ShellHardware {
-    let (used_bytes, cap_bytes) = mm::heap_stats_bytes();
+    let (used_bytes, cap_bytes) = crate::heap::stats_bytes();
     let secs = now_ms / 1000;
     let clock = format!("{:02}:{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60, secs % 60);
     let mut drivers = vec![
@@ -521,7 +490,6 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
             usb_cached = ohci::summary_now();
         }
 
-        let keys: alloc::vec::Vec<KeyEvent> = usb_poll.keys.into_iter().map(map_input_key).collect();
         ehci_hw::poll_live_wifi(now_ms);
         for line in ehci_hw::drain_live_wifi_logs() {
             desktop.push_external_log(&mut fb, &line);
@@ -561,7 +529,7 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
                     middle: usb_poll.middle,
                 },
                 wheel: usb_poll.wheel,
-                keys,
+                keys: usb_poll.keys,
                 now_ms,
             },
             hw,

@@ -1,6 +1,6 @@
 //! libretro.h API v1. Callback pointers belong to the frontend. Do not hold
 //! locks across callbacks (input_poll can synchronously deliver keyboard events).
-use crate::{app::App, drivers::ps2::KeyEvent as Key};
+use crate::{app::App, input::KeyEvent as Key};
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::Mutex;
 

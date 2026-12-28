@@ -42,7 +42,7 @@ impl KuiOs {
             452,
             204,
         ));
-        if let Some(window) = self.shell.windows.iter_mut().find(|window| window.id == id) {
+        if let Some(window) = self.shell.wm.windows.iter_mut().find(|window| window.id == id) {
             window.rect = rect;
             window.restore_rect = None;
             window.streaming = false;

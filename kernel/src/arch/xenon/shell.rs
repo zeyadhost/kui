@@ -1,9 +1,6 @@
-//! Interactive `kui` desktop shell for Xbox 360 (and host reference rendering).
-//!
-//! Uses kui's real `gfx` chrome, `ControlStyle`, OpenUI renderer (`render_node`),
-//! `TextEdit`, font atlases, and icon pack. Initial window geometry, desktop
-//! icons, taskbar, Start menu, and Run dialog mirror `KuiOs` (`crate::os`) so the
-//! desktop at boot is 1:1 with the x86_64 ISO's default Compact desktop.
+//! Xenon services and application dispatch for the shared desktop.
+//! Boot, media, telemetry and the offline command set are platform-specific.
+//! Window policy, frame painting, launcher and built-in views live in ui.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -16,18 +13,20 @@ use openui_core::vm::KuiVm;
 use openui_core::{KernelMutation, Runtime, StreamingParser, Value};
 
 use crate::drivers::pcspeaker;
-use crate::drivers::ps2::{KeyEvent, MouseState};
+use crate::input::{KeyEvent, MouseState};
 use crate::gfx::boot_console::{BootConsole, Navigation};
 use crate::gfx::controls::{
-    compact, compact_tab_rects, dialog_actions, trailing_action, ButtonRole, ControlInput,
+    compact, compact_tab_rects, trailing_action, ButtonRole, ControlInput,
     ControlState, ControlStyle,
 };
 use crate::gfx::font::{CHAR_H, CHAR_W};
-use crate::gfx::icons::{self, draw_icon_16, draw_icon_32, symbol_16, symbol_32, IconKind};
+use crate::ui::builtins::{self, Shortcut};
+use crate::ui::desktop::{pane_label, TaskLayout};
+use crate::gfx::icons::{self, draw_icon_32, symbol_16, symbol_32, IconKind};
 use crate::gfx::typography::TextFace;
 use crate::gfx::win95::{
-    draw_desktop, draw_resize_grip, draw_window_frame, luma, CaptionButton,
-    CaptionInput, ChromeStyle, Win95Palette, WindowChromeRects, WindowFooter,
+    draw_desktop, draw_resize_grip, luma,
+    ChromeStyle, Win95Palette, WindowChromeRects, WindowFooter,
 };
 use crate::gfx::{Framebuffer, Rect};
 use crate::ui::renderer::{estimate_height, render_node, HitKind, HitTarget, RenderCtx};
@@ -205,30 +204,7 @@ pub enum WinKind {
     Power(PowerAction),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum RunFeedback {
-    Waiting(&'static str),
-    Error(String),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MenuPage {
-    Start,
-    Apps,
-    Examples,
-    Power,
-}
-
-impl MenuPage {
-    fn title(self) -> &'static str {
-        match self {
-            Self::Start => "kui",
-            Self::Apps => "Apps",
-            Self::Examples => "Examples",
-            Self::Power => "Power",
-        }
-    }
-}
+type RunFeedback = crate::ui::run::Feedback<String>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MenuAction {
@@ -242,21 +218,22 @@ enum MenuAction {
     ThemeClassic,
 }
 
-#[derive(Clone)]
-struct MenuEntry {
-    label: String,
-    icon: IconKind,
-    action: MenuAction,
-}
+use crate::ui::launcher::{self as launch, Item, Navigation as MenuNav, Pointer, Layout, Page as MenuPage};
+type ShellMenu = launch::Menu<MenuAction>;
+type MenuEntry = launch::Entry<MenuAction>;
 
-struct ShellMenu {
-    page: MenuPage,
-    index: usize,
-    first: usize,
-    keyboard: bool,
-    pressed: Option<usize>,
+impl launch::Command for MenuAction {
+    fn item(&self) -> Item {
+        match self {
+            Self::Page(_) => Item::Page,
+            Self::Back(page) => Item::Back(*page),
+            _ => Item::Command,
+        }
+    }
+    fn divider(&self) -> bool {
+        matches!(self, Self::Window(WinKind::Info | WinKind::Monitor) | Self::Page(MenuPage::Power))
+    }
 }
-
 struct OpenUiState {
     parser: StreamingParser,
     runtime: Runtime,
@@ -265,16 +242,22 @@ struct OpenUiState {
 }
 
 struct ShellWindow {
-    pub id: usize,
+    pub frame: crate::ui::wm::Frame,
     pub kind: WinKind,
-    pub title: String,
-    pub rect: Rect,
-    pub restore_rect: Option<Rect>,
-    pub minimized: bool,
-    pub pinned_name: Option<String>,
     pub body_text: String,
     oui: Option<OpenUiState>,
     scrollback: usize,
+}
+
+impl core::ops::Deref for ShellWindow {
+    type Target = crate::ui::wm::Frame;
+    fn deref(&self) -> &Self::Target { &self.frame }
+}
+impl core::ops::DerefMut for ShellWindow {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.frame }
+}
+impl crate::ui::wm::Window for ShellWindow {
+    fn is_run(&self) -> bool { self.kind == WinKind::Run }
 }
 
 const WHEEL_ROWS: i32 = 3;
@@ -291,39 +274,15 @@ impl ShellWindow {
     }
 }
 
-struct SliderDrag {
-    id: usize,
-    variable: String,
-    min: f64,
-    max: f64,
-    x: i32,
-    width: i32,
-}
+use crate::ui::wm::{Desktop, Dispatch, SliderDrag};
 
-impl SliderDrag {
-    fn value(&self, x: i32) -> Value {
-        let f = (f64::from(x - self.x) / f64::from(self.width.max(1))).clamp(0.0, 1.0);
-        Value::Num(self.min + f * (self.max - self.min))
-    }
-}
-
-#[derive(Clone)]
-struct VmTask {
-    name: String,
-    module: String,
-    hz: u32,
-    runs: u64,
-    paused: bool,
-    last: Option<f64>,
-    fault: bool,
-    last_tick: u32,
-}
+use crate::vm_tasks::{Operation, Scheduler};
 
 struct OuiContext {
     modules: BTreeMap<String, KuiVm>,
     custom_syscalls: BTreeMap<String, KuiVm>,
     drivers: Vec<String>,
-    tasks: Vec<VmTask>,
+    tasks: Scheduler,
     heap_history: Vec<f64>,
     heap_sample_count: usize,
 }
@@ -334,7 +293,7 @@ impl OuiContext {
             modules: BTreeMap::new(),
             custom_syscalls: BTreeMap::new(),
             drivers,
-            tasks: Vec::new(),
+            tasks: Scheduler::default(),
             heap_history: vec![used_kb.max(1) as f64; 24],
             heap_sample_count: 0,
         }
@@ -352,24 +311,6 @@ impl OuiContext {
         &self.heap_history[self.heap_history.len().saturating_sub(self.heap_sample_count)..]
     }
 
-    fn task_index(&self, name: &str) -> Option<usize> {
-        self.tasks.iter().position(|t| t.name == name)
-    }
-
-    fn task_detail(&self, name: &str) -> Value {
-        let Some(t) = self.tasks.iter().find(|t| t.name == name) else {
-            return Value::object_from(vec![("present", Value::Bool(false))]);
-        };
-        Value::object_from(vec![
-            ("present", Value::Bool(true)),
-            ("module", Value::Str(t.module.clone())),
-            ("hz", Value::Num(t.hz.into())),
-            ("runs", Value::Num(t.runs as f64)),
-            ("paused", Value::Bool(t.paused)),
-            ("last", t.last.map_or(Value::Null, Value::Num)),
-            ("fault", Value::Bool(t.fault)),
-        ])
-    }
 }
 
 /// OpenUI host callbacks backed by live Xenon telemetry.
@@ -404,7 +345,7 @@ impl KernelHost for XenonHost<'_> {
                 ("irqs", Value::Num(0.0)),
                 ("drivers", Value::Num(self.context.drivers.len() as f64)),
                 ("modules", Value::Num(self.context.modules.len() as f64)),
-                ("tasks", Value::Num(self.context.tasks.len() as f64)),
+                ("tasks", Value::Num(self.context.tasks.count() as f64)),
                 ("speaker_hz", Value::Num(pcspeaker::current_hz() as f64)),
             ])),
             "sys.hw" => Some(Value::object_from(vec![
@@ -421,13 +362,13 @@ impl KernelHost for XenonHost<'_> {
             ])),
             "sys.task" => {
                 let name = args.get_field("name").as_str().unwrap_or("").to_string();
-                Some(self.context.task_detail(&name))
+                Some(self.context.tasks.detail(&name))
             }
             "sys.tasks" => Some(Value::Array(
                 self.context
                     .tasks
-                    .iter()
-                    .map(|t| Value::Str(format!("{} ({})", t.name, t.hz)))
+                    .entries()
+                    .map(|(name,hz)| Value::Str(format!("{name} ({hz})")))
                     .collect(),
             )),
             "sys.pci" => {
@@ -488,44 +429,22 @@ impl KernelHost for XenonHost<'_> {
                 pcspeaker::stop_all();
                 Value::Bool(true)
             }
-            "task.pause" => {
-                if let Some(n) = args.get_field("name").as_str().and_then(|n| self.context.task_index(n)) {
-                    self.context.tasks[n].paused = true;
-                }
-                Value::Bool(true)
-            }
-            "task.resume" => {
-                if let Some(n) = args.get_field("name").as_str().and_then(|n| self.context.task_index(n)) {
-                    self.context.tasks[n].paused = false;
-                }
-                Value::Bool(true)
-            }
-            "task.rate" => {
-                let hz = args.get_field("hz").as_i64().clamp(1, 100) as u32;
-                if let Some(n) = args.get_field("name").as_str().and_then(|n| self.context.task_index(n)) {
-                    self.context.tasks[n].hz = hz;
-                }
-                Value::Bool(true)
-            }
-            "task.stop" => {
-                if let Some(n) = args.get_field("name").as_str() {
-                    self.context.tasks.retain(|t| t.name != n);
+            "task.pause" | "task.resume" | "task.rate" | "task.stop" => {
+                if let Some(task) = args.get_field("name").as_str() {
+                    let op = match name {
+                        "task.pause" => Operation::Pause,
+                        "task.resume" => Operation::Resume,
+                        "task.rate" => Operation::Rate(args.get_field("hz").as_i64().clamp(1, 100) as u32),
+                        _ => Operation::Stop,
+                    };
+                    self.context.tasks.control(task, op);
                 }
                 Value::Bool(true)
             }
             "proc.spawn" => {
                 let name = args.get_field("name").as_str().unwrap_or("worker").to_string();
-                if self.context.tasks.iter().all(|t| t.name != name) {
-                    self.context.tasks.push(VmTask {
-                        name,
-                        module: String::new(),
-                        hz: 1,
-                        runs: 0,
-                        paused: false,
-                        last: None,
-                        fault: false,
-                        last_tick: (self.now_ms / 10) as u32,
-                    });
+                if self.context.tasks.entries().all(|(task, _)| task != name) {
+                    self.context.tasks.schedule(name, String::new(), 1, self.now_ms / 10);
                 }
                 Value::Bool(true)
             }
@@ -588,21 +507,7 @@ fn apply_mutations(
                 }
             }
             KernelMutation::KernelTask { name, hz, module } => {
-                if let Some(i) = context.task_index(&name) {
-                    context.tasks[i].hz = hz.clamp(1, 100);
-                    context.tasks[i].module = module;
-                } else {
-                    context.tasks.push(VmTask {
-                        name: name.clone(),
-                        module,
-                        hz: hz.clamp(1, 100),
-                        runs: 0,
-                        paused: false,
-                        last: None,
-                        fault: false,
-                        last_tick: 0,
-                    });
-                }
+                context.tasks.install(name.clone(), module, hz.clamp(1, 100));
                 hud_lines.push(format!("KernelTask({name})"));
             }
             KernelMutation::Theme { bg, surface, accent, text } => {
@@ -658,27 +563,16 @@ pub struct ShellInput {
 
 pub struct Shell {
     chrome_style: ChromeStyle,
-    windows: Vec<ShellWindow>,
-    next_id: usize,
+    wm: Desktop<ShellWindow>,
     area: Rect,
     menu: Option<ShellMenu>,
-    active_tabs: BTreeMap<String, String>,
     oui_ctx: OuiContext,
     prompt_input: String,
     last_run_quick: [Rect; 4],
-    prompt_focused: bool,
     prompt_edit: TextEdit,
     run_feedback: Option<RunFeedback>,
     text_edit: TextEdit,
-    text_focus: Option<(usize, String)>,
     text_drag: Option<(usize, FieldView, i32)>,
-    control_focus: Option<(usize, String)>,
-    pressed: Option<(usize, i32, i32)>,
-    pressed_start: bool,
-    pressed_task: Option<usize>,
-    dragging_win: Option<(usize, i32, i32)>,
-    resizing_win: Option<(usize, i32, i32)>,
-    dragging_slider: Option<SliderDrag>,
     prev_left: bool,
     prev_right: bool,
     prev_middle: bool,
@@ -713,27 +607,16 @@ impl Shell {
         let area = Rect::new(0, 0, width, (height - taskbar_h).max(1));
         let mut shell = Self {
             chrome_style: style,
-            windows: Vec::new(),
-            next_id: 1,
+            wm: Desktop::new(),
             area,
             menu: None,
-            active_tabs: BTreeMap::new(),
             oui_ctx: OuiContext::new(hw.drivers.clone(), hw.heap_used_kb),
             prompt_input: String::new(),
             last_run_quick: [Rect::new(0, 0, 0, 0); 4],
-            prompt_focused: true,
             prompt_edit: TextEdit::default(),
             run_feedback: None,
             text_edit: TextEdit::default(),
-            text_focus: None,
             text_drag: None,
-            control_focus: None,
-            pressed: None,
-            pressed_start: false,
-            pressed_task: None,
-            dragging_win: None,
-            resizing_win: None,
-            dragging_slider: None,
             prev_left: false,
             prev_right: false,
             prev_middle: false,
@@ -777,7 +660,7 @@ impl Shell {
 
     #[allow(dead_code)] // Public inspection helper used by host UI tests.
     pub fn window_kind_labels(&self) -> Vec<&'static str> {
-        self.windows.iter().map(|w| kind_label(w.kind)).collect()
+        self.wm.windows.iter().map(|w| kind_label(w.kind)).collect()
     }
 
     #[allow(dead_code)] // Public Wi-Fi window entry point used by tests and external callers.
@@ -805,16 +688,16 @@ impl Shell {
     }
 
     fn restart_shell(&mut self) {
-        self.windows.clear();
+        self.wm.windows.clear();
         self.menu = None;
-        self.active_tabs.clear();
+        self.wm.active_tabs.clear();
         self.prompt_input.clear();
         self.prompt_edit.reset(0);
         self.run_feedback = None;
-        self.text_focus = None;
-        self.control_focus = None;
+        self.wm.text_focus = None;
+        self.wm.control_focus = None;
         self.oui_ctx.modules.clear();
-        self.oui_ctx.tasks.clear();
+        self.oui_ctx.tasks = Scheduler::default();
         self.hud_lines.clear();
         self.hud_status = "Desktop restarted".into();
         self.open_default_windows();
@@ -835,34 +718,19 @@ impl Shell {
         }
     }
 
-    fn fit_rect(&self, mut rect: Rect) -> Rect {
-        rect.w = rect.w.min(self.area.w).max(1);
-        rect.h = rect.h.min(self.area.h).max(1);
-        rect.x = rect.x.clamp(0, (self.area.w - rect.w).max(0));
-        rect.y = rect.y.clamp(0, (self.area.h - rect.h).max(0));
-        rect
+    fn fit_rect(&self, rect: Rect) -> Rect {
+        crate::ui::wm::fit(self.area, rect)
     }
 
     fn center_window(&self, width: i32, height: i32) -> Rect {
-        Rect::new(
-            ((self.area.w - width) / 2).max(0),
-            ((self.area.h - height) / 2).max(0),
-            width,
-            height,
-        )
+        crate::ui::wm::center(self.area, width, height)
     }
 
     fn create_window(&mut self, kind: WinKind, title: &str, rect: Rect) -> ShellWindow {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.wm.allocate_id();
         ShellWindow {
-            id,
+            frame: crate::ui::wm::Frame::new(id, title, self.fit_rect(rect)),
             kind,
-            title: title.into(),
-            rect: self.fit_rect(rect),
-            restore_rect: None,
-            minimized: false,
-            pinned_name: None,
             body_text: String::new(),
             oui: None,
             scrollback: 0,
@@ -870,32 +738,24 @@ impl Shell {
     }
 
     fn active_id(&self) -> Option<usize> {
-        self.windows.iter().rev().find(|w| !w.minimized).map(|w| w.id)
+        self.wm.active_id()
     }
 
     fn focus(&mut self, id: usize) {
-        if let Some(i) = self.windows.iter().position(|w| w.id == id) {
-            let mut win = self.windows.remove(i);
-            win.minimized = false;
-            self.prompt_focused = win.kind == WinKind::Run;
-            if self.prompt_focused {
-                self.control_focus = None;
-            }
-            self.windows.push(win);
-        }
+        self.wm.focus(id)
     }
 
     fn cycle_windows(&mut self) {
-        if self.windows.len() < 2 {
+        if self.wm.windows.len() < 2 {
             return;
         }
         let active = self.active_id();
-        let len = self.windows.len();
-        if let Some(pos) = self.windows.iter().position(|w| Some(w.id) == active) {
+        let len = self.wm.windows.len();
+        if let Some(pos) = self.wm.windows.iter().position(|w| Some(w.id) == active) {
             for step in 1..=len {
                 let idx = (pos + step) % len;
-                if !self.windows[idx].minimized {
-                    let id = self.windows[idx].id;
+                if !self.wm.windows[idx].minimized {
+                    let id = self.wm.windows[idx].id;
                     self.focus(id);
                     break;
                 }
@@ -903,61 +763,21 @@ impl Shell {
         }
     }
 
-    fn sync_focus(&mut self) {
-        self.prompt_focused = self
-            .windows
-            .iter()
-            .rev()
-            .find(|w| !w.minimized)
-            .is_some_and(|w| w.kind == WinKind::Run);
-        if self.prompt_focused {
-            self.control_focus = None;
-        }
-    }
-
-    fn minimize(&mut self, id: usize) {
-        if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
-            w.minimized = true;
-        }
-        self.sync_focus();
-    }
-
-    fn maximize_or_restore(&mut self, id: usize) {
-        if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
-            if let Some(normal) = w.restore_rect.take() {
-                w.rect = normal;
-            } else {
-                w.restore_rect = Some(w.rect);
-                w.rect = self.area;
-            }
-        }
-    }
-
     fn close(&mut self, id: usize) {
-        if self.windows.iter().any(|w| w.id == id && w.kind == WinKind::Terminal) {
+        if self.wm.windows.iter().any(|w| w.id == id && w.kind == WinKind::Terminal) {
             self.usb.cancel();
         }
-        let closing_wifi = self.windows.iter().any(|w| w.id == id && w.kind == WinKind::Wifi);
-        self.windows.retain(|w| w.id != id);
+        let closing_wifi = self.wm.windows.iter().any(|w| w.id == id && w.kind == WinKind::Wifi);
+        self.wm.remove(id);
         if closing_wifi {
             self.wifi_pass.clear();
             self.wifi_field = 0;
         }
-        if self.text_focus.as_ref().is_some_and(|(w, _)| *w == id) {
-            self.text_focus = None;
-        }
-                let prefix = format!("w{id}_");
-        self.active_tabs.retain(|k, _| !k.starts_with(&prefix));
-        self.dragging_win = None;
-        self.resizing_win = None;
-        self.dragging_slider = None;
-        self.pressed = None;
-        self.sync_focus();
     }
 
     fn open_shell(&mut self, kind: WinKind) {
         self.menu = None;
-        if let Some(id) = self.windows.iter().find(|w| w.kind == kind).map(|w| w.id) {
+        if let Some(id) = self.wm.windows.iter().find(|w| w.kind == kind).map(|w| w.id) {
             self.focus(id);
             return;
         }
@@ -991,8 +811,8 @@ impl Shell {
 
     fn shell_push(&mut self, win: ShellWindow, prompt_focus: bool) {
         let kind = win.kind;
-        self.windows.push(win);
-        self.prompt_focused = prompt_focus;
+        self.wm.windows.push(win);
+        self.wm.prompt_focused = prompt_focus;
         self.log_event(format!("Opened {} window", kind_label(kind)));
     }
 
@@ -1031,26 +851,13 @@ impl Shell {
     }
 
     fn place_app(&self, rect: Rect) -> Rect {
-        let mut r = self.fit_rect(rect);
-        if let Some(run) = self.windows.iter().find(|w| w.kind == WinKind::Run && !w.minimized) {
-            let d = run.rect;
-            if r.intersect(d).is_some() {
-                if r.h + 6 <= d.y {
-                    r.y = d.y - r.h - 6;
-                } else if r.w + 6 <= self.area.w - d.x - d.w {
-                    r.x = d.x + d.w + 6;
-                } else if r.h <= d.y {
-                    r.y = 0;
-                }
-            }
-        }
-        r
+        self.wm.place_app(self.area, rect)
     }
 
     fn launch_oui(&mut self, title: &str, source: &str, pinned: Option<&str>) {
         self.menu = None;
         if let Some(name) = pinned {
-            if let Some(id) = self
+            if let Some(id) = self.wm
                 .windows
                 .iter()
                 .find(|w| w.pinned_name.as_deref() == Some(name))
@@ -1196,40 +1003,20 @@ impl Shell {
         self
             .oui_ctx
             .record_heap(hw.heap_used_kb);
-        let now_ticks = (self.now_ms / 10) as u32;
-        let mut to_run: Vec<(usize, String)> = Vec::new();
-        for (i, t) in self.oui_ctx.tasks.iter().enumerate() {
-            if !t.paused && t.hz > 0 && now_ticks.wrapping_sub(t.last_tick) >= (100 / t.hz).max(1) {
-                to_run.push((i, t.module.clone()));
-            }
-        }
-        for (i, modname) in to_run {
-            let mut host = NullCanvasHost;
-            let result: Result<i32, ()> = if let Some(vm) = self.oui_ctx.modules.get_mut(&modname) {
-                let dt = (now_ticks.wrapping_sub(self.oui_ctx.tasks[i].last_tick)) as i32;
-                vm.run(&[("w", 1), ("h", 1), ("t", now_ticks as i32), ("p", dt), ("mx", 0), ("my", 0)], &mut host, 20_000)
-                    .map_err(|_| ())
-            } else {
-                Err(())
-            };
-            self.oui_ctx.tasks[i].last_tick = now_ticks;
-            self.oui_ctx.tasks[i].runs += 1;
-            match result {
-                Ok(v) => {
-                    self.oui_ctx.tasks[i].last = Some(f64::from(v));
-                    self.oui_ctx.tasks[i].fault = false;
-                }
-                Err(()) => {
-                    self.oui_ctx.tasks[i].fault = true;
-                }
-            }
-        }
+        let now_ticks = self.now_ms / 10;
+        let modules = &mut self.oui_ctx.modules;
+        self.oui_ctx.tasks.poll_elapsed(now_ticks, 100, |module, dt| {
+            modules.get_mut(module)?.run(
+                &[("w", 1), ("h", 1), ("t", now_ticks as i32), ("p", dt), ("mx", 0), ("my", 0)],
+                &mut NullCanvasHost, 20_000,
+            ).ok()
+        });
         hw
     }
 
     pub fn animating(&self) -> bool {
-        !self.oui_ctx.tasks.is_empty()
-            || self.windows.iter().any(|w| !w.minimized && w.kind == WinKind::OpenUi)
+        self.oui_ctx.tasks.count() != 0
+            || self.wm.windows.iter().any(|w| !w.minimized && w.kind == WinKind::OpenUi)
     }
 
     pub fn render_and_interact(&mut self, fb: &mut Framebuffer, input: &ShellInput, hw: ShellHardware) {
@@ -1281,7 +1068,7 @@ impl Shell {
 
         let desktop_input = mouse.y < self.area.h && self.menu.is_none();
         let target_win = if desktop_input {
-            self.windows
+            self.wm.windows
                 .iter()
                 .rev()
                 .find(|w| !w.minimized && w.rect.contains(mouse.x, mouse.y))
@@ -1300,11 +1087,11 @@ impl Shell {
 
         let active = self.active_id();
         let mut input_view: Option<WindowView> = None;
-        for i in 0..self.windows.len() {
-            if self.windows[i].minimized {
+        for i in 0..self.wm.windows.len() {
+            if self.wm.windows[i].minimized {
                 continue;
             }
-            let id = self.windows[i].id;
+            let id = self.wm.windows[i].id;
             let pointed = desktop_input && target_win == Some(id);
             let view = self.draw_window(fb, i, input, active == Some(id), pointed, &hw);
             if (down || up) && desktop_input && target_win == Some(id) {
@@ -1313,16 +1100,13 @@ impl Shell {
         }
 
         if down {
-            self.text_focus = None;
+            self.wm.text_focus = None;
         }
         if let Some(view) = input_view {
             self.window_input(view, mouse, down, up);
         }
         if up {
-            self.pressed = None;
-            self.dragging_win = None;
-            self.resizing_win = None;
-            self.dragging_slider = None;
+            self.wm.release_pointer();
             self.text_drag = None;
         }
         if let Some((title, src)) = self.wifi_bridge.take_fetched_oui() {
@@ -1382,7 +1166,7 @@ impl Shell {
 
     fn wifi_key(&mut self, key: KeyEvent) -> bool {
         let Some(id) = self.active_id() else { return false; };
-        if !self.windows.iter().any(|w| w.id == id && w.kind == WinKind::Wifi) {
+        if !self.wm.windows.iter().any(|w| w.id == id && w.kind == WinKind::Wifi) {
             return false;
         }
         if self.wifi_field != 0 {
@@ -1648,24 +1432,24 @@ impl Shell {
             KeyEvent::Super => self.toggle_start(true),
             KeyEvent::F5 => self.restart_shell(),
             KeyEvent::F2 => {
-                if let Some(id) = self.windows.iter().find(|w| w.kind == WinKind::Monitor && !w.minimized).map(|w| w.id) {
+                if let Some(id) = self.wm.windows.iter().find(|w| w.kind == WinKind::Monitor && !w.minimized).map(|w| w.id) {
                     self.close(id);
                 } else {
                     self.open_shell(WinKind::Monitor);
                 }
             }
             KeyEvent::Escape => {
-                self.control_focus = None;
-                self.text_focus = None;
-                self.prompt_focused = false;
+                self.wm.control_focus = None;
+                self.wm.text_focus = None;
+                self.wm.prompt_focused = false;
                 self.menu = None;
             }
-            KeyEvent::Char('/') | KeyEvent::Tab if !self.prompt_focused => {
-                self.control_focus = None;
+            KeyEvent::Char('/') | KeyEvent::Tab if !self.wm.prompt_focused => {
+                self.wm.control_focus = None;
                 self.open_shell(WinKind::Run);
             }
-            KeyEvent::Enter if self.prompt_focused => self.submit_run(),
-            key if self.prompt_focused => {
+            KeyEvent::Enter if self.wm.prompt_focused => self.submit_run(),
+            key if self.wm.prompt_focused => {
                 if self.prompt_edit.key(&mut self.prompt_input, key, 180)
                     && matches!(key, KeyEvent::Char(_) | KeyEvent::Backspace | KeyEvent::Delete)
                 {
@@ -1677,7 +1461,7 @@ impl Shell {
     }
 
     fn terminal_key(&mut self, key: KeyEvent) -> bool {
-        let Some(active) = self.windows.iter().rev().find(|w| !w.minimized).map(|w| w.kind) else {
+        let Some(active) = self.wm.windows.iter().rev().find(|w| !w.minimized).map(|w| w.kind) else {
             return false;
         };
         if active != WinKind::Terminal {
@@ -1719,7 +1503,7 @@ impl Shell {
     }
 
     fn run_terminal_command(&mut self) {
-        if let Some(win) = self.windows.iter_mut().find(|w| w.kind == WinKind::Terminal) {
+        if let Some(win) = self.wm.windows.iter_mut().find(|w| w.kind == WinKind::Terminal) {
             win.scrollback = 0;
         }
         let line = self.terminal_input.trim().to_string();
@@ -1765,7 +1549,7 @@ impl Shell {
                 }
             }
             _ if matches!(cmd.split(' ').next(), Some("ls" | "cd" | "cat" | "pwd" | "more" | "use" | "create" | "write" | "rename" | "rm" | "confirm" | "cancel")) => {
-                let width = self.windows.iter().find(|w| w.kind == WinKind::Terminal)
+                let width = self.wm.windows.iter().find(|w| w.kind == WinKind::Terminal)
                     .map_or(60, |w| ((w.rect.w - 32) / CHAR_W).max(1) as usize);
                 if let Err(msg) = self.usb.command(cmd, width, &mut self.terminal_lines) {
                     self.terminal_lines.push(format!("USB: {msg}"));
@@ -1808,18 +1592,18 @@ impl Shell {
     }
 
     fn edit_text_field(&mut self, key: KeyEvent) -> bool {
-        let Some((id, name)) = &self.text_focus else { return false; };
+        let Some((id, name)) = &self.wm.text_focus else { return false; };
         if self.active_id() != Some(*id) {
-            self.text_focus = None;
+            self.wm.text_focus = None;
             return false;
         }
         match key {
             KeyEvent::Escape | KeyEvent::Enter => {
-                self.text_focus = None;
+                self.wm.text_focus = None;
                 true
             }
             _ => {
-                let Some(Value::Str(value)) = self.windows.iter_mut().find(|w| w.id == *id)
+                let Some(Value::Str(value)) = self.wm.windows.iter_mut().find(|w| w.id == *id)
                     .and_then(|w| w.oui.as_mut())
                     .and_then(|o| o.runtime.vars.get_mut(name))
                 else {
@@ -1832,7 +1616,7 @@ impl Shell {
     }
 
     fn active_power_id(&self) -> Option<usize> {
-        self.windows
+        self.wm.windows
             .iter()
             .rev()
             .find(|w| !w.minimized && matches!(w.kind, WinKind::Power(_)))
@@ -1841,7 +1625,7 @@ impl Shell {
 
     fn execute_power_dialog(&mut self) {
         let Some(id) = self.active_power_id() else { return; };
-        let action = self.windows.iter().find(|w| w.id == id).and_then(|w| match w.kind {
+        let action = self.wm.windows.iter().find(|w| w.id == id).and_then(|w| match w.kind {
             WinKind::Power(a) => Some(a),
             _ => None,
         });
@@ -1855,8 +1639,8 @@ impl Shell {
         if let Some((id, view, start_x)) = &self.text_drag {
             let (id, view, start_x) = (*id, *view, *start_x);
             if m.x != start_x && self.active_id() == Some(id) {
-                if let Some((_, name)) = self.text_focus.clone() {
-                    if let Some(Value::Str(value)) = self.windows.iter().find(|w| w.id == id)
+                if let Some((_, name)) = self.wm.text_focus.clone() {
+                    if let Some(Value::Str(value)) = self.wm.windows.iter().find(|w| w.id == id)
                         .and_then(|w| w.oui.as_ref())
                         .and_then(|o| o.runtime.vars.get(&name))
                     {
@@ -1865,33 +1649,24 @@ impl Shell {
                 }
             }
         }
-        if let Some((id, dx, dy)) = self.dragging_win {
-            if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
-                w.rect.x = (m.x - dx).clamp(0, (self.area.w - w.rect.w).max(0));
-                w.rect.y = (m.y - dy).clamp(0, (self.area.h - w.rect.h).max(0));
-            }
-        }
-        if let Some((id, dx, dy)) = self.resizing_win {
-            if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
-                let max_w = (self.area.w - win.rect.x).max(1);
-                let max_h = (self.area.h - win.rect.y).max(1);
-                let min_w = 320.min(max_w);
+        self.wm.drag(m, self.area, crate::ui::wm::constrain,
+            |win| {
                 let min_h = match win.kind {
                     WinKind::Run if self.chrome_style == ChromeStyle::Compact => compact::RUN_MIN_HEIGHT,
                     WinKind::System => SYS_MIN_HEIGHT,
                     WinKind::Power(_) if self.chrome_style == ChromeStyle::Compact => 148,
                     _ => 96,
+                };
+                (320, min_h)
+            },
+            |win, resized| {
+                if resized {
+                    if let Some(o) = win.oui.as_mut() { o.fit_content = false; }
                 }
-                .min(max_h);
-                win.rect.w = (m.x + dx).clamp(min_w, max_w);
-                win.rect.h = (m.y + dy).clamp(min_h, max_h);
-                if let Some(o) = win.oui.as_mut() {
-                    o.fit_content = false;
-                }
-            }
-        }
-        if let Some(slider) = &self.dragging_slider {
-            if let Some(w) = self.windows.iter_mut().find(|w| w.id == slider.id) {
+            },
+        );
+        if let Some(slider) = &self.wm.dragging_slider {
+            if let Some(w) = self.wm.windows.iter_mut().find(|w| w.id == slider.id) {
                 if let Some(o) = w.oui.as_mut() {
                     o.runtime.set_var(&slider.variable, slider.value(m.x));
                 }
@@ -1916,33 +1691,7 @@ fn kind_label(kind: WinKind) -> &'static str {
     }
 }
 
-fn app_icon(name: &str) -> IconKind {
-    let name = name.to_ascii_lowercase();
-    if name.contains("linux") || name == "text tools" {
-        IconKind::Linux
-    } else if name.contains("event") {
-        IconKind::Events
-    } else if ["stopwatch", "rescue"].iter().any(|key| name.contains(key)) {
-        IconKind::Stopwatch
-    } else if ["network", "offline"].iter().any(|key| name.contains(key)) {
-        IconKind::Watch
-    } else if ["terminal", "console"].iter().any(|key| name.contains(key)) {
-        IconKind::Console
-    } else if ["synth", "audio", "speaker", "mixer"].iter().any(|key| name.contains(key)) {
-        IconKind::Synth
-    } else if ["plasma", "shader", "canvas", "vm"].iter().any(|key| name.contains(key)) {
-        IconKind::Shader
-    } else if ["theme", "palette"].iter().any(|key| name.contains(key)) {
-        IconKind::Theme
-    } else if ["kernel", "system", "hardware", "inspector", "monitor", "about"]
-        .iter()
-        .any(|key| name.contains(key))
-    {
-        IconKind::Computer
-    } else {
-        IconKind::App
-    }
-}
+use crate::ui::desktop::app_icon;
 
 fn app_title(id: &str) -> &'static str {
     match id {
@@ -1978,17 +1727,6 @@ fn dialog_icon(fb: &mut Framebuffer, x: i32, y: i32, icon: IconKind, style: Cont
     } else {
         draw_icon_32(fb, x, y, icon);
     }
-}
-
-fn pane_label(fb: &mut Framebuffer, r: Rect, label: &str, pal: &Win95Palette) {
-    fb.draw_text_clipped(
-        r.x + 5,
-        r.y + (r.h - CHAR_H) / 2,
-        r.w - 10,
-        label,
-        pal.text,
-        false,
-    );
 }
 
 fn status_pane(fb: &mut Framebuffer, r: Rect, label: &str, style: ChromeStyle, pal: &Win95Palette) {
@@ -2097,55 +1835,24 @@ impl Shell {
         let controls = ControlStyle::new(style, base);
         let p = controls.palette;
         let chrome_p = style.palette(base);
-        let id = self.windows[index].id;
-        let press = self
-            .pressed
-            .filter(|(w, _, _)| *w == id && pointed)
-            .map(|(_, x, y)| (x, y));
-
-        let (title, kind, rect, is_max, pinned_name) = {
-            let w = &self.windows[index];
-            (w.title.clone(), w.kind, w.rect, w.restore_rect.is_some(), w.pinned_name.clone())
-        };
+        let win = &self.wm.windows[index];
+        let id = win.id;
+        let kind = win.kind;
+        let focus = win.focused_control(&self.wm.control_focus, active, self.menu.is_some()).map(String::from);
+        let mut input = self.wm.controls(win, mouse, pointed, focus.as_deref());
         let footer = match kind {
             WinKind::Terminal => WindowFooter::ResizeOnly,
             WinKind::About | WinKind::Info => WindowFooter::None,
             WinKind::Run | WinKind::Power(_) if controls.is_compact() => WindowFooter::ResizeOnly,
             _ => WindowFooter::Status,
         };
-        let chrome = draw_window_frame(
-            fb,
-            rect,
-            &title,
-            window_icon(style, kind, &title, pinned_name.as_deref()),
-            active,
-            is_max,
-            false,
-            footer,
-            style,
-            &base,
-            CaptionInput {
-                pointer: pointed.then_some((mouse.x, mouse.y)),
-                press: press.filter(|_| mouse.left),
-                button_down: mouse.left,
-            },
-        );
+        let icon = window_icon(style, kind, &win.title, win.pinned_name.as_deref());
+        let chrome = win.draw(fb, icon, active, false, Some(footer), style, &base, input);
         let status = chrome.statusbar;
         let grip_space = chrome.resize_grip.map_or(0, |r| r.w);
-        let focus_key: Option<String> = self
-            .control_focus
-            .as_ref()
-            .filter(|(window, _)| *window == id && active && self.menu.is_none())
-            .map(|(_, key)| key.clone());
-        let mut input = ControlInput {
-            pointer: pointed.then_some((mouse.x, mouse.y)),
-            press,
-            down: mouse.left,
-            focus: focus_key.as_deref(),
-        };
         let mut hits: Vec<ShellHit> = Vec::new();
 
-        let wheel = if pointed && !mouse.left && self.pressed.is_none() && chrome.body.contains(mouse.x, mouse.y) {
+        let wheel = if pointed && !mouse.left && self.wm.pressed.is_none() && chrome.body.contains(mouse.x, mouse.y) {
             frame.wheel
         } else {
             0
@@ -2204,7 +1911,7 @@ impl Shell {
             WinKind::Info => {
                 fb.fill_rect(chrome.body.x, chrome.body.y, chrome.body.w, chrome.body.h, p.face);
                 dialog_icon(fb, chrome.body.x + 12, chrome.body.y + 12, IconKind::Info, controls);
-                let text = self.windows[index].body_text.clone();
+                let text = self.wm.windows[index].body_text.clone();
                 let pad = if controls.is_compact() { compact::DIALOG_PAD } else { 12 };
                 let mut yy = chrome.body.y + pad + 40;
                 for line in text.split('\n') {
@@ -2250,30 +1957,8 @@ impl Shell {
     }
 
     fn draw_console(&mut self, fb: &mut Framebuffer, r: Rect, style: ControlStyle, index: usize, wheel: i32) {
-        style.well(fb, r, if style.is_compact() { style.plot() } else { 0 });
-        let (patch, driver, module, expr, window, normal) = if style.is_compact() {
-            (style.bright(), style.palette.muted, style.bright(), style.bright(), style.palette.text, style.palette.muted)
-        } else {
-            (0xFFFF55, 0xFFAA55, 0x55FFFF, 0x55FF55, 0xAAAAFF, 0xC0C0C0)
-        };
-        let rows = ((r.h - 8) / CHAR_H).max(0) as usize;
-        let lines = self.windows[index].history(&self.hud_lines, rows, wheel);
-        for (i, line) in lines.iter().enumerate() {
-            let color = if line.contains("KernelPatch") {
-                patch
-            } else if line.contains("HardwareDriver") {
-                driver
-            } else if line.contains("KernelModule") {
-                module
-            } else if line.trim_start().starts_with('$') {
-                expr
-            } else if line.contains("Window") {
-                window
-            } else {
-                normal
-            };
-            fb.draw_mono_text_clipped(r.x + 6, r.y + 4 + i as i32 * CHAR_H, r.w - 12, line, color, false);
-        }
+        let lines = self.wm.windows[index].history(&self.hud_lines, builtins::monitor_rows(r), wheel);
+        builtins::monitor(fb, r, style, lines);
     }
 
     fn draw_prompt(
@@ -2285,116 +1970,29 @@ impl Shell {
         input: &mut ControlInput<'_>,
         hits: &mut Vec<ShellHit>,
     ) {
-        let p = style.palette;
-        let pad = if style.is_compact() { compact::DIALOG_PAD } else { 10 };
-        let x0 = r.x + pad;
-        let w = r.w - pad * 2;
-        let mut y = r.y + 8;
-        if style.is_compact() {
-            dialog_icon(fb, x0+2, r.y+16, IconKind::RunPrompt, style);
-            fb.draw_text_clipped(x0+48, r.y+13, w-48, "What should kui build or change?", p.text, true);
-            if self.run_feedback.is_none() {
-                fb.draw_text_clipped(x0+48,r.y+34,w-48,"Describe a tool or enter a command.",p.muted,false);
-            }
-        } else {
-            draw_icon_32(fb, x0, y, IconKind::RunPrompt);
-            fb.draw_text_clipped(x0 + 42, y + 8, w - 42,
-                "Type what you want kui to build or change.", p.text, false);
+        let mut controls = crate::ui::native_controls::NativeControls {
+            style, input: *input, hits: Vec::new(),
+        };
+        self.last_run_quick = crate::ui::run::Prompt {
+            text: &self.prompt_input,
+            edit: &self.prompt_edit,
+            focused: active && self.wm.prompt_focused,
+            menu_open: self.menu.is_some(),
+            feedback: self.run_feedback.as_ref(),
+            now_ms: self.now_ms as u64,
+            demos: DEMOS.first_chunk().unwrap(),
+            icon_ink: style.palette.accent,
+        }.draw(fb, r, &mut controls);
+        for hit in controls.hits {
+            let kind = match hit.kind {
+                HitKind::RunInput(view) => ShellAction::RunInput(view),
+                HitKind::RunExample(i) => ShellAction::OpenExample(DEMOS[i].1),
+                HitKind::RunSubmit => ShellAction::RunSubmit,
+                HitKind::Close => ShellAction::Close,
+                _ => continue,
+            };
+            hits.push(ShellHit { rect: hit.rect, kind });
         }
-        y += 40;
-
-        let field_rect = if style.is_compact() {
-            Rect::new(x0, r.y+60, w, 26)
-        } else {
-            fb.draw_text(x0, y + 5, "Open:", p.text, false);
-            Rect::new(x0 + 48, y, w - 48, 25)
-        };
-        let mut state = input.state(fb, field_rect, "@input", false);
-        let editing = active && self.prompt_focused && (!style.is_compact() || self.menu.is_none());
-        state.focused |= editing;
-        style.field(fb, field_rect, state);
-        let placeholder = self.prompt_input.is_empty() && !editing;
-        let shown = if placeholder {
-            if style.is_compact() { "" } else { "e.g. a synth, a plasma shader, a clock" }
-        } else {
-            &self.prompt_input
-        };
-        let caret_on = self.now_ms / 400 % 2 == 0;
-        let view = paint_field(
-            fb,
-            field_rect,
-            shown,
-            if placeholder { p.muted } else { p.text },
-            style.edit_colors(),
-            editing.then_some(&self.prompt_edit),
-            caret_on,
-        );
-        if let Some(rect) = fb.clip().and_then(|c| field_rect.intersect(c)).or(Some(field_rect)) {
-            hits.push(ShellHit { rect, kind: ShellAction::RunInput(view) });
-        }
-
-        let [submit, cancel] = if style.is_compact() {
-            if let Some(feedback) = &self.run_feedback {
-                let ty = r.y + 34;
-                let (icon, ink) = match feedback {
-                    RunFeedback::Waiting(_) => (IconKind::Info, p.text),
-                    RunFeedback::Error(_) => (IconKind::Error, p.err),
-                };
-                let text: &str = match feedback {
-                    RunFeedback::Waiting(t) => t,
-                    RunFeedback::Error(t) => t.as_str(),
-                };
-                symbol_16(fb, x0 + 48, ty, icon, ink);
-                fb.draw_text_clipped(x0 + 68, ty, w - 68, text, ink, false);
-            }
-            let y = r.y + r.h - compact::ACTION_HEIGHT - 14;
-            dialog_actions(Rect::new(x0, y, w, compact::ACTION_HEIGHT))
-        } else {
-            let cancel = Rect::new(x0 + w - 72, y + 35, 72, 24);
-            [Rect::new(cancel.x - 78, cancel.y, 72, 24), cancel]
-        };
-
-        let quick_w = (submit.x - x0 - 12).max(0);
-        let gap = if style.is_compact() { 4 } else { 5 };
-        let each = ((quick_w - gap * 3) / 4).min(if style.is_compact() { 83 } else { i32::MAX });
-        let demos = [
-            ("Synth", "synth"),
-            ("Plasma", "plasma"),
-            ("Hardware", "dashboard"),
-            ("Theme", "theme"),
-        ];
-        let quick_fit = if style.is_compact() {
-            demos.iter().all(|(label, _)| fb.text_width(label, false) + 12 <= each)
-        } else {
-            each >= 48
-        };
-        let mut quick_rects = [Rect::new(0, 0, 0, 0); 4];
-        if quick_fit {
-            for (i, (label, slug)) in demos.iter().enumerate() {
-                let rect = Rect::new(x0 + i as i32 * (each + gap), submit.y, each, submit.h);
-                quick_rects[i] = rect;
-                let action = if *slug == "theme" {
-                    ShellAction::OpenExample("theme")
-                } else {
-                    ShellAction::OpenExample(slug)
-                };
-                self.paint_button(fb, style, input, hits, rect, label, label, ButtonRole::Normal, Some(action));
-            }
-        }
-        let can_submit = !style.is_compact() || !self.prompt_input.trim().is_empty();
-        self.last_run_quick = quick_rects;
-        self.paint_button(
-            fb,
-            style,
-            input,
-            hits,
-            submit,
-            if style.is_compact() { "Run" } else { "OK" },
-            "submit",
-            ButtonRole::Primary,
-            can_submit.then_some(ShellAction::RunSubmit),
-        );
-        self.paint_button(fb, style, input, hits, cancel, "Cancel", "cancel", ButtonRole::Normal, Some(ShellAction::Close));
     }
 
     fn draw_openui_window(
@@ -2409,14 +2007,14 @@ impl Shell {
         hits: &mut Vec<ShellHit>,
         hw: &ShellHardware,
     ) {
-        let id = self.windows[index].id;
+        let id = self.wm.windows[index].id;
         let p = controls.palette;
         let chrome_p = self.chrome_style.palette(Win95Palette::default());
         let status = chrome.statusbar;
         let grip_space = chrome.resize_grip.map_or(0, |r| r.w);
         let mut body = Rect::new(chrome.body.x + 5, chrome.body.y + 4, chrome.body.w - 10, chrome.body.h - 8);
 
-        let pinned = self.windows[index].pinned_name.is_some();
+        let pinned = self.wm.windows[index].pinned_name.is_some();
         let save = if controls.is_compact() && !pinned {
             let y = body.y + body.h - compact::ACTION_HEIGHT;
             let row = Rect::new(body.x, y, body.w, compact::ACTION_HEIGHT);
@@ -2428,7 +2026,7 @@ impl Shell {
 
         // Evaluate this window's OpenUI program with live host queries.
         let eval_result = {
-            let Some(o) = self.windows[index].oui.as_mut() else {
+            let Some(o) = self.wm.windows[index].oui.as_mut() else {
                 fb.draw_text_clipped(body.x, body.y + 4, body.w, "Program unavailable", p.text, false);
                 return;
             };
@@ -2449,25 +2047,25 @@ impl Shell {
                 );
                 if let Some(root) = result.root.as_ref() {
                     if let Some(t) = root.str_arg(0).filter(|_| root.kind == "Window") {
-                        self.windows[index].title = t.into();
+                        self.wm.windows[index].title = t.into();
                     }
                     if root.kind == "Window" {
                         if let Some(w) = root.num_arg(1) {
-                            self.windows[index].rect.w = (w as i32).clamp(320, 900).min(self.area.w);
+                            self.wm.windows[index].rect.w = (w as i32).clamp(320, 900).min(self.area.w);
                         }
                         if let Some(h) = root.num_arg(2) {
-                            self.windows[index].rect.h = (h as i32).clamp(96, self.area.h.max(96)).min(self.area.h);
+                            self.wm.windows[index].rect.h = (h as i32).clamp(96, self.area.h.max(96)).min(self.area.h);
                         }
                     }
                 }
-                if let Some(o) = self.windows[index].oui.as_mut() {
+                if let Some(o) = self.wm.windows[index].oui.as_mut() {
                     o.error = None;
                 }
                 result.root
             }
             Err(err) => {
                 let msg = format!("{err}");
-                if let Some(o) = self.windows[index].oui.as_mut() {
+                if let Some(o) = self.wm.windows[index].oui.as_mut() {
                     o.error = Some(msg);
                 }
                 None
@@ -2475,25 +2073,25 @@ impl Shell {
         };
 
         if let Some(root) = root_opt.as_ref() {
-            let fit_now = self.windows[index]
+            let fit_now = self.wm.windows[index]
                 .oui
                 .as_ref()
                 .is_some_and(|o| o.fit_content);
-            if fit_now && self.windows[index].restore_rect.is_none() {
-                let height = estimate_height(root, body.w, fb.text_face()) + self.windows[index].rect.h - body.h + 4;
+            if fit_now && self.wm.windows[index].restore_rect.is_none() {
+                let height = estimate_height(root, body.w, fb.text_face()) + self.wm.windows[index].rect.h - body.h + 4;
                 let fitted = Rect::new(
-                    self.windows[index].rect.x,
-                    self.windows[index].rect.y,
-                    self.windows[index].rect.w,
+                    self.wm.windows[index].rect.x,
+                    self.wm.windows[index].rect.y,
+                    self.wm.windows[index].rect.w,
                     height.max(96),
                 );
-                self.windows[index].rect = self.place_app(fitted);
-                if let Some(o) = self.windows[index].oui.as_mut() {
+                self.wm.windows[index].rect = self.place_app(fitted);
+                if let Some(o) = self.wm.windows[index].oui.as_mut() {
                     o.fit_content = false;
                 }
             }
             let mut raw_hits: Vec<HitTarget> = Vec::new();
-            let err_now = self.windows[index].oui.as_ref().and_then(|o| o.error.clone());
+            let err_now = self.wm.windows[index].oui.as_ref().and_then(|o| o.error.clone());
             if err_now.is_some() {
                 let mut b2 = body;
                 b2.h = (b2.h - 22).max(0);
@@ -2505,19 +2103,19 @@ impl Shell {
                     mouse_y: mouse.y,
                     hits: &mut raw_hits,
                     modules: None,
-                    active_tabs: &self.active_tabs,
+                    active_tabs: &self.wm.active_tabs,
                     ticks: (self.now_ms / 10) as u32,
                     window_id: id,
                     focused_text: None,
                 };
                 render_node(&mut ctx, root, b2);
             } else {
-                let text_focus = self
+                let text_focus = self.wm
                     .text_focus
                     .as_ref()
                     .filter(|(window, _)| *window == id && active && self.menu.is_none())
                     .and_then(|(_, name)| {
-                        let val = self.windows[index].oui.as_ref()?.runtime.vars.get(name)?;
+                        let val = self.wm.windows[index].oui.as_ref()?.runtime.vars.get(name)?;
                         if let Value::Str(s) = val {
                             Some((name.as_str(), s))
                         } else {
@@ -2533,7 +2131,7 @@ impl Shell {
                     mouse_y: mouse.y,
                     hits: &mut raw_hits,
                     modules: Some(&mut self.oui_ctx.modules),
-                    active_tabs: &self.active_tabs,
+                    active_tabs: &self.wm.active_tabs,
                     ticks: (self.now_ms / 10) as u32,
                     window_id: id,
                     focused_text: text_focus.map(|(name, _)| (name, &self.text_edit)),
@@ -2543,7 +2141,7 @@ impl Shell {
             for h in raw_hits {
                 hits.push(ShellHit { rect: h.rect, kind: ShellAction::OpenUi(h.kind) });
             }
-        } else if let Some(o) = self.windows[index].oui.as_ref() {
+        } else if let Some(o) = self.wm.windows[index].oui.as_ref() {
             let msg = o.error.clone().unwrap_or_else(|| "Building window...".into());
             fb.draw_text_clipped(body.x, body.y + 4, body.w, &msg, p.text, false);
         }
@@ -2649,24 +2247,22 @@ impl Shell {
         input: &mut ControlInput<'_>,
         hits: &mut Vec<ShellHit>,
     ) {
-        let p = style.palette;
         let text = match action {
             PowerAction::Shutdown => "Shut down this computer?",
             PowerAction::Restart => "Restart this computer?",
         };
-        let compact_mode = style.is_compact();
-        let x = if compact_mode { compact::DIALOG_PAD } else { 14 };
-        fb.draw_text_clipped(body.x + x, body.y + 12, body.w - 2 * x, text, p.text, compact_mode);
-        fb.draw_text(body.x + x, body.y + 34, "Press Y to confirm or Esc to cancel.", p.text, false);
-        let [confirm, cancel] = if compact_mode {
-            let y = body.y + body.h - compact::ACTION_HEIGHT - 4;
-            dialog_actions(Rect::new(body.x + x, y, body.w - 2 * x, compact::ACTION_HEIGHT))
-        } else {
-            let confirm = Rect::new(body.x + body.w - 249, body.y + body.h - 32, 114, 25);
-            [confirm, Rect::new(body.x + body.w - 126, confirm.y, 112, 25)]
+        let mut controls = crate::ui::native_controls::NativeControls {
+            style, input: *input, hits: Vec::new(),
         };
-        self.paint_button(fb, style, input, hits, confirm, action.label(), "confirm", ButtonRole::Destructive, Some(ShellAction::ConfirmPower));
-        self.paint_button(fb, style, input, hits, cancel, "Cancel", "cancel", ButtonRole::Primary, Some(ShellAction::Close));
+        controls.power_dialog(fb, body, action.label(), text, true, None);
+        for hit in controls.hits {
+            let kind = match hit.kind {
+                HitKind::ConfirmPower => ShellAction::ConfirmPower,
+                HitKind::Close => ShellAction::Close,
+                _ => continue,
+            };
+            hits.push(ShellHit { rect: hit.rect, kind });
+        }
     }
 
     fn draw_events(
@@ -2685,7 +2281,7 @@ impl Shell {
         let row = Rect::new(body.x + pad, body.y + body.h - compact::ACTION_HEIGHT - 6, body.w - 2 * pad, compact::ACTION_HEIGHT);
         self.paint_button(fb, style, input, hits, Rect::new(row.x, row.y, 96, row.h), "Clear", "@clr-ev", ButtonRole::Normal, Some(ShellAction::ClearEvents));
         let rows_h = ((row.y - body.y - 12).max(CHAR_H) / CHAR_H) as usize;
-        let lines = self.windows[index].history(&self.events, rows_h, wheel);
+        let lines = self.wm.windows[index].history(&self.events, rows_h, wheel);
         for (i, line) in lines.iter().enumerate() {
             fb.draw_mono_text_clipped(body.x + pad, body.y + 8 + i as i32 * CHAR_H, body.w - 2 * pad, line, p.text, false);
         }
@@ -2700,7 +2296,7 @@ impl Shell {
         let pad = 8;
         let usable_h = (r.h - 38).max(CHAR_H);
         let rows = (usable_h / CHAR_H).max(1) as usize;
-        let lines = self.windows[index].history(&self.terminal_lines, rows, wheel);
+        let lines = self.wm.windows[index].history(&self.terminal_lines, rows, wheel);
         for (i, line) in lines.iter().enumerate() {
             fb.draw_mono_text_clipped(r.x + pad, r.y + pad + i as i32 * CHAR_H, r.w - 2 * pad, line, 0xD5EAE6, false);
         }
@@ -2721,11 +2317,7 @@ impl Shell {
     }
 
     fn desktop_icons(&mut self, fb: &mut Framebuffer, mouse: MouseState, click: bool) {
-        let mut entries: Vec<(String, String, IconKind)> = vec![
-            ("system".into(), "System".into(), IconKind::Computer),
-            ("run".into(), "Run".into(), IconKind::RunPrompt),
-            ("openui".into(), "OpenUI".into(), IconKind::OpenUi),
-        ];
+        let mut entries = builtins::shortcuts();
         for name in ["events", "linux-demo", "openui3d"] {
             let icon = if self.chrome_style == ChromeStyle::Compact && name == "openui3d" {
                 IconKind::Cube
@@ -2733,71 +2325,16 @@ impl Shell {
                 app_icon(name)
             };
             let label = app_title(name).to_string();
-            entries.push((name.to_string(), label, icon));
+            entries.push((Shortcut::App(name.into()), label, icon));
         }
-        let compact_mode = self.chrome_style == ChromeStyle::Compact;
         let p = self.chrome_style.palette(Win95Palette::default());
+        let controls = ControlStyle::new(self.chrome_style, p);
         let ink = if luma(p.desktop) < 140 { 0xF6FCFA } else { 0x172F33 };
-        let pitch = if compact_mode && entries.iter().all(|(_, t, _)| fb.text_width(t, false) <= 94) { compact::SHORTCUT_PITCH } else { 76 };
-        let rows = ((self.area.h - 12) / pitch).max(1);
-        let mut clicked_action: Option<u32> = None;
-        for (i, (name, label, icon)) in entries.into_iter().enumerate() {
-            let x = 4 + i as i32 / rows * 100;
-            let y = 10 + i as i32 % rows * pitch;
-            if compact_mode {
-                symbol_32(fb, x + 32, y, icon, ink);
-            } else {
-                draw_icon_32(fb, x + 32, y, icon);
-            }
-            let mut remaining = label.as_str();
-            for line in 0..2 {
-                if remaining.is_empty() {
-                    break;
-                }
-                let width = if compact_mode {
-                    let fit = fb.text_face().fitting_prefix(remaining, 94, false);
-                    if fit < remaining.len() {
-                        remaining[..fit].rfind(' ').filter(|&n| n > 0).unwrap_or(fit)
-                    } else {
-                        fit
-                    }
-                } else {
-                    let first = remaining.char_indices().nth(12).map_or(remaining.len(), |(i, _)| i);
-                    if remaining.is_ascii() && remaining.len() > 12 {
-                        remaining[..=first].rfind(' ').filter(|&n| n > 0).unwrap_or(first)
-                    } else {
-                        first
-                    }
-                };
-                let (text, rest) = remaining.split_at(width);
-                remaining = rest.trim_start();
-                let tx = x + (96 - fb.text_width(text, false)) / 2;
-                let ty = y + 35 + line as i32 * CHAR_H;
-                if !compact_mode {
-                    fb.draw_text(tx + 1, ty + 1, text, 0, false);
-                }
-                fb.draw_text(tx, ty, text, if compact_mode { ink } else { 0xFFFFFF }, false);
-            }
-            if click && Rect::new(x, y, 96, 68).contains(mouse.x, mouse.y) {
-                clicked_action = Some(match i {
-                    0 => 1,
-                    1 => 2,
-                    2 => 3,
-                    3 => 4,
-                    4 => 5,
-                    _ => 6,
-                });
-            }
-            let _ = name;
-        }
-        match clicked_action {
-            Some(1) => self.open_app("system"),
-            Some(2) => self.open_shell(WinKind::Run),
-            Some(3) => self.open_shell(WinKind::Monitor),
-            Some(4) => self.open_app("events"),
-            Some(5) => self.open_app("linux-demo"),
-            Some(6) => self.open_app("openui3d"),
-            _ => {}
+        match builtins::draw_shortcuts(fb, self.area, controls, entries, mouse, click, ink, false) {
+            Some(Shortcut::Run) => self.open_shell(WinKind::Run),
+            Some(Shortcut::Monitor) => self.open_shell(WinKind::Monitor),
+            Some(Shortcut::App(name)) => self.open_app(&name),
+            None => {}
         }
     }
 
@@ -2942,13 +2479,13 @@ impl Shell {
                     &[
                         ("Scheduler", "Cooperative desktop on thread 0".into()),
                         ("Secondary threads", "Parked (entry + 0x60)".into()),
-                        ("Open windows", format!("{}", self.windows.len())),
+                        ("Open windows", format!("{}", self.wm.windows.len())),
                     ],
                 );
                 let mut yy = content.y + 96;
                 style.rule(fb, content.x, yy, content.w);
                 yy += 8;
-                for w in self.windows.iter().take(12) {
+                for w in self.wm.windows.iter().take(12) {
                     let state = if w.minimized { "Minimized" } else if Some(w.id) == self.active_id() { "Active" } else { "Open" };
                     fb.draw_text_clipped(content.x, yy, content.w - 120, &w.title, style.palette.text, false);
                     fb.draw_text_clipped(content.x + content.w - 110, yy, 110, state, style.palette.muted, false);
@@ -3017,7 +2554,7 @@ impl Shell {
                     content.y + 24,
                     &[
                         ("VM modules", format!("{}", self.oui_ctx.modules.len())),
-                        ("VM tasks", format!("{}", self.oui_ctx.tasks.len())),
+                        ("VM tasks", format!("{}", self.oui_ctx.tasks.count())),
                     ],
                 );
                 let y0 = content.y + 96;
@@ -3084,105 +2621,16 @@ impl Shell {
         let compact_mode = style == ChromeStyle::Compact;
         let p = style.palette(Win95Palette::default());
         let y = self.area.h;
-        let controls = ControlStyle::new(style, p);
-        let start = controls.taskbar_frame(fb, y);
-        let row_y = start.y;
-        let row_h = start.h;
-        let open = self.menu.is_some();
-        let over_start = start.contains(mouse.x, mouse.y);
-        if down && compact_mode {
-            self.pressed_start = over_start;
-        }
-        let held = compact_mode && self.pressed_start && mouse.left && over_start;
-        style.draw_task_button(fb, start, &p, open && !compact_mode, !mouse.left && over_start, held || (compact_mode && open));
-        let offset = i32::from(open || held);
-        let start_y = start.y + (start.h - CHAR_H) / 2 + offset;
-        if compact_mode {
-            symbol_16(fb, start.x + 6 + offset, start_y, IconKind::KuiLogo, controls.bright());
-        } else {
-            draw_icon_16(fb, start.x + 6 + offset, start_y, IconKind::KuiLogo);
-        }
-        fb.draw_text(
-            start.x + (if compact_mode {31} else {29}) + offset,
-            start_y,
-            "Start",
-            p.text,
-            true,
-        );
-
-        let tray_width = if compact_mode { 164 } else { 150 };
-        let tray = Rect::new(fb.width - tray_width - if compact_mode { 4 } else { 3 }, row_y, tray_width, row_h);
-        let tab_x = if compact_mode { 92 } else { start.x + start.w + 5 };
-
-        let mut ids: Vec<usize> = self.windows.iter().map(|w| w.id).collect();
-        ids.sort_unstable();
-        let active = self.active_id();
-        let widget_x = tray.x;
-        let width = ((widget_x - tab_x - 3).max(0) / ids.len().max(1) as i32).min(156);
-        for (i, id) in ids.into_iter().enumerate() {
-            let r = Rect::new(tab_x + i as i32 * width, row_y, (width - 2).max(0), row_h);
-            if r.w == 0 {
-                break;
-            }
-            let Some(win) = self.windows.iter().find(|w| w.id == id) else { continue; };
-            let selected = active == Some(id) && !win.minimized;
-            let over = r.contains(mouse.x, mouse.y);
-            let held = mouse.left && over && self.pressed_task == Some(id);
-            style.draw_task_button(fb, r, &p, selected, over && !mouse.left, held);
-            if selected && !compact_mode {
-                for yy in (r.y + 3..r.y + r.h - 3).step_by(2) {
-                    for xx in (r.x + 3 + (yy / 2 % 2)..r.x + r.w - 3).step_by(2) {
-                        fb.put_pixel(xx, yy, p.light);
-                    }
-                }
-            }
-            let icon = window_icon(style, win.kind, &win.title, win.pinned_name.as_deref());
-            let icon_only = compact_mode && r.w < 44;
-            let mut label_x = r.x + 4;
-            if r.w >= 34 || (icon_only && r.w >= 18) {
-                let icon_x = if icon_only { r.x + (r.w - 16) / 2 } else { r.x + 4 };
-                let icon_y = r.y + (r.h - 16) / 2;
-                if compact_mode {
-                    let ink = if win.minimized { p.muted } else if selected { p.accent } else { p.text };
-                    symbol_16(fb, icon_x, icon_y, icon, ink);
-                } else {
-                    draw_icon_16(fb, icon_x, icon_y, icon);
-                }
-                label_x = r.x + 23;
-            }
-            if !icon_only {
-                let label_y = if compact_mode { r.y + (r.h - CHAR_H) / 2 } else { r.y + 4 };
-                fb.draw_text_clipped(
-                    label_x,
-                    label_y,
-                    (r.x + r.w - label_x - 4 - i32::from(selected)).max(0),
-                    &win.title,
-                    if compact_mode && win.minimized { p.muted } else { p.text },
-                    selected,
-                );
-            }
-            if down && over {
-                self.pressed_task = Some(id);
-                self.menu = None;
-            } else if up && over && self.pressed_task == Some(id) {
-                if active == Some(id) && !win.minimized {
-                    self.minimize(id);
-                } else {
-                    self.focus(id);
-                }
-                self.menu = None;
-            }
-        }
-        if up {
-            self.pressed_task = None;
+        let bar = self.wm.taskbar(fb, y, style, p, mouse, down, up, self.menu.is_some(), 0);
+        let (tray, over_start) = (bar.tray, bar.over_start);
+        if self.wm.tasks(fb, &bar, tray.x, TaskLayout::Fixed, |win| {
+            window_icon(style, win.kind, &win.title, win.pinned_name.as_deref())
+        }) {
+            self.menu = None;
         }
         self.draw_tray(fb, tray, mouse, down && self.menu.is_none(), hw, &p);
-        if compact_mode && up && core::mem::take(&mut self.pressed_start) {
-            if over_start {
-                self.toggle_start(false);
-            }
-        } else if !compact_mode && down && over_start {
-            self.toggle_start(true);
+        if bar.toggle {
+            self.toggle_start(!compact_mode);
         }
         if self.menu.is_some() {
             self.draw_start_menu(fb, frame, down && !over_start, up);
@@ -3225,9 +2673,9 @@ impl Shell {
     }
 
     fn toggle_start(&mut self, keyboard: bool) {
-        self.pressed_start = false;
+        self.wm.pressed_start = false;
         self.menu = if self.menu.is_none() {
-            Some(ShellMenu { first: 0, page: MenuPage::Start, index: 0, keyboard, pressed: None })
+            Some(ShellMenu::new(MenuPage::Start, 0, keyboard))
         } else {
             None
         };
@@ -3294,31 +2742,19 @@ impl Shell {
                 .iter()
                 .position(|e| matches!(e.action, MenuAction::Page(p) if p == page))
                 .unwrap_or(0);
-            self.menu = Some(ShellMenu { first: 0, page: MenuPage::Start, index, keyboard, pressed: None });
+            self.menu = Some(ShellMenu::new(MenuPage::Start, index, keyboard));
         }
     }
 
     fn menu_key(&mut self, key: KeyEvent) -> bool {
-        let Some(menu) = self.menu.as_mut() else { return false; };
-        menu.pressed = None;
-        menu.keyboard = true;
-        let page = menu.page;
-        let index = menu.index;
-        let first = menu.first;
+        let Some(menu) = self.menu.as_ref() else { return false; };
+        let (page, index) = (menu.page, menu.index);
         let entries = self.menu_entries(page);
-        let len = entries.len().max(1);
-        match key {
-            KeyEvent::Up | KeyEvent::Down | KeyEvent::Tab => {
-                let step = if key == KeyEvent::Up { len - 1 } else { 1 };
-                self.menu = Some(ShellMenu { page, first, index: (index + step) % len, keyboard: true, pressed: None });
-            }
-            KeyEvent::Enter => self.menu_action(&entries, index, true),
-            KeyEvent::Right if entries.get(index).is_some_and(|e| matches!(e.action, MenuAction::Page(_))) => {
-                self.menu_action(&entries, index, true);
-            }
-            KeyEvent::Escape | KeyEvent::Left => self.menu_back(page, true),
-            KeyEvent::Super => self.toggle_start(true),
-            _ => {}
+        match self.menu.as_mut().unwrap().key(key, &entries) {
+            MenuNav::Activate => self.menu_action(&entries, index, true),
+            MenuNav::Back => self.menu_back(page, true),
+            MenuNav::Toggle => self.toggle_start(true),
+            MenuNav::Stay => {}
         }
         true
     }
@@ -3330,7 +2766,7 @@ impl Shell {
             MenuAction::Back(page) => self.menu_back(page, keyboard),
             MenuAction::Page(page) => {
                 let first = usize::from(self.chrome_style == ChromeStyle::Compact);
-                self.menu = Some(ShellMenu { first: 0, page, index: first, keyboard, pressed: None });
+                self.menu = Some(ShellMenu::new(page, first, keyboard));
             }
             MenuAction::Window(WinKind::Info) => {
                 self.open_info("Open file", "Embedded OpenUI examples on this console:\n  plasma.oui, synth.oui, pulse.oui,\n  dashboard.oui, inspector.oui\n\nOpen them from Start -> Apps.");
@@ -3365,175 +2801,22 @@ impl Shell {
         let Some(menu) = self.menu.as_ref() else { return; };
         let entries = self.menu_entries(menu.page);
         let controls = ControlStyle::new(self.chrome_style, Win95Palette::default());
-        let page = menu.page;
-        let keyboard = menu.keyboard;
-        let mut index = menu.index.min(entries.len().saturating_sub(1));
-        let pressed_in = menu.pressed;
-
-        // Port of launcher.rs MenuState::draw layout (identical geometry and dividers).
-        use crate::gfx::controls::compact::{
-            ACTION_GAP as GAP, MENU_ROW as ROW, MENU_WIDTH as WIDTH, UNIT as PAD,
-        };
-        let area = self.area;
-        let p = controls.palette;
-        let is_div = |idx: usize| -> bool {
-            match page {
-                MenuPage::Start => matches!(
-                    entries[idx].action,
-                    MenuAction::Window(WinKind::Info) | MenuAction::Window(WinKind::Monitor) | MenuAction::Page(MenuPage::Power)
-                ),
-                _ => idx == 1,
-            }
-        };
-        let groups = (0..entries.len()).filter(|&i| is_div(i)).count() as i32;
-        let capacity = ((area.h - 2 * PAD) / ROW).max(1) as usize;
-        let visible = entries.len().min(capacity);
-        let max_first = entries.len() - visible;
-        let mut first = menu.first.min(max_first).clamp(index.saturating_sub(visible - 1), index);
-        let rows_height = 2 * PAD + visible as i32 * ROW;
-        let grouped = visible == entries.len() && rows_height + groups * GAP <= area.h;
-        let height = (rows_height + if grouped { groups * GAP } else { 0 }).min(area.h);
-        let margin = PAD.min(area.w / 2);
-        let bounds = Rect::new(
-            area.x + margin,
-            area.y + area.h - height,
-            WIDTH.min(area.w - 2 * margin),
-            height,
-        );
-
-        if frame.wheel != 0 && !mouse.left && !up && bounds.contains(mouse.x, mouse.y) {
-            first = first.saturating_add_signed(frame.wheel.saturating_mul(-WHEEL_ROWS) as isize).min(max_first);
-            index = index.clamp(first, first + visible - 1);
-        }
-
-        let old_clip = fb.clip();
-        fb.set_clip(Some(bounds));
-        controls.panel(fb, bounds);
-
-        let mut new_pressed = pressed_in;
-        let mut hit = None;
-        let mut y = bounds.y + PAD;
-        let scrolling = visible < entries.len();
-        let width = (bounds.w - 2 * PAD - if scrolling { GAP } else { 0 }).max(0);
-        if scrolling {
-            let track = visible as i32 * ROW;
-            let thumb = (track * visible as i32 / entries.len() as i32).max(4);
-            let offset = (track - thumb) * first as i32 / (entries.len() - visible) as i32;
-            fb.fill_rect(bounds.x + bounds.w - 8, y + offset, 4, thumb, p.muted);
-        }
-        if down {
-            new_pressed = None;
-        }
-        for (idx, entry) in entries.iter().enumerate().skip(first).take(visible) {
-            if grouped && is_div(idx) {
-                controls.rule(fb, bounds.x + 12, y + GAP / 2, width - 16);
-                y += GAP;
-            }
-            let row = Rect::new(bounds.x + PAD, y, width, ROW);
-            let over = row.contains(mouse.x, mouse.y) && bounds.contains(mouse.x, mouse.y);
-            if over {
-                hit = Some(idx);
-                if down {
-                    new_pressed = Some(idx);
-                }
-            }
-            let selected = idx == index;
-            let state = ControlState {
-                hovered: over && !mouse.left,
-                pressed: over
-                    && mouse.left
-                    && new_pressed == Some(idx),
-                focused: selected && keyboard,
-                disabled: false,
-            };
-            controls.row(fb, row, p.face, selected, state);
-            let icon_y = row.y + (ROW - 16) / 2;
-            let line_y = fb.text_face().center_line(row.y, ROW);
-            symbol_16(fb, row.x + 8, icon_y, entry.icon, p.text);
-            let right = row.x + row.w - 8;
-            let trailing = match entry.action {
-                MenuAction::Page(_) if row.w >= 64 => {
-                    symbol_16(fb, right - 16, icon_y, IconKind::ChevronRight, p.muted);
-                    24
-                }
-                MenuAction::Back(page) => {
-                    let title = page.title();
-                    let w = fb.text_width(title, true).min((row.w - 96).max(0));
-                    fb.draw_text_clipped(right - w, line_y, w, title, p.muted, true);
-                    w + 8
-                }
-                _ => 0,
-            };
-            fb.draw_text_clipped(
-                row.x + 32,
-                line_y,
-                row.w - 40 - trailing,
-                &entry.label,
-                p.text,
-                false,
-            );
-            y += ROW;
-        }
-        fb.set_clip(old_clip);
-
-        if let Some(m) = self.menu.as_mut() {
-            m.pressed = new_pressed;
-            m.index = index;
-            m.first = first;
-        }
-
-        if down && !bounds.contains(mouse.x, mouse.y) {
-            self.menu = None;
-        } else if up {
-            if let Some(pressed_idx) = new_pressed {
-                if hit == Some(pressed_idx) {
-                    self.menu_action(&entries, pressed_idx, false);
-                    return;
-                }
-            }
+        let menu = self.menu.as_mut().unwrap();
+        match menu.draw(fb, self.area, controls, &entries, mouse, down, up,
+            frame.wheel.saturating_mul(-WHEEL_ROWS), Layout::Flat, |entry| entry.icon) {
+            Pointer::Dismiss => self.menu = None,
+            Pointer::Activate(index) => self.menu_action(&entries, index, false),
+            Pointer::Stay => {}
         }
     }
 
     fn window_input(&mut self, view: WindowView, m: MouseState, down: bool, up: bool) {
         let WindowView { id, chrome, hits } = view;
         let over = |r: Rect| r.contains(m.x, m.y);
-        let caption = chrome.caption_at(m.x, m.y);
-        if down {
-            if caption.is_some() {
-                self.pressed = Some((id, m.x, m.y));
-                return;
-            }
-            self.focus(id);
-            if chrome.resize_grip.is_some_and(over) {
-                if let Some(win) = self.windows.iter().find(|w| w.id == id) {
-                    self.resizing_win = Some((id, win.rect.w - m.x, win.rect.h - m.y));
-                }
-                return;
-            }
-            if over(chrome.titlebar) {
-                if let Some(w) = self.windows.iter().find(|w| w.id == id).filter(|w| w.restore_rect.is_none()) {
-                    self.dragging_win = Some((id, m.x - w.rect.x, m.y - w.rect.y));
-                }
-                return;
-            }
-            if over(chrome.body) || over(chrome.statusbar) {
-                self.pressed = Some((id, m.x, m.y));
-            }
-        }
-        if up {
-            if let Some(button) = caption.filter(|button| {
-                self.pressed.is_some_and(|(window, x, y)| window == id && chrome.caption_at(x, y) == Some(*button))
-            }) {
-                match button {
-                    CaptionButton::Minimize => self.minimize(id),
-                    CaptionButton::Maximize => {
-                        self.focus(id);
-                        self.maximize_or_restore(id);
-                    }
-                    CaptionButton::Close => self.close(id),
-                }
-                return;
-            }
+        match self.wm.pointer(id, chrome, self.area, m, down, up) {
+            Dispatch::Consumed => return,
+            Dispatch::Close => return self.close(id),
+            Dispatch::Body => {}
         }
         let Some(target) = hits.into_iter().rev().find(|hit| over(hit.rect)) else { return; };
         let activate_on_down = matches!(
@@ -3546,10 +2829,10 @@ impl Shell {
         let activate = if activate_on_down {
             down
         } else {
-            up && self.pressed.is_some_and(|(w, x, y)| w == id && target.rect.contains(x, y))
+            up && self.wm.pressed.is_some_and(|(w, x, y)| w == id && target.rect.contains(x, y))
         };
         if down {
-            self.control_focus = Some((id, format!("hit-{}", target.rect.x)));
+            self.wm.control_focus = Some((id, format!("hit-{}", target.rect.x)));
         }
         if activate {
             self.dispatch_shell_action(id, target.kind, m.x, target.rect);
@@ -3559,8 +2842,8 @@ impl Shell {
     fn dispatch_shell_action(&mut self, id: usize, kind: ShellAction, x: i32, _rect: Rect) {
         match kind {
             ShellAction::RunInput(view) => {
-                self.prompt_focused = true;
-                self.control_focus = None;
+                self.wm.prompt_focused = true;
+                self.wm.control_focus = None;
                 self.prompt_edit.click(&self.prompt_input, view, x);
             }
             ShellAction::RunSubmit => self.submit_run(),
@@ -3584,7 +2867,7 @@ impl Shell {
             }
             ShellAction::SysTab(page) => {
                 self.sys_page = page.min(PAGE_LABELS.len() - 1);
-                self.prompt_focused = false;
+                self.wm.prompt_focused = false;
             }
             ShellAction::ClockShift(delta) => {
                 self.clock_offset_secs += delta;
@@ -3633,7 +2916,7 @@ impl Shell {
     fn dispatch_openui(&mut self, id: usize, hk: HitKind, x: i32) {
         match hk {
             HitKind::Pin => {
-                if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+                if let Some(w) = self.wm.windows.iter_mut().find(|w| w.id == id) {
                     let slug = w.title.to_ascii_lowercase().replace(' ', "-");
                     w.pinned_name = Some(slug);
                 }
@@ -3641,7 +2924,7 @@ impl Shell {
             HitKind::Close => self.close(id),
             HitKind::Action(actions) => {
                 let mut external = Vec::new();
-                if let Some(o) = self.windows.iter_mut().find(|w| w.id == id).and_then(|w| w.oui.as_mut()) {
+                if let Some(o) = self.wm.windows.iter_mut().find(|w| w.id == id).and_then(|w| w.oui.as_mut()) {
                     let mut host = XenonHost {
                         hw: &self.boot_hardware,
                         now_ms: self.now_ms,
@@ -3660,7 +2943,7 @@ impl Shell {
                     match action.name.as_str() {
                         "CloseWindow" => close_requested = true,
                         "InstallApp" | "PinApp" => {
-                            if let Some(w) = self.windows.iter_mut().find(|w| w.id == id) {
+                            if let Some(w) = self.wm.windows.iter_mut().find(|w| w.id == id) {
                                 w.pinned_name = Some(w.title.to_ascii_lowercase().replace(' ', "-"));
                             }
                         }
@@ -3686,7 +2969,7 @@ impl Shell {
                 self.reeval_window(id);
             }
             HitKind::ToggleVar(name, value) => {
-                if let Some(o) = self.windows.iter_mut().find(|w| w.id == id).and_then(|w| w.oui.as_mut()) {
+                if let Some(o) = self.wm.windows.iter_mut().find(|w| w.id == id).and_then(|w| w.oui.as_mut()) {
                     o.runtime.set_var(&name, Value::Bool(value));
                 }
                 self.reeval_window(id);
@@ -3694,10 +2977,10 @@ impl Shell {
             HitKind::SliderVar { var_name, min, max, track_x, track_w } => {
                 let frac = (f64::from(x - track_x) / f64::from(track_w.max(1))).clamp(0.0, 1.0);
                 let val = min + frac * (max - min);
-                if let Some(o) = self.windows.iter_mut().find(|w| w.id == id).and_then(|w| w.oui.as_mut()) {
+                if let Some(o) = self.wm.windows.iter_mut().find(|w| w.id == id).and_then(|w| w.oui.as_mut()) {
                     o.runtime.set_var(&var_name, Value::Num(val));
                 }
-                self.dragging_slider = Some(SliderDrag {
+                self.wm.dragging_slider = Some(SliderDrag {
                     id,
                     variable: var_name,
                     min,
@@ -3708,22 +2991,22 @@ impl Shell {
                 self.reeval_window(id);
             }
             HitKind::TabSelect { tab_group, value } => {
-                self.active_tabs.insert(tab_group, value);
+                self.wm.active_tabs.insert(tab_group, value);
             }
             HitKind::TextVar(name, view) => {
-                let value = self.windows.iter().find(|w| w.id == id)
+                let value = self.wm.windows.iter().find(|w| w.id == id)
                     .and_then(|w| w.oui.as_ref())
                     .and_then(|o| o.runtime.vars.get(&name))
                     .and_then(|v| match v { Value::Str(s) => Some(s.clone()), _ => None });
                 if let Some(value) = value {
                     self.text_edit.click(&value, view, x);
-                    self.text_focus = Some((id, name));
+                    self.wm.text_focus = Some((id, name));
                     self.text_drag = Some((id, view, x));
                 }
             }
             HitKind::RunSubmit => self.submit_run(),
             HitKind::RunInput(view) => {
-                self.prompt_focused = true;
+                self.wm.prompt_focused = true;
                 self.prompt_edit.click(&self.prompt_input, view, x);
             }
             _ => {}
@@ -3731,7 +3014,7 @@ impl Shell {
     }
 
     fn reeval_window(&mut self, id: usize) {
-        let Some(o) = self.windows.iter_mut().find(|w| w.id == id).and_then(|w| w.oui.as_mut()) else { return; };
+        let Some(o) = self.wm.windows.iter_mut().find(|w| w.id == id).and_then(|w| w.oui.as_mut()) else { return; };
         let mut host = XenonHost {
             hw: &self.boot_hardware,
             now_ms: self.now_ms,
@@ -3818,7 +3101,7 @@ pub fn reference_script(width: i32, height: i32, style: ChromeStyle) -> Vec<Vec<
     step(&mut shell, &mut fb, idle_mouse(px, py), Vec::new(), 4_520);
     step(&mut shell, &mut fb, idle_mouse(px, py), Vec::new(), 4_540);
     assert!(
-        shell.windows.iter().any(|w| w.kind == WinKind::OpenUi && w.title.contains("Plasma")),
+        shell.wm.windows.iter().any(|w| w.kind == WinKind::OpenUi && w.title.contains("Plasma")),
         "clicking Run Plasma button must launch OpenUI Plasma window"
     );
     for i in 0..4 {
@@ -3854,7 +3137,7 @@ pub fn reference_script(width: i32, height: i32, style: ChromeStyle) -> Vec<Vec<
     frames.push(fb.back.clone());
     tick.wheel = 1;
     shell.render_and_interact(&mut fb, &tick, hw);
-    assert_eq!(shell.windows.last().unwrap().scrollback, 3);
+    assert_eq!(shell.wm.windows.last().unwrap().scrollback, 3);
     frames.push(fb.back);
 
     frames
@@ -3875,13 +3158,13 @@ mod wheel_tests {
         for style in [ChromeStyle::Compact, ChromeStyle::Classic] {
             let mut fb = Framebuffer::offscreen(800, 600);
             let mut shell = Shell::new(800, 600, style, reference_hardware(), BootConsole::new(&fb));
-            shell.windows.clear();
+            shell.wm.windows.clear();
             shell.open_shell(WinKind::Terminal);
             shell.terminal_lines = (1..=60).map(|n| format!("row {n}")).collect();
             render(&mut shell, &mut fb, 400, 300, 0);
             // Compare the entire output and prompt. Parallel icon tests can
             // install a pack that changes desktop and caption pixels mid-test.
-            let r = shell.windows[0].rect;
+            let r = shell.wm.windows[0].rect;
             let terminal_pixels = |fb: &Framebuffer| {
                 fb.back.chunks_exact(fb.width as usize)
                     .skip((r.y + 32) as usize)
@@ -3905,7 +3188,7 @@ mod wheel_tests {
             assert!(terminal_pixels(&fb) == oldest, "scrolled past the oldest line");
             shell.terminal_input = "version".into();
             shell.run_terminal_command();
-            assert_eq!(shell.windows[0].scrollback, 0);
+            assert_eq!(shell.wm.windows[0].scrollback, 0);
         }
     }
 
@@ -3913,7 +3196,7 @@ mod wheel_tests {
     fn wheel_targets_only_exposed_history_and_preserves_focus() {
         let mut fb = Framebuffer::offscreen(800, 600);
         let mut shell = Shell::new(800, 600, ChromeStyle::Compact, reference_hardware(), BootConsole::new(&fb));
-        shell.windows.clear();
+        shell.wm.windows.clear();
         shell.open_shell(WinKind::Events);
         shell.open_shell(WinKind::Monitor);
         shell.events = (0..64).map(|n| format!("event {n}")).collect();
@@ -3924,22 +3207,22 @@ mod wheel_tests {
         render(&mut shell, &mut fb, 500, 28, 1);  // monitor title
         render(&mut shell, &mut fb, 500, 597, 1); // taskbar
         assert_eq!(shell.active_id(), active);
-        assert_eq!(shell.windows[1].scrollback, 6);
-        assert_eq!(shell.windows[0].scrollback, 3);
+        assert_eq!(shell.wm.windows[1].scrollback, 6);
+        assert_eq!(shell.wm.windows[0].scrollback, 3);
         shell.events.clear();
         render(&mut shell, &mut fb, 200, 200, 0);
-        assert_eq!(shell.windows[0].scrollback, 0);
-        shell.windows[1].rect.h = 540;
+        assert_eq!(shell.wm.windows[0].scrollback, 0);
+        shell.wm.windows[1].rect.h = 540;
         shell.hud_lines.truncate(25);
         render(&mut shell, &mut fb, 500, 200, 0);
-        assert_eq!(shell.windows[1].scrollback, 0);
+        assert_eq!(shell.wm.windows[1].scrollback, 0);
     }
 
     #[test]
     fn menu_and_boot_log_consume_wheel_without_scrolling_underneath() {
         let mut fb = Framebuffer::offscreen(640, 240);
         let mut shell = Shell::new(640, 240, ChromeStyle::Compact, reference_hardware(), BootConsole::new(&fb));
-        shell.windows.clear();
+        shell.wm.windows.clear();
         shell.open_shell(WinKind::Terminal);
         for n in 0..40 {
             shell.terminal_lines.push(format!("row {n}"));
@@ -3960,6 +3243,6 @@ mod wheel_tests {
         assert!(latest != fb.back);
         render(&mut shell, &mut fb, 80, 100, -1);
         assert!(latest == fb.back);
-        assert_eq!(shell.windows[0].scrollback, 0);
+        assert_eq!(shell.wm.windows[0].scrollback, 0);
     }
 }

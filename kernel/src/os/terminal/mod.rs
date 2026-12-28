@@ -2,9 +2,10 @@
 //! running PIDs for display and input routing.
 mod raw;
 mod vt;
+use crate::input::KeyEvent;
 use crate::task::sched::tty::{self, protocol::*};
 use crate::{
-    drivers::{data::Volume, ps2::KeyEvent},
+    drivers::data::Volume,
     gfx::{typography::TextFace, Framebuffer, Rect},
     task,
     ui::text_edit::{paint_field, TextEdit},

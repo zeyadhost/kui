@@ -1,5 +1,6 @@
 //! Compact System inspector. Data comes from the running kernel and desktop registry.
 
+use crate::input::KeyEvent;
 use alloc::{
     format,
     string::{String, ToString},
@@ -10,7 +11,7 @@ use openui_core::{eval::KernelHost, Value};
 
 use crate::{
     arch::{pic_pit, smp},
-    drivers::{ac97, i219, intel_gpu, ps2::KeyEvent, rtc, xhci},
+    drivers::{ac97, i219, intel_gpu, rtc, xhci},
     gfx::{
         controls::{compact, compact_tab_widths, ButtonRole, ControlState, ControlStyle},
         Framebuffer, Rect,
@@ -1176,20 +1177,20 @@ impl KuiOs {
         match target {
             InspectorTarget::Tab(page) => {
                 inspector.page = page;
-                self.shell.control_focus = Some((id, format!("@system-tab-{page}")));
+                self.shell.wm.control_focus = Some((id, format!("@system-tab-{page}")));
             }
             InspectorTarget::Table => {}
             InspectorTarget::Row(key) => {
                 if let Some(list) = inspector.list() {
                     list.selected = Some(key);
                 }
-                self.shell.control_focus = Some((id, TABLE_KEY.into()));
+                self.shell.wm.control_focus = Some((id, TABLE_KEY.into()));
             }
             InspectorTarget::Page(direction) => {
                 if let Some(list) = inspector.list() {
                     list.scroll(direction);
                 }
-                self.shell.control_focus = Some((id, TABLE_KEY.into()));
+                self.shell.wm.control_focus = Some((id, TABLE_KEY.into()));
             }
             InspectorTarget::PlayChord => {
                 self.state.syscall("audio.play", &Value::object_from(vec![

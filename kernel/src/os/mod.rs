@@ -25,13 +25,13 @@ pub(crate) mod system_inspector;
 mod system_windows;
 mod setups;
 mod state;
-mod vm_tasks;
 #[cfg(feature = "lab-https")]
 pub(crate) mod wifi;
 mod terminal;
 pub(crate) mod wat;
 mod surface;
 
+use crate::input::{KeyEvent, MouseState};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -42,14 +42,14 @@ use crate::task::sched::gateway;
 use crate::drivers::{
     pci::PciDevice,
     pcspeaker,
-    ps2::{self, KeyEvent, MouseState},
+    ps2,
     serial,
 };
 use crate::gfx::{
     controls::{compact, GATEWAY_MIN_HEIGHT},
     icons::IconKind,
     typography::TextFace,
-    win95::{draw_desktop, CaptionButton, ChromeStyle, Win95Palette},
+    win95::{draw_desktop, ChromeStyle, Win95Palette},
     Framebuffer, Rect,
 };
 use crate::mm::allocator;
@@ -77,14 +77,7 @@ fn is_system_app(name: &str) -> bool {
     matches!(name, KERNEL_APP | "events" | "linux-demo")
 }
 
-struct SliderDrag {
-    id: usize,
-    variable: String,
-    min: f64,
-    max: f64,
-    x: i32,
-    width: i32,
-}
+use crate::ui::wm::{Desktop, Dispatch, SliderDrag};
 
 struct TextDrag {
     id: usize,
@@ -105,34 +98,18 @@ enum ThemeChoice {
     Revert,
 }
 
-impl SliderDrag {
-    fn value(&self, x: i32) -> Value {
-        let fraction = (f64::from(x - self.x) / f64::from(self.width.max(1))).clamp(0.0, 1.0);
-        Value::Num(self.min + fraction * (self.max - self.min))
-    }
-}
-
-#[derive(Clone, Copy)]
-enum RunFeedback {
-    Waiting(&'static str),
-    Error(&'static str),
-}
+type RunFeedback = crate::ui::run::Feedback<&'static str>;
 
 struct DesktopShell {
     picker: files::Picker,
     inspector: Inspector,
-    windows: Vec<OsWindow>, // back to front
-    next_id: usize,
+    wm: Desktop<OsWindow>,
     menu: Option<MenuState>,
-    active_tabs: BTreeMap<String, String>,
-    prompt_focused: bool,
     prompt_input: String,
     run_feedback: Option<RunFeedback>,
     prompt_edit: TextEdit,
     text_edit: TextEdit,
     text_drag: Option<TextDrag>,
-    text_focus: Option<(usize, String)>,
-    control_focus: Option<(usize, String)>,
     control_hits: Option<(usize, Vec<HitTarget>)>,
     file_job: Option<(u32, Option<u32>)>,
     hud_lines: Vec<String>,
@@ -147,12 +124,6 @@ struct DesktopShell {
     offline_workspace: bool,
     offline_window: Option<usize>,
     prev_left: bool,
-    pressed: Option<(usize, i32, i32)>,
-    pressed_start: bool,
-    pressed_task: Option<usize>,
-    dragging_win: Option<(usize, i32, i32)>,
-    resizing_win: Option<(usize, i32, i32)>,
-    dragging_slider: Option<SliderDrag>,
 }
 
 pub struct KuiOs {
@@ -197,18 +168,13 @@ impl DesktopShell {
         Self {
             picker: files::Picker::default(),
             inspector: Inspector::default(),
-            windows: Vec::new(),
-            next_id: 1,
+            wm: Desktop::new(),
             menu: None,
-            active_tabs: BTreeMap::new(),
-            prompt_focused: false,
             prompt_input: String::new(),
             run_feedback: None,
             prompt_edit: TextEdit::default(),
             text_edit: TextEdit::default(),
             text_drag: None,
-            text_focus: None,
-            control_focus: None,
             control_hits: None,
             file_job: None,
             hud_lines: Vec::new(),
@@ -223,12 +189,6 @@ impl DesktopShell {
             offline_workspace: false,
             offline_window: None,
             prev_left: mouse_down,
-            pressed: None,
-            pressed_start: false,
-            pressed_task: None,
-            dragging_win: None,
-            resizing_win: None,
-            dragging_slider: None,
         }
     }
 }
@@ -325,39 +285,17 @@ impl KuiOs {
     }
 
     fn create_window(&mut self, kind: WindowKind, title: &str, rect: Rect) -> OsWindow {
-        let id = self.shell.next_id;
-        self.shell.next_id += 1;
+        let id = self.shell.wm.allocate_id();
         OsWindow::new(id, kind, title, self.fit_rect(rect))
     }
 
-    fn fit_rect(&self, mut rect: Rect) -> Rect {
-        rect.w = rect.w.min(self.area.w);
-        rect.h = rect.h.min(self.area.h);
-        rect.x = rect.x.clamp(0, self.area.w - rect.w);
-        rect.y = rect.y.clamp(0, self.area.h - rect.h);
-        rect
+    fn fit_rect(&self, rect: Rect) -> Rect {
+        crate::ui::wm::fit(self.area, rect)
     }
 
     /// Keep the Run dialog accessible when there is room above it or to its right.
     fn place_app(&self, rect: Rect) -> Rect {
-        let mut r = self.fit_rect(rect);
-        if let Some(run) = self
-            .shell.windows
-            .iter()
-            .find(|w| w.kind == WindowKind::Run && !w.minimized)
-        {
-            let dialog = run.rect;
-            if r.intersect(dialog).is_some() {
-                if r.h + 6 <= dialog.y {
-                    r.y = dialog.y - r.h - 6;
-                } else if r.w + 6 <= self.area.w - dialog.x - dialog.w {
-                    r.x = dialog.x + dialog.w + 6;
-                } else if r.h <= dialog.y {
-                    r.y = 0;
-                }
-            }
-        }
-        r
+        self.shell.wm.place_app(self.area, rect)
     }
 
     fn launch(&mut self, title: &str, source: &str, rect: Rect, app: Option<&str>) {
@@ -377,8 +315,8 @@ impl KuiOs {
         win.read_window_spec(&result, self.area);
         win.rect = self.place_app(win.rect);
         win.fit_content = true;
-        self.shell.windows.push(win);
-        self.shell.prompt_focused = false;
+        self.shell.wm.windows.push(win);
+        self.shell.wm.prompt_focused = false;
     }
 
     #[cfg(feature = "wifi-probe")]
@@ -411,7 +349,7 @@ impl KuiOs {
         if matches!(kind, WindowKind::Power(_)) {
             self.shell.power_error = None;
         }
-        if let Some(id) = self.shell.windows.iter().find(|w| w.kind == kind).map(|w| w.id) {
+        if let Some(id) = self.shell.wm.windows.iter().find(|w| w.kind == kind).map(|w| w.id) {
             self.focus(id);
             return;
         }
@@ -459,98 +397,53 @@ impl KuiOs {
                 return self.openui_error(error);
             }
         }
-        self.shell.windows.push(window);
-        self.shell.prompt_focused = kind == WindowKind::Run;
+        self.shell.wm.windows.push(window);
+        self.shell.wm.prompt_focused = kind == WindowKind::Run;
     }
 
     fn center_window(&self, width: i32, height: i32) -> Rect {
-        Rect::new(((self.area.w - width) / 2).max(0), ((self.area.h - height) / 2).max(0), width, height)
+        crate::ui::wm::center(self.area, width, height)
     }
 
     fn active_id(&self) -> Option<usize> {
-        self.shell.windows
-            .iter()
-            .rev()
-            .find(|w| !w.minimized)
-            .map(|w| w.id)
+        self.shell.wm.active_id()
     }
 
     fn focus(&mut self, id: usize) {
-        if let Some(i) = self.shell.windows.iter().position(|w| w.id == id) {
-            let mut win = self.shell.windows.remove(i);
-            win.minimized = false;
-            self.shell.prompt_focused = win.kind == WindowKind::Run;
-            if self.shell.prompt_focused {
-                self.shell.control_focus = None;
-            }
-            self.shell.windows.push(win);
-        }
-    }
-
-    fn sync_focus(&mut self) {
-        self.shell.prompt_focused = self
-            .shell.windows
-            .iter()
-            .rev()
-            .find(|w| !w.minimized)
-            .is_some_and(|w| w.kind == WindowKind::Run);
-        if self.shell.prompt_focused {
-            self.shell.control_focus = None;
-        }
-    }
-
-    fn minimize(&mut self, id: usize) {
-        if let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == id) {
-            win.minimized = true;
-            if self.shell.text_focus.as_ref().is_some_and(|(window, _)| *window == id) {
-                self.shell.text_focus = None;
-            }
-            self.sync_focus();
-        }
-    }
-
-    fn maximize_or_restore(&mut self, id: usize) {
-        if let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == id) {
-            if let Some(normal) = win.restore_rect.take() {
-                win.rect = normal;
-            } else {
-                win.restore_rect = Some(win.rect);
-                win.rect = self.area;
-            }
-        }
+        self.shell.wm.focus(id)
     }
 
     fn close(&mut self, id: usize) {
-        if self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Wat)
+        if self.shell.wm.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Wat)
             && !self.wat.as_ref().is_some_and(|p| p.running)
         {
             self.wat = None;
         }
         #[cfg(feature = "lab-https")]
-        if self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Wifi) {
+        if self.shell.wm.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Wifi) {
             self.wifi.dismiss();
         }
-        if let Some(hit) = self.shell.windows.iter().find(|w| w.id == id)
+        if let Some(hit) = self.shell.wm.windows.iter().find(|w| w.id == id)
             .and_then(|w| w.review.as_ref()).map(|review| review.hit(mutations::Choice::Discard))
         {
             self.dispatch_widget(id, hit, 0);
         }
-        if self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Gateway) {
+        if self.shell.wm.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Gateway) {
             gateway::cancel_setup();
         }
         self.save_message(id, false);
         if self.transcript.current == Some(id) { self.transcript.current = None; }
-        if let Some(WindowKind::Surface(pid))=self.shell.windows.iter().find(|w|w.id==id).map(|w|w.kind){
+        if let Some(WindowKind::Surface(pid))=self.shell.wm.windows.iter().find(|w|w.id==id).map(|w|w.kind){
             crate::task::sched::tty::surface::close(pid);
         }
-        if self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Terminal) {
+        if self.shell.wm.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Terminal) {
             self.terminal.shutdown();
-            if let Some(panel) = self.shell.windows.iter().find(|w| w.kind == WindowKind::Wat).map(|w| w.id) {
+            if let Some(panel) = self.shell.wm.windows.iter().find(|w| w.kind == WindowKind::Wat).map(|w| w.id) {
                 self.close(panel);
             }
         }
         if self.chrome_style == ChromeStyle::Compact
-            && self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Run)
+            && self.shell.wm.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Run)
         {
             self.shell.prompt_input.clear();
             self.shell.prompt_edit.reset(0);
@@ -572,21 +465,11 @@ impl KuiOs {
             self.shell.theme_preview = None;
             self.report_theme(Ok("Reverted theme preview".into()));
         }
-        self.shell.windows.retain(|w| w.id != id);
-        if self.shell.text_focus.as_ref().is_some_and(|(window, _)| *window == id) {
-            self.shell.text_focus = None;
-        }
-        let prefix = format!("w{}_", id);
-        self.shell.active_tabs.retain(|key, _| !key.starts_with(&prefix));
-        self.shell.dragging_win = None;
-        self.shell.resizing_win = None;
-        self.shell.dragging_slider = None;
-        self.shell.pressed = None;
-        self.sync_focus();
+        self.shell.wm.remove(id);
     }
 
     fn pin_window(&mut self, id: usize, name: Option<String>) {
-        let Some(w) = self.shell.windows.iter_mut().find(|w| w.id == id) else {
+        let Some(w) = self.shell.wm.windows.iter_mut().find(|w| w.id == id) else {
             return;
         };
         if w.streaming || w.stream_error.is_some() || w.review.is_some() || matches!(w.outcome, mutations::Outcome::Discarded) || w.kind != WindowKind::OpenUi {
@@ -630,7 +513,7 @@ impl KuiOs {
             return;
         }
         if let Some(id) = self
-            .shell.windows
+            .shell.wm.windows
             .iter()
             .find(|w| w.pinned_name.as_deref() == Some(name))
             .map(|w| w.id)
@@ -664,7 +547,7 @@ impl KuiOs {
     fn active_compact_run(&self) -> Option<usize> {
         let id = self.active_id()?;
         (self.chrome_style == ChromeStyle::Compact
-            && self.shell.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Run))
+            && self.shell.wm.windows.iter().any(|w| w.id == id && w.kind == WindowKind::Run))
             .then_some(id)
     }
 
@@ -698,7 +581,7 @@ impl KuiOs {
             self.shell.prompt_input.clear();
             self.shell.prompt_edit.reset(0);
             self.shell.run_feedback = None;
-            self.shell.pressed = None;
+            self.shell.wm.pressed = None;
             self.keys = Some(keys::Popup::new());
             return;
         }
@@ -899,8 +782,8 @@ impl KuiOs {
         win.expect_control = prompt.starts_with("/timer ") || prompt.starts_with("/cable ");
         win.expect_setup = prompt.starts_with("/setup ");
         self.shell.stream_target = Some(win.id);
-        self.shell.windows.push(win);
-        self.shell.prompt_focused = false;
+        self.shell.wm.windows.push(win);
+        self.shell.wm.prompt_focused = false;
         let widgets = self
             .state
             .widgets
@@ -989,7 +872,7 @@ impl KuiOs {
         self.poll_gateway();
         self.poll_serial();
         if self.terminal.poll(self.data) || self.terminal.replay(self.data) {
-            if let Some(w) = self.shell.windows.iter().find(|w| w.kind == WindowKind::Terminal) {
+            if let Some(w) = self.shell.wm.windows.iter().find(|w| w.kind == WindowKind::Terminal) {
                 self.close(w.id);
             }
         }
@@ -1193,7 +1076,7 @@ impl KuiOs {
             400,
             148,
         ));
-        if let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == id) {
+        if let Some(win) = self.shell.wm.windows.iter_mut().find(|w| w.id == id) {
             win.rect = rect;
             win.restore_rect = None;
             win.streaming = false;
@@ -1253,7 +1136,7 @@ impl KuiOs {
     // paint, and a slider drag bypasses the normal widget dispatch path.
     fn fail_stream(&mut self, id: usize, message: String) {
         let shell = &mut self.shell;
-        if let Some(win) = shell.windows.iter_mut().find(|w| w.id == id) {
+        if let Some(win) = shell.wm.windows.iter_mut().find(|w| w.id == id) {
             win.review = None;
             // A later transport error must not hide the original diagnostic.
             shell.hud_status = win.stream_error.get_or_insert(message).clone();
@@ -1261,20 +1144,20 @@ impl KuiOs {
         if shell.control_hits.as_ref().is_some_and(|(owner, _)| *owner == id) {
             shell.control_hits = None;
         }
-        if shell.control_focus.as_ref().is_some_and(|(owner, _)| *owner == id) {
-            shell.control_focus = None;
+        if shell.wm.control_focus.as_ref().is_some_and(|(owner, _)| *owner == id) {
+            shell.wm.control_focus = None;
         }
-        if shell.text_focus.as_ref().is_some_and(|(owner, _)| *owner == id) {
-            shell.text_focus = None;
+        if shell.wm.text_focus.as_ref().is_some_and(|(owner, _)| *owner == id) {
+            shell.wm.text_focus = None;
         }
         if shell.text_drag.as_ref().is_some_and(|drag| drag.id == id) {
             shell.text_drag = None;
         }
-        if shell.dragging_slider.as_ref().is_some_and(|drag| drag.id == id) {
-            shell.dragging_slider = None;
+        if shell.wm.dragging_slider.as_ref().is_some_and(|drag| drag.id == id) {
+            shell.wm.dragging_slider = None;
         }
-        if shell.pressed.is_some_and(|(owner, _, _)| owner == id) {
-            shell.pressed = None;
+        if shell.wm.pressed.is_some_and(|(owner, _, _)| owner == id) {
+            shell.wm.pressed = None;
         }
     }
 
@@ -1291,7 +1174,7 @@ impl KuiOs {
             "KUI_PONG" => {}
             "KUI_BEGIN" => {
                 // A fresh reply must not inherit a previously interrupted definition.
-                if self.shell.in_stream || self.shell.windows.iter().any(|w|
+                if self.shell.in_stream || self.shell.wm.windows.iter().any(|w|
                     Some(w.id) == self.shell.stream_target && w.stream_error.is_some()) {
                     if let Some(id) = self.shell.stream_target.take() {
                         self.close(id);
@@ -1307,13 +1190,13 @@ impl KuiOs {
                     );
                     win.begin_stream();
                     self.shell.stream_target = Some(win.id);
-                    self.shell.windows.push(win);
+                    self.shell.wm.windows.push(win);
                 }
             }
             "KUI_END" => {
                 self.shell.in_stream = false;
                 if let Some(id) = self.shell.stream_target.take() {
-                    if let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == id) {
+                    if let Some(win) = self.shell.wm.windows.iter_mut().find(|w| w.id == id) {
                         // Monitor also displays unrelated file jobs. Only the
                         // target owns the acceptance decision for this stream.
                         if let Some(error) = &win.stream_error {
@@ -1409,9 +1292,9 @@ impl KuiOs {
                         if win.review.is_some() {
                             self.shell.hud_status = "Review kernel changes".into();
                             // A press on the streamed UI cannot release on Approve.
-                            self.shell.pressed = None;
-                            self.shell.control_focus = None;
-                            self.shell.text_focus = None;
+                            self.shell.wm.pressed = None;
+                            self.shell.wm.control_focus = None;
+                            self.shell.wm.text_focus = None;
                             self.shell.control_hits = None;
                         } else if let mutations::Outcome::Replay(receipt) = &win.outcome {
                             self.shell.hud_status = receipt.clone();
@@ -1444,7 +1327,7 @@ impl KuiOs {
                 };
                 let content = raw.trim();
                 if let Some(win) = self
-                    .shell.windows
+                    .shell.wm.windows
                     .iter_mut()
                     .find(|w| Some(w.id) == self.shell.stream_target)
                 {
@@ -1556,17 +1439,17 @@ impl KuiOs {
     }
 
     fn focus_control(&mut self, id: usize, target: &HitTarget) {
-        self.shell.control_focus = Some((id, target.key.clone()));
-        self.shell.text_focus = None;
+        self.shell.wm.control_focus = Some((id, target.key.clone()));
+        self.shell.wm.text_focus = None;
         if let HitKind::TextVar(name, _) = &target.kind {
-            let length = self.shell.windows.iter().find(|win| win.id == id)
+            let length = self.shell.wm.windows.iter().find(|win| win.id == id)
                 .and_then(|win| win.runtime.vars.get(name))
                 .and_then(|value| match value { Value::Str(text) => Some(text.len()), _ => None })
                 .unwrap_or(0);
             self.shell.text_edit.reset(length);
-            self.shell.text_focus = Some((id, name.clone()));
+            self.shell.wm.text_focus = Some((id, name.clone()));
         }
-        self.shell.prompt_focused = matches!(target.kind, HitKind::RunInput(_));
+        self.shell.wm.prompt_focused = matches!(target.kind, HitKind::RunInput(_));
     }
 
     fn handle_control_key(&mut self, key: KeyEvent) -> bool {
@@ -1580,10 +1463,10 @@ impl KuiOs {
         if self.active_id() != Some(id) || hits.is_empty() {
             return false;
         }
-        let current = self.shell.control_focus.as_ref()
+        let current = self.shell.wm.control_focus.as_ref()
             .filter(|(window, _)| *window == id)
             .and_then(|(_, key)| hits.iter().position(|hit| hit.key == *key))
-            .or_else(|| self.shell.prompt_focused
+            .or_else(|| self.shell.wm.prompt_focused
                 .then(|| hits.iter().position(|hit| matches!(hit.kind, HitKind::RunInput(_))))
                 .flatten());
 
@@ -1623,7 +1506,7 @@ impl KuiOs {
             };
             let span = max - min;
             let step = (span / 100.0).max(span.min(1.0));
-            if let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == id) {
+            if let Some(win) = self.shell.wm.windows.iter_mut().find(|w| w.id == id) {
                 let value = win.runtime.vars.get(var_name).map_or(*min, Value::as_f64);
                 win.runtime.set_var(var_name, Value::Num((value + direction * step).clamp(*min, *max)));
                 self.save_app_settings(id);
@@ -1636,7 +1519,7 @@ impl KuiOs {
         match target.kind {
             HitKind::RunInput(_) | HitKind::ConfirmPower => return false,
             HitKind::TextVar(..) => {
-                if key == KeyEvent::Enter && self.shell.text_focus.is_none() {
+                if key == KeyEvent::Enter && self.shell.wm.text_focus.is_none() {
                     let target = target.clone();
                     self.focus_control(id, &target);
                     return true;
@@ -1698,7 +1581,7 @@ impl KuiOs {
                 return;
             }
         }
-        if let Some(id) = self.active_id().filter(|id| self.shell.windows.iter()
+        if let Some(id) = self.active_id().filter(|id| self.shell.wm.windows.iter()
             .any(|w| w.id == *id && w.kind == WindowKind::Reddit)) {
             if key == KeyEvent::Escape { self.close(id); return; }
             if self.reddit.key(key) { return; }
@@ -1710,14 +1593,14 @@ impl KuiOs {
             return;
         }
         if !matches!(key, KeyEvent::Super | KeyEvent::F2 | KeyEvent::F5) {
-            if let Some(id) = self.active_id().filter(|id| self.shell.windows.iter()
+            if let Some(id) = self.active_id().filter(|id| self.shell.wm.windows.iter()
                 .any(|w| w.id == *id && w.kind == WindowKind::Terminal)) {
                 if self.terminal.key(key, self.data) { self.close(id); }
                 return;
             }
         }
         if let Some(OsWindow { kind: WindowKind::Surface(pid), native_canvas, .. }) =
-            self.shell.windows.iter().rev().find(|w| !w.minimized)
+            self.shell.wm.windows.iter().rev().find(|w| !w.minimized)
         {
             let files = *native_canvas == Some(NativeCanvas::Files);
             let code = match key {
@@ -1778,7 +1661,7 @@ impl KuiOs {
             KeyEvent::F5 => self.restart_shell(),
             KeyEvent::F2 => {
                 if let Some(id) = self
-                    .shell.windows
+                    .shell.wm.windows
                     .iter()
                     .find(|w| w.kind == WindowKind::Monitor && !w.minimized)
                     .map(|w| w.id)
@@ -1789,19 +1672,19 @@ impl KuiOs {
                 }
             }
             KeyEvent::Escape => {
-                self.shell.control_focus = None;
+                self.shell.wm.control_focus = None;
                 self.choose_setup(ThemeChoice::Revert);
                 self.choose_control(ThemeChoice::Revert);
                 self.choose_app(ThemeChoice::Revert);
                 self.choose_theme(ThemeChoice::Revert);
-                self.shell.prompt_focused = false;
+                self.shell.wm.prompt_focused = false;
                 self.shell.menu = None;
             }
-            KeyEvent::Char('/') | KeyEvent::Tab if !self.shell.prompt_focused => {
-                self.shell.control_focus = None;
+            KeyEvent::Char('/') | KeyEvent::Tab if !self.shell.wm.prompt_focused => {
+                self.shell.wm.control_focus = None;
                 self.open_shell(WindowKind::Run)
             }
-            KeyEvent::Enter if self.shell.prompt_focused => self.submit_run(),
+            KeyEvent::Enter if self.shell.wm.prompt_focused => self.submit_run(),
             KeyEvent::Enter if self.shell.setup_preview.as_ref().is_some_and(|p| self.active_id() == Some(p.window)) => {
                 self.choose_setup(ThemeChoice::Keep);
             }
@@ -1814,7 +1697,7 @@ impl KuiOs {
             KeyEvent::Enter if self.shell.theme_preview.as_ref().is_some_and(|p| self.active_id() == Some(p.id)) => {
                 self.choose_theme(ThemeChoice::Keep);
             }
-            key if self.shell.prompt_focused => {
+            key if self.shell.wm.prompt_focused => {
                 if self.shell.prompt_edit.key(&mut self.shell.prompt_input, key, 180)
                     && matches!(key, KeyEvent::Char(_) | KeyEvent::Backspace | KeyEvent::Delete)
                 {
@@ -1826,19 +1709,19 @@ impl KuiOs {
     }
 
     fn edit_text_field(&mut self, key: KeyEvent) -> bool {
-        let Some((id, name)) = &self.shell.text_focus else { return false; };
+        let Some((id, name)) = &self.shell.wm.text_focus else { return false; };
         if self.active_id() != Some(*id) {
-            self.shell.text_focus = None;
+            self.shell.wm.text_focus = None;
             return false;
         }
         match key {
             KeyEvent::Escape => {
-                self.shell.text_focus = None;
-                self.shell.control_focus = None;
+                self.shell.wm.text_focus = None;
+                self.shell.wm.control_focus = None;
             }
-            KeyEvent::Enter => self.shell.text_focus = None,
+            KeyEvent::Enter => self.shell.wm.text_focus = None,
             _ => {
-                let Some(Value::Str(value)) = self.shell.windows.iter_mut().find(|win| win.id == *id)
+                let Some(Value::Str(value)) = self.shell.wm.windows.iter_mut().find(|win| win.id == *id)
                     .and_then(|win| win.runtime.vars.get_mut(name)) else {
                     return false;
                 };
@@ -1865,33 +1748,22 @@ impl KuiOs {
             return;
         }
         if let Some(name) = &drag.variable {
-            if !self.shell.text_focus.as_ref().is_some_and(|(id, field)| *id == drag.id && field == name) {
+            if !self.shell.wm.text_focus.as_ref().is_some_and(|(id, field)| *id == drag.id && field == name) {
                 return;
             }
-            if let Some(Value::Str(value)) = self.shell.windows.iter().find(|win| win.id == drag.id)
+            if let Some(Value::Str(value)) = self.shell.wm.windows.iter().find(|win| win.id == drag.id)
                 .and_then(|win| win.runtime.vars.get(name)) {
                 self.shell.text_edit.drag(value, drag.view, x);
             }
-        } else if self.shell.prompt_focused {
+        } else if self.shell.wm.prompt_focused {
             self.shell.prompt_edit.drag(&self.shell.prompt_input, drag.view, x);
         }
     }
 
     fn drag(&mut self, m: MouseState) {
         self.drag_text(m.x);
-        if let Some((id, dx, dy)) = self.shell.dragging_win {
-            if let Some(w) = self.shell.windows.iter_mut().find(|w| w.id == id) {
-                (w.rect.x, w.rect.y) = crate::task::sched::compositor::drag(
-                    (m.x, m.y), (-dx, -dy), (0, 0),
-                    ((self.area.w - w.rect.w).max(0), (self.area.h - w.rect.h).max(0)),
-                );
-                w.auto_place = false;
-            }
-        }
-        if let Some((id, dx, dy)) = self.shell.resizing_win {
-            if let Some(win) = self.shell.windows.iter_mut().find(|win| win.id == id) {
-                let max_w = self.area.w - win.rect.x;
-                let max_h = self.area.h - win.rect.y;
+        self.shell.wm.drag(m, self.area, crate::task::sched::compositor::drag,
+            |win| {
                 let min_w = match win.kind {
                     _ if win.review.is_some() => mutations::MIN_WIDTH,
                     #[cfg(feature = "lab-https")]
@@ -1930,22 +1802,22 @@ impl KuiOs {
                     WindowKind::System => system_inspector::MIN_HEIGHT,
                     _ => 96,
                 };
-                (win.rect.w, win.rect.h) = crate::task::sched::compositor::drag(
-                    (m.x, m.y), (dx, dy), (min_w.min(max_w), min_h.min(max_h)), (max_w, max_h),
-                );
+                (min_w, min_h)
+            },
+            |win, resized| {
                 win.auto_place = false;
-                win.fit_content = false;
-            }
-        }
-        if let Some(slider) = &self.shell.dragging_slider {
-            if let Some(w) = self.shell.windows.iter_mut().find(|w| w.id == slider.id) {
+                if resized { win.fit_content = false; }
+            },
+        );
+        if let Some(slider) = &self.shell.wm.dragging_slider {
+            if let Some(w) = self.shell.wm.windows.iter_mut().find(|w| w.id == slider.id) {
                 w.runtime.set_var(&slider.variable, slider.value(m.x));
             }
         }
     }
 
     fn dispatch_widget(&mut self, id: usize, hit: HitKind, x: i32) {
-        let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == id) else {
+        let Some(win) = self.shell.wm.windows.iter_mut().find(|w| w.id == id) else {
             return;
         };
         if win.stream_error.is_some() {
@@ -2006,14 +1878,14 @@ impl KuiOs {
                         _ => {}
                     }
                 }
-                if self.shell.windows.iter().any(|win| win.id == id) {
+                if self.shell.wm.windows.iter().any(|win| win.id == id) {
                     self.save_app_settings(id);
                 }
             }
             HitKind::TextVar(name, view) => {
                 if let Some(Value::Str(value)) = win.runtime.vars.get(&name) {
                     self.shell.text_edit.click(value, view, x);
-                    self.shell.text_focus = Some((id, name.clone()));
+                    self.shell.wm.text_focus = Some((id, name.clone()));
                     self.shell.text_drag = Some(TextDrag {
                         id, variable: Some(name), view, start_x: x, extended: false,
                     });
@@ -2036,10 +1908,10 @@ impl KuiOs {
                     width: track_w,
                 };
                 win.runtime.set_var(&slider.variable, slider.value(x));
-                self.shell.dragging_slider = Some(slider);
+                self.shell.wm.dragging_slider = Some(slider);
             }
             HitKind::TabSelect { tab_group, value } => {
-                self.shell.active_tabs.insert(tab_group, value);
+                self.shell.wm.active_tabs.insert(tab_group, value);
             }
             HitKind::Wat(action) => self.wat_action(id, action),
             HitKind::Desk(action) => self.desk_action(id, action, x),
@@ -2047,7 +1919,7 @@ impl KuiOs {
             HitKind::RedditSearch => self.reddit.submit(),
             HitKind::RedditPage(next) => self.reddit.page(next),
             HitKind::RunInput(view) => {
-                self.shell.prompt_focused = true;
+                self.shell.wm.prompt_focused = true;
                 self.shell.prompt_edit.click(&self.shell.prompt_input, view, x);
                 self.shell.text_drag = Some(TextDrag {
                     id, variable: None, view, start_x: x, extended: false,
@@ -2091,43 +1963,10 @@ impl KuiOs {
     fn window_input(&mut self, view: WindowView, m: MouseState, down: bool, up: bool) {
         let WindowView { id, chrome, hits } = view;
         let over = |r: Rect| r.contains(m.x, m.y);
-        let caption = chrome.caption_at(m.x, m.y);
-        if down {
-            if caption.is_some() {
-                self.shell.pressed = Some((id, m.x, m.y));
-                return;
-            }
-            self.focus(id);
-            if chrome.resize_grip.is_some_and(over) {
-                if let Some(win) = self.shell.windows.last() {
-                    self.shell.resizing_win = Some((id, win.rect.w - m.x, win.rect.h - m.y));
-                }
-                return;
-            }
-            if over(chrome.titlebar) {
-                if let Some(w) = self.shell.windows.last().filter(|w| w.restore_rect.is_none()) {
-                    self.shell.dragging_win = Some((id, m.x - w.rect.x, m.y - w.rect.y));
-                }
-                return;
-            }
-            if over(chrome.body) || over(chrome.statusbar) {
-                self.shell.pressed = Some((id, m.x, m.y));
-            }
-        }
-        if up {
-            if let Some(button) = caption.filter(|button| self.shell.pressed.is_some_and(|(window, x, y)| {
-                window == id && chrome.caption_at(x, y) == Some(*button)
-            })) {
-                match button {
-                    CaptionButton::Minimize => self.minimize(id),
-                    CaptionButton::Maximize => {
-                        self.focus(id);
-                        self.maximize_or_restore(id);
-                    }
-                    CaptionButton::Close => self.close(id),
-                }
-                return;
-            }
+        match self.shell.wm.pointer(id, chrome, self.area, m, down, up) {
+            Dispatch::Consumed => return,
+            Dispatch::Close => return self.close(id),
+            Dispatch::Body => {}
         }
         if let Some(target) = hits.into_iter().rev().find(|hit| over(hit.rect)) {
             if down && (self.chrome_style == ChromeStyle::Compact || matches!(target.kind, HitKind::TextVar(..))) {
@@ -2135,17 +1974,17 @@ impl KuiOs {
             }
             let activate = match &target.kind {
                 #[cfg(feature = "lab-https")]
-                HitKind::Wifi(_) => up && self.shell.pressed.is_some_and(|(window, x, y)| {
+                HitKind::Wifi(_) => up && self.shell.wm.pressed.is_some_and(|(window, x, y)| {
                     window == id && target.rect.contains(x, y)
                 }),
                 HitKind::Inspector(action) if !action.on_release() => down,
-                HitKind::File(_) | HitKind::Inspector(_) => up && self.shell.pressed.is_some_and(|(window, x, y)| {
+                HitKind::File(_) | HitKind::Inspector(_) => up && self.shell.wm.pressed.is_some_and(|(window, x, y)| {
                     window == id && target.rect.contains(x, y)
                 }),
                 HitKind::Pin if self.chrome_style == ChromeStyle::Classic => down,
                 HitKind::Wat(_) | HitKind::Desk(_) | HitKind::RedditSearch | HitKind::RedditPage(_) | HitKind::Pin | HitKind::Action(_) | HitKind::RunSubmit | HitKind::RunExample(_) | HitKind::Close
                 | HitKind::ConfirmPower | HitKind::Gateway(_) | HitKind::PreviewChoice(_) | HitKind::Review(_) => {
-                    up && self.shell.pressed.is_some_and(|(window, x, y)| {
+                    up && self.shell.wm.pressed.is_some_and(|(window, x, y)| {
                         window == id && target.rect.contains(x, y)
                     })
                 }
@@ -2186,11 +2025,11 @@ impl KuiOs {
         // Streaming Window statements can change dimensions between frames.
         if let Some(i) = self
             .shell.stream_target
-            .and_then(|id| self.shell.windows.iter().position(|w| w.id == id))
+            .and_then(|id| self.shell.wm.windows.iter().position(|w| w.id == id))
         {
-            let w = &self.shell.windows[i];
+            let w = &self.shell.wm.windows[i];
             if w.restore_rect.is_none() {
-                self.shell.windows[i].rect = if w.auto_place {
+                self.shell.wm.windows[i].rect = if w.auto_place {
                     self.place_app(w.rect)
                 } else {
                     self.fit_rect(w.rect)
@@ -2200,15 +2039,15 @@ impl KuiOs {
         gpu_trace!("raster");
         draw_desktop(fb, &self.chrome_style.palette(self.palette()));
         gpu_trace!("done");
-        let rects: Vec<_> = self.shell.windows.iter().map(|w| {
+        let rects: Vec<_> = self.shell.wm.windows.iter().map(|w| {
             if w.minimized { Rect::new(0, 0, 0, 0) } else { w.rect }
         }).collect();
         let mut scene = crate::task::sched::compositor::compose(
             Rect::new(0, 0, fb.width, fb.height), mouse.x, mouse.y, &rects,
         );
         let target = match &scene {
-            Some(s) => s.target.map(|i| self.shell.windows[i].id),
-            None => self.shell.windows.iter().rev()
+            Some(s) => s.target.map(|i| self.shell.wm.windows[i].id),
+            None => self.shell.wm.windows.iter().rev()
                 .find(|w| !w.minimized && w.rect.contains(mouse.x, mouse.y))
                 .map(|w| w.id),
         };
@@ -2220,7 +2059,7 @@ impl KuiOs {
         // Opening an icon may reorder the stack during this frame.
         if icon_click { scene = None; }
         let active = match &scene {
-            Some(s) => s.active.map(|i| self.shell.windows[i].id),
+            Some(s) => s.active.map(|i| self.shell.wm.windows[i].id),
             None => self.active_id(),
         };
         gpu_trace!("pack");
@@ -2234,11 +2073,11 @@ impl KuiOs {
         }
         let mut input = None;
         self.shell.control_hits = None;
-        for i in 0..self.shell.windows.len() {
-            if self.shell.windows[i].minimized {
+        for i in 0..self.shell.wm.windows.len() {
+            if self.shell.wm.windows[i].minimized {
                 continue;
             }
-            let id = self.shell.windows[i].id;
+            let id = self.shell.wm.windows[i].id;
             gpu_trace!("raster");
             let view = self.draw_window(
                 fb,
@@ -2267,7 +2106,7 @@ impl KuiOs {
                 }
             }
             let remember_hits = active == Some(id) && (self.chrome_style == ChromeStyle::Compact
-                || self.shell.windows[i].review.is_some());
+                || self.shell.wm.windows[i].review.is_some());
             if (down || up) && desktop_input && target == Some(id) {
                 if remember_hits {
                     self.shell.control_hits = Some((id, view.hits.clone()));
@@ -2284,20 +2123,17 @@ impl KuiOs {
         if !output.is_empty() { fb.back = output; }
         if down {
             // Build hit targets before dropping focus so a click uses the visible scroll offset.
-            self.shell.text_focus = None;
-            self.shell.control_focus = None;
+            self.shell.wm.text_focus = None;
+            self.shell.wm.control_focus = None;
         }
         if let Some(view) = input {
             self.window_input(view, mouse, down, up);
         }
         if up {
-            if let Some(slider) = &self.shell.dragging_slider {
+            if let Some(slider) = &self.shell.wm.dragging_slider {
                 self.save_app_settings(slider.id);
             }
-            self.shell.pressed = None;
-            self.shell.dragging_win = None;
-            self.shell.resizing_win = None;
-            self.shell.dragging_slider = None;
+            self.shell.wm.release_pointer();
             self.shell.text_drag = None;
         }
         gpu_trace!("raster");

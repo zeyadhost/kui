@@ -61,7 +61,7 @@ impl KuiOs {
         if !new && self.transcript.current != Some(id) {
             return;
         }
-        let Some(win) = self.shell.windows.iter().find(|w| w.id == id) else {
+        let Some(win) = self.shell.wm.windows.iter().find(|w| w.id == id) else {
             return;
         };
         if !new && win.runtime.vars == self.transcript.saved {
@@ -119,7 +119,7 @@ impl KuiOs {
             self.transcript.current = Some(id);
             self.transcript.saved.clone_from(&win.runtime.vars);
         }
-        self.shell.windows.push(win);
+        self.shell.wm.windows.push(win);
         self.shell.prompt_input.clear();
         self.shell.prompt_edit.reset(0);
         self.shell.run_feedback = None;
@@ -136,7 +136,7 @@ impl KuiOs {
 
     pub(super) fn poll_messages(&mut self, now_ms: u64) {
         let mut actions = Vec::new();
-        for win in &mut self.shell.windows {
+        for win in &mut self.shell.wm.windows {
             if win.streaming || win.stream_error.is_some() || win.kind != WindowKind::OpenUi {
                 continue;
             }

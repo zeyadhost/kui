@@ -516,7 +516,7 @@ impl KuiOs {
         let Some(id) = self.active_id() else {
             return false;
         };
-        let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == id) else {
+        let Some(win) = self.shell.wm.windows.iter_mut().find(|w| w.id == id) else {
             return false;
         };
         let WindowKind::Desk(tool) = win.kind else {
@@ -537,7 +537,7 @@ impl KuiOs {
         true
     }
     pub(super) fn desk_action(&mut self, id: usize, action: Action, x: i32) {
-        let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == id) else {
+        let Some(win) = self.shell.wm.windows.iter_mut().find(|w| w.id == id) else {
             return;
         };
         let WindowKind::Desk(tool) = win.kind else {
@@ -555,8 +555,8 @@ impl KuiOs {
             .interaction_id("desk.worklist", &Value::Str(md.clone()));
         win.review = Some(mutations::Review::worklist(token, md));
         self.shell.control_hits = None;
-        self.shell.control_focus = None;
-        self.shell.pressed = None;
+        self.shell.wm.control_focus = None;
+        self.shell.wm.pressed = None;
     }
 }
 

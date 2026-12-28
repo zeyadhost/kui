@@ -1,14 +1,17 @@
 //! Host-side reference renderer for `kernel/src/arch/xenon/shell.rs`.
 //!
-//! `scripts/check-xenon.py` instantiates this template into `build/xenon/host-ref`
-//! (replacing `__KUI_ROOT__` with the repository root) and links the real
-//! `kernel/src/gfx`, `kernel/src/ui`, and OpenUI runtime against native `std`.
-//! The resulting RGB frames are compared byte-for-byte against PowerPC QEMU.
+//! Built as an openui-core example so the reference and tests use the
+//! workspace lockfile. The resulting RGB frames are compared byte-for-byte
+//! against PowerPC QEMU.
 
 extern crate alloc;
-#[path = "__KUI_ROOT__/kernel/src/arch/xenon/fat32.rs"]
+
+#[allow(dead_code)]
+#[path = "../kernel/src/input.rs"]
+mod input;
+#[path = "../kernel/src/arch/xenon/fat32.rs"]
 mod fat32;
-#[path = "__KUI_ROOT__/kernel/src/arch/xenon/usb_browser.rs"]
+#[path = "../kernel/src/arch/xenon/usb_browser.rs"]
 mod usb_browser;
 
 use std::path::Path;
@@ -47,54 +50,17 @@ mod drivers {
         }
     }
 
-    pub mod ps2 {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum KeyEvent {
-            Char(char),
-            Control(u8),
-            Backspace,
-            Enter,
-            Escape,
-            Tab,
-            Up,
-            Down,
-            Left,
-            Right,
-            Home,
-            End,
-            Delete,
-            SelectLeft,
-            SelectRight,
-            SelectHome,
-            SelectEnd,
-            SelectAll,
-            PageUp,
-            PageDown,
-            F1,
-            F2,
-            F3,
-            F5,
-            Super,
-        }
-
-        #[derive(Debug, Clone, Copy)]
-        pub struct MouseState {
-            pub x: i32,
-            pub y: i32,
-            pub left: bool,
-            pub right: bool,
-            pub middle: bool,
-        }
-    }
 }
 
-#[path = "__KUI_ROOT__/kernel/src/gfx/mod.rs"]
+#[path = "../kernel/src/gfx/mod.rs"]
 mod gfx;
 
-#[path = "__KUI_ROOT__/kernel/src/ui/mod.rs"]
+#[path = "../kernel/src/ui/mod.rs"]
 mod ui;
+#[path = "../kernel/src/vm_tasks.rs"]
+mod vm_tasks;
 
-#[path = "__KUI_ROOT__/kernel/src/arch/xenon/shell.rs"]
+#[path = "../kernel/src/arch/xenon/shell.rs"]
 mod shell;
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -121,10 +87,7 @@ fn main() {
     let dir = Path::new(&out);
     std::fs::create_dir_all(dir).expect("create output directory");
 
-    gfx::icons::load_pack(include_bytes!(concat!(
-        env!("KUI_ROOT"),
-        "/assets/icons/kui-icons.rgba"
-    )));
+    gfx::icons::load_pack(include_bytes!("../assets/icons/kui-icons.rgba"));
 
     for (label, style) in [
         ("compact", gfx::win95::ChromeStyle::Compact),

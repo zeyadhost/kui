@@ -1,13 +1,11 @@
+use crate::input::{KeyEvent, MouseState};
 use alloc::{string::String, vec, vec::Vec};
 
 use super::{desktop::app_icon, KuiOs, WindowKind};
-use crate::drivers::{
-    power,
-    ps2::{KeyEvent, MouseState},
-};
+use crate::drivers::power;
 use crate::gfx::{
-    controls::{ControlState, ControlStyle},
-    icons::{draw_icon_16, symbol_16, IconKind},
+    controls::ControlStyle,
+    icons::{draw_icon_16, IconKind},
     win95::{draw_bevel_raised, ChromeStyle},
     Framebuffer, Rect,
 };
@@ -42,35 +40,8 @@ pub(super) const DEMOS: [(&str, &str, IconKind); 11] = [
     ("Audio Workspace", "/setup audio", IconKind::Theme),
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Page {
-    Start,
-    Apps,
-    Examples,
-    Power,
-}
-
-impl Page {
-    fn title(self) -> &'static str {
-        match self {
-            Self::Start => "kui",
-            Self::Apps => "Apps",
-            Self::Examples => "Examples",
-            Self::Power => "Power",
-        }
-    }
-}
-
-pub(super) struct MenuState {
-    page: Page,
-    index: usize,
-    keyboard: bool,
-    // The live app list can change between button down and release.
-    pressed: Option<(usize, Action)>,
-}
-
 #[derive(Clone, PartialEq, Eq)]
-enum Action {
+pub(super) enum Action {
     Back(Page),
     Page(Page),
     Window(WindowKind),
@@ -81,152 +52,25 @@ enum Action {
     Emacs,
 }
 
-struct Entry {
-    label: String,
-    icon: IconKind,
-    action: Action,
-}
+use crate::ui::launcher::{self as launch, Item, Navigation, Pointer, Layout, Page};
+pub(super) type MenuState = launch::Menu<Action>;
+type Entry = launch::Entry<Action>;
 
-impl Entry {
-    fn new(label: &str, icon: IconKind, action: Action) -> Self {
-        Self {
-            label: label.into(),
-            icon,
-            action,
+impl launch::Command for Action {
+    fn item(&self) -> Item {
+        match self {
+            Self::Page(_) => Item::Page,
+            Self::Back(page) => Item::Back(*page),
+            _ => Item::Command,
         }
     }
-}
-
-impl MenuState {
-    fn new(page: Page, index: usize, keyboard: bool) -> Self {
-        Self {
-            page,
-            index,
-            keyboard,
-            pressed: None,
-        }
-    }
-
-    fn draw(
-        &mut self,
-        fb: &mut Framebuffer,
-        area: Rect,
-        controls: ControlStyle,
-        entries: &[Entry],
-        mouse: MouseState,
-        down: bool,
-    ) -> (Rect, Option<usize>) {
-        use crate::gfx::controls::compact::{
-            ACTION_GAP as GAP, MENU_ROW as ROW, MENU_WIDTH as WIDTH,
-        };
-
-        const PAD: i32 = 3;
-        // Give up group spacing before hiding any commands in a short work area.
-        let divider = |index: usize| match self.page {
-            Page::Start => matches!(
-                entries[index].action,
-                Action::Window(WindowKind::Files | WindowKind::Monitor) | Action::Page(Page::Power)
-            ),
-            _ => index == 1,
-        };
-        let groups = (0..entries.len()).filter(|&i| divider(i)).count() as i32;
-        let capacity = ((area.h - 2 * PAD) / ROW).max(1) as usize;
-        let visible = entries.len().min(capacity);
-        let first = self.index.saturating_sub(visible - 1);
-        let rows_height = 2 * PAD + visible as i32 * ROW;
-        let grouped = visible == entries.len() && rows_height + groups * GAP <= area.h;
-        let height = (rows_height + if grouped { groups * GAP } else { 0 }).min(area.h);
-        let margin = 4.min(area.w / 2);
-        let bounds = Rect::new(
-            area.x + margin,
-            area.y + area.h - height,
-            WIDTH.min(area.w - 2 * margin),
-            height,
-        );
-
-        let p = controls.palette;
-        let old_clip = fb.clip();
-        fb.set_clip(Some(bounds));
-        controls.bevel(fb,bounds,crate::gfx::controls::Bevel::Container,p.face);
-
-        if down {
-            self.pressed = None;
-        }
-        let mut hit = None;
-        let mut y = bounds.y + PAD;
-        let scrolling = visible < entries.len();
-        let width = (bounds.w - 2 * PAD - if scrolling { GAP } else { 0 }).max(0);
-        if scrolling {
-            let track = visible as i32 * ROW;
-            let thumb = (track * visible as i32 / entries.len() as i32).max(4);
-            let offset = (track - thumb) * first as i32 / (entries.len() - visible) as i32;
-            fb.fill_rect(bounds.x+bounds.w-8,y,4,track,p.title_inactive_l);
-            fb.fill_rect(bounds.x + bounds.w - 8, y + offset, 4, thumb, p.muted);
-        }
-        for (index, entry) in entries.iter().enumerate().skip(first).take(visible) {
-            if grouped && divider(index) {
-                controls.rule(fb, bounds.x + 6, y + 3, width - 6);
-                y += GAP;
-            }
-            let row = Rect::new(bounds.x + PAD, y, width, ROW);
-            let over = row.contains(mouse.x, mouse.y) && bounds.contains(mouse.x, mouse.y);
-            if over {
-                hit = Some(index);
-                if down {
-                    self.pressed = Some((index, entry.action.clone()));
-                }
-            }
-            let selected = index == self.index;
-            let state = ControlState {
-                hovered: over && !mouse.left,
-                pressed: over
-                    && mouse.left
-                    && self
-                        .pressed
-                        .as_ref()
-                        .is_some_and(|(i, action)| *i == index && *action == entry.action),
-                focused: selected && self.keyboard,
-                disabled: false,
-            };
-            controls.row(fb, row, p.face, selected || state.hovered, state);
-            let icon_y = row.y + (ROW - 16) / 2;
-            let line_y = fb.text_face().center_line(row.y, ROW);
-            let icon = super::desktop::compact_app_icon(&entry.label, entry.icon);
-            symbol_16(fb, row.x + 6, icon_y, icon, if entry.icon==IconKind::KuiLogo {controls.bright()} else {p.text});
-            let right = row.x + row.w - 8;
-            let trailing = match entry.action {
-                Action::Page(_) if row.w >= 64 => {
-                    for i in 0..5 {
-                        fb.fill_rect(row.x+row.w-13+i,row.y+7+i,1,9-2*i,p.text);
-                    }
-                    24
-                }
-                Action::Back(page) => {
-                    let title = page.title();
-                    let w = fb.text_width(title, true).min((row.w - 96).max(0));
-                    fb.draw_text_clipped(right - w, line_y, w, title, p.muted, true);
-                    w + 8
-                }
-                _ => 0,
-            };
-            fb.draw_text_clipped(
-                row.x + 32,
-                line_y,
-                row.w - 40 - trailing,
-                &entry.label,
-                p.text,
-                false,
-            );
-            y += ROW;
-        }
-        fb.set_clip(old_clip);
-        (bounds, hit)
+    fn divider(&self) -> bool {
+        matches!(self, Self::Window(WindowKind::Files | WindowKind::Monitor) | Self::Page(Page::Power))
     }
 }
-
 impl KuiOs {
     pub(super) fn toggle_start(&mut self) {
-        self.shell.pressed_start = false;
+        self.shell.wm.pressed_start = false;
         self.shell.menu = self
             .shell
             .menu
@@ -395,31 +239,14 @@ impl KuiOs {
     }
 
     pub(super) fn menu_key(&mut self, key: KeyEvent) -> bool {
-        let Some(menu) = self.shell.menu.as_mut() else {
-            return false;
-        };
-        menu.pressed = None;
-        menu.keyboard = true;
-        let page = menu.page;
-        let index = menu.index;
+        let Some(menu) = self.shell.menu.as_ref() else { return false; };
+        let (page, index) = (menu.page, menu.index);
         let entries = self.menu_entries(page);
-        let len = entries.len().max(1);
-        match key {
-            KeyEvent::Up | KeyEvent::Down | KeyEvent::Tab => {
-                let step = if key == KeyEvent::Up { len - 1 } else { 1 };
-                self.shell.menu = Some(MenuState::new(page, (index + step) % len, true));
-            }
-            KeyEvent::Enter => self.menu_action(entries, index, true),
-            KeyEvent::Right
-                if entries
-                    .get(index)
-                    .is_some_and(|entry| matches!(entry.action, Action::Page(_))) =>
-            {
-                self.menu_action(entries, index, true);
-            }
-            KeyEvent::Escape | KeyEvent::Left => self.menu_back(page, true),
-            KeyEvent::Super => self.toggle_start(),
-            _ => {}
+        match self.shell.menu.as_mut().unwrap().key(key, &entries) {
+            Navigation::Activate => self.menu_action(entries, index, true),
+            Navigation::Back => self.menu_back(page, true),
+            Navigation::Toggle => self.toggle_start(),
+            Navigation::Stay => {}
         }
         true
     }
@@ -441,16 +268,11 @@ impl KuiOs {
         let entries = self.menu_entries(menu.page);
         let controls = ControlStyle::new(self.chrome_style, self.palette());
         let menu = self.shell.menu.as_mut().unwrap();
-        menu.index = menu.index.min(entries.len() - 1);
-        let (bounds, hit) = menu.draw(fb, self.area, controls, &entries, mouse, down);
-        if down && !bounds.contains(mouse.x, mouse.y) {
-            self.shell.menu = None;
-        } else if up {
-            if let Some((index, action)) = menu.pressed.take() {
-                if hit == Some(index) && entries[index].action == action {
-                    self.menu_action(entries, index, false);
-                }
-            }
+        match menu.draw(fb, self.area, controls, &entries, mouse, down, up,
+            0, Layout::Framed, |entry| super::desktop::compact_app_icon(&entry.label, entry.icon)) {
+            Pointer::Dismiss => self.shell.menu = None,
+            Pointer::Activate(index) => self.menu_action(entries, index, false),
+            Pointer::Stay => {}
         }
     }
 

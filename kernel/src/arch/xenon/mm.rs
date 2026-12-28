@@ -4,10 +4,14 @@
 //! (after `.bss` and the 256 KiB boot stack) and strictly below both the FDT and
 //! the Xenos framebuffer at `0x1E000000`.
 
-use linked_list_allocator::LockedHeap;
+use crate::heap;
 
-#[global_allocator]
-static ALLOCATOR: LockedHeap = LockedHeap::empty();
+// entry.S clears MSR[EE], parks secondary threads and never enables
+// external interrupts. Revisit this boundary before enabling preemption.
+#[inline(always)]
+pub(crate) fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
 
 const MAX_HEAP_BYTES: usize = 32 * 1024 * 1024;
 const MIN_HEAP_BYTES: usize = 4 * 1024 * 1024;
@@ -20,7 +24,7 @@ extern "C" {
 
 /// Initializes the global heap and returns `(base_addr, size_bytes)`.
 pub unsafe fn init(dtb: usize, ram_size: u64) -> (usize, usize) {
-    let start = (&__heap_start as *const u8 as usize + 0xFFF) & !0xFFF;
+    let start = (core::ptr::addr_of!(__heap_start) as usize).next_multiple_of(heap::ALIGNMENT);
     let ram_end = if ram_size >= 64 * 1024 * 1024 {
         (ram_size as usize).min(XENOS_FB_FLOOR)
     } else {
@@ -30,17 +34,11 @@ pub unsafe fn init(dtb: usize, ram_size: u64) -> (usize, usize) {
     let mut end = ram_end;
     // Never overlap XeLL's flattened device tree (commonly at 0x05FE0000).
     if dtb > start && dtb < end {
-        end = dtb & !0xFFF;
+        end = heap::align_down(dtb);
     }
     let avail = end.saturating_sub(start);
     let size = avail.min(MAX_HEAP_BYTES);
     assert!(size >= MIN_HEAP_BYTES, "kui-xenon heap region too small");
-    ALLOCATOR.lock().init(start as *mut u8, size);
+    heap::init(start as *mut u8, size);
     (start, size)
-}
-
-/// Returns `(used_bytes, capacity_bytes)` for the active heap.
-pub fn heap_stats_bytes() -> (usize, usize) {
-    let guard = ALLOCATOR.lock();
-    (guard.used(), guard.size())
 }

@@ -3,8 +3,10 @@
 //! Provides Ethernet II, ARP, IPv4, ICMP Echo (ping), UDP, DHCPv4 auto-configuration,
 //! DNS A-record lookup, and RFC-793 TCP / HTTP client APIs for the kernel and OpenUI.
 
+mod arp_cache;
 pub mod eth;
 pub mod ipv4;
+mod segment;
 pub mod tcp;
 pub mod socket;
 
@@ -31,17 +33,18 @@ pub fn gateway_interface() -> &'static str {
 }
 use crate::drivers::pci::PciDevice;
 
+use self::arp_cache::ArpTable;
 use self::eth::{
-    build_arp_reply, build_arp_request, build_eth, parse_arp, parse_eth, ArpTable, ARP_OP_REQUEST,
+    build_arp_reply, build_arp_request, build_eth, parse_arp, parse_eth, ARP_OP_REQUEST,
     BROADCAST_MAC, ETHERTYPE_ARP, ETHERTYPE_IPV4,
 };
 use self::ipv4::{
     build_dhcp_discover, build_dhcp_request, build_dns_query, build_icmp_echo, build_ipv4,
-    build_udp, parse_dhcp, parse_dns_response, parse_icmp, parse_ipv4 as parse_ipv4_pkt, parse_udp,
-    DhcpMessage, DHCP_ACK, DHCP_CLIENT_PORT, DHCP_OFFER, DHCP_SERVER_PORT, DNS_PORT,
-    ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
+    build_udp, is_same_subnet, parse_dhcp, parse_dns_response, parse_icmp,
+    parse_ipv4 as parse_ipv4_pkt, parse_udp, DhcpMessage, DHCP_ACK, DHCP_CLIENT_PORT, DHCP_OFFER,
+    DHCP_SERVER_PORT, DNS_PORT, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
 };
-use self::tcp::{parse_tcp, TcpHeader};
+use self::segment::{parse_tcp, TcpHeader};
 
 const FALLBACK_IP: [u8; 4] = [10, 0, 2, 15];
 const FALLBACK_MASK: [u8; 4] = [255, 255, 255, 0];
@@ -185,15 +188,6 @@ pub(crate) fn wait_step(idle_iters: &mut u32) {
             core::hint::spin_loop();
         }
     }
-}
-
-fn is_same_subnet(a: [u8; 4], b: [u8; 4], mask: [u8; 4]) -> bool {
-    for i in 0..4 {
-        if (a[i] & mask[i]) != (b[i] & mask[i]) {
-            return false;
-        }
-    }
-    true
 }
 
 fn next_ip_id() -> u16 {
