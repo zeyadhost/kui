@@ -1,5 +1,5 @@
 use crate::abi::{HEIGHT, WIDTH};
-use crate::drivers::ps2::KeyEvent;
+use crate::input::KeyEvent;
 use crate::gfx::{
     controls::{compact, ControlInput, ControlStyle},
     typography::TextFace,

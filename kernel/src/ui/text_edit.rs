@@ -4,7 +4,7 @@ use alloc::string::String;
 use core::cell::Cell;
 use core::ops::Range;
 
-use crate::drivers::ps2::KeyEvent;
+use crate::input::KeyEvent;
 use crate::gfx::{controls::ControlStyle, font::CHAR_H, typography::TextFace, Framebuffer, Rect};
 
 #[derive(Default)]

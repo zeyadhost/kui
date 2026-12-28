@@ -1,4 +1,5 @@
 //! Desktop shell painting. Hit tests use the same rectangles as the painted controls.
+use crate::input::MouseState;
 
 use alloc::format;
 use alloc::string::String;
@@ -11,7 +12,7 @@ use openui_core::system_change::SystemChange;
 use super::launcher::DEMOS;
 use super::{state::WindowKind, KuiOs, RunFeedback, KERNEL_APP};
 use crate::arch::pic_pit;
-use crate::drivers::{battery, pcspeaker, ps2::MouseState, rtc};
+use crate::drivers::{battery, pcspeaker, rtc};
 use crate::gfx::controls::{Bevel, compact, dialog_actions, trailing_action, ButtonRole, ControlInput, ControlStyle};
 use crate::gfx::font::{CHAR_H, CHAR_W};
 use crate::gfx::icons::{self, draw_icon_16, draw_icon_32, IconKind};

@@ -17,6 +17,7 @@ macro_rules! gpu_trace {
 }
 
 mod arch;
+mod input;
 #[cfg_attr(target_arch = "powerpc64", allow(dead_code))]
 mod gfx;
 
@@ -44,46 +45,6 @@ mod ui;
 
 #[cfg(target_arch = "powerpc64")]
 mod drivers {
-    pub mod ps2 {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum KeyEvent {
-            Char(char),
-            Control(u8),
-            Backspace,
-            Enter,
-            Escape,
-            Tab,
-            Up,
-            Down,
-            Left,
-            Right,
-            Home,
-            End,
-            Delete,
-            SelectLeft,
-            SelectRight,
-            SelectHome,
-            SelectEnd,
-            SelectAll,
-            PageUp,
-            PageDown,
-            F1,
-            F2,
-            F3,
-            F5,
-            Super,
-        }
-
-        #[derive(Debug, Clone, Copy)]
-        pub struct MouseState {
-            pub x: i32,
-            pub y: i32,
-            pub left: bool,
-            pub right: bool,
-            pub middle: bool,
-        }
-    }
-
     pub mod pcspeaker {
         pub fn play_tone(hz: u32, ms: u32) {
             crate::arch::xenon::sound::play_tone(hz, ms, 0, crate::arch::xenon::logical_now_ms());

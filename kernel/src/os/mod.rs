@@ -32,6 +32,7 @@ mod terminal;
 pub(crate) mod wat;
 mod surface;
 
+use crate::input::{KeyEvent, MouseState};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -42,7 +43,7 @@ use crate::task::sched::gateway;
 use crate::drivers::{
     pci::PciDevice,
     pcspeaker,
-    ps2::{self, KeyEvent, MouseState},
+    ps2,
     serial,
 };
 use crate::gfx::{

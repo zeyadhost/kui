@@ -2,34 +2,7 @@
 
 use alloc::vec::Vec;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InputKey {
-    Char(char),
-    Control(u8),
-    Backspace,
-    Enter,
-    Escape,
-    Tab,
-    Up,
-    Down,
-    Left,
-    Right,
-    Home,
-    End,
-    Delete,
-    SelectLeft,
-    SelectRight,
-    SelectHome,
-    SelectEnd,
-    SelectAll,
-    PageUp,
-    PageDown,
-    Super,
-    F1,
-    F2,
-    F3,
-    F5,
-}
+use crate::input::KeyEvent;
 
 #[derive(Default, Debug, Clone)]
 pub struct KeyboardDecoder {
@@ -47,7 +20,7 @@ impl KeyboardDecoder {
         }
     }
 
-    pub fn feed(&mut self, report: &[u8]) -> Vec<InputKey> {
+    pub fn feed(&mut self, report: &[u8]) -> Vec<KeyEvent> {
         let mut out = Vec::new();
         if report.len() < 8 {
             return out;
@@ -63,7 +36,7 @@ impl KeyboardDecoder {
         // Pressing and releasing the Windows / GUI key opens Start when pressed alone.
         let any_key_held = next[2..8].iter().any(|&k| k != 0);
         if !gui && self.prev_gui && !any_key_held {
-            out.push(InputKey::Super);
+            out.push(KeyEvent::Super);
         }
         self.prev_gui = gui && !any_key_held;
 
@@ -87,8 +60,8 @@ impl KeyboardDecoder {
     }
 }
 
-fn map_key(code: u8, shift: bool, ctrl: bool, alt: bool, caps_lock: bool) -> Option<InputKey> {
-    use InputKey::*;
+fn map_key(code: u8, shift: bool, ctrl: bool, alt: bool, caps_lock: bool) -> Option<KeyEvent> {
+    use KeyEvent::*;
     match code {
         0x28 => return Some(Enter),
         0x29 => return Some(Escape),
@@ -283,7 +256,7 @@ pub struct PadInput {
 }
 
 impl PadInput {
-    pub fn feed(&mut self, report: &[u8], wireless: bool, keys: &mut Vec<InputKey>) {
+    pub fn feed(&mut self, report: &[u8], wireless: bool, keys: &mut Vec<KeyEvent>) {
         match decode_pad_report(report, wireless) {
             Some(PadPacket::State(pad)) => {
                 keys.extend(map_pad_to_keys(&self.state.unwrap_or_default(), &pad));
@@ -368,8 +341,8 @@ pub fn stick_speed(value: i16) -> i32 {
     v.signum() * ((320 + 1280 * x / 1000) * x / 1000).max(1)
 }
 
-pub fn map_pad_to_keys(prev: &PadState, now: &PadState) -> Vec<InputKey> {
-    use InputKey::*;
+pub fn map_pad_to_keys(prev: &PadState, now: &PadState) -> Vec<KeyEvent> {
+    use KeyEvent::*;
     let mut keys = Vec::new();
     if now.back && !prev.back {
         keys.push(Escape);

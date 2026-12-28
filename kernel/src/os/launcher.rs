@@ -1,10 +1,8 @@
+use crate::input::{KeyEvent, MouseState};
 use alloc::{string::String, vec, vec::Vec};
 
 use super::{desktop::app_icon, KuiOs, WindowKind};
-use crate::drivers::{
-    power,
-    ps2::{KeyEvent, MouseState},
-};
+use crate::drivers::power;
 use crate::gfx::{
     controls::{ControlState, ControlStyle},
     icons::{draw_icon_16, symbol_16, IconKind},

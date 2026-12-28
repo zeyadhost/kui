@@ -6,6 +6,10 @@
 //! The resulting RGB frames are compared byte-for-byte against PowerPC QEMU.
 
 extern crate alloc;
+
+#[allow(dead_code)]
+#[path = "__KUI_ROOT__/kernel/src/input.rs"]
+mod input;
 #[path = "__KUI_ROOT__/kernel/src/arch/xenon/fat32.rs"]
 mod fat32;
 #[path = "__KUI_ROOT__/kernel/src/arch/xenon/usb_browser.rs"]
@@ -47,45 +51,6 @@ mod drivers {
         }
     }
 
-    pub mod ps2 {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum KeyEvent {
-            Char(char),
-            Control(u8),
-            Backspace,
-            Enter,
-            Escape,
-            Tab,
-            Up,
-            Down,
-            Left,
-            Right,
-            Home,
-            End,
-            Delete,
-            SelectLeft,
-            SelectRight,
-            SelectHome,
-            SelectEnd,
-            SelectAll,
-            PageUp,
-            PageDown,
-            F1,
-            F2,
-            F3,
-            F5,
-            Super,
-        }
-
-        #[derive(Debug, Clone, Copy)]
-        pub struct MouseState {
-            pub x: i32,
-            pub y: i32,
-            pub left: bool,
-            pub right: bool,
-            pub middle: bool,
-        }
-    }
 }
 
 #[path = "__KUI_ROOT__/kernel/src/gfx/mod.rs"]

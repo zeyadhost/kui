@@ -16,7 +16,7 @@ use openui_core::vm::KuiVm;
 use openui_core::{KernelMutation, Runtime, StreamingParser, Value};
 
 use crate::drivers::pcspeaker;
-use crate::drivers::ps2::{KeyEvent, MouseState};
+use crate::input::{KeyEvent, MouseState};
 use crate::gfx::boot_console::{BootConsole, Navigation};
 use crate::gfx::controls::{
     compact, compact_tab_rects, dialog_actions, trailing_action, ButtonRole, ControlInput,

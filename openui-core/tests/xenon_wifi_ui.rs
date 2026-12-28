@@ -1,6 +1,10 @@
 //! Host UI tests for the native Wi-Fi window in `shell.rs` using a mock bridge.
 #![allow(dead_code, unexpected_cfgs)]
 extern crate alloc;
+
+#[allow(dead_code)]
+#[path = "../../kernel/src/input.rs"]
+mod input;
 #[path = "../../kernel/src/arch/xenon/fat32.rs"]
 mod fat32;
 #[path = "../../kernel/src/arch/xenon/usb_browser.rs"]
@@ -18,44 +22,6 @@ mod drivers {
         pub fn is_enabled() -> bool { true }
         pub fn current_hz() -> u32 { 440 }
     }
-    pub mod ps2 {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum KeyEvent {
-            Char(char),
-            Control(u8),
-            Backspace,
-            Enter,
-            Escape,
-            Tab,
-            Up,
-            Down,
-            Left,
-            Right,
-            Home,
-            End,
-            Delete,
-            SelectLeft,
-            SelectRight,
-            SelectHome,
-            SelectEnd,
-            SelectAll,
-            PageUp,
-            PageDown,
-            F1,
-            F2,
-            F3,
-            F5,
-            Super,
-        }
-        #[derive(Debug, Clone, Copy)]
-        pub struct MouseState {
-            pub x: i32,
-            pub y: i32,
-            pub left: bool,
-            pub right: bool,
-            pub middle: bool,
-        }
-    }
 }
 
 #[path = "../../kernel/src/gfx/mod.rs"]
@@ -65,7 +31,7 @@ mod ui;
 #[path = "../../kernel/src/arch/xenon/shell.rs"]
 mod shell;
 
-use drivers::ps2::{KeyEvent, MouseState};
+use input::{KeyEvent, MouseState};
 use shell::{Shell, ShellInput, WifiApView, WifiBridge, WifiStatusView};
 
 #[derive(Default)]

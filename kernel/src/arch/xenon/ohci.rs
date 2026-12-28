@@ -122,7 +122,7 @@ mod hw {
         pub left: bool,
         pub right: bool,
         pub middle: bool,
-        pub keys: alloc::vec::Vec<crate::arch::xenon::usb_hid::InputKey>,
+        pub keys: alloc::vec::Vec<crate::input::KeyEvent>,
     }
     use alloc::vec::Vec;
     use core::cell::UnsafeCell;

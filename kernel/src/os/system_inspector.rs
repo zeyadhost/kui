@@ -1,5 +1,6 @@
 //! Compact System inspector. Data comes from the running kernel and desktop registry.
 
+use crate::input::KeyEvent;
 use alloc::{
     format,
     string::{String, ToString},
@@ -10,7 +11,7 @@ use openui_core::{eval::KernelHost, Value};
 
 use crate::{
     arch::{pic_pit, smp},
-    drivers::{ac97, i219, intel_gpu, ps2::KeyEvent, rtc, xhci},
+    drivers::{ac97, i219, intel_gpu, rtc, xhci},
     gfx::{
         controls::{compact, compact_tab_widths, ButtonRole, ControlState, ControlStyle},
         Framebuffer, Rect,

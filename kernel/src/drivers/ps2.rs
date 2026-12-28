@@ -2,50 +2,11 @@ use spin::Mutex;
 
 use crate::arch::gdt_idt::without_interrupts;
 use crate::arch::port::{inb, outb};
+use crate::input::{KeyEvent, MouseState};
 
 pub const RAW_EVENT: i32 = 1 << 28;
 pub const RAW_RELEASE: i32 = 1 << 30;
 pub const RAW_EXTENDED: i32 = 1 << 29;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyEvent {
-    Char(char),
-    Control(u8),
-    Backspace,
-    Enter,
-    Escape,
-    Tab,
-    Up,
-    Down,
-    Left,
-    Right,
-    Home,
-    End,
-    Delete,
-    SelectLeft,
-    SelectRight,
-    SelectHome,
-    SelectEnd,
-    SelectAll,
-    Interrupt,
-    Eof,
-    PageUp,
-    PageDown,
-    F1,
-    F2,
-    F3,
-    F5,
-    Super,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct MouseState {
-    pub x: i32,
-    pub y: i32,
-    pub left: bool,
-    pub right: bool,
-    pub middle: bool,
-}
 
 struct InputState {
     keys: [Option<(KeyEvent, u8)>; 128],
