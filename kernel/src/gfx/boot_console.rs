@@ -104,6 +104,13 @@ impl BootConsole {
         self.top.is_some()
     }
 
+    pub fn scroll_lines(&mut self, lines: i32) {
+        let last = self.history.len().saturating_sub(self.page());
+        if let Some(top) = &mut self.top {
+            *top = top.saturating_add_signed(lines as isize).min(last);
+        }
+    }
+
     pub fn navigate(&mut self, action: Navigation) {
         use Navigation::*;
         let last = self.history.len().saturating_sub(self.page());

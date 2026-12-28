@@ -123,6 +123,12 @@ fn compact_slot(kind: IconKind) -> Option<usize> {
     })
 }
 
+pub const COMPACT_PACK_BYTES: usize = PACK_MAGIC.len() + COMPACT_COUNT * (16 * 16 + 32 * 32) * 4;
+
+pub fn compact_loaded() -> bool {
+    COMPACT_PACK.get().is_some()
+}
+
 pub fn load_compact_pack(bytes: &'static [u8]) {
     if let Some(data) = validated(bytes, COMPACT_COUNT) {
         COMPACT_PACK.call_once(|| data);
@@ -130,6 +136,18 @@ pub fn load_compact_pack(bytes: &'static [u8]) {
 }
 
 fn draw_compact(fb: &mut Framebuffer, x: i32, y: i32, kind: IconKind, size: usize) {
+    // A standalone ELF has no boot modules. Use the complete Classic set
+    // only when the Compact pack is absent, never to fill individual slots.
+    if !compact_loaded() {
+        if ICON_PACK.get().is_some() {
+            if size == 16 {
+                draw_icon_16(fb, x, y, kind);
+            } else {
+                draw_icon_32(fb, x, y, kind);
+            }
+        }
+        return;
+    }
     if let Some(pixels) = COMPACT_PACK.get().and_then(|data| {
         sprite(data, COMPACT_COUNT, compact_slot(kind)?, size)
     }) {

@@ -247,6 +247,23 @@ pub enum ButtonRole {
 }
 
 impl ControlStyle {
+    /// Paint the taskbar bevel and return the Start button's paint and hit bounds.
+    pub fn taskbar_frame(self, fb: &mut Framebuffer, y: i32) -> Rect {
+        let p = self.palette;
+        let style = if self.is_compact() { ChromeStyle::Compact } else { ChromeStyle::Classic };
+        fb.fill_rect(0, y, fb.width, style.taskbar_height(), p.face);
+        if self.is_compact() {
+            fb.fill_rect(0, y, fb.width, 1, p.light);
+            fb.fill_rect(0, y + 1, fb.width, 1, p.highlight);
+            fb.fill_rect(85, y + 5, 1, 21, p.shadow);
+            fb.fill_rect(86, y + 5, 1, 21, p.highlight);
+            Rect::new(4, y + 4, 76, style.task_height())
+        } else {
+            fb.fill_rect(0, y, fb.width, 1, p.highlight);
+            Rect::new(3, y + 4, 82, style.task_height())
+        }
+    }
+
     pub fn new(style: ChromeStyle, mut palette: Win95Palette) -> Self {
         let compact = style == ChromeStyle::Compact;
         if compact && palette == Win95Palette::default() {
