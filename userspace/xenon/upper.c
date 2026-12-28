@@ -6,7 +6,7 @@ static int run(const char *args, unsigned long len) {
         return EINVAL;
     char buf[1024];
     do {
-        long n = syscall(SYS_READ, 0, (long)buf, sizeof(buf));
+        long n = call(SYS_READ, 0, (long)buf, sizeof(buf));
         if (n <= 0)
             return -n;
         for (long i = 0; i < n; i++) {
