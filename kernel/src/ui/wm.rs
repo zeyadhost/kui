@@ -480,4 +480,44 @@ mod tests {
             Dispatch::Close
         ));
     }
+
+    #[test]
+    fn task_buttons_capture_by_id_and_restore_the_same_window() {
+        use crate::ui::desktop::TaskLayout;
+        let mut fb = Framebuffer::offscreen(800, 600);
+        for style in [ChromeStyle::Compact, ChromeStyle::Classic] {
+            for distributed in [false, true] {
+                let mut wm = pair();
+                let mut event = |wm: &mut Desktop<Client>, n, left| {
+                    let mut m = MouseState {
+                        x: 0,
+                        y: 585,
+                        left,
+                        middle: false,
+                        right: false,
+                    };
+                    let palette = style.palette(Win95Palette::default());
+                    let mut bar =
+                        wm.taskbar(&mut fb, 570, style, palette, m, false, false, false, 0);
+                    m.x = bar.tab_x + 12 + n * 155;
+                    m.y = bar.tray.y + 5;
+                    bar = wm.taskbar(&mut fb, 570, style, palette, m, left, !left, false, 0);
+                    let layout = if distributed {
+                        TaskLayout::Distributed
+                    } else {
+                        TaskLayout::Fixed
+                    };
+                    wm.tasks(&mut fb, &bar, bar.tray.x, layout, |_| IconKind::App)
+                };
+                assert!(event(&mut wm, 0, true));
+                assert!(!event(&mut wm, 1, false));
+                assert_eq!(wm.active_id(), Some(2));
+                for target in [Some(1), Some(2), Some(1)] {
+                    assert!(event(&mut wm, 0, true));
+                    assert!(event(&mut wm, 0, false));
+                    assert_eq!(wm.active_id(), target);
+                }
+            }
+        }
+    }
 }

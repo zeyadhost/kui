@@ -294,3 +294,87 @@ impl<A: Command> Menu<A> {
         Pointer::Stay
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gfx::win95::{ChromeStyle, Win95Palette};
+
+    #[derive(Clone, Eq, PartialEq)]
+    enum Action {
+        Apps,
+        Open(u8),
+    }
+    impl Command for Action {
+        fn item(&self) -> Item {
+            match self {
+                Self::Apps => Item::Page,
+                Self::Open(_) => Item::Command,
+            }
+        }
+        fn divider(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn arrow_keys_wrap_and_only_expand_pages() {
+        let entries = [
+            Entry::new("Apps", IconKind::Apps, Action::Apps),
+            Entry::new("Run", IconKind::RunPrompt, Action::Open(1)),
+        ];
+        let mut menu = Menu::new(Page::Start, 0, false);
+        assert!(matches!(menu.key(KeyEvent::Up, &entries), Navigation::Stay));
+        assert_eq!(menu.index, 1);
+        assert!(matches!(
+            menu.key(KeyEvent::Right, &entries),
+            Navigation::Stay
+        ));
+        menu.key(KeyEvent::Tab, &entries);
+        assert_eq!(menu.index, 0);
+        assert!(matches!(
+            menu.key(KeyEvent::Right, &entries),
+            Navigation::Activate
+        ));
+        assert!(matches!(
+            menu.key(KeyEvent::Left, &entries),
+            Navigation::Back
+        ));
+        assert!(menu.keyboard);
+    }
+
+    #[test]
+    fn a_changed_command_under_the_pointer_cannot_take_a_release() {
+        let mut fb = Framebuffer::offscreen(640, 480);
+        for framed in [true, false] {
+            let mut menu = Menu::new(Page::Apps, 0, false);
+            let mut draw = |left, command| {
+                let mouse = MouseState {
+                    x: 24,
+                    y: 438,
+                    left,
+                    right: false,
+                    middle: false,
+                };
+                let entries = [Entry::new("Program", IconKind::App, Action::Open(command))];
+                menu.draw(
+                    &mut fb,
+                    Rect::new(0, 0, 640, 450),
+                    ControlStyle::new(ChromeStyle::Compact, Win95Palette::default()),
+                    &entries,
+                    mouse,
+                    left,
+                    !left,
+                    0,
+                    if framed { Layout::Framed } else { Layout::Flat },
+                    |e| e.icon,
+                )
+            };
+            assert!(matches!(draw(true, 1), Pointer::Stay));
+            assert!(matches!(draw(false, 2), Pointer::Stay));
+            assert!(matches!(draw(true, 2), Pointer::Stay));
+            assert!(matches!(draw(false, 2), Pointer::Activate(0)));
+            assert!(matches!(draw(false, 2), Pointer::Stay));
+        }
+    }
+}
