@@ -99,11 +99,7 @@ enum ThemeChoice {
     Revert,
 }
 
-#[derive(Clone, Copy)]
-enum RunFeedback {
-    Waiting(&'static str),
-    Error(&'static str),
-}
+type RunFeedback = crate::ui::run::Feedback<&'static str>;
 
 struct DesktopShell {
     picker: files::Picker,

@@ -206,11 +206,7 @@ pub enum WinKind {
     Power(PowerAction),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum RunFeedback {
-    Waiting(&'static str),
-    Error(String),
-}
+type RunFeedback = crate::ui::run::Feedback<String>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuPage {
@@ -2131,116 +2127,29 @@ impl Shell {
         input: &mut ControlInput<'_>,
         hits: &mut Vec<ShellHit>,
     ) {
-        let p = style.palette;
-        let pad = if style.is_compact() { compact::DIALOG_PAD } else { 10 };
-        let x0 = r.x + pad;
-        let w = r.w - pad * 2;
-        let mut y = r.y + 8;
-        if style.is_compact() {
-            dialog_icon(fb, x0+2, r.y+16, IconKind::RunPrompt, style);
-            fb.draw_text_clipped(x0+48, r.y+13, w-48, "What should kui build or change?", p.text, true);
-            if self.run_feedback.is_none() {
-                fb.draw_text_clipped(x0+48,r.y+34,w-48,"Describe a tool or enter a command.",p.muted,false);
-            }
-        } else {
-            draw_icon_32(fb, x0, y, IconKind::RunPrompt);
-            fb.draw_text_clipped(x0 + 42, y + 8, w - 42,
-                "Type what you want kui to build or change.", p.text, false);
+        let mut controls = crate::ui::native_controls::NativeControls {
+            style, input: *input, hits: Vec::new(),
+        };
+        self.last_run_quick = crate::ui::run::Prompt {
+            text: &self.prompt_input,
+            edit: &self.prompt_edit,
+            focused: active && self.wm.prompt_focused,
+            menu_open: self.menu.is_some(),
+            feedback: self.run_feedback.as_ref(),
+            now_ms: self.now_ms as u64,
+            demos: DEMOS.first_chunk().unwrap(),
+            icon_ink: style.palette.accent,
+        }.draw(fb, r, &mut controls);
+        for hit in controls.hits {
+            let kind = match hit.kind {
+                HitKind::RunInput(view) => ShellAction::RunInput(view),
+                HitKind::RunExample(i) => ShellAction::OpenExample(DEMOS[i].1),
+                HitKind::RunSubmit => ShellAction::RunSubmit,
+                HitKind::Close => ShellAction::Close,
+                _ => continue,
+            };
+            hits.push(ShellHit { rect: hit.rect, kind });
         }
-        y += 40;
-
-        let field_rect = if style.is_compact() {
-            Rect::new(x0, r.y+60, w, 26)
-        } else {
-            fb.draw_text(x0, y + 5, "Open:", p.text, false);
-            Rect::new(x0 + 48, y, w - 48, 25)
-        };
-        let mut state = input.state(fb, field_rect, "@input", false);
-        let editing = active && self.wm.prompt_focused && (!style.is_compact() || self.menu.is_none());
-        state.focused |= editing;
-        style.field(fb, field_rect, state);
-        let placeholder = self.prompt_input.is_empty() && !editing;
-        let shown = if placeholder {
-            if style.is_compact() { "" } else { "e.g. a synth, a plasma shader, a clock" }
-        } else {
-            &self.prompt_input
-        };
-        let caret_on = self.now_ms / 400 % 2 == 0;
-        let view = paint_field(
-            fb,
-            field_rect,
-            shown,
-            if placeholder { p.muted } else { p.text },
-            style.edit_colors(),
-            editing.then_some(&self.prompt_edit),
-            caret_on,
-        );
-        if let Some(rect) = fb.clip().and_then(|c| field_rect.intersect(c)).or(Some(field_rect)) {
-            hits.push(ShellHit { rect, kind: ShellAction::RunInput(view) });
-        }
-
-        let [submit, cancel] = if style.is_compact() {
-            if let Some(feedback) = &self.run_feedback {
-                let ty = r.y + 34;
-                let (icon, ink) = match feedback {
-                    RunFeedback::Waiting(_) => (IconKind::Info, p.text),
-                    RunFeedback::Error(_) => (IconKind::Error, p.err),
-                };
-                let text: &str = match feedback {
-                    RunFeedback::Waiting(t) => t,
-                    RunFeedback::Error(t) => t.as_str(),
-                };
-                symbol_16(fb, x0 + 48, ty, icon, ink);
-                fb.draw_text_clipped(x0 + 68, ty, w - 68, text, ink, false);
-            }
-            let y = r.y + r.h - compact::ACTION_HEIGHT - 14;
-            dialog_actions(Rect::new(x0, y, w, compact::ACTION_HEIGHT))
-        } else {
-            let cancel = Rect::new(x0 + w - 72, y + 35, 72, 24);
-            [Rect::new(cancel.x - 78, cancel.y, 72, 24), cancel]
-        };
-
-        let quick_w = (submit.x - x0 - 12).max(0);
-        let gap = if style.is_compact() { 4 } else { 5 };
-        let each = ((quick_w - gap * 3) / 4).min(if style.is_compact() { 83 } else { i32::MAX });
-        let demos = [
-            ("Synth", "synth"),
-            ("Plasma", "plasma"),
-            ("Hardware", "dashboard"),
-            ("Theme", "theme"),
-        ];
-        let quick_fit = if style.is_compact() {
-            demos.iter().all(|(label, _)| fb.text_width(label, false) + 12 <= each)
-        } else {
-            each >= 48
-        };
-        let mut quick_rects = [Rect::new(0, 0, 0, 0); 4];
-        if quick_fit {
-            for (i, (label, slug)) in demos.iter().enumerate() {
-                let rect = Rect::new(x0 + i as i32 * (each + gap), submit.y, each, submit.h);
-                quick_rects[i] = rect;
-                let action = if *slug == "theme" {
-                    ShellAction::OpenExample("theme")
-                } else {
-                    ShellAction::OpenExample(slug)
-                };
-                self.paint_button(fb, style, input, hits, rect, label, label, ButtonRole::Normal, Some(action));
-            }
-        }
-        let can_submit = !style.is_compact() || !self.prompt_input.trim().is_empty();
-        self.last_run_quick = quick_rects;
-        self.paint_button(
-            fb,
-            style,
-            input,
-            hits,
-            submit,
-            if style.is_compact() { "Run" } else { "OK" },
-            "submit",
-            ButtonRole::Primary,
-            can_submit.then_some(ShellAction::RunSubmit),
-        );
-        self.paint_button(fb, style, input, hits, cancel, "Cancel", "cancel", ButtonRole::Normal, Some(ShellAction::Close));
     }
 
     fn draw_openui_window(

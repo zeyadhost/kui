@@ -10,7 +10,7 @@ use openui_core::apps::{LINUX_TOOL_ID, STOPWATCH_ID, WATCH_ID};
 use openui_core::system_change::SystemChange;
 
 use super::launcher::DEMOS;
-use super::{state::WindowKind, KuiOs, RunFeedback, KERNEL_APP};
+use super::{state::WindowKind, KuiOs, KERNEL_APP};
 use crate::arch::pic_pit;
 use crate::drivers::{battery, pcspeaker, rtc};
 use crate::gfx::controls::{Bevel, compact, dialog_actions, trailing_action, ButtonRole, ControlInput, ControlStyle};
@@ -22,7 +22,6 @@ use crate::gfx::win95::{
     CaptionInput, ChromeStyle, Win95Palette, WindowChromeRects, WindowFooter,
 };
 use crate::gfx::{Framebuffer, Rect};
-use crate::ui::text_edit::paint_field;
 use crate::ui::renderer::{estimate_height, render_node, HitKind, HitTarget, RenderCtx};
 
 pub(super) struct WindowView {
@@ -758,83 +757,16 @@ impl KuiOs {
         active: bool,
         controls: &mut NativeControls<'_>,
     ) {
-        let style = controls.style;
-        let p = style.palette;
-        let pad = if style.is_compact() { compact::DIALOG_PAD } else { 10 };
-        let x0 = r.x + pad;
-        let w = r.w - pad * 2;
-        let mut y = r.y + 8;
-        if style.is_compact() {
-            dialog_icon(fb, x0+2, r.y+16, IconKind::RunPrompt, style);
-            fb.draw_text_clipped(x0+48, r.y+13, w-48, "What should kui build or change?", p.text, true);
-            if self.shell.run_feedback.is_none() {
-                fb.draw_text_clipped(x0+48,r.y+34,w-48,"Describe a tool or enter a command.",p.muted,false);
-            }
-        } else {
-            draw_icon_32(fb, x0, y, IconKind::RunPrompt);
-            fb.draw_text_clipped(x0 + 42, y + 8, w - 42,
-                "Type what you want kui to build or change.", p.text, false);
-        }
-        y += 40;
-
-        let input = if style.is_compact() {
-            Rect::new(x0, r.y+60, w, 26)
-        } else {
-            fb.draw_text(x0, y + 5, "Open:", p.text, false);
-            Rect::new(x0 + 48, y, w - 48, 25)
-        };
-        let mut state = controls.input.state(fb, input, "@input", false);
-        let editing = active && self.shell.wm.prompt_focused
-            && (!style.is_compact() || self.shell.menu.is_none());
-        state.focused |= editing;
-        style.field(fb, input, state);
-        let placeholder = self.shell.prompt_input.is_empty() && !editing;
-        let shown = if placeholder {
-            if style.is_compact() { "" } else { "e.g. a synth, a plasma shader, a clock" }
-        } else {
-            &self.shell.prompt_input
-        };
-        let caret_on = pic_pit::uptime_ms() / 400 % 2 == 0;
-        let view = paint_field(
-            fb, input, shown, if placeholder { p.muted } else { p.text },
-            style.edit_colors(), editing.then_some(&self.shell.prompt_edit), caret_on,
-        );
-        controls.add(fb, input, "@input", HitKind::RunInput(view));
-        let [submit, cancel] = if style.is_compact() {
-            if let Some(feedback) = self.shell.run_feedback {
-                let ty = r.y+34;
-                let (icon, ink, feedback) = match feedback {
-                    RunFeedback::Waiting(text) => (IconKind::Info, p.text, text),
-                    RunFeedback::Error(text) => (IconKind::Error, p.err, text),
-                };
-                icons::symbol_16(fb, x0+48, ty, icon, ink);
-                fb.draw_text_clipped(x0 + 68, ty, w - 68, feedback, ink, false);
-            }
-            let y = r.y + r.h - compact::ACTION_HEIGHT - 14;
-            dialog_actions(Rect::new(x0, y, w, compact::ACTION_HEIGHT))
-        } else {
-            let cancel = Rect::new(x0 + w - 72, y + 35, 72, 24);
-            [Rect::new(cancel.x - 78, cancel.y, 72, 24), cancel]
-        };
-
-        let quick_w = (submit.x - x0 - 12).max(0);
-        let gap = if style.is_compact() { 4 } else { 5 };
-        let each = ((quick_w - gap * 3) / 4).min(if style.is_compact() {83} else {i32::MAX});
-        let demos = &DEMOS[..4];
-        let quick_fit = if style.is_compact() {
-            demos.iter().all(|(label, _, _)| fb.text_width(label, false) + 12 <= each)
-        } else {
-            each >= 48
-        };
-        if quick_fit {
-            for (i, (label, _, _)) in demos.iter().enumerate() {
-                let rect = Rect::new(x0 + i as i32 * (each + gap), submit.y, each, submit.h);
-                controls.button(fb, rect, label, label, ButtonRole::Normal, Some(HitKind::RunExample(i)));
-            }
-        }
-        let can_submit = !style.is_compact() || !self.shell.prompt_input.trim().is_empty();
-        controls.button(fb, submit, if style.is_compact() { "Run" } else { "OK" }, "submit", ButtonRole::Primary, can_submit.then_some(HitKind::RunSubmit));
-        controls.button(fb, cancel, "Cancel", "cancel", ButtonRole::Normal, Some(HitKind::Close));
+        crate::ui::run::Prompt {
+            text: &self.shell.prompt_input,
+            edit: &self.shell.prompt_edit,
+            focused: active && self.shell.wm.prompt_focused,
+            menu_open: self.shell.menu.is_some(),
+            feedback: self.shell.run_feedback.as_ref(),
+            now_ms: pic_pit::uptime_ms() as u64,
+            demos: DEMOS.first_chunk().unwrap(),
+            icon_ink: controls.style.bright(),
+        }.draw(fb, r, controls);
     }
 
     pub(super) fn taskbar(&mut self, fb: &mut Framebuffer, m: MouseState, down: bool, up: bool) {
