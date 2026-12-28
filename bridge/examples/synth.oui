@@ -4,7 +4,7 @@ $ms = 320
 $hz = 440
 $wave = 0
 hw = Query("sys.hw", {})
-win = Window("Synth - Pitch reference", 520, 380, [meters, octave, sound, transport])
+win = Window("Synth", 520, 380, [meters, octave, sound, transport])
 meters = Row([Stat("Selected pitch", $hz + " Hz", $hz == 440 ? "Concert A" : "Replay to compare"), Stat("Output", hw.audio_name, hw.ac97 || hw.hda ? hw.audio_rate + " Hz PCM" : "Single tone only")])
 octave = GroupBox("One octave", [low, high])
 low = Row([c, d, e, f])

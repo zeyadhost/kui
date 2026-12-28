@@ -1,7 +1,7 @@
 //! Bounded VT-style presentation state. Escape sequences only update the
 //! picture. They never issue command requests, reach the clipboard or open files.
 extern crate alloc;
-use alloc::{vec, vec::Vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 pub const DEFAULT_FG: u32 = 0xe1e7ea;
 pub const DEFAULT_BG: u32 = 0x13171c;
 const COLORS: [u32; 16] = [
@@ -38,16 +38,39 @@ const BLANK: Cell = Cell {
     paper: DEFAULT_BG,
     bold: false,
 };
-#[derive(Clone, Copy, PartialEq)]
-enum Parse {
-    Text,
-    Esc,
-    Csi,
-    Ignore,
-    IgnoreEsc,
+// Keep the parser separate from its callback target. Control strings have
+// fixed storage in no_std vte. No OSC/DCS handlers are installed.
+pub struct Screen {
+    parser: vte::Parser<128>,
+    grid: Grid,
 }
 
-pub struct Screen {
+impl Screen {
+    pub fn new(width: usize, height: usize) -> Self {
+        Self {
+            parser: vte::Parser::new_with_size(),
+            grid: Grid::new(width, height),
+        }
+    }
+    pub fn feed(&mut self, b: u8) {
+        self.parser.advance(&mut self.grid, &[b]);
+    }
+}
+
+impl core::ops::Deref for Screen {
+    type Target = Grid;
+    fn deref(&self) -> &Grid {
+        &self.grid
+    }
+}
+impl core::ops::DerefMut for Screen {
+    fn deref_mut(&mut self) -> &mut Grid {
+        &mut self.grid
+    }
+}
+
+pub struct Grid {
+    primary: Option<Box<Grid>>,
     pub cells: Vec<Cell>,
     pub width: usize,
     pub height: usize,
@@ -59,17 +82,13 @@ pub struct Screen {
     saved: (usize, usize),
     style: Cell,
     inverse: bool,
-    parser: Parse,
-    args: [u16; 16],
-    len: usize,
-    private: bool,
     wrap: bool,
     top: usize,
     bottom: usize,
     origin: bool,
 }
-impl Screen {
-    pub fn new(width: usize, height: usize) -> Self {
+impl Grid {
+    fn new(width: usize, height: usize) -> Self {
         let mut s = Self {
             cells: Vec::new(),
             width: 0,
@@ -82,10 +101,7 @@ impl Screen {
             saved: (0, 0),
             style: BLANK,
             inverse: false,
-            parser: Parse::Text,
-            args: [0; 16],
-            len: 0,
-            private: false,
+            primary: None,
             wrap: true,
             top: 0,
             bottom: 0,
@@ -184,10 +200,10 @@ impl Screen {
             _ => {}
         }
     }
-    fn sgr(&mut self) {
+    fn sgr(&mut self, args: &[u16]) {
         let mut i = 0;
-        while i < self.len {
-            let n = self.args[i];
+        while i < args.len() {
+            let n = args[i];
             i += 1;
             match n {
                 0 => {
@@ -204,15 +220,15 @@ impl Screen {
                 100..=107 => self.style.paper = palette(n - 92),
                 39 => self.style.ink = DEFAULT_FG,
                 49 => self.style.paper = DEFAULT_BG,
-                38 | 48 if i < self.len => {
-                    let color = match self.args[i] {
-                        5 if i + 1 < self.len => {
+                38 | 48 if i < args.len() => {
+                    let color = match args[i] {
+                        5 if i + 1 < args.len() => {
                             i += 2;
-                            palette(self.args[i - 1])
+                            palette(args[i - 1])
                         }
-                        2 if i + 3 < self.len => {
+                        2 if i + 3 < args.len() => {
                             i += 4;
-                            self.args[i - 3..i]
+                            args[i - 3..i]
                                 .iter()
                                 .fold(0, |c, &v| c << 8 | u32::from(v.min(255)))
                         }
@@ -228,42 +244,48 @@ impl Screen {
             }
         }
     }
-    fn csi(&mut self, b: u8) {
-        let n = self.args[0];
-        if self.private {
+    fn csi(&mut self, b: u8, args: &[u16], private: bool) {
+        let n = args[0];
+        if private {
             if matches!(b, b'h' | b'l') {
                 let set = b == b'h';
-                match n {
-                    6 => {
-                        self.origin = set;
-                        self.move_to(0, 0);
+                for &mode in args {
+                    match mode {
+                        6 => {
+                            self.origin = set;
+                            self.move_to(0, 0);
+                        }
+                        25 => self.visible = set,
+                        7 => self.wrap = set,
+                        47 | 1047 | 1049 if set && !self.alternate => {
+                            let mut alternate = Self::new(self.width, self.height);
+                            alternate.alternate = true;
+                            let primary = core::mem::replace(self, alternate);
+                            self.primary = Some(Box::new(primary));
+                        }
+                        47 | 1047 | 1049 if !set => {
+                            if let Some(primary) = self.primary.take() {
+                                let size = (self.width, self.height);
+                                *self = *primary;
+                                self.resize(size.0, size.1);
+                            }
+                            self.active = false;
+                        }
+                        _ => {}
                     }
-                    25 => self.visible = set,
-                    7 => self.wrap = set,
-                    47 | 1047 | 1049 => {
-                        self.active = set;
-                        self.alternate = set;
-                        self.visible = true;
-                        self.style = BLANK;
-                        self.inverse = false;
-                        self.wrap = true;
-                        self.reset_region();
-                        self.cells.fill(BLANK);
-                        self.move_to(0, 0);
-                    }
-                    _ => {}
                 }
             }
             return;
         }
+        let second = args.get(1).copied().unwrap_or(0);
         let num = usize::from(n.max(1));
         let origin = if self.origin { self.top } else { 0 };
         match b {
             b'r' => {
-                let end = if self.args[1] == 0 {
+                let end = if second == 0 {
                     self.height
                 } else {
-                    self.args[1] as usize
+                    second as usize
                 };
                 if num < end && end <= self.height {
                     self.top = num - 1;
@@ -287,8 +309,8 @@ impl Screen {
                     self.shift(start..(self.y + 1) * self.width, n, b == b'@');
                 }
             }
-            b'm' => self.sgr(),
-            b'H' | b'f' => self.move_to(self.args[1].saturating_sub(1) as usize, origin + num - 1),
+            b'm' => self.sgr(args),
+            b'H' | b'f' => self.move_to(second.saturating_sub(1) as usize, origin + num - 1),
             b'G' => self.move_to(num - 1, self.y),
             b'd' => self.move_to(self.x, origin + num - 1),
             b'A' => self.move_to(self.x, self.y.saturating_sub(num)),
@@ -303,72 +325,74 @@ impl Screen {
             _ => {}
         }
     }
-    pub fn feed(&mut self, b: u8) {
-        use Parse::*;
-        match self.parser {
-            Ignore => match b {
-                7 => self.parser = Text,
-                27 => self.parser = IgnoreEsc,
-                _ => {}
-            },
-            IgnoreEsc => self.parser = if b == b'\\' { Text } else { Ignore },
-            Esc => {
-                self.parser = Text;
-                match b {
-                    b'[' => {
-                        self.args.fill(0);
-                        self.len = 1;
-                        self.private = false;
-                        self.parser = Csi;
-                    }
-                    b']' | b'P' | b'^' | b'_' => self.parser = Ignore,
-                    b'M' => {
-                        if self.y == self.top {
-                            self.scroll(self.top, 1, true);
-                        } else {
-                            self.y = self.y.saturating_sub(1);
-                        }
-                    }
-                    b'D' => self.linefeed(),
-                    b'E' => {
-                        self.x = 0;
-                        self.linefeed();
-                    }
-                    b'7' => self.saved = (self.x, self.y),
-                    b'8' => self.move_to(self.saved.0, self.saved.1),
-                    b'c' => *self = Self::new(self.width, self.height),
-                    _ => {}
-                }
+}
+
+impl vte::Perform for Grid {
+    fn print(&mut self, ch: char) {
+        // One fallback cell per decoded scalar, never per UTF-8 byte.
+        self.write(if ch.is_ascii() { ch as u8 } else { b'?' });
+    }
+
+    fn execute(&mut self, b: u8) {
+        match b {
+            b'\r' => self.x = 0,
+            b'\n' | 11 | 12 => {
+                self.x = 0;
+                self.linefeed();
             }
-            Csi => match b {
-                b'?' => self.private = true,
-                b'0'..=b'9' => {
-                    let a = &mut self.args[self.len - 1];
-                    *a = a.saturating_mul(10).saturating_add((b - b'0') as u16);
-                }
-                b';' if self.len < self.args.len() => self.len += 1,
-                0x40..=0x7e => {
-                    self.csi(b);
-                    self.parser = Text;
-                }
-                27 => self.parser = Esc,
-                _ => {}
-            },
-            Text => match b {
-                27 => self.parser = Esc,
-                b'\r' => self.x = 0,
-                b'\n' => {
-                    self.x = 0;
-                    self.linefeed();
-                }
-                8 => self.x = self.x.saturating_sub(1),
-                b'\t' => self.move_to((self.x / 8 + 1) * 8, self.y),
-                32..=126 => self.write(b),
-                _ => {}
-            },
+            8 => self.x = self.x.saturating_sub(1),
+            b'\t' => self.move_to((self.x / 8 + 1) * 8, self.y),
+            _ => {}
+        }
+    }
+
+    fn csi_dispatch(
+        &mut self,
+        params: &vte::Params,
+        intermediates: &[u8],
+        ignore: bool,
+        action: char,
+    ) {
+        if ignore || !matches!(intermediates, [] | [b'?']) {
+            return;
+        }
+        let mut args = [0; 32];
+        let mut count = 0;
+        for param in params {
+            let [value] = param else { return };
+            if count == args.len() {
+                return;
+            }
+            args[count] = *value;
+            count += 1;
+        }
+        self.csi(
+            action as u8,
+            &args[..count.max(1)],
+            !intermediates.is_empty(),
+        );
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, b: u8) {
+        if ignore || !intermediates.is_empty() {
+            return;
+        }
+        match b {
+            b'M' if self.y == self.top => self.scroll(self.top, 1, true),
+            b'M' => self.y = self.y.saturating_sub(1),
+            b'D' => self.linefeed(),
+            b'E' => {
+                self.x = 0;
+                self.linefeed();
+            }
+            b'7' => self.saved = (self.x, self.y),
+            b'8' => self.move_to(self.saved.0, self.saved.1),
+            b'c' => *self = Self::new(self.width, self.height),
+            _ => {}
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,5 +451,35 @@ mod tests {
         s.resize(2, 1);
         feed(&mut s, b"\x1b[uZ\x1b[1J");
         assert_eq!(s.cells, vec![BLANK; 2]);
+    }
+
+    #[test]
+    fn nested_alternate_entry_preserves_primary_across_resize() {
+        let mut s = Screen::new(12, 3);
+        feed(&mut s, b"shell\x1b[?1049;25hfull\x1b[?1049h");
+        assert!(s.alternate);
+        s.resize(7, 2);
+        feed(&mut s, b"\x1b[?1049l");
+        assert_eq!((s.width, s.height, s.x, s.y), (7, 2, 5, 0));
+        assert_eq!(
+            s.cells[..5].iter().map(|c| c.byte).collect::<Vec<_>>(),
+            b"shell"
+        );
+        assert!(!s.alternate);
+    }
+
+    #[test]
+    fn fragmented_utf8_oversized_osc_and_private_modes() {
+        let mut s = Screen::new(8, 2);
+        feed(&mut s, b"A\xc3\xa9\x1b]52;");
+        for _ in 0..4096 {
+            s.feed(b'x');
+        }
+        feed(&mut s, b"\x1b\\B\x1b[?7;25l");
+        assert_eq!(
+            s.cells[..3].iter().map(|c| c.byte).collect::<Vec<_>>(),
+            b"A?B"
+        );
+        assert!(!s.visible && !s.wrap);
     }
 }

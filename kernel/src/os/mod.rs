@@ -212,7 +212,10 @@ impl KuiOs {
             boot_console,
             terminal: terminal::Terminal::new(),
             wat: None,
-            data: crate::drivers::data::mount(&pci_devices),
+            data: crate::drivers::data::mount(&pci_devices).map_err(|reason| {
+                crate::serial_println!("[data] {reason}");
+                "No readable data disk"
+            }),
             file_request: 0,
             state: KernelState::new(pci_devices, linux, linux_text, ps2_ports, serial_present),
             transcript: messages::Transcript::default(),
@@ -372,7 +375,7 @@ impl KuiOs {
                 self.shell.inspector = Inspector::default();
                 ("System", initial().0)
             }
-            WindowKind::Wat => ("Wat  /  Terminal", self.center_window(660, 420)),
+            WindowKind::Wat => ("Wat", self.center_window(660, 420)),
             WindowKind::Terminal => { self.terminal.start(); ("Terminal", self.center_window(684, 420)) },
             WindowKind::Monitor => (
                 "OpenUI",
@@ -1354,19 +1357,19 @@ impl KuiOs {
                         return;
                     }
                     if first_statement && win.edit_app.is_some() && !starts_app_command(raw) {
-                        self.report_app(Err("An app edit requires a DesktopApp reply".into()));
+                        self.report_app(Err("The reply did not include an app update.".into()));
                         self.shell.in_stream = false;
                         self.fail_stream(id, self.shell.hud_status.clone());
                         return;
                     }
                     if first_statement && win.expect_control && !SystemChange::starts(raw) {
-                        self.report_control("Error: Expected a SystemChange reply".into());
+                        self.report_control("The reply did not include a system change.".into());
                         self.shell.in_stream = false;
                         self.fail_stream(id, self.shell.hud_status.clone());
                         return;
                     }
                     if first_statement && win.expect_setup && !DesktopSetup::starts(raw) {
-                        self.report_setup(Err("Expected a DesktopSetup reply".into()));
+                        self.report_setup(Err("The reply did not include a desktop setup.".into()));
                         self.shell.in_stream = false;
                         self.fail_stream(id, self.shell.hud_status.clone());
                         return;

@@ -742,12 +742,16 @@ impl Scheduler {
     // A parent in select needs its handler to run even without a wait4.
     // When it killed the child itself, its live syscall frame is still in use.
     pub(super) fn child_exited(&mut self, parent: u32) {
-        const SIGCHLD: u64 = 17;
+        self.notify_handler(parent, 17);
+    }
+
+    // Notifications whose default disposition is to ignore the signal.
+    pub(super) fn notify_handler(&mut self, pid: u32, signal: u64) {
         let Some((i, t)) = self
             .tasks
             .iter_mut()
             .enumerate()
-            .find(|(_, t)| t.linux && t.pid == parent && t.state != TaskState::Exited)
+            .find(|(_, t)| t.linux && t.pid == pid && t.state != TaskState::Exited)
         else {
             return;
         };
@@ -756,15 +760,15 @@ impl Scheduler {
             .handlers
             .lock()
             .iter()
-            .find(|x| x.0 == SIGCHLD)
+            .find(|x| x.0 == signal)
             .map_or([0; 4], |x| x.1);
         if action[0] <= 1 {
             return;
         }
-        let bit = 1 << (SIGCHLD - 1);
+        let bit = 1 << (signal - 1);
         if i == self.current
             || t.process.mask & bit != 0
-            || Self::install_handler(t, None, SIGCHLD, action).is_err()
+            || Self::install_handler(t, None, signal, action).is_err()
         {
             t.process.pending |= bit;
         }

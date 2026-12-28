@@ -249,9 +249,6 @@ impl KuiOs {
                 hint
             };
             fb.draw_text(x, y + 26, hint, p.text, false);
-            if let Err(e) = self.data.as_ref() {
-                fb.draw_text_clipped(x, y + 54, w, e, p.muted, false);
-            }
             return;
         };
         let regrant = picker.replace.is_some();
@@ -324,7 +321,7 @@ impl KuiOs {
                 y + 132,
                 w,
                 &format!(
-                    "{}   /   {}",
+                    "{} ({})",
                     v.title,
                     if v.csv {
                         "Table and filter"
@@ -409,7 +406,7 @@ impl KuiOs {
             x,
             y,
             w,
-            &format!("/{}    ·    Read only", app.name()),
+            &format!("/{} (read only)", app.name()),
             p.text,
             true,
         );

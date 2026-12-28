@@ -47,7 +47,9 @@ impl TextEdit {
         self.scroll.set(0);
     }
 
-    fn selection(&self, text: &str) -> Range<usize> {
+    pub(crate) fn caret(&self, text: &str) -> usize { boundary(text, self.cursor) }
+
+    pub(crate) fn selection(&self, text: &str) -> Range<usize> {
         let cursor = boundary(text, self.cursor);
         let anchor = boundary(text, self.anchor);
         cursor.min(anchor)..cursor.max(anchor)

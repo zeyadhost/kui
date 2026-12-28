@@ -213,17 +213,22 @@ pub fn drain_job(pid: u32, size: [u16; 4], out: &mut Vec<(bool, u8)>) -> Option<
     gdt_idt::without_interrupts(|| {
         let mut sched = SCHED.lock();
         let mut reader = None;
+        let mut resized = Vec::new();
         for task in sched
             .tasks
             .iter_mut()
             .filter(|t| t.process.job == pid && t.tty.is_some())
         {
             let tty = task.tty.as_mut().unwrap();
+            let changed = tty.size != size;
             tty.size = size;
             if task.pid == pid {
                 out.append(&mut tty.bytes.lock());
             }
             let fg = tty.foreground.load(Ordering::Relaxed);
+            if changed && (fg == 0 || fg == task.process.pgid) && task.pid == task.process.group {
+                resized.push(task.pid);
+            }
             if task.state == TaskState::TtyWrite && task.waits_on_desktop() {
                 let frame = unsafe { &*(task.saved_rsp as *const TrapFrame) };
                 if let Some(n) = task.tty_write(frame) {
@@ -237,6 +242,9 @@ pub fn drain_job(pid: u32, size: [u16; 4], out: &mut Vec<(bool, u8)>) -> Option<
             {
                 reader = Some(task.pid);
             }
+        }
+        for recipient in resized {
+            sched.notify_handler(recipient, 28); // SIGWINCH after TIOCGWINSZ changes
         }
         reader
     })

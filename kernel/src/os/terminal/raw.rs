@@ -42,8 +42,7 @@ impl Terminal {
         self.print(DIM, &msg);
         self.reader = None;
         self.pending.clear();
-        self.input.clear();
-        self.edit.reset(0);
+        self.editor.take();
         self.scroll = 0;
         self.status = 148;
         if let Some(shell) = self.shell {
@@ -55,71 +54,6 @@ impl Terminal {
             return;
         };
         let (_, s) = self.screens.swap_remove(i);
-        if s.alternate {
-            return;
-        }
-        let mut rows = s.cells.chunks(s.width);
-        if let Some(last) = rows
-            .clone()
-            .rposition(|row| row.iter().any(|c| c.byte != b' '))
-        {
-            for row in rows.by_ref().take(last + 1) {
-                let line: String = row.iter().map(|c| c.byte as char).collect();
-                let ink = row
-                    .iter()
-                    .find(|c| c.byte != b' ')
-                    .map_or(NORMAL, |c| c.ink);
-                self.print(
-                    ink,
-                    if line.trim_end().is_empty() {
-                        "\n"
-                    } else {
-                        line.trim_end()
-                    },
-                );
-            }
-        }
-    }
-    pub(super) fn paint_screen(
-        &mut self,
-        fb: &mut Framebuffer,
-        r: Rect,
-        cols: usize,
-        rows: usize,
-        active: bool,
-        bg: u32,
-    ) -> bool {
-        let Some(id) = self.foreground().map(Job::id) else {
-            return false;
-        };
-        let Some((_, s)) = self.screens.iter_mut().find(|(pid, _)| *pid == id) else {
-            return false;
-        };
-        s.resize(cols, rows);
-        let cursor = if active && s.visible {
-            Some(s.y * s.width + s.x.min(s.width - 1))
-        } else {
-            None
-        };
-        for (i, c) in s.cells.iter().enumerate() {
-            let x = r.x + 10 + (i % s.width) as i32 * 8;
-            let y = r.y + 8 + (i / s.width) as i32 * 18;
-            let mut ink = c.ink;
-            let mut paper = if c.paper == vt::DEFAULT_BG {
-                bg
-            } else {
-                c.paper
-            };
-            if cursor == Some(i) {
-                core::mem::swap(&mut ink, &mut paper);
-            }
-            if paper != bg {
-                fb.fill_rect(x, y, 8, 18, paper);
-            }
-            if c.byte != b' ' {
-                fb.draw_char(x, y, c.byte as char, ink, c.bold);
-            }
-        }
-        true
+        self.lines.finish(&s);
     }
 }

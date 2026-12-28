@@ -660,7 +660,7 @@ impl Inspector {
             Rect::new(r.x, y + 23, r.w - width - 8, 16),
             y + 23,
             &format!(
-                "{:.2} MiB allocated / {} MiB capacity",
+                "{:.2} of {} MiB used",
                 used as f64 / 1024.0,
                 capacity / 1024
             ),
@@ -1250,7 +1250,7 @@ impl KuiOs {
             || "No PCI device selected".into(),
             |dev| {
                 format!(
-                    "{} / {} / {:04x}:{:04x} / {:02x}:{:02x}.{}",
+                    "{}   {}   {:04x}:{:04x}   {:02x}:{:02x}.{}",
                     dev.class_name(),
                     dev.vendor_name(),
                     dev.vendor_id,

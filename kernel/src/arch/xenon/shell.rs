@@ -20,6 +20,7 @@ use crate::gfx::controls::{
     ControlState, ControlStyle,
 };
 use crate::gfx::font::{CHAR_H, CHAR_W};
+use crate::ui::terminal::{self, Editor, Prompt, Transcript, DIM, NORMAL, PROMPT, ERROR};
 use crate::ui::builtins::{self, Shortcut};
 use crate::ui::desktop::{pane_label, TaskLayout};
 use crate::gfx::icons::{self, draw_icon_32, symbol_16, symbol_32, IconKind};
@@ -582,11 +583,9 @@ pub struct Shell {
     events: Vec<String>,
     boot_console: BootConsole,
     usb: super::usb_browser::Browser,
-    terminal_lines: Vec<String>,
-    terminal_input: String,
-    terminal_edit: TextEdit,
-    terminal_history: Vec<String>,
-    terminal_hist_idx: usize,
+    terminal_lines: Transcript,
+    terminal_bar: terminal::Scrollbar,
+    terminal: Editor,
     clock_offset_secs: i64,
     now_ms: u64,
     pending_power: Option<PowerAction>,
@@ -626,14 +625,9 @@ impl Shell {
             events: Vec::new(),
             boot_console: console,
             usb: super::usb_browser::Browser::new(None),
-            terminal_lines: vec![
-                format!("kui {} for Xbox 360 (powerpc64-be)", env!("CARGO_PKG_VERSION")),
-                "Type 'help' for commands. OpenUI apps run natively on PowerPC.".into(),
-            ],
-            terminal_input: String::new(),
-            terminal_edit: TextEdit::default(),
-            terminal_history: Vec::new(),
-            terminal_hist_idx: 0,
+            terminal_lines: Transcript::welcome(),
+            terminal_bar: terminal::Scrollbar::default(),
+            terminal: Editor::default(),
             clock_offset_secs: 0,
             now_ms: 0,
             pending_power: None,
@@ -828,15 +822,14 @@ impl Shell {
         if name == "linux-demo" {
             self.open_info(
                 "Linux Program",
-                "x86-64 Linux ELF programs run on PC CPUs only.\n\nThis console runs PowerPC64 natively. All OpenUI apps, the desktop shell, sound, and USB input are native PowerPC code.",
+                "This program cannot run on this device.",
             );
             return;
         }
         if name == "openui3d" {
-            // OpenUI 3D on x86 uses Ring-3 + OpenGL; offer the native OpenUI Plasma/Dashboard suite.
             self.open_info(
                 "OpenUI 3D",
-                "The PC OpenUI 3D viewer requires x86-64 userland + OpenGL.\n\nNative OpenUI examples (Plasma, Synth, Pulse, Hardware) are available in Start -> Apps.",
+                "OpenUI 3D is unavailable on this device.",
             );
             return;
         }
@@ -939,7 +932,7 @@ impl Shell {
             "hardware" | "inspector" => self.launch_example("dashboard"),
             "dashboard" => self.launch_example("dashboard"),
             "workers" => self.launch_example("inspector"),
-            "/stopwatch" | "stopwatch" => self.open_info("Stopwatch", "Native stopwatch on PowerPC timebase is tracked in the Clock tab of System."),
+            "/stopwatch" | "stopwatch" => self.open_info("Stopwatch", "Open the Clock tab in System to see uptime."),
             "theme" | "classic" => {
                 self.chrome_style = ChromeStyle::Classic;
             }
@@ -947,7 +940,7 @@ impl Shell {
             "help" | "/help" => self.open_shell(WinKind::Terminal),
             "wifi" | "wireless" => self.open_shell(WinKind::Wifi),
             _ if cmd.starts_with('/') => {
-                self.open_info("Command", "Commands for the PC assistant are not connected on PowerPC. Try 'plasma', 'synth', 'hardware', 'pulse', or 'theme'.");
+                self.open_info("Command", "Assistant unavailable. Type 'help' for commands.");
             }
             _ => {
                 // Look for an embedded OpenUI example by label or exact OpenUI Window source.
@@ -1264,16 +1257,16 @@ impl Shell {
 
         let mut y = body.y + 6;
         let busy_tag = if st.busy { " (busy)" } else { "" };
-        fb.draw_text_clipped(x, y, w, &alloc::format!("Wi-Fi: {}{} — {}", st.phase, busy_tag, st.detail), p.text, false);
+        fb.draw_text_clipped(x, y, w, &alloc::format!("{}{}  {}", st.phase, busy_tag, st.detail), p.text, false);
         y += lh + 4;
         let link_tag = alloc::format!(
-            "L2 {} / port {}",
+            "Link {}, port {}",
             if st.l2_connected { "up" } else { "down" },
             if st.authorized { "open" } else { "locked" }
         );
         let ping_part = if !st.ping_note.is_empty() { st.ping_note.clone() } else if st.connected { String::from("IP lease active") } else { String::new() };
         let net_line = alloc::format!(
-            "{} | IP {} | GW {} | DNS {} {}",
+            "{}   IP {}   Gateway {}   DNS {} {}",
             link_tag, st.ip_text, st.gateway_text, st.dns_text, ping_part
         );
         fb.draw_text_clipped(x, y, w, &net_line, p.muted, false);
@@ -1306,7 +1299,7 @@ impl Shell {
             hits.push(ShellHit { rect: r, kind: ShellAction::WifiSelect(idx) });
         }
         if aps.is_empty() {
-            fb.draw_text_clipped(list_rect.x + 8, list_rect.y + 8, list_rect.w - 16, "No networks listed yet — press Rescan (radio firmware must have booted at startup).", p.muted, false);
+            fb.draw_text_clipped(list_rect.x + 8, list_rect.y + 8, list_rect.w - 16, "No networks found. Select Rescan to try again.", p.muted, false);
         }
         y += list_h + 8;
 
@@ -1461,62 +1454,38 @@ impl Shell {
     }
 
     fn terminal_key(&mut self, key: KeyEvent) -> bool {
-        let Some(active) = self.wm.windows.iter().rev().find(|w| !w.minimized).map(|w| w.kind) else {
+        let Some(win) = self.wm.windows.iter_mut().rev().find(|w| !w.minimized) else {
             return false;
         };
-        if active != WinKind::Terminal {
-            return false;
-        }
+        if win.kind != WinKind::Terminal { return false; }
         match key {
-            KeyEvent::Enter => {
-                self.run_terminal_command();
-                true
-            }
-            KeyEvent::Up => {
-                if !self.terminal_history.is_empty() && self.terminal_hist_idx > 0 {
-                    self.terminal_hist_idx -= 1;
-                    self.terminal_input = self.terminal_history[self.terminal_hist_idx].clone();
-                    self.terminal_edit.reset(self.terminal_input.len());
-                }
-                true
-            }
-            KeyEvent::Down => {
-                if self.terminal_hist_idx + 1 < self.terminal_history.len() {
-                    self.terminal_hist_idx += 1;
-                    self.terminal_input = self.terminal_history[self.terminal_hist_idx].clone();
-                } else {
-                    self.terminal_hist_idx = self.terminal_history.len();
-                    self.terminal_input.clear();
-                }
-                self.terminal_edit.reset(self.terminal_input.len());
-                true
-            }
-            KeyEvent::Escape => {
-                self.usb.cancel();
-                true
-            }
+            KeyEvent::PageUp => win.scrollback = win.scrollback.saturating_add(10),
+            KeyEvent::PageDown => win.scrollback = win.scrollback.saturating_sub(10),
+            KeyEvent::Enter => self.run_terminal_command(),
+            KeyEvent::Super | KeyEvent::F2 | KeyEvent::F5 => return false,
             k => {
-                self.terminal_edit.key(&mut self.terminal_input, k, 200);
-                true
+                win.scrollback = 0;
+                if matches!(k, KeyEvent::Escape | KeyEvent::Interrupt) {
+                    self.usb.cancel();
+                    self.terminal.take();
+                } else {
+                    self.terminal.key(k, 200);
+                }
             }
         }
+        true
     }
 
     fn run_terminal_command(&mut self) {
         if let Some(win) = self.wm.windows.iter_mut().find(|w| w.kind == WinKind::Terminal) {
             win.scrollback = 0;
         }
-        let line = self.terminal_input.trim().to_string();
-        self.terminal_lines.push(format!("$ {line}"));
+        let line = self.terminal.take().trim().to_string();
+        self.terminal_lines.line(PROMPT, &format!("{}{line}", self.usb.prompt()));
         if line != "confirm" {
             self.usb.cancel();
+            self.terminal.remember(&line);
         }
-        if !line.is_empty() && line != "confirm" {
-            self.terminal_history.push(line.clone());
-            self.terminal_hist_idx = self.terminal_history.len();
-        }
-        self.terminal_input.clear();
-        self.terminal_edit.reset(0);
         let cmd = line.as_str();
         match cmd {
             "" => {}
@@ -1531,34 +1500,41 @@ impl Shell {
                     "plasma, synth, pulse, hardware, theme compact|classic",
                     "echo <text>, uptime, events, wifi, reboot, poweroff",
                 ] {
-                    self.terminal_lines.push(l.into());
+                    self.terminal_lines.line(NORMAL, l);
                 }
             }
-            "version" => self.terminal_lines.push(format!("kui {} powerpc64-be (Xbox 360 Xenon)", env!("CARGO_PKG_VERSION"))),
+            "version" => self.terminal_lines.line(NORMAL, &format!("kui {}", env!("CARGO_PKG_VERSION"))),
             "sysinfo" => {
-                self.terminal_lines.push(format!("CPU: Xenon PPE ({} threads), RAM {} MiB", self.boot_hardware.cpu_total, self.boot_hardware.ram_mib));
-                self.terminal_lines.push(format!("FB: {}x{} @ {:#x}", self.area.w, self.area.h, self.boot_hardware.fb_base));
-                self.terminal_lines.push(format!("USB: {}", self.boot_hardware.usb_text));
+                self.terminal_lines.line(NORMAL, &format!("CPU: Xenon PPE ({} threads), RAM {} MiB", self.boot_hardware.cpu_total, self.boot_hardware.ram_mib));
+                self.terminal_lines.line(NORMAL, &format!("FB: {}x{} @ {:#x}", self.area.w, self.area.h, self.boot_hardware.fb_base));
+                self.terminal_lines.line(NORMAL, &format!("USB: {}", self.boot_hardware.usb_text));
             }
             "mem" => {
-                self.terminal_lines.push(format!("heap {} / {} KiB", self.boot_hardware.heap_used_kb, self.boot_hardware.heap_cap_kb));
+                self.terminal_lines.line(NORMAL, &format!("Heap: {} of {} KiB used", self.boot_hardware.heap_used_kb, self.boot_hardware.heap_cap_kb));
             }
             "drivers" => {
                 for d in &self.boot_hardware.drivers {
-                    self.terminal_lines.push(format!("  {d}"));
+                    self.terminal_lines.line(NORMAL, &format!("  {d}"));
                 }
             }
             _ if matches!(cmd.split(' ').next(), Some("ls" | "cd" | "cat" | "pwd" | "more" | "use" | "create" | "write" | "rename" | "rm" | "confirm" | "cancel")) => {
                 let width = self.wm.windows.iter().find(|w| w.kind == WinKind::Terminal)
                     .map_or(60, |w| ((w.rect.w - 32) / CHAR_W).max(1) as usize);
-                if let Err(msg) = self.usb.command(cmd, width, &mut self.terminal_lines) {
-                    self.terminal_lines.push(format!("USB: {msg}"));
+                let mut output = Vec::new();
+                match self.usb.command(cmd, width, &mut output) {
+                    Ok(()) => {
+                        let ink = if matches!(cmd.split(' ').next(), Some("cat" | "ls" | "more")) { NORMAL } else { DIM };
+                        for line in output {
+                            self.terminal_lines.line(ink, &line);
+                        }
+                    }
+                    Err(msg) => self.terminal_lines.line(ERROR, &format!("USB: {msg}")),
                 }
             }
-            "uptime" => self.terminal_lines.push(format!("up {} s", self.now_ms / 1000)),
+            "uptime" => self.terminal_lines.line(NORMAL, &format!("up {} s", self.now_ms / 1000)),
             "events" => {
                 for e in self.events.iter().rev().take(10) {
-                    self.terminal_lines.push(e.clone());
+                    self.terminal_lines.line(NORMAL, e);
                 }
             }
             "reboot" => {
@@ -1579,15 +1555,11 @@ impl Shell {
                 self.open_window_by_name(target);
             }
             _ if cmd.starts_with("echo ") => {
-                self.terminal_lines.push(cmd[5..].to_string());
+                self.terminal_lines.line(NORMAL, &cmd[5..]);
             }
             _ => {
-                self.terminal_lines.push(format!("unknown command '{cmd}' (try 'help')"));
+                self.terminal_lines.line(ERROR, &format!("unknown command '{cmd}' (try 'help')"));
             }
-        }
-        if self.terminal_lines.len() > 400 {
-            let drop = self.terminal_lines.len() - 400;
-            self.terminal_lines.drain(..drop);
         }
     }
 
@@ -1867,8 +1839,7 @@ impl Shell {
                     fb,
                     pane,
                     &format!(
-                        "USB {}   |   {} drivers   {} VM modules",
-                        hw.usb_text, self.oui_ctx.drivers.len(), self.oui_ctx.modules.len()
+                        "{} USB ports connected", hw.usb_connected
                     ),
                     style,
                     &chrome_p,
@@ -1886,7 +1857,7 @@ impl Shell {
                 );
                 let right = Rect::new(left.x + left.w + 3, status.y, right_w, status.h);
                 status_pane(fb, left, &self.hud_status, style, &chrome_p);
-                counter_pane(fb, right, &format!("{} lines", self.hud_lines.len()), style, &chrome_p);
+                counter_pane(fb, right, &builtins::line_count(self.hud_lines.len()), style, &chrome_p);
             }
             WinKind::Run => {
                 self.draw_prompt(fb, chrome.body, active, controls, &mut input, &mut hits);
@@ -1921,12 +1892,6 @@ impl Shell {
                         break;
                     }
                 }
-                if chrome.statusbar.h > 0 {
-                    fb.set_clip(None);
-                    let pane = Rect::new(status.x, status.y, (status.w - grip_space).max(0), status.h);
-                    status_pane(fb, pane, "PowerPC64 native", style, &chrome_p);
-                    fb.set_clip(Some(chrome.body));
-                }
             }
             WinKind::Events => {
                 self.draw_events(fb, chrome.body, controls, &mut input, &mut hits, index, wheel);
@@ -1937,7 +1902,7 @@ impl Shell {
                 }
             }
             WinKind::Terminal => {
-                self.draw_terminal(fb, chrome.body, active && self.menu.is_none(), controls, index, wheel);
+                self.draw_terminal(fb, chrome.body, active && self.menu.is_none(), controls, index, wheel, input);
             }
             WinKind::Wifi => {
                 self.draw_wifi(fb, chrome.body, controls, &mut input, &mut hits, active && self.menu.is_none());
@@ -2211,12 +2176,6 @@ impl Shell {
         if ver_x >= value_x + 56 {
             fb.draw_text(ver_x, py + 26, version, ink, false);
         }
-        fb.draw_text_clipped(value_x, py + 44, value_w, "Rust kernel", secondary, false);
-        let arch = "powerpc64";
-        let arch_x = right_x - fb.text_width(arch, false);
-        if arch_x >= value_x + fb.text_width("Rust kernel ", false) {
-            fb.draw_text(arch_x, py + 44, arch, secondary, false);
-        }
 
         fb.fill_rect(left_x, py + 70, rule_w, 2, heavy_rule);
         fb.draw_text(left_x, py + 82, "Processor", secondary, false);
@@ -2287,33 +2246,11 @@ impl Shell {
         }
     }
 
-    fn draw_terminal(&mut self, fb: &mut Framebuffer, r: Rect, active: bool, style: ControlStyle, index: usize, wheel: i32) {
-        let original_face = fb.text_face();
-        if style.is_compact() {
-            fb.set_text_face(TextFace::Terminal);
-        }
-        style.well(fb, r, if style.is_compact() { style.plot() } else { 0 });
-        let pad = 8;
-        let usable_h = (r.h - 38).max(CHAR_H);
-        let rows = (usable_h / CHAR_H).max(1) as usize;
-        let lines = self.wm.windows[index].history(&self.terminal_lines, rows, wheel);
-        for (i, line) in lines.iter().enumerate() {
-            fb.draw_mono_text_clipped(r.x + pad, r.y + pad + i as i32 * CHAR_H, r.w - 2 * pad, line, 0xD5EAE6, false);
-        }
-        let field = Rect::new(r.x + 4, r.y + r.h - 28, r.w - 8, 24);
-        style.field(fb, field, ControlState { focused: active, ..ControlState::default() });
-        let shown = format!("$ {}", self.terminal_input);
-        let caret_on = self.now_ms / 400 % 2 == 0;
-        paint_field(
-            fb,
-            field,
-            &shown,
-            style.palette.text,
-            style.edit_colors(),
-            active.then_some(&self.terminal_edit),
-            caret_on,
-        );
-        fb.set_text_face(original_face);
+    fn draw_terminal(&mut self, fb: &mut Framebuffer, r: Rect, active: bool, style: ControlStyle, index: usize, wheel: i32, input: ControlInput<'_>) {
+        let scroll = &mut self.wm.windows[index].scrollback;
+        *scroll = scroll.saturating_add_signed(wheel.saturating_mul(WHEEL_ROWS) as isize);
+        let prompt = Prompt { prefix: &self.usb.prompt(), shell: true, editor: Some(&self.terminal) };
+        terminal::draw(fb, r, style, active, &self.terminal_lines, prompt, scroll, &mut self.terminal_bar, input, None);
     }
 
     fn desktop_icons(&mut self, fb: &mut Framebuffer, mouse: MouseState, click: bool) {
@@ -2431,7 +2368,7 @@ impl Shell {
                     style,
                     content,
                     y + 27,
-                    &format!("{:.2} MiB allocated / {} MiB capacity", used_kb as f64 / 1024.0, hw.heap_cap_kb / 1024),
+                    &format!("{:.2} of {} MiB used", used_kb as f64 / 1024.0, hw.heap_cap_kb / 1024),
                 );
                 let history = &self.oui_ctx.samples();
                 let graph_y = y + 51;
@@ -2500,20 +2437,16 @@ impl Shell {
                     content,
                     content.y + 24,
                     &[
-                        ("Ethernet", if hw.link_up { "Link up".into() } else { "Link down (unconfigured)".into() }),
-                        ("Network stack", "Not enabled on PowerPC yet".into()),
+                        ("Ethernet", if hw.link_up { "Connected".into() } else { "Disconnected".into() }),
                         ("Wi-Fi", hw.wifi_text.clone()),
-                        ("USB host", hw.usb_text.clone()),
-                        ("USB ports", format!("{} connected / {} total", hw.usb_connected, hw.usb_ports)),
                     ],
                 );
-                sys_line(fb, style, content, content.y + 160, "Keyboards, mice and Xbox 360 controllers are polled over OHCI.");
                 self.sys_button_row(
                     fb,
                     style,
                     input,
                     hits,
-                    Rect::new(content.x, content.y + 186, content.w.min(320), compact::ACTION_HEIGHT),
+                    Rect::new(content.x, content.y + 96, content.w.min(320), compact::ACTION_HEIGHT),
                     &[("Wi-Fi networks...", "@sys-wifi-btn", ShellAction::OpenShellKind(WinKind::Wifi))],
                 );
             }
@@ -2527,17 +2460,16 @@ impl Shell {
                     &[
                         ("Model", if hw.fdt_model.is_empty() { "Xbox 360".into() } else { hw.fdt_model.clone() }),
                         ("Architecture", "PowerPC64 big-endian".into()),
-                        ("Display", format!("Xenos {}x{} (32x32 tiled)", fb.width, fb.height)),
-                        ("Framebuffer", format!("{:#010x}", hw.fb_base)),
-                        ("Boot path", if hw.boot_from_xell { "XeLL Reloaded (ELF32)".into() } else { "Direct ELF".into() }),
+                        ("Display", format!("{}x{}", fb.width, fb.height)),
+                        ("USB ports", format!("{} of {} connected", hw.usb_connected, hw.usb_ports)),
                     ],
                 );
                 style.rule(fb, content.x, content.y + 156, content.w);
                 sys_title(fb, style, content, content.y + 164, "Input controls");
                 for (i, l) in [
-                    "USB keyboard/mouse and Xbox 360 pads: plug and use.",
-                    "Controller: left stick moves, A clicks, X right-clicks.",
-                    "B / Back = Esc, Start = Start menu, Y = Run dialog.",
+                    "Move the pointer with the left stick.",
+                    "Press A to click or X to right-click.",
+                    "B or Back cancels. Y opens Run.",
                 ]
                 .iter()
                 .enumerate()
@@ -2546,7 +2478,7 @@ impl Shell {
                 }
             }
             4 => {
-                sys_title(fb, style, content, content.y, "OpenUI and quick actions");
+                sys_title(fb, style, content, content.y, "OpenUI");
                 sys_properties(
                     fb,
                     style,
@@ -2591,7 +2523,6 @@ impl Shell {
                     content.y + 24,
                     &[
                         ("Clock", hw.clock_hms.clone()),
-                        ("Source", "PowerPC 64-bit timebase".into()),
                         ("Uptime", format!("{} s", self.now_ms / 1000)),
                     ],
                 );
@@ -2769,12 +2700,12 @@ impl Shell {
                 self.menu = Some(ShellMenu::new(page, first, keyboard));
             }
             MenuAction::Window(WinKind::Info) => {
-                self.open_info("Open file", "Embedded OpenUI examples on this console:\n  plasma.oui, synth.oui, pulse.oui,\n  dashboard.oui, inspector.oui\n\nOpen them from Start -> Apps.");
+                self.open_info("Open file", "Choose an app from the Start menu.");
             }
             MenuAction::Window(kind) => self.open_shell(kind),
             MenuAction::App(app) => match app {
-                "emacs" => self.open_info("GNU Emacs", "GNU Emacs on x86 runs inside kui's Linux userland ABI (ELF64).\n\nPowerPC cannot execute x86-64 ELF binaries natively; native PowerPC terminal and OpenUI apps are available from Start."),
-                "gateway" => self.open_info("Gateway setup", "The PC Gateway bridge uses x86 userland helpers over a serial socket.\n\nOn Xbox 360, native OpenUI programs can be launched directly from Start -> Apps."),
+                "emacs" => self.open_info("GNU Emacs", "Emacs is unavailable on this device."),
+                "gateway" => self.open_info("Gateway setup", "Gateway setup is unavailable on this device."),
                 _ => self.open_app(app),
             },
             MenuAction::Example(slug) => self.launch_example(slug),
@@ -2782,7 +2713,7 @@ impl Shell {
                 if s.contains("linux") {
                     self.open_app("linux-demo");
                 } else {
-                    self.open_info("Offline Desk", "All OpenUI apps run directly on PowerPC without network access.");
+                    self.open_info("Offline Desk", "Choose an app from the Start menu.")
                 }
             }
             MenuAction::RestartDesktop => self.restart_shell(),
@@ -3125,13 +3056,14 @@ pub fn reference_script(width: i32, height: i32, style: ChromeStyle) -> Vec<Vec<
     }
     assert!(shell.terminal_lines.len() > before_lines, "typed help command must execute in terminal");
     assert!(
-        shell.terminal_lines.iter().any(|l| l.contains("open <app>")),
+        shell.terminal_lines.contains("open <app>"),
         "terminal help output must list commands"
     );
     frames.push(fb.back.clone());
 
     // Checkpoints 4 and 5: stationary pointer, same time, only the wheel changes.
-    shell.terminal_lines = (1..=60).map(|n| format!("Terminal history line {n}")).collect();
+    shell.terminal_lines.clear();
+    for n in 1..=60 { shell.terminal_lines.line(NORMAL, &format!("Terminal history line {n}")); }
     let mut tick = ShellInput { mouse: idle_mouse(width / 2, height / 2), wheel: 0, keys: vec![], now_ms };
     shell.render_and_interact(&mut fb, &tick, hw.clone());
     frames.push(fb.back.clone());
@@ -3154,13 +3086,29 @@ mod wheel_tests {
     }
 
     #[test]
+    fn terminal_history_never_replays_confirmation() {
+        let fb = Framebuffer::offscreen(800, 600);
+        let mut shell = Shell::new(800, 600, ChromeStyle::Compact, reference_hardware(), BootConsole::new(&fb));
+        shell.open_shell(WinKind::Terminal);
+        for line in ["help", "confirm"] {
+            shell.terminal.replace(line.into());
+            assert!(shell.terminal_key(KeyEvent::Enter));
+        }
+        shell.terminal_key(KeyEvent::Up);
+        assert_eq!(shell.terminal.text, "help");
+        shell.terminal_key(KeyEvent::Escape);
+        assert!(shell.terminal.text.is_empty());
+    }
+
+    #[test]
     fn terminal_wheel_moves_output_once_and_reverses() {
         for style in [ChromeStyle::Compact, ChromeStyle::Classic] {
             let mut fb = Framebuffer::offscreen(800, 600);
             let mut shell = Shell::new(800, 600, style, reference_hardware(), BootConsole::new(&fb));
             shell.wm.windows.clear();
             shell.open_shell(WinKind::Terminal);
-            shell.terminal_lines = (1..=60).map(|n| format!("row {n}")).collect();
+            shell.terminal_lines.clear();
+            for n in 1..=60 { shell.terminal_lines.line(NORMAL, &format!("row {n}")); }
             render(&mut shell, &mut fb, 400, 300, 0);
             // Compare the entire output and prompt. Parallel icon tests can
             // install a pack that changes desktop and caption pixels mid-test.
@@ -3186,7 +3134,7 @@ mod wheel_tests {
             let oldest = terminal_pixels(&fb);
             render(&mut shell, &mut fb, 400, 300, 1);
             assert!(terminal_pixels(&fb) == oldest, "scrolled past the oldest line");
-            shell.terminal_input = "version".into();
+            shell.terminal.replace("version".into());
             shell.run_terminal_command();
             assert_eq!(shell.wm.windows[0].scrollback, 0);
         }
@@ -3225,7 +3173,7 @@ mod wheel_tests {
         shell.wm.windows.clear();
         shell.open_shell(WinKind::Terminal);
         for n in 0..40 {
-            shell.terminal_lines.push(format!("row {n}"));
+            shell.terminal_lines.line(NORMAL, &format!("row {n}"));
             shell.boot_console.record(format!("log {n}"));
         }
         shell.toggle_start(false);

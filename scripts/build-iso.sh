@@ -52,6 +52,7 @@ rm -rf "$ISO_ROOT"
 mkdir -p "$ISO_ROOT/boot/limine" "$ISO_ROOT/EFI/BOOT"
 
 cp "$KERNEL_ELF" "$ISO_ROOT/boot/kui-kernel"
+cp assets/terminal-LICENSES "$ISO_ROOT/"
 build_program() {
   cc -Os -march=x86-64 -mno-avx -mgeneral-regs-only -fno-builtin -fno-stack-protector -fno-pie \
     -fno-asynchronous-unwind-tables -nostdlib -static -no-pie -Wl,-z,separate-code \
@@ -154,9 +155,10 @@ mkdir -p "$ISO_ROOT/font-source/assets/fonts/helvetica"
 cp assets/fonts/helvetica/{COPYING,source.json} "$ISO_ROOT/font-source/assets/fonts/helvetica/"
 mkdir -p "$ISO_ROOT/font-source/assets/fonts/terminal"
 cp assets/fonts/terminal/OFL.txt "$ISO_ROOT/font-source/assets/fonts/terminal/"
+cp -r assets/fonts/terminus "$ISO_ROOT/font-source/assets/fonts/"
 mkdir -p "$ISO_ROOT/font-source/assets/fonts/wat"
 cp assets/fonts/wat/* "$ISO_ROOT/font-source/assets/fonts/wat/"
-cp scripts/pack-terminal-font.py scripts/pack-ui-font.py scripts/pack-wat-font.py "$ISO_ROOT/font-source/scripts/"
+cp scripts/pack-terminus.py scripts/pack-terminal-font.py scripts/pack-ui-font.py scripts/pack-wat-font.py "$ISO_ROOT/font-source/scripts/"
 cp kernel/limine.conf "$ISO_ROOT/boot/limine/limine.conf"
 sed -i '/module_path: .*bin.tar/a\    module_path: boot():/boot/python-os.py\n    module_path: boot():/boot/python311.zip' "$ISO_ROOT/boot/limine/limine.conf"
 if [[ ${KUI_WIFI_PROBE:-0} == 1 ]]; then

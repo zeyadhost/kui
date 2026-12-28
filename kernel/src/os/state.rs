@@ -32,14 +32,14 @@ $filter = "all"
 filters = Buttons([Button("All", @Set($filter, "all"), $filter == "all" ? "primary" : "secondary"), Button("Shell", @Set($filter, "shell"), $filter == "shell" ? "primary" : "secondary"), Button("Network", @Set($filter, "network"), $filter == "network" ? "primary" : "secondary"), Button("Processes", @Set($filter, "process"), $filter == "process" ? "primary" : "secondary")], "row")
 events = Query("sys.events", {filter: $filter, limit: 10}, {lines: []})
 log = LogView(events.lines, "Seconds    Latest events first", events.levels)
-guide = Text("Showing the last ten matches. Times are seconds since boot.", "muted")
+guide = Text("Times are seconds since boot.", "muted")
 "#;
 
 const LINUX_VIEW: &str = r#"root = Window("Linux Program", 540, 240, [status, log, guide])
 app = Query("sys.linux", {}, {})
-status = Stat("Linux x86-64 process", app.status, "Boot-loaded ELF")
+status = Stat("Status", app.status)
 log = LogView(app.lines, "Standard output")
-guide = Text("In Run, use /linux to run again or /linux /data/FILE to pass a path.", "muted")
+guide = Text("Use /linux to run again or /linux /data/FILE to open a file.", "muted")
 "#;
 
 const WELCOME_OUI: &str = r#"root = Window("System", 560, 400, [Tabs([tab_ov, tab_proc, tab_net, tab_hw, tab_widgets])])
@@ -50,19 +50,19 @@ procs = Query("sys.procs", {})
 netinfo = Query("sys.net", {})
 hw = Query("sys.hw", {})
 tab_ov = TabItem("overview", "General", Stack([stats, mem_box, actions]))
-stats = Row([Stat("Usable RAM", mem.ram_mb + " MiB", "Physical memory"), Stat("CPUs", hw.cpus_online + "/" + hw.cpus_total, "SMP online"), Stat("Audio", hw.audio_name, hw.ac97 || hw.hda ? "PCM output" : "Single tone")])
+stats = Row([Stat("Usable RAM", mem.ram_mb + " MiB"), Stat("CPUs online", hw.cpus_online + " of " + hw.cpus_total), Stat("Audio", hw.audio_name)])
 mem_box = GroupBox("Heap usage", [Progress("Allocated", mem.used_kb, mem.total_kb), Sparkline(mem.history)])
 actions = Buttons([Button("Test tone", @Syscall("audio.play", {hz: 523, ms: 220, wave: 0}), "secondary"), Button("Open Synth", @ToAssistant("Build a clean stereo synthesizer with piano keys, waveform selector, and note duration slider"), "primary")], "row")
 tab_proc = TabItem("procs", "Processes", Stack([pstats, ptbl, pbtns]))
-pstats = Row([Stat("Context switches", procs.switches, "IRQ0 preemptive"), Stat("int 0x80 calls", procs.total_syscalls, "Ring-3 ABI")])
+pstats = Row([Stat("Context switches", procs.switches), Stat("System calls", procs.total_syscalls)])
 ptbl = Table([Col("PID", procs.pids), Col("Name", procs.names), Col("Ring", procs.rings), Col("Ticks", procs.ticks), Col("Syscalls", procs.syscalls)])
 pbtns = Buttons([Button("Spawn User Task", @Syscall("proc.spawn", {name: "worker"}), "primary")], "row")
 tab_net = TabItem("net", "Network", netinfo.present ? Stack([nstats, nbox, nbtns]) : Text("No network adapter detected.", "muted"))
-nstats = Row([Stat("IP Address", netinfo.ip, netinfo.adapter), Stat("Gateway", netinfo.gateway, netinfo.ping_label), Stat("Packets", netinfo.rx + " / " + netinfo.tx, "RX / TX")])
+nstats = Row([Stat("IP Address", netinfo.ip, netinfo.adapter), Stat("Gateway", netinfo.gateway, netinfo.ping_label), Stat("Packets", netinfo.rx + " received", netinfo.tx + " sent")])
 nbox = GroupBox("Interface", [TextContent("MAC: " + netinfo.mac, "normal")])
 nbtns = netinfo.link ? Button("Ping Gateway", @Syscall("net.ping", {ip: netinfo.gateway}), "primary") : Text("Link down", "muted")
 tab_hw = TabItem("hardware", "Hardware", Stack([hw_stats, pci_tbl, timer_box]))
-hw_stats = Row([Stat("USB xHCI", hw.usb_connected + "/" + hw.usb_ports, "ports active"), Stat("Drivers", sys.drivers, sys.modules + " VM modules"), Stat("Timer", sys.pit_hz + " Hz", sys.ticks + " ticks")])
+hw_stats = Row([Stat("USB ports in use", hw.usb_connected + " of " + hw.usb_ports), Stat("Drivers", sys.drivers), Stat("Timer", sys.pit_hz + " Hz", sys.ticks + " ticks")])
 pci_tbl = Table([Col("Vendor", pci.vendors), Col("Device", pci.classes), Col("ID", pci.ids)])
 timer_box = GroupBox("System timer", [Buttons([Button("100 Hz", @Syscall("pit.set_hz", {hz: 100}), "secondary"), Button("250 Hz", @Syscall("pit.set_hz", {hz: 250}), "secondary")], "row")])
 widgets = Query("sys.widgets", {})
@@ -701,7 +701,7 @@ impl KernelState {
         } else {
             let image = self.linux_image.ok_or("No Linux executable on the boot image")?;
             task::run_linux_with_file(image, &["linux-file", path], b"", Some(file))
-                .ok_or("Could not launch this static x86-64 ELF")?
+                .ok_or("Could not start this program")?
         };
         self.linux_active = Some((pid, "linux-file"));
         self.events.push(DesktopEvent::ProcessStarted(pid));
@@ -750,7 +750,7 @@ impl KernelState {
         if self.linux_active.is_some() {
             return Err("Another Linux program is running");
         }
-        let pid = task::run_linux(image, argv, input).ok_or("Could not launch this static x86-64 ELF")?;
+        let pid = task::run_linux(image, argv, input).ok_or("Could not start this program")?;
         self.linux_active = Some((pid, argv[0]));
         self.events.push(DesktopEvent::ProcessStarted(pid));
         Ok(pid)
@@ -955,7 +955,7 @@ impl KernelHost for KernelState {
                 let (program, command, empty) = if name == "sys.linux" {
                     ("linux-demo", String::new(), "Use /linux to start")
                 } else if self.linux_text_mode == Some(LinuxMode::Program) {
-                    ("linux-program", "Boot-loaded ELF".into(), "")
+                    ("linux-program", "Linux Program".into(), "")
                 } else {
                     ("linux-text", self.linux_text_mode.map_or_else(String::new, |mode| format!("linux-text {}", mode.arg())), "Enter text and choose a command")
                 };
@@ -988,8 +988,8 @@ impl KernelHost for KernelState {
                 let (pid, ms, running) = task::stopwatch_snapshot().unwrap_or_default();
                 let state = match (pid, running) {
                     (0, _) => "Ready".into(),
-                    (_, true) => format!("Running · PID {pid}"),
-                    (_, false) => format!("Paused · PID {pid}"),
+                    (_, true) => format!("Running (PID {pid})"),
+                    (_, false) => format!("Paused (PID {pid})"),
                 };
                 Some(Value::object_from(vec![
                     ("elapsed", Value::Str(format!("{:02}:{:02}.{:02}", ms / 60_000, ms / 1000 % 60, ms / 10 % 100))),

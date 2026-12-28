@@ -142,7 +142,7 @@ impl NativeControls<'_> {
         fb.draw_text_clipped(x + 42, panel.y + 15, w - 216, review.title(), p.text, true);
         let row = Rect::new(x, panel.y + panel.h - compact::ACTION_HEIGHT - 8, w, compact::ACTION_HEIGHT);
         let [approve, discard] = dialog_actions(row);
-        let count = format!("{}   {} / {}", review.reference(), review.page.saturating_add(1), review.pages.len());
+        let count = format!("{}   {} of {}", review.reference(), review.page.saturating_add(1), review.pages.len());
         fb.draw_mono_text_clipped(x + w - count.len() as i32 * CHAR_W, panel.y + 15, w, &count, p.muted, false);
         let Some(lines) = review.pages.get(review.page) else {
             fb.draw_text_clipped(x, panel.y + 43, w, "Preview unavailable. Discard these changes.", p.text, false);
@@ -278,7 +278,11 @@ impl KuiOs {
                     wheel: if active && self.shell.menu.is_none() { wheel } else { 0 },
                 },
             ),
-            WindowKind::Terminal => self.terminal.draw(fb, chrome.body, active && self.shell.menu.is_none(), controls),
+            WindowKind::Terminal => {
+                let scroll = pointed && self.shell.menu.is_none() && !mouse.left
+                    && self.shell.wm.pressed.is_none() && chrome.body.contains(mouse.x, mouse.y);
+                self.terminal.draw(fb, chrome.body, active && self.shell.menu.is_none(), controls, if scroll { wheel } else { 0 }, input);
+            }
             WindowKind::Monitor => {
                 self.draw_console(fb, chrome.body, controls);
                 fb.set_clip(None);
@@ -294,7 +298,7 @@ impl KuiOs {
                 counter_pane(
                     fb,
                     right,
-                    &format!("{} lines", self.shell.hud_lines.len()),
+                    &crate::ui::builtins::line_count(self.shell.hud_lines.len()),
                     style,
                     &chrome_p,
                 );
@@ -340,7 +344,7 @@ impl KuiOs {
                     fb.draw_text_clipped(body.x + 12, body.y + 12, body.w - 24, pending_label!(controls.is_compact(), "Reading theme"), p.text, false);
                 }
                 fb.set_clip(None);
-                status_pane(fb, status, if win.streaming { pending_label!(controls.is_compact(), "Streaming") } else { "Enter to keep  |  Esc to revert" }, style, &chrome_p);
+                status_pane(fb, status, if win.streaming { pending_label!(controls.is_compact(), "Streaming") } else { "Enter to keep, Esc to revert" }, style, &chrome_p);
             }
             WindowKind::SetupPreview => {
                 let body = chrome.body;
@@ -360,7 +364,7 @@ impl KuiOs {
                     fb.draw_text_clipped(body.x + 12, body.y + 12, body.w - 24, pending_label!(controls.is_compact(), "Reading setup"), p.text, false);
                 }
                 fb.set_clip(None);
-                let label = if win.streaming { pending_label!(controls.is_compact(), "Streaming") } else { "Enter to keep  |  Esc to revert" };
+                let label = if win.streaming { pending_label!(controls.is_compact(), "Streaming") } else { "Enter to keep, Esc to revert" };
                 status_pane(fb, status, label, style, &chrome_p);
             }
             WindowKind::ControlPreview => {
@@ -378,7 +382,7 @@ impl KuiOs {
                     native.preview_dialog(fb, body, 36);
                 }
                 fb.set_clip(None);
-                let label = if win.streaming { pending_label!(controls.is_compact(), "Reading proposal") } else { "Enter to keep  |  Esc to revert" };
+                let label = if win.streaming { pending_label!(controls.is_compact(), "Reading proposal") } else { "Enter to keep, Esc to revert" };
                 status_pane(fb, status, label, style, &chrome_p);
             }
             WindowKind::OpenUi if win.widget_preview.is_some() => {
@@ -507,9 +511,9 @@ impl KuiOs {
                     let panel = Rect::new(body.x, body.y + body.h + 4, body.w, super::mutations::HEIGHT - 4);
                     native.review(fb, panel, review);
                     review_hint = Some(if review.last_page() {
-                        "Enter to approve  |  Esc to discard"
+                        "Enter to approve, Esc to discard"
                     } else {
-                        "Left / Right to review  |  Esc to discard"
+                        "Arrow keys to review, Esc to discard"
                     });
                 } else if let Some(button) = save {
                     native.button(fb, button, if pinned { "Saved" } else { "Save" }, "@save",
@@ -524,7 +528,7 @@ impl KuiOs {
                     let revert = Rect::new(status.x + status.w - 66 - grip_space, status.y + (status.h - status_button_h) / 2, 62, status_button_h);
                     let keep = Rect::new(revert.x - 66, revert.y, revert.w, revert.h);
                     let left = Rect::new(status.x, status.y, keep.x - status.x - 4, status.h);
-                    status_pane(fb, left, "Enter to keep  |  Esc to revert", style, &chrome_p);
+                    status_pane(fb, left, "Enter to keep, Esc to revert", style, &chrome_p);
                     native.preview(fb, keep, revert);
                 } else if partial {
                     status_pane(fb, status, "Error: partial response", style, &chrome_p);
@@ -554,10 +558,8 @@ impl KuiOs {
                     let pane = Rect::new(status.x, status.y, status.w - grip_space, status.h);
                     let label = if watching {
                         "Recording link changes"
-                    } else if stopwatch {
-                        "Native stopwatch"
-                    } else if linux_tool {
-                        "Runs locally in Ring 3"
+                    } else if stopwatch || linux_tool {
+                        ""
                     } else {
                         "Settings saved on release"
                     };

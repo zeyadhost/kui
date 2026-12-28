@@ -4,5 +4,6 @@ pub mod launcher;
 pub mod native_controls;
 pub mod renderer;
 pub mod run;
+pub mod terminal;
 pub mod text_edit;
 pub mod wm;

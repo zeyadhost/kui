@@ -101,6 +101,7 @@ check-wat: iso
 .PHONY: check-shell
 check-shell: iso
 	python3 scripts/check-shell.py
+	python3 scripts/check-terminal.py
 
 .PHONY: check-python
 check-python: iso

@@ -1,14 +1,13 @@
 //! Desktop end of the raw and canonical TTY. The userspace shell supplies
 //! running PIDs for display and input routing.
 mod raw;
-mod vt;
+use crate::ui::terminal::{self, vt, Editor, Prompt, Transcript, DIM, ERROR, NORMAL, PROMPT};
 use crate::input::KeyEvent;
 use crate::task::sched::tty::{self, protocol::*};
 use crate::{
     drivers::data::Volume,
-    gfx::{typography::TextFace, Framebuffer, Rect},
+    gfx::{controls::ControlStyle, Framebuffer, Rect},
     task,
-    ui::text_edit::{paint_field, TextEdit},
 };
 use alloc::{
     collections::VecDeque,
@@ -23,10 +22,6 @@ const BUILTINS: &[&str] = &[
     "login", "guest", "runas", "standby", "recover", "give", "mount", "umount", "sync", "help", "clear", "pwd", "cd", "ls", "ps", "jobs",
     "fg", "bg", "kill", "status", "history", "wat", "exit",
 ];
-const NORMAL: u32 = 0xe1e7ea;
-const PROMPT: u32 = 0x83c7ab;
-const ERROR: u32 = 0xffab98;
-const DIM: u32 = 0x9eb8ca;
 
 struct Job {
     partial: String,
@@ -114,13 +109,10 @@ pub(super) struct Terminal {
     scratch: Vec<(bool, u8)>,
     last_line: String,
     cwd: String,
-    input: String,
-    edit: TextEdit,
+    editor: Editor,
     pending: VecDeque<KeyEvent>,
-    history: VecDeque<String>,
-    recall: Option<usize>,
-    draft: String,
-    lines: VecDeque<(u32, String)>,
+    lines: Transcript,
+    bar: terminal::Scrollbar,
     scroll: usize,
     jobs: Vec<Job>,
     screens: Vec<(u32, vt::Screen)>,
@@ -140,13 +132,10 @@ impl Terminal {
             scratch: Vec::new(),
             last_line: String::new(),
             cwd: "/".into(),
-            input: String::new(),
-            edit: TextEdit::default(),
+            editor: Editor::default(),
             pending: VecDeque::new(),
-            history: VecDeque::new(),
-            recall: None,
-            draft: String::new(),
-            lines: VecDeque::new(),
+            lines: Transcript::welcome(),
+            bar: terminal::Scrollbar::default(),
             scroll: 0,
             jobs: Vec::new(),
             screens: Vec::new(),
@@ -165,7 +154,7 @@ impl Terminal {
             && self.reader == self.shell
             && self.foreground().is_none()
             && self.cwd == cwd
-            && self.input.is_empty()
+            && self.editor.text.is_empty()
             && self.pending.is_empty()
             && !self.wat.replay
     }
@@ -210,12 +199,7 @@ impl Terminal {
         self.print(PROMPT, &format!("{}{}", self.prompt, line));
         self.prompt.clear();
         self.last_line = line.into();
-        if !line.trim().is_empty() && self.history.back().map(String::as_str) != Some(line) {
-            if self.history.len() == 64 {
-                self.history.pop_front();
-            }
-            self.history.push_back(line.into());
-        }
+        self.editor.remember(line);
     }
 
     /// Queue a shell command exactly as if the user typed it. Keystrokes wait
@@ -230,7 +214,7 @@ impl Terminal {
     }
 
     pub fn launch_command(&mut self, line: &'static str) {
-        if self.foreground().is_some() || !self.input.is_empty() || !self.pending.is_empty() {
+        if self.foreground().is_some() || !self.editor.text.is_empty() || !self.pending.is_empty() {
             self.print(DIM, "Terminal is busy. Finish the current command first.");
         } else if self.shell.is_some() {
             self.autostart = Some(line);
@@ -284,7 +268,7 @@ impl Terminal {
                 if let Some((_, screen)) = self.screens.iter_mut().find(|(pid, _)| *pid == id) {
                     screen.feed(b);
                     if !screen.active {
-                        self.screens.retain(|(pid, _)| *pid != id);
+                        self.finish_screen(id);
                     }
                     continue;
                 }
@@ -303,7 +287,7 @@ impl Terminal {
                 32..=126 => line.push(b as char),
                 _ => continue,
             }
-            if b == b'\n' || line.len() >= 1024 {
+            if b == b'\n' || line.len() >= terminal::LINE_LIMIT {
                 let row = core::mem::take(line);
                 self.print(
                     if err { ERROR } else { NORMAL },
@@ -313,27 +297,7 @@ impl Terminal {
         }
     }
     fn print(&mut self, color: u32, text: &str) {
-        for line in text.lines() {
-            if self.lines.len() == 512 {
-                self.lines.pop_front();
-            }
-            let clean: String = line
-                .chars()
-                .map(|c| if c.is_ascii_graphic() { c } else { ' ' })
-                .collect();
-            // Bound scrollback even for output with no newlines.
-            if clean.is_empty() {
-                self.lines.push_back((color, clean));
-            } else {
-                for i in (0..clean.len()).step_by(1024) {
-                    if self.lines.len() == 512 {
-                        self.lines.pop_front();
-                    }
-                    self.lines
-                        .push_back((color, clean[i..(i + 1024).min(clean.len())].into()));
-                }
-            }
-        }
+        self.lines.print(color, text);
     }
     fn foreground(&self) -> Option<&Job> {
         self.jobs.iter().find(|j| !j.background)
@@ -447,7 +411,7 @@ impl Terminal {
         }
         // A newly opened shell may need several polls before its first read.
         if let Some(line) = self.autostart {
-            if self.foreground().is_some() || !self.input.is_empty() || !self.pending.is_empty() {
+            if self.foreground().is_some() || !self.editor.text.is_empty() || !self.pending.is_empty() {
                 self.autostart = None;
             } else if self.reader == Some(shell)
                 && tty::submit(shell, Some(format!("{line}\n").as_bytes()))
@@ -563,8 +527,8 @@ impl Terminal {
                 }
             }
             HISTORY => {
-                for i in 0..self.history.len() {
-                    self.print(NORMAL, &format!("{:>3}  {}", i + 1, self.history[i]));
+                for i in 0..self.editor.history.len() {
+                    self.print(NORMAL, &format!("{:>3}  {}", i + 1, self.editor.history[i]));
                 }
             }
 
@@ -607,16 +571,11 @@ impl Terminal {
         Ok(())
     }
 
-    fn replace(&mut self, s: String) {
-        self.input = s;
-        self.edit.reset(self.input.len());
-    }
-
     fn complete(&mut self, disk: Disk) {
-        let start = self.input.rfind([' ', '|', '<', '>']).map_or(0, |i| i + 1);
-        let partial = &self.input[start..];
+        let start = self.editor.text.rfind([' ', '|', '<', '>']).map_or(0, |i| i + 1);
+        let partial = &self.editor.text[start..];
         let mut choices = Vec::new();
-        if !partial.contains('/') && (start == 0 || self.input[..start].trim_end().ends_with('|')) {
+        if !partial.contains('/') && (start == 0 || self.editor.text[..start].trim_end().ends_with('|')) {
             choices.extend(BUILTINS.iter().map(|s| s.to_string()));
             choices.extend(self.list("/bin", disk).unwrap_or_default());
             choices.extend(self.list("/home/bin", disk).unwrap_or_default());
@@ -632,9 +591,9 @@ impl Terminal {
         choices.retain(|s| s.starts_with(partial));
         if choices.len() == 1 {
             let suffix = if choices[0].ends_with('/') { "" } else { " " };
-            let next = format!("{}{}{suffix}", &self.input[..start], choices[0]);
+            let next = format!("{}{}{suffix}", &self.editor.text[..start], choices[0]);
             if next.len() <= MAX_LINE {
-                self.replace(next);
+                self.editor.replace(next);
             }
         } else if !choices.is_empty() {
             self.print(DIM, &choices.join("  "));
@@ -674,7 +633,7 @@ impl Terminal {
                 {
                     self.reader = None;
                     self.pending.clear();
-                    self.replace(String::new());
+                    self.editor.take();
                     self.print(DIM, if key == Interrupt { "^C" } else { "^Z" });
                     return false;
                 }
@@ -690,13 +649,12 @@ impl Terminal {
                 job.stop();
                 self.print(ERROR, "^C");
             } else if let Some(pid) = self.reader {
-                self.print(PROMPT, &format!("{}{}^C", self.prompt, self.input));
+                self.print(PROMPT, &format!("{}{}^C", self.prompt, self.editor.text));
                 self.prompt.clear();
                 tty::submit(pid, None);
             }
             self.reader = None;
-            self.replace(String::new());
-            self.recall = None;
+            self.editor.take();
             self.scroll = 0;
             return false;
         }
@@ -718,9 +676,7 @@ impl Terminal {
         match key {
             Enter | Eof => {
                 let pid = self.reader.take().unwrap();
-                let mut line = core::mem::take(&mut self.input);
-                self.edit.reset(0);
-                self.recall = None;
+                let mut line = self.editor.take();
                 if self.shell == Some(pid) {
                     self.shell_line(&line);
                 } else if (key == Enter || !line.is_empty())
@@ -740,31 +696,8 @@ impl Terminal {
                 tty::submit(pid, Some(line.as_bytes()));
             }
             Tab | Up | Down if self.reader != self.shell => {}
-            Up if !self.history.is_empty() => {
-                if self.recall.is_none() {
-                    self.draft = self.input.clone();
-                }
-                let i = self.recall.unwrap_or(self.history.len()).saturating_sub(1);
-                self.recall = Some(i);
-                self.replace(self.history[i].clone());
-            }
-            Down => {
-                if let Some(i) = self.recall {
-                    self.recall = (i + 1 < self.history.len()).then_some(i + 1);
-                    self.replace(
-                        self.recall
-                            .map_or_else(|| self.draft.clone(), |n| self.history[n].clone()),
-                    );
-                }
-            }
-            Escape => {
-                self.recall = None;
-                self.replace(String::new());
-            }
             Tab => self.complete(disk),
-            _ => {
-                self.edit.key(&mut self.input, key, MAX_LINE);
-            }
+            _ => self.editor.key(key, MAX_LINE),
         }
         false
     }
@@ -791,118 +724,20 @@ impl Terminal {
         self.wat.epoch = epoch;
     }
 
-    fn row(fb: &mut Framebuffer, x: i32, y: i32, text: &str, color: u32, style: crate::gfx::controls::ControlStyle) {
-        if style.is_compact() {
-            let ink = match color { PROMPT => style.bright(), DIM => style.palette.muted, _ => style.palette.text };
-            fb.draw_text(x,y,text,ink,false);
-            return;
-        }
-        if color == PROMPT && text.starts_with("kui:") {
-            if let Some((dir, cmd)) = text.split_once("$ ") {
-                fb.draw_text(x, y, "kui", PROMPT, false);
-                fb.draw_text(x + 24, y, &dir[3..], 0x94bce2, false);
-                let end = x + dir.len() as i32 * 8;
-                fb.draw_text(end, y, "$", 0xe8c888, false);
-                fb.draw_text(end + 16, y, cmd, NORMAL, false);
-                return;
-            }
-        }
-        fb.draw_text(x, y, text, color, false);
-    }
-    pub fn draw(&mut self, fb: &mut Framebuffer, r: Rect, active: bool, style: crate::gfx::controls::ControlStyle) {
-        let compact = style.is_compact();
-        let face = fb.text_face();
-        fb.set_text_face(if compact {
-            TextFace::Terminal
-        } else {
-            TextFace::Bitmap
+    pub fn draw(&mut self, fb: &mut Framebuffer, r: Rect, active: bool, style: ControlStyle, wheel: i32, input: crate::gfx::controls::ControlInput<'_>) {
+        let foreground = self.jobs.iter().find(|job| !job.background);
+        let screen = foreground.and_then(|job| {
+            self.screens.iter_mut().find(|(pid, _)| *pid == job.id()).map(|(_, s)| s)
         });
-        self.draw_contents(fb, r, active, style);
-        fb.set_text_face(face);
-    }
-    fn draw_contents(&mut self, fb: &mut Framebuffer, r: Rect, active: bool, style: crate::gfx::controls::ControlStyle) {
-        let compact = style.is_compact();
-        let bg = if compact {style.plot()} else {0};
-        if compact {style.well(fb,r,bg);} else {fb.fill_rect(r.x,r.y,r.w,r.h,bg);}
-        let pitch = if compact && self.screens.is_empty() {17} else {18};
-        let cols = ((r.w - 20) / 8).max(1) as usize;
-        let rows = ((r.h - 16) / pitch).max(2) as usize;
-        self.size = [
-            rows as u16,
-            cols as u16,
-            (cols * 8) as u16,
-            (rows * pitch as usize) as u16,
-        ];
-        if self.paint_screen(fb, r, cols, rows, active, bg) {
-            return;
+        if screen.is_none() {
+            self.scroll = self.scroll.saturating_add_signed(wheel.saturating_mul(3) as isize);
         }
-        let count = |s: &String| s.len().max(1).div_ceil(cols);
-        let total: usize = self.lines.iter().map(|(_, s)| count(s)).sum();
-        self.scroll = self.scroll.min(total.saturating_sub(rows - 1));
-        let end = total - self.scroll;
-        let start = end.saturating_sub(rows - 1);
-        let mut i = 0;
-        let x = r.x + 10;
-        let mut y = r.y + 8;
-        for (ink, s) in &self.lines {
-            let n = count(s);
-            if i + n > start && i < end {
-                for j in start.saturating_sub(i)..n.min(end - i) {
-                    let part = &s[j * cols..((j + 1) * cols).min(s.len())];
-                    Self::row(fb, x, y, part, *ink,style);
-                    y += pitch;
-                }
-            }
-            i += n;
-        }
-        if self.scroll > 0 {
-            fb.draw_text_clipped(
-                x,
-                y,
-                r.w - 20,
-                &format!("{} rows back   PgDn to return", self.scroll),
-                DIM,
-                false,
-            );
-        } else {
-            let prefix = if let Some(job) = self.foreground() {
-                &job.partial
-            } else {
-                &self.prompt
-            };
-            let prefix = &prefix[prefix.len().saturating_sub(cols.saturating_sub(2))..];
-            Self::row(
-                fb,
-                x,
-                y,
-                prefix,
-                if self.foreground().is_some() {
-                    NORMAL
-                } else {
-                    PROMPT
-                },style,
-            );
-            if self.reader.is_none() {
-                return;
-            }
-            if self
-                .reader
-                .and_then(tty::settings)
-                .is_some_and(|term| !term.echo())
-            {
-                return;
-            }
-            let left = x + 8 * prefix.len() as i32;
-
-            paint_field(
-                fb,
-                Rect::new(left - 6, y, r.x + r.w - left + 2, 16),
-                &self.input,
-                NORMAL,
-                if compact {style.edit_colors()} else {(0x435e72,0xffffff,NORMAL)},
-                Some(&self.edit),
-                active,
-            );
-        }
+        let echo = self.reader.is_some() && !self.reader.and_then(tty::settings).is_some_and(|t| !t.echo());
+        let prompt = Prompt {
+            prefix: foreground.map_or(self.prompt.as_str(), |job| &job.partial),
+            shell: foreground.is_none(),
+            editor: echo.then_some(&self.editor),
+        };
+        self.size = terminal::draw(fb, r, style, active, &self.lines, prompt, &mut self.scroll, &mut self.bar, input, screen);
     }
 }

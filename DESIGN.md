@@ -23,7 +23,7 @@ colour:
   grid: "#243639"
 type:
   interface: Adobe Helvetica
-  terminal: JetBrains Mono
+  terminal: Terminus
   line: 16
 spacing:
   unit: 4
@@ -93,7 +93,7 @@ Windows sit on a dark petrol desktop. Raised controls catch light from the upper
    | --- | --- | --- |
    | UI text | Adobe Helvetica Medium, `helvR12.bdf` | 11 ascent, 3 descent, 1 spare row above and below |
    | UI emphasis | Adobe Helvetica Bold, `helvB12.bdf` | Same baseline, own bitmap and advances |
-   | Terminal content | [JetBrains Mono](assets/fonts/terminal/OFL.txt) 2.304 Regular | Existing 8×16 cells. Proof uses the same 112/255 threshold and 17 px row pitch as before. |
+   | Terminal content | [Terminus 4.49](assets/fonts/terminus/OFL.txt) regular and bold | Native 8×16 cells from ter-u16n and ter-u16b. Shell pitch 17 px, full-screen pitch 18 px. Reserve 16 px at right for the scrollbar. |
 
    Place the baseline at line top +12. For BDF `BBX w h xoff yoff`, draw at (pen+xoff, baseline−h−yoff), most significant bit first, ignoring row padding. Advance by the horizontal `DWIDTH`. Use the original one-bit pixels at 1×. No filtering, antialiasing, scaling, synthetic weight or font substitution. The terminal caption follows the UI face.
 

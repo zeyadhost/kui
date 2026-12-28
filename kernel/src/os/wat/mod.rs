@@ -213,10 +213,10 @@ impl Panel {
                 p.waiting = true;
                 p.source = label;
             } else {
-                p.fallback("Sample / client busy");
+                p.fallback("Sample (busy)");
             }
         } else {
-            p.fallback("Sample / offline");
+            p.fallback("Sample (offline)");
         }
         p
     }
@@ -238,8 +238,8 @@ impl Panel {
                 self.waiting = false;
                 crate::serial_println!("wat: guarded model card ready");
             }
-            "EXIT" => self.fallback("Sample / stream stopped"),
-            _ if line.starts_with("KUI_ERR:") => self.fallback("Sample / request failed"),
+            "EXIT" => self.fallback("Sample (connection closed)"),
+            _ if line.starts_with("KUI_ERR:") => self.fallback("Sample (request failed)"),
             _ => {
                 if !self.started
                     || line
@@ -247,7 +247,7 @@ impl Panel {
                         .and_then(|s| self.card.push(s, self.plan.fix))
                         .is_none()
                 {
-                    self.fallback("Sample / invalid card");
+                    self.fallback("Sample (invalid reply)");
                 } else if !self.card.title.is_empty() {
                     crate::serial_println!("wat: drawing model card");
                 }
@@ -279,7 +279,7 @@ impl KuiOs {
         }
         if let Some(p) = &mut self.wat {
             if p.waiting && pic_pit::uptime_ms() >= p.deadline {
-                p.fallback("Sample / timed out");
+                p.fallback("Sample (timed out)");
             }
             if p.running {
                 if let Some(status) = self.terminal.wat_result() {

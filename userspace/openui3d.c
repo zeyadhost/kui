@@ -928,7 +928,7 @@ static void select_scene(O3App *app,int index) {
 
 static void sync_window_title(O3App *app) {
     char wanted[96];
-    snprintf(wanted,sizeof wanted,"OpenUI 3D — %.60s",app->scenes[app->scene].name);
+    snprintf(wanted,sizeof wanted,"OpenUI 3D (%.60s)",app->scenes[app->scene].name);
     if(!strcmp(wanted,app->window_title))return;
     if(!kui_window_title(0,wanted))snprintf(app->window_title,sizeof app->window_title,"%s",wanted);
 }

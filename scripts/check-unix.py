@@ -69,7 +69,9 @@ with tempfile.TemporaryDirectory() as tmp:
         command("free -h")
         check(
             "human",
-            r"^kui-tmp\s+2M\s+0B\s+2M /tmp$",
+            # The desktop starts X0. Its directory and socket consume two
+            # 48-byte filesystem records plus 14 and 17 bytes of path names.
+            r"^kui-tmp\s+2M\s+127B\s+2M /tmp$",
             r"^Mem:\s+\d+M",
             r"^Swap:\s+0B",
         )

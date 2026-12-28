@@ -49,29 +49,19 @@ impl<E: AsRef<str>> Prompt<'_, E> {
             icons::symbol_32(fb, x0 + 2, r.y + 16, IconKind::RunPrompt, self.icon_ink);
             fb.draw_text_clipped(
                 x0 + 48,
-                r.y + 13,
+                r.y + if self.feedback.is_none() { 25 } else { 13 },
                 w - 48,
-                "What should kui build or change?",
+                "Enter a command or request.",
                 p.text,
                 true,
             );
-            if self.feedback.is_none() {
-                fb.draw_text_clipped(
-                    x0 + 48,
-                    r.y + 34,
-                    w - 48,
-                    "Describe a tool or enter a command.",
-                    p.muted,
-                    false,
-                );
-            }
         } else {
             draw_icon_32(fb, x0, y, IconKind::RunPrompt);
             fb.draw_text_clipped(
                 x0 + 42,
                 y + 8,
                 w - 42,
-                "Type what you want kui to build or change.",
+                "Enter a command or request.",
                 p.text,
                 false,
             );
@@ -88,22 +78,12 @@ impl<E: AsRef<str>> Prompt<'_, E> {
         let editing = self.focused && (!style.is_compact() || !self.menu_open);
         state.focused |= editing;
         style.field(fb, input, state);
-        let placeholder = self.text.is_empty() && !editing;
-        let shown = if placeholder {
-            if style.is_compact() {
-                ""
-            } else {
-                "e.g. a synth, a plasma shader, a clock"
-            }
-        } else {
-            self.text
-        };
         let caret_on = self.now_ms / 400 % 2 == 0;
         let view = paint_field(
             fb,
             input,
-            shown,
-            if placeholder { p.muted } else { p.text },
+            self.text,
+            p.text,
             style.edit_colors(),
             editing.then_some(self.edit),
             caret_on,

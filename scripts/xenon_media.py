@@ -25,7 +25,7 @@ def boot_files(elf):
             for path in sorted((ROOT / folder).rglob("*")):
                 if path.is_file():
                     archive.write(path, path.relative_to(ROOT))
-        for file in ("scripts/pack-se98.py", "scripts/pack-icons.py", "assets/logo.svg", "LICENSE"):
+        for file in ("scripts/pack-se98.py", "scripts/pack-icons.py", "assets/logo.svg", "assets/terminal-LICENSES", "LICENSE"):
             archive.write(ROOT / file, file)
     return (elf, config, pack, sources)
 

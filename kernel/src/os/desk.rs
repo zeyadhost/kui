@@ -44,9 +44,9 @@ impl Tool {
     }
     pub(super) fn title(self) -> &'static str {
         match self {
-            Self::Weather => "Weather planner  -  Monid",
-            Self::Search | Self::Answers => "Compiler assistant  -  Monid",
-            Self::Issues => "Issue desk  -  Monid",
+            Self::Weather => "Weather planner",
+            Self::Search | Self::Answers => "Compiler assistant",
+            Self::Issues => "Issue desk",
         }
     }
     fn hint(self) -> &'static str {
@@ -80,7 +80,7 @@ impl Page {
     fn sample(tool: Tool, reason: &str) -> Self {
         Self {
             data: desk_snapshot::sample(tool),
-            status: format!("Sample  |  {reason}"),
+            status: format!("Sample   {reason}"),
             index: 0,
         }
     }
@@ -90,11 +90,10 @@ impl Page {
             .map(|v| format!("Charged $0.{v:06}"))
             .unwrap_or_else(|| "Charge not reported".into());
         let status = format!(
-            "Verified $0.{:06}   |   {billed}   |   {} bytes{}",
+            "Verified $0.{:06}   {billed}{}",
             tool.price(),
-            data.bytes,
             if data.rows.is_empty() {
-                "   |   No results"
+                "   No results"
             } else {
                 ""
             }
@@ -440,7 +439,7 @@ impl Desk {
                     x + 208,
                     row + 8,
                     w - 208,
-                    "Up / Down: high     PgUp / PgDn: rain     Filters are free",
+                    "Arrow keys adjust temperature. PgUp and PgDn adjust rain. Filters are free.",
                     p.muted,
                     false,
                 );
