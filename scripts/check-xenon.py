@@ -85,11 +85,13 @@ def build_host_reference(out_dir: Path) -> list[Path]:
     (crate / "src").mkdir(parents=True, exist_ok=True)
     template = (ROOT / "scripts/xenon-host-ref.rs").read_text()
     (crate / "src/main.rs").write_text(template.replace("__KUI_ROOT__", str(ROOT)))
-    kver = "0.4.0"
+    kver = None
     for line in (ROOT / "kernel/Cargo.toml").read_text().splitlines():
         if line.startswith("version ="):
             kver = line.split('"')[1]
             break
+    if not kver:
+        raise SystemExit("Missing kernel package version")
     (crate / "Cargo.toml").write_text(
         f"""[package]
 name = "kui-xenon-host-ref"

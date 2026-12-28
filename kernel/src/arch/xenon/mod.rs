@@ -310,7 +310,7 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
     if !xenon_hw {
         write_qemu_status(*b"BOOT", 0);
     }
-    crate::xenon_println!("\n[kui-xenon] kui 0.4.0 PowerPC64 BE kernel");
+    crate::xenon_println!("\n[kui-xenon] kui {} PowerPC64 BE kernel", env!("CARGO_PKG_VERSION"));
     if xell_handoff {
         crate::xenon_println!("KUI-XELL-HANDOFF-PASS");
     } else if dtb == 0 && entry == 0 {
@@ -388,7 +388,7 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
     let mut fb = Framebuffer::offscreen(fb_mode.width, fb_mode.height);
     fb.clear(0);
     let mut console = BootConsole::new(&fb);
-    console.push(&mut fb, "kui 0.4.0 powerpc64-be desktop", None);
+    console.push(&mut fb, concat!("kui ", env!("CARGO_PKG_VERSION"), " powerpc64-be desktop"), None);
     if let Some(regs) = scanout.registers {
         let line = format!(
             "plane: base={:#x} end={}x{} pitch={} viewport={:#x}",

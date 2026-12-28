@@ -179,7 +179,7 @@ You need a console that already boots **XeLL** (e.g. XeLL-Reloaded on a JTAG/RGH
 3. Display & controls:
    - On HDMI or component-HD cables, XeLL typically selects **1280x720**, giving the exact ISO desktop geometry. On VGA it selects **1024x768**, and on composite/SD **640x480** (windows clamp via `fit_rect` just like `KuiOs`). The driver never changes XeLL's negotiated display mode — it draws directly into XeLL's active Xenos framebuffer.
    - Plug a USB keyboard/mouse and/or connect a wired Xbox 360 controller (or power on a wireless controller paired with the console's internal receiver). Input is polled immediately once the desktop appears.
-   - SMC UART logs (`115200` or SMC debug UART) print `kui 0.4.0 PowerPC64 BE kernel` and `KUI-DESKTOP-PASS` on successful desktop start.
+   - SMC UART logs (`115200` or SMC debug UART) print `kui 0.5.0 PowerPC64 BE kernel` and `KUI-DESKTOP-PASS` on successful desktop start.
    - If hardware ever needs a reset, power-cycle the console normally; nothing persistent is modified.
 
 ## Source layout
