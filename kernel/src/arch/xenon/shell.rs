@@ -208,25 +208,6 @@ pub enum WinKind {
 
 type RunFeedback = crate::ui::run::Feedback<String>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MenuPage {
-    Start,
-    Apps,
-    Examples,
-    Power,
-}
-
-impl MenuPage {
-    fn title(self) -> &'static str {
-        match self {
-            Self::Start => "kui",
-            Self::Apps => "Apps",
-            Self::Examples => "Examples",
-            Self::Power => "Power",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MenuAction {
     Back(MenuPage),
@@ -239,21 +220,22 @@ enum MenuAction {
     ThemeClassic,
 }
 
-#[derive(Clone)]
-struct MenuEntry {
-    label: String,
-    icon: IconKind,
-    action: MenuAction,
-}
+use crate::ui::launcher::{self as launch, Item, Navigation as MenuNav, Pointer, Layout, Page as MenuPage};
+type ShellMenu = launch::Menu<MenuAction>;
+type MenuEntry = launch::Entry<MenuAction>;
 
-struct ShellMenu {
-    page: MenuPage,
-    index: usize,
-    first: usize,
-    keyboard: bool,
-    pressed: Option<usize>,
+impl launch::Command for MenuAction {
+    fn item(&self) -> Item {
+        match self {
+            Self::Page(_) => Item::Page,
+            Self::Back(page) => Item::Back(*page),
+            _ => Item::Command,
+        }
+    }
+    fn divider(&self) -> bool {
+        matches!(self, Self::Window(WinKind::Info | WinKind::Monitor) | Self::Page(MenuPage::Power))
+    }
 }
-
 struct OpenUiState {
     parser: StreamingParser,
     runtime: Runtime,
@@ -2893,7 +2875,7 @@ impl Shell {
     fn toggle_start(&mut self, keyboard: bool) {
         self.wm.pressed_start = false;
         self.menu = if self.menu.is_none() {
-            Some(ShellMenu { first: 0, page: MenuPage::Start, index: 0, keyboard, pressed: None })
+            Some(ShellMenu::new(MenuPage::Start, 0, keyboard))
         } else {
             None
         };
@@ -2960,31 +2942,19 @@ impl Shell {
                 .iter()
                 .position(|e| matches!(e.action, MenuAction::Page(p) if p == page))
                 .unwrap_or(0);
-            self.menu = Some(ShellMenu { first: 0, page: MenuPage::Start, index, keyboard, pressed: None });
+            self.menu = Some(ShellMenu::new(MenuPage::Start, index, keyboard));
         }
     }
 
     fn menu_key(&mut self, key: KeyEvent) -> bool {
-        let Some(menu) = self.menu.as_mut() else { return false; };
-        menu.pressed = None;
-        menu.keyboard = true;
-        let page = menu.page;
-        let index = menu.index;
-        let first = menu.first;
+        let Some(menu) = self.menu.as_ref() else { return false; };
+        let (page, index) = (menu.page, menu.index);
         let entries = self.menu_entries(page);
-        let len = entries.len().max(1);
-        match key {
-            KeyEvent::Up | KeyEvent::Down | KeyEvent::Tab => {
-                let step = if key == KeyEvent::Up { len - 1 } else { 1 };
-                self.menu = Some(ShellMenu { page, first, index: (index + step) % len, keyboard: true, pressed: None });
-            }
-            KeyEvent::Enter => self.menu_action(&entries, index, true),
-            KeyEvent::Right if entries.get(index).is_some_and(|e| matches!(e.action, MenuAction::Page(_))) => {
-                self.menu_action(&entries, index, true);
-            }
-            KeyEvent::Escape | KeyEvent::Left => self.menu_back(page, true),
-            KeyEvent::Super => self.toggle_start(true),
-            _ => {}
+        match self.menu.as_mut().unwrap().key(key, &entries) {
+            MenuNav::Activate => self.menu_action(&entries, index, true),
+            MenuNav::Back => self.menu_back(page, true),
+            MenuNav::Toggle => self.toggle_start(true),
+            MenuNav::Stay => {}
         }
         true
     }
@@ -2996,7 +2966,7 @@ impl Shell {
             MenuAction::Back(page) => self.menu_back(page, keyboard),
             MenuAction::Page(page) => {
                 let first = usize::from(self.chrome_style == ChromeStyle::Compact);
-                self.menu = Some(ShellMenu { first: 0, page, index: first, keyboard, pressed: None });
+                self.menu = Some(ShellMenu::new(page, first, keyboard));
             }
             MenuAction::Window(WinKind::Info) => {
                 self.open_info("Open file", "Embedded OpenUI examples on this console:\n  plasma.oui, synth.oui, pulse.oui,\n  dashboard.oui, inspector.oui\n\nOpen them from Start -> Apps.");
@@ -3031,132 +3001,12 @@ impl Shell {
         let Some(menu) = self.menu.as_ref() else { return; };
         let entries = self.menu_entries(menu.page);
         let controls = ControlStyle::new(self.chrome_style, Win95Palette::default());
-        let page = menu.page;
-        let keyboard = menu.keyboard;
-        let mut index = menu.index.min(entries.len().saturating_sub(1));
-        let pressed_in = menu.pressed;
-
-        // Port of launcher.rs MenuState::draw layout (identical geometry and dividers).
-        use crate::gfx::controls::compact::{
-            ACTION_GAP as GAP, MENU_ROW as ROW, MENU_WIDTH as WIDTH, UNIT as PAD,
-        };
-        let area = self.area;
-        let p = controls.palette;
-        let is_div = |idx: usize| -> bool {
-            match page {
-                MenuPage::Start => matches!(
-                    entries[idx].action,
-                    MenuAction::Window(WinKind::Info) | MenuAction::Window(WinKind::Monitor) | MenuAction::Page(MenuPage::Power)
-                ),
-                _ => idx == 1,
-            }
-        };
-        let groups = (0..entries.len()).filter(|&i| is_div(i)).count() as i32;
-        let capacity = ((area.h - 2 * PAD) / ROW).max(1) as usize;
-        let visible = entries.len().min(capacity);
-        let max_first = entries.len() - visible;
-        let mut first = menu.first.min(max_first).clamp(index.saturating_sub(visible - 1), index);
-        let rows_height = 2 * PAD + visible as i32 * ROW;
-        let grouped = visible == entries.len() && rows_height + groups * GAP <= area.h;
-        let height = (rows_height + if grouped { groups * GAP } else { 0 }).min(area.h);
-        let margin = PAD.min(area.w / 2);
-        let bounds = Rect::new(
-            area.x + margin,
-            area.y + area.h - height,
-            WIDTH.min(area.w - 2 * margin),
-            height,
-        );
-
-        if frame.wheel != 0 && !mouse.left && !up && bounds.contains(mouse.x, mouse.y) {
-            first = first.saturating_add_signed(frame.wheel.saturating_mul(-WHEEL_ROWS) as isize).min(max_first);
-            index = index.clamp(first, first + visible - 1);
-        }
-
-        let old_clip = fb.clip();
-        fb.set_clip(Some(bounds));
-        controls.panel(fb, bounds);
-
-        let mut new_pressed = pressed_in;
-        let mut hit = None;
-        let mut y = bounds.y + PAD;
-        let scrolling = visible < entries.len();
-        let width = (bounds.w - 2 * PAD - if scrolling { GAP } else { 0 }).max(0);
-        if scrolling {
-            let track = visible as i32 * ROW;
-            let thumb = (track * visible as i32 / entries.len() as i32).max(4);
-            let offset = (track - thumb) * first as i32 / (entries.len() - visible) as i32;
-            fb.fill_rect(bounds.x + bounds.w - 8, y + offset, 4, thumb, p.muted);
-        }
-        if down {
-            new_pressed = None;
-        }
-        for (idx, entry) in entries.iter().enumerate().skip(first).take(visible) {
-            if grouped && is_div(idx) {
-                controls.rule(fb, bounds.x + 12, y + GAP / 2, width - 16);
-                y += GAP;
-            }
-            let row = Rect::new(bounds.x + PAD, y, width, ROW);
-            let over = row.contains(mouse.x, mouse.y) && bounds.contains(mouse.x, mouse.y);
-            if over {
-                hit = Some(idx);
-                if down {
-                    new_pressed = Some(idx);
-                }
-            }
-            let selected = idx == index;
-            let state = ControlState {
-                hovered: over && !mouse.left,
-                pressed: over
-                    && mouse.left
-                    && new_pressed == Some(idx),
-                focused: selected && keyboard,
-                disabled: false,
-            };
-            controls.row(fb, row, p.face, selected, state);
-            let icon_y = row.y + (ROW - 16) / 2;
-            let line_y = fb.text_face().center_line(row.y, ROW);
-            symbol_16(fb, row.x + 8, icon_y, entry.icon, p.text);
-            let right = row.x + row.w - 8;
-            let trailing = match entry.action {
-                MenuAction::Page(_) if row.w >= 64 => {
-                    symbol_16(fb, right - 16, icon_y, IconKind::ChevronRight, p.muted);
-                    24
-                }
-                MenuAction::Back(page) => {
-                    let title = page.title();
-                    let w = fb.text_width(title, true).min((row.w - 96).max(0));
-                    fb.draw_text_clipped(right - w, line_y, w, title, p.muted, true);
-                    w + 8
-                }
-                _ => 0,
-            };
-            fb.draw_text_clipped(
-                row.x + 32,
-                line_y,
-                row.w - 40 - trailing,
-                &entry.label,
-                p.text,
-                false,
-            );
-            y += ROW;
-        }
-        fb.set_clip(old_clip);
-
-        if let Some(m) = self.menu.as_mut() {
-            m.pressed = new_pressed;
-            m.index = index;
-            m.first = first;
-        }
-
-        if down && !bounds.contains(mouse.x, mouse.y) {
-            self.menu = None;
-        } else if up {
-            if let Some(pressed_idx) = new_pressed {
-                if hit == Some(pressed_idx) {
-                    self.menu_action(&entries, pressed_idx, false);
-                    return;
-                }
-            }
+        let menu = self.menu.as_mut().unwrap();
+        match menu.draw(fb, self.area, controls, &entries, mouse, down, up,
+            frame.wheel.saturating_mul(-WHEEL_ROWS), Layout::Flat, |entry| entry.icon) {
+            Pointer::Dismiss => self.menu = None,
+            Pointer::Activate(index) => self.menu_action(&entries, index, false),
+            Pointer::Stay => {}
         }
     }
 
