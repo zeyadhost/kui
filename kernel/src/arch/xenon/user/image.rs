@@ -4,8 +4,10 @@ use alloc::vec::Vec;
 pub const BASE: usize = 0x1000_0000;
 pub const PAGE: usize = 4096;
 const PAGES: usize = 256;
-const STACK: usize = PAGES - 16;
-pub const SP: usize = BASE + PAGES * PAGE - 64;
+const STACK_PAGES: usize = 16;
+const STACK: usize = PAGES - STACK_PAGES;
+pub const STACK_START: usize = BASE + STACK * PAGE;
+pub const SP: usize = STACK_START + STACK_PAGES * PAGE - 64;
 pub const WRITE: u8 = 2;
 pub const EXEC: u8 = 1;
 

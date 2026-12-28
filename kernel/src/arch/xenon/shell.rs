@@ -2,6 +2,9 @@
 //! Boot, media, telemetry and the offline command set are platform-specific.
 //! Window policy, frame painting, launcher and built-in views live in ui.
 
+#[cfg(target_arch = "powerpc64")]
+mod foreground;
+
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -586,6 +589,8 @@ pub struct Shell {
     terminal_lines: Transcript,
     terminal_bar: terminal::Scrollbar,
     terminal: Editor,
+    #[cfg(target_arch = "powerpc64")]
+    foreground: foreground::Foreground,
     clock_offset_secs: i64,
     now_ms: u64,
     pending_power: Option<PowerAction>,
@@ -628,6 +633,8 @@ impl Shell {
             terminal_lines: Transcript::welcome(),
             terminal_bar: terminal::Scrollbar::default(),
             terminal: Editor::default(),
+            #[cfg(target_arch = "powerpc64")]
+            foreground: foreground::Foreground::default(),
             clock_offset_secs: 0,
             now_ms: 0,
             pending_power: None,
@@ -760,6 +767,8 @@ impl Shell {
     fn close(&mut self, id: usize) {
         if self.wm.windows.iter().any(|w| w.id == id && w.kind == WinKind::Terminal) {
             self.usb.cancel();
+            #[cfg(target_arch = "powerpc64")]
+            { self.foreground = foreground::Foreground::default(); }
         }
         let closing_wifi = self.wm.windows.iter().any(|w| w.id == id && w.kind == WinKind::Wifi);
         self.wm.remove(id);
@@ -1008,12 +1017,18 @@ impl Shell {
     }
 
     pub fn animating(&self) -> bool {
+        #[cfg(target_arch = "powerpc64")]
+        if self.foreground.runnable() { return true; }
         self.oui_ctx.tasks.count() != 0
             || self.wm.windows.iter().any(|w| !w.minimized && w.kind == WinKind::OpenUi)
     }
 
     pub fn render_and_interact(&mut self, fb: &mut Framebuffer, input: &ShellInput, hw: ShellHardware) {
         self.now_ms = input.now_ms;
+        #[cfg(target_arch = "powerpc64")]
+        if self.foreground.runnable() {
+            self.foreground.poll(&mut self.terminal_lines);
+        }
         self.area = Rect::new(0, 0, fb.width, (fb.height - self.chrome_style.taskbar_height()).max(1));
         let hw = self.update_telemetry(hw);
         fb.set_text_face(match self.chrome_style {
@@ -1458,6 +1473,11 @@ impl Shell {
             return false;
         };
         if win.kind != WinKind::Terminal { return false; }
+        #[cfg(target_arch = "powerpc64")]
+        if self.foreground.key(key, &mut self.terminal_lines) {
+            win.scrollback = 0;
+            return true;
+        }
         match key {
             KeyEvent::PageUp => win.scrollback = win.scrollback.saturating_add(10),
             KeyEvent::PageDown => win.scrollback = win.scrollback.saturating_sub(10),
@@ -1490,6 +1510,8 @@ impl Shell {
         match cmd {
             "" => {}
             "clear" => self.terminal_lines.clear(),
+            #[cfg(target_arch = "powerpc64")]
+            "upper" => self.foreground.launch(&mut self.terminal_lines),
             "help" => {
                 for l in [
                     "help, version, sysinfo, mem, drivers, open <app>",
@@ -1498,7 +1520,7 @@ impl Shell {
                     "create <file>, write <file> <text>, rename <old> <new>",
                     "rm <file>, confirm, cancel. Quote names with spaces.",
                     "plasma, synth, pulse, hardware, theme compact|classic",
-                    "echo <text>, uptime, events, wifi, reboot, poweroff",
+                    "echo <text>, upper, uptime, events, wifi, reboot, poweroff",
                 ] {
                     self.terminal_lines.line(NORMAL, l);
                 }
@@ -2250,7 +2272,11 @@ impl Shell {
         let scroll = &mut self.wm.windows[index].scrollback;
         *scroll = scroll.saturating_add_signed(wheel.saturating_mul(WHEEL_ROWS) as isize);
         let prompt = Prompt { prefix: &self.usb.prompt(), shell: true, editor: Some(&self.terminal) };
-        terminal::draw(fb, r, style, active, &self.terminal_lines, prompt, scroll, &mut self.terminal_bar, input, None);
+        #[cfg(target_arch = "powerpc64")]
+        let prompt = self.foreground.prompt().unwrap_or(prompt);
+        let _size = terminal::draw(fb, r, style, active, &self.terminal_lines, prompt, scroll, &mut self.terminal_bar, input, None);
+        #[cfg(target_arch = "powerpc64")]
+        self.foreground.resize(_size);
     }
 
     fn desktop_icons(&mut self, fb: &mut Framebuffer, mouse: MouseState, click: bool) {
@@ -3068,8 +3094,39 @@ pub fn reference_script(width: i32, height: i32, style: ChromeStyle) -> Vec<Vec<
     shell.render_and_interact(&mut fb, &tick, hw.clone());
     frames.push(fb.back.clone());
     tick.wheel = 1;
-    shell.render_and_interact(&mut fb, &tick, hw);
+    shell.render_and_interact(&mut fb, &tick, hw.clone());
     assert_eq!(shell.wm.windows.last().unwrap().scrollback, 3);
+    // Only the PowerPC guest can run the native Terminal checkpoint.
+    #[cfg(target_arch = "powerpc64")]
+    {
+        frames.push(fb.back.clone());
+        shell.terminal_lines = Transcript::welcome();
+        let submit = |shell: &mut Shell, fb: &mut Framebuffer, text: &str, end: KeyEvent| {
+            let mut keys: Vec<_> = text.chars().map(KeyEvent::Char).collect();
+            keys.push(end);
+            step(shell, fb, idle_mouse(800, 360), keys, now_ms);
+            for _ in 0..32 {
+                if !shell.foreground.runnable() { return; }
+                step(shell, fb, idle_mouse(800, 360), vec![], now_ms);
+            }
+            panic!("foreground task did not block or exit");
+        };
+        for end in [KeyEvent::Interrupt, KeyEvent::Eof] {
+            submit(&mut shell, &mut fb, "upper", KeyEvent::Enter);
+            assert!(shell.foreground.prompt().is_some());
+            submit(&mut shell, &mut fb, "", end);
+            assert!(shell.foreground.prompt().is_none());
+        }
+        submit(&mut shell, &mut fb, "upper", KeyEvent::Enter);
+        shell.close(shell.active_id().unwrap());
+        assert!(shell.foreground.prompt().is_none());
+        shell.open_shell(WinKind::Terminal);
+        shell.terminal_lines = Transcript::welcome();
+        submit(&mut shell, &mut fb, "upper", KeyEvent::Enter);
+        submit(&mut shell, &mut fb, "Hello, kui!", KeyEvent::Enter);
+        assert!(shell.terminal_lines.contains("HELLO, KUI!"));
+        assert!(shell.foreground.prompt().is_none());
+    }
     frames.push(fb.back);
 
     frames

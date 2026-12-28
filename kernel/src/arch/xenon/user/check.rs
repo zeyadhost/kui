@@ -28,7 +28,26 @@ fn probe(code: &[u32]) -> Process {
     Process::new(image).unwrap()
 }
 
+// Both processes store to the same effective stack address, yield through
+// getpid, then reload their own value as the exit status.
+fn private_stacks() {
+    // std r3,0(r1); sc; ld r3,0(r1); li r0,1; sc
+    let code = [0xf8610000, 0x44000002, 0xe8610000, 0x38000001, 0x44000002];
+    let mut a = probe(&code);
+    let mut b = probe(&code);
+    assert_ne!(a.pid, b.pid);
+    for (p, value) in [(&mut a, 0x1234), (&mut b, 0x5678)] {
+        p.ctx.r[0] = 20;
+        p.ctx.r[3] = value;
+        assert_eq!(next_call(p), State::Ready);
+        assert_eq!(p.ctx.r[3], u64::from(p.pid));
+    }
+    assert_eq!(until_stop(&mut a), State::Exit(0x1234));
+    assert_eq!(until_stop(&mut b), State::Exit(0x5678));
+}
+
 pub fn run(hw: bool) {
+    private_stacks();
     let mut a = Process::upper().unwrap();
     let mut b = Process::upper().unwrap();
     assert_eq!(until_stop(&mut a), State::Blocked);
@@ -42,6 +61,10 @@ pub fn run(hw: bool) {
     fault.ctx.r[4] = 0x01200000;
     assert_eq!(until_stop(&mut fault), State::Fault(0x380));
     drop(fault);
+    let mut guard = probe(&[0x80640000, 0x44000002]);
+    guard.ctx.r[4] = (image::STACK_START - 4) as u64;
+    assert_eq!(until_stop(&mut guard), State::Fault(0x300));
+    drop(guard);
     for (mut p, expected) in [(a, b"one\r\nONE\r\n"), (b, b"two\r\nTWO\r\n")] {
         assert_eq!(until_stop(&mut p), State::Exit(0));
         assert_eq!(p.master.read(128, false, |bytes| bytes == expected), Ok(10));

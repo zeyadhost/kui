@@ -22,11 +22,32 @@ The USB and DVD images include `artwork.zip` with the [SE98 licence](../assets/i
 - **System inspector tabs:** General (live RAM, CPUs, timer, audio, heap graph), Processes (thread model + open windows), Network (link + USB status), Hardware (Xenos mode, addresses, boot path, on-screen control help), Widgets (quick-launch buttons), Clock (timebase clock + UTC offset buttons).
 - **Power menu:** Start → Power → *Shut down* / *Restart* confirmation dialogs (or `Y` to confirm, matching the dialog hint) send SMC power-off (`0x82, 0x01`) or SMC warm-reset (`0x82, 0x04, 0x30`) commands to the console's System Management Controller. *Restart desktop* restarts the desktop shell without rebooting hardware.
 
-### What does not run natively on PowerPC (by design)
+### Native user mode
+
+In Terminal, enter `upper`, type a line and press Enter. The program prints the line with ASCII letters in uppercase and exits. Ctrl-C or Escape cancels it. Ctrl-D sends EOF. Closing Terminal releases the process and both PTY handles. Program input stays out of shell history.
+
+The [build](../scripts/build-xenon.sh) links [upper.S](../userspace/xenon/upper.S) as `build/xenon/upper.elf` with its [own linker script](../userspace/xenon/link.ld). The kernel carries the ELF as bytes. On launch, the [loader](../kernel/src/arch/xenon/user/image.rs) validates a static big-endian PPC64 ELFv2 executable, copies its load segments and zeroes the rest. It rejects dynamic linking, shared pages between segments, writable executable pages, and entries outside file-backed code.
+
+Each process owns a 1 MiB address range starting at `0x10000000`, a 64 KiB stack at the top, an unmapped guard page below it and a 256 KiB hashed page table. [Entry and exception handling](../kernel/src/arch/xenon/user/transition.S) switches between the real-mode kernel and translated problem state on CPU 0. Each address space gets a fresh virtual segment ID. Traps save all integer registers on return to the kernel. Floating point and vector instructions are disabled in user mode.
+
+The [dispatcher](../kernel/src/arch/xenon/user/mod.rs) starts with a 16-byte-aligned stack in r1 and the entry address in r12. Programs use `sc` with the call number in r0 and arguments in r3–r5. The result is in r3. A set CR0.SO indicates a positive errno in r3.
+
+| Call | Arguments and behavior |
+| --- | --- |
+| 1 exit | Status |
+| 3 read | fd 0, destination, length. A canonical read waits for a line or EOF. |
+| 4 write | fd 1 or 2, source, length. Each read or write transfers at most 4096 bytes. |
+| 20 getpid | Returns the process ID. |
+| 54 ioctl | fd 0–2, `0x40087468`, destination for four big-endian u16 values giving rows, columns, pixel width and pixel height. |
+
+The [foreground session](../kernel/src/arch/xenon/shell/foreground.rs) uses the [same PTY](../kernel/src/pty.rs) as x86. One foreground program can run at a time. The kernel services up to eight calls per poll and returns to the desktop on a blocked read, timer interrupt, exit or fault. The desktop, shell and OpenUI VM still run in supervisor mode. There is no general process scheduler, fork, filesystem ABI or Linux compatibility on Xenon.
+
+**Trust boundary.** Only the bundled program is available. The Xenon interpreter used in the lab allows a text-page store and a privileged MSR read. Direct ELF boot also leaves the timebase stopped. XeLL enables the timer. QEMU enforces the tested page and instruction restrictions. Physical console behavior has not been verified. Do not treat this as a sandbox for external binaries.
+
+### What does not run natively on PowerPC
 
 - **x86-64 Linux ELF userland binaries** (`busybox`, the graphical Files client, X11/Emacs userland, `linux-demo.elf`) cannot execute natively on a PowerPC CPU. Those desktop icons/menu entries exist to preserve 1:1 desktop parity, and open an honest native information window when clicked. Native OpenUI apps and the PowerPC terminal do not depend on them.
 - **x86 PC hardware drivers** (PCIe xHCI on PC, PS/2, SATA/AHCI PC, Wi-Fi 8260, AC'97/HDA) are gated to `x86_64`. PowerPC uses its own Xenon-specific modules under `kernel/src/arch/xenon/`.
-- **Ring-3 multitasking on PowerPC** is not in this milestone; the desktop shell and OpenUI VM run in Ring 0 on hardware thread 0 with external interrupts disabled (`MSR[EE] = 0`) and polled USB I/O.
 
 ## Hardware support on PowerPC64 Xenon
 
@@ -101,8 +122,8 @@ The USB and DVD images include `artwork.zip` with the [SE98 licence](../assets/i
     - `A` = left click, `X` = right click, `B` or `Back` = `Esc`, `Y` = Run dialog
     - D-pad = arrow keys, `Start` = Start menu
 - **Sound (`sound.rs`):** non-blocking square-wave synthesizer on Xbox 360's 48 kHz s16 stereo audio DMA ring (`0xEA001600`, 64 KiB PCM ring and 32 descriptors placed in `.bss` below the 32 MiB audio DMA limit). Plays `Synth` piano keys, `audio.play` syscalls, and `Play Chord` (3-voice triad) with four voice mixing, and never blocks the UI waiting for ring space. Speaker mute toggle in the taskbar tray works.
-- **SMC UART (`uart.rs`):** bounded-timeout serial logging at `0xEA001014`/`0xEA001018` with `eieio`/`sync` barriers and full per-character budget so real 115200-baud timing never drops characters; cleanly disabled when UART status is absent (e.g. QEMU `-machine none`).
-- **Diagnostics & verification signals:** prints stage markers on SMC UART (`KUI-XELL-HANDOFF-PASS`, `KUI-XENOS-FB-PASS`, `KUI-DESKTOP-PASS`, `KUI-TEST-PASS`) after verifying scanout readback and the taskbar landmark pixel. On QEMU `-machine none` it runs a deterministic 6-checkpoint interactive script and writes RGB24 frames + `PASS` mailbox status for external verification.
+- **SMC UART (`uart.rs`):** bounded-timeout serial logging at `0xEA001014`/`0xEA001018` with `eieio`/`sync` barriers and full per-character budget so real 115200-baud timing never drops characters; cleanly disabled when UART status is absent (e.g. QEMU `-machine mac99`).
+- **Diagnostics & verification signals:** prints stage markers on SMC UART (`KUI-XELL-HANDOFF-PASS`, `KUI-XENOS-FB-PASS`, `KUI-DESKTOP-PASS`, `KUI-TEST-PASS`) after verifying scanout readback and the taskbar landmark pixel. On QEMU `-machine mac99` it runs six shared desktop checkpoints and one native Terminal checkpoint and writes RGB24 frames + `PASS` mailbox status for external verification.
 
 ## Build
 
@@ -127,15 +148,19 @@ make check-xenon-all   # QEMU PowerPC + Xenon direct ELF + XeLL-Reloaded 0.993 i
 make check             # runs all workspace unit tests including openui-core/tests/xenon.rs
 ```
 
+The [guest checks](../kernel/src/arch/xenon/user/check.rs) interleave processes at identical virtual addresses, verify separate PTYs, fault on kernel and guard-page reads, and check bad syscall buffers, EOF, Ctrl-C and window size. QEMU also checks code writes, execution on the stack, privileged instructions and repeated preemption. Direct ELF runs the checks automatically. The XeLL test disc adds `usertest` to the kernel command line and checks preemption. Packaged media omit this argument. Host tests for malformed inputs run with `cargo test --locked -p openui-core --test xenon_user`.
+
 With the local Xenon/XeLL lab (`~/kui-artifacts/xell-lab`), `python3 scripts/check-xenon.py --mode all` verifies:
 
-1. **QEMU PowerPC 970 (`-machine none`, 970 CPU)** runs the shared `shell::reference_script`:
+1. **QEMU PowerPC 970 (`-machine mac99`, direct ELF entry with a blank ROM and a working decrementer)** runs the shared `shell::reference_script`:
    - Checkpoint 0: default desktop settle.
    - Checkpoint 1: Start menu opened via a simulated mouse click on the Start button (asserts menu open).
    - Checkpoint 2: menu closed via `Escape`, then Plasma launched by a simulated mouse click on the Run dialog's Plasma quick button (asserts OpenUI Plasma window exists) plus animation ticks.
    - Checkpoint 3: Terminal opened and `help` + `Enter` typed via key events (asserts help output executed).
    - Checkpoints 4 and 5 show 60 lines of Terminal history before and after one wheel-up tick with a stationary pointer. The first visible line moves from 40 to 37.
-   All six 1280x720 RGB24 frames are dumped from guest RAM via QMP and compared **byte-for-byte** against a native x86_64 host build of the same `shell.rs`/`gfx`/`ui` code ([scripts/xenon-host-ref.rs](../scripts/xenon-host-ref.rs)). Expected: `0` differing bytes on all six.
+   - The additional PowerPC checkpoint types `upper` and verifies its result and prompt return. The capture is `build/xenon/native-terminal.png`.
+
+   All six shared 1280x720 RGB24 frames are dumped from guest RAM via QMP and compared **byte-for-byte** against a native x86_64 host build of the same `shell.rs`/`gfx`/`ui` code ([scripts/xenon-host-ref.rs](../scripts/xenon-host-ref.rs)). Expected: `0` differing bytes on all six.
 2. **Xenon direct ELF boot** in the Xbox 360 emulator: FDT/heap/timebase/UART/USB init, live OpenUI runtime, scanout readback + taskbar landmark checks, and Xenos physical scanout dump (untiled BGRA → PNG, asserting rich color diversity and the Compact taskbar rule color).
 3. **XeLL-Reloaded 0.993 → `dvd0:/xenon.elf`** in Xenon: official XeLL second stage boots, mounts virtual optical media, loads the separate icon pack and ELF, hands off the FDT, and kui's interactive desktop runs onto Xenos scanout (`KUI-XELL-HANDOFF-PASS` through `KUI-TEST-PASS` + Xenos scanout PNG capture).
 

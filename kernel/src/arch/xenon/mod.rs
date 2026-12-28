@@ -26,7 +26,6 @@ pub mod xenos;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
-use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use core::ptr;
 use core::sync::atomic::Ordering;
@@ -76,39 +75,26 @@ fn panic(info: &PanicInfo) -> ! {
     park_forever();
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100_0000_01b3);
-    }
-    h
-}
-
-fn write_rgb_bytes(dst: *mut u8, pixels: &[u32]) {
-    for (i, &c) in pixels.iter().enumerate() {
-        unsafe {
-            dst.add(i * 3).write_volatile(((c >> 16) & 0xFF) as u8);
-            dst.add(i * 3 + 1).write_volatile(((c >> 8) & 0xFF) as u8);
-            dst.add(i * 3 + 2).write_volatile((c & 0xFF) as u8);
+fn write_rgb_bytes(dst: *mut u8, pixels: &[u32]) -> u64 {
+    // Hash the same endian-independent RGB24 bytes we export to QMP.
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for (i, &pixel) in pixels.iter().enumerate() {
+        for (j, &byte) in pixel.to_be_bytes()[1..].iter().enumerate() {
+            unsafe { dst.add(i * 3 + j).write_volatile(byte); }
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
         }
     }
+    hash
 }
 
 fn run_qemu_reference(style: ChromeStyle, xenon_hw: bool, scanout: &mut xenos::XenosScanout) {
     let frames = shell::reference_script(REF_W as i32, REF_H as i32, style);
-    assert_eq!(frames.len(), 6);
+    assert_eq!(frames.len(), 7);
     for (i, frame) in frames.iter().enumerate() {
         assert_eq!(frame.len(), REF_W * REF_H);
-        // Hash canonical RGB bytes (endian-independent), not native u32 bytes.
-        let mut rgb_hash_buf = Vec::new();
-        for &c in frame {
-            rgb_hash_buf.extend_from_slice(&[((c >> 16) & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, (c & 0xFF) as u8]);
-        }
-        let hash = fnv1a64(&rgb_hash_buf);
-        crate::xenon_println!("KUI-REF-HASH {i} {hash:016x}");
         let dst = unsafe { QEMU_RGB_ADDR.add(i * REF_W * REF_H * 3) };
-        write_rgb_bytes(dst, frame);
+        let hash = write_rgb_bytes(dst, frame);
+        crate::xenon_println!("KUI-REF-HASH {i} {hash:016x}");
         // Also exercise Xenos scanout tiling + readback on this desktop.
         scanout.present(Some(frame), None);
         let px = scanout.read_pixel(20, 20);

@@ -1,11 +1,14 @@
 //! One native process per controlling PTY. Only bundled programs are
 //! admitted while the Xenon machine model lacks full protection checks.
-use crate::pty::Handle;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+mod check;
 mod image;
+
+use crate::pty::Handle;
 use alloc::vec::Vec;
 use core::arch::asm;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use image::{Image, EXEC, PAGE, SP, WRITE};
+
 const UPPER: &[u8] = include_bytes!("../../../../../build/xenon/upper.elf");
 
 #[derive(Default)]
@@ -19,6 +22,12 @@ struct Context {
     cr: u64,
     msr: u64,
 }
+
+// transition.S uses byte offsets into this frame.
+const _: () = {
+    assert!(core::mem::offset_of!(Context, pc) == 256);
+    assert!(core::mem::offset_of!(Context, msr) == 296);
+};
 
 extern "C" {
     fn xenon_enter(ctx: *mut Context, sdr1: usize, slb: usize, hw: usize) -> usize;
@@ -49,6 +58,14 @@ static XENON: AtomicBool = AtomicBool::new(false);
 // Never reuse a virtual segment ID. A translation cached on a previous
 // dispatch cannot address a different process, even after heap reuse.
 static NEXT: AtomicU32 = AtomicU32::new(1);
+
+const SYS_EXIT: u64 = 1;
+const SYS_READ: u64 = 3;
+const SYS_WRITE: u64 = 4;
+const SYS_GETPID: u64 = 20;
+const SYS_IOCTL: u64 = 54;
+const TIOCGWINSZ: u64 = 0x4008_7468;
+const CR0_SO: u64 = 1 << 28;
 
 #[derive(Debug, PartialEq)]
 pub enum State {
@@ -128,24 +145,29 @@ impl Process {
         })
     }
 
+    pub fn runnable(&self) -> bool {
+        !self.blocked
+    }
+
     fn syscall(&mut self) -> Result<i64, i64> {
         let r = &self.ctx.r;
         let fd = r[3];
         let addr = r[4] as usize;
         let len = r[5].min(PAGE as u64) as usize;
         match r[0] {
-            3 | 4 if (r[0] == 3 && fd != 0) || (r[0] == 4 && !matches!(fd, 1 | 2)) => Err(-9),
-            3 | 4 if len == 0 => Ok(0),
-            3 => {
+            SYS_READ if fd != 0 => Err(-9),
+            SYS_WRITE if !matches!(fd, 1 | 2) => Err(-9),
+            SYS_READ | SYS_WRITE if len == 0 => Ok(0),
+            SYS_READ => {
                 let dst = self.image.buffer(addr, len, true)?;
                 self.slave.read(len, false, |bytes| {
                     dst[..bytes.len()].copy_from_slice(bytes);
                     true
                 })
             }
-            4 => self.slave.write(self.image.buffer(addr, len, false)?),
-            20 => Ok(self.pid as i64),
-            54 if fd <= 2 && r[4] == 0x40087468 => {
+            SYS_WRITE => self.slave.write(self.image.buffer(addr, len, false)?),
+            SYS_GETPID => Ok(self.pid as i64),
+            SYS_IOCTL if fd <= 2 && r[4] == TIOCGWINSZ => {
                 let dst = self.image.buffer(r[5] as usize, 8, true)?;
                 for (out, n) in dst.chunks_exact_mut(2).zip(self.slave.size()) {
                     out.copy_from_slice(&n.to_be_bytes());
@@ -175,7 +197,7 @@ impl Process {
             };
             match vector {
                 0x900 => return State::Preempted,
-                0xc00 if self.ctx.r[0] == 1 => return State::Exit(self.ctx.r[3]),
+                0xc00 if self.ctx.r[0] == SYS_EXIT => return State::Exit(self.ctx.r[3]),
                 0xc00 => (),
                 _ => return State::Fault(vector),
             }
@@ -185,11 +207,11 @@ impl Process {
         if self.blocked {
             return State::Blocked;
         }
-        self.ctx.cr &= !(1 << 28);
+        self.ctx.cr &= !CR0_SO;
         self.ctx.r[3] = match result {
             Ok(n) => n as u64,
             Err(e) => {
-                self.ctx.cr |= 1 << 28;
+                self.ctx.cr |= CR0_SO;
                 (-e) as u64
             }
         };
@@ -206,5 +228,3 @@ pub fn init(hw: bool, test: bool) {
         check::run(hw);
     }
 }
-
-mod check;
