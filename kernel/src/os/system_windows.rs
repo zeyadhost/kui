@@ -101,25 +101,21 @@ impl KuiOs {
         let touchpad = touchpad::ready();
         let rows: [(&str, String, &str, bool); 5] = [
             (
-                "Memory",
-                format!("{} MiB", allocator::total_ram_kb() / 1024),
                 "Usable RAM",
+                format!("{} MiB", allocator::total_ram_kb() / 1024),
+                "",
                 true,
             ),
             (
                 "Display",
                 format!("{}x{}", fb.width, fb.height),
-                "Framebuffer",
+                "",
                 true,
             ),
             (
                 "Timer",
                 format!("{} Hz", pic_pit::timer_hz()),
-                if pic_pit::timer_driver() == "lapic-timer" {
-                    "Local APIC"
-                } else {
-                    "8254 PIT"
-                },
+                "",
                 true,
             ),
             (
@@ -135,7 +131,7 @@ impl KuiOs {
             (
                 "Touchpad",
                 String::from(if touchpad { "Ready" } else { "Unavailable" }),
-                if touchpad { "I2C HID" } else { "" },
+                "",
                 touchpad,
             ),
         ];

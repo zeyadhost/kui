@@ -212,7 +212,10 @@ impl KuiOs {
             boot_console,
             terminal: terminal::Terminal::new(),
             wat: None,
-            data: crate::drivers::data::mount(&pci_devices),
+            data: crate::drivers::data::mount(&pci_devices).map_err(|reason| {
+                crate::serial_println!("[data] {reason}");
+                "No readable data disk"
+            }),
             file_request: 0,
             state: KernelState::new(pci_devices, linux, linux_text, ps2_ports, serial_present),
             transcript: messages::Transcript::default(),
