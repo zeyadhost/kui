@@ -199,7 +199,7 @@ impl Browser {
     }
 
     fn page(&mut self, output: &mut Vec<String>) {
-        // Terminal retains 400 rows. Never silently discard a long listing.
+        // Page long listings before they can fill terminal scrollback.
         let count = self.pending.len().min(100);
         output.extend(self.pending.drain(..count));
         if !self.pending.is_empty() {
