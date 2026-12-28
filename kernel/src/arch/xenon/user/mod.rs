@@ -1,7 +1,13 @@
 //! One native process per controlling PTY. Only bundled programs are
 //! admitted while the Xenon machine model lacks full protection checks.
 mod check;
+pub mod command;
+mod files;
 mod image;
+mod io;
+pub mod scheduler;
+
+use super::usb_browser::Browser;
 
 use crate::pty::Handle;
 use alloc::vec::Vec;
@@ -62,6 +68,8 @@ static NEXT: AtomicU32 = AtomicU32::new(1);
 const SYS_EXIT: u64 = 1;
 const SYS_READ: u64 = 3;
 const SYS_WRITE: u64 = 4;
+const SYS_OPEN: u64 = 5;
+const SYS_CLOSE: u64 = 6;
 const SYS_GETPID: u64 = 20;
 const SYS_IOCTL: u64 = 54;
 const TIOCGWINSZ: u64 = 0x4008_7468;
@@ -84,10 +92,13 @@ pub struct Process {
     pub master: Handle,
     slave: Handle,
     blocked: bool,
+    files: files::Files,
+    input: Option<io::Endpoint>,
+    output: Option<io::Endpoint>,
 }
 
 impl Process {
-    pub fn upper() -> Result<Self, image::Error> {
+    fn upper() -> Result<Self, image::Error> {
         Self::new(Image::load(UPPER)?)
     }
 
@@ -142,45 +153,15 @@ impl Process {
             master,
             slave,
             blocked: false,
+            files: files::Files::default(),
+            input: None,
+            output: None,
         })
-    }
-
-    pub fn runnable(&self) -> bool {
-        !self.blocked
-    }
-
-    fn syscall(&mut self) -> Result<i64, i64> {
-        let r = &self.ctx.r;
-        let fd = r[3];
-        let addr = r[4] as usize;
-        let len = r[5].min(PAGE as u64) as usize;
-        match r[0] {
-            SYS_READ if fd != 0 => Err(-9),
-            SYS_WRITE if !matches!(fd, 1 | 2) => Err(-9),
-            SYS_READ | SYS_WRITE if len == 0 => Ok(0),
-            SYS_READ => {
-                let dst = self.image.buffer(addr, len, true)?;
-                self.slave.read(len, false, |bytes| {
-                    dst[..bytes.len()].copy_from_slice(bytes);
-                    true
-                })
-            }
-            SYS_WRITE => self.slave.write(self.image.buffer(addr, len, false)?),
-            SYS_GETPID => Ok(self.pid as i64),
-            SYS_IOCTL if fd <= 2 && r[4] == TIOCGWINSZ => {
-                let dst = self.image.buffer(r[5] as usize, 8, true)?;
-                for (out, n) in dst.chunks_exact_mut(2).zip(self.slave.size()) {
-                    out.copy_from_slice(&n.to_be_bytes());
-                }
-                Ok(0)
-            }
-            _ => Err(-38),
-        }
     }
 
     // Stop at each syscall so even a process issuing syscalls in a loop
     // cannot starve the USB and compositor poll.
-    pub fn step(&mut self) -> State {
+    fn step(&mut self, browser: &mut Browser) -> State {
         if self.master.take_signal().is_some() {
             return State::Exit(130);
         }
@@ -202,7 +183,7 @@ impl Process {
                 _ => return State::Fault(vector),
             }
         }
-        let result = self.syscall();
+        let result = self.syscall(browser);
         self.blocked = result == Err(-11);
         if self.blocked {
             return State::Blocked;

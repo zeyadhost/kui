@@ -25,18 +25,27 @@ enum File {
 
 // The FAT32 browser reports text to the terminal. Unknown failures are EIO.
 fn errno(message: &str) -> i64 {
-    match message {
-        "File or folder not found" => -2,
-        "File already exists" => -17,
-        "Not a folder" => -20,
-        "That is a folder" => -21,
-        "Use a simple ASCII filename up to 80 characters, without a path" => -22,
-        "File exceeds the 64 KiB read limit" => -27,
-        "No free space for a safe copy" | "No room for another name in KUI_DATA" => -28,
-        "Read-only disk" => -30,
-        "USB path is too long" => -36,
-        _ => -5,
-    }
+    // Keep these comparisons bytewise. Xenon's interpreter lacks the
+    // vcmpequb. instruction emitted for constant string match arms.
+    const ERRORS: &[(&str, i64)] = &[
+        ("File or folder not found", -2),
+        ("File already exists", -17),
+        ("Not a folder", -20),
+        ("That is a folder", -21),
+        (
+            "Use a simple ASCII filename up to 80 characters, without a path",
+            -22,
+        ),
+        ("File exceeds the 64 KiB read limit", -27),
+        ("No free space for a safe copy", -28),
+        ("No room for another name in KUI_DATA", -28),
+        ("Read-only disk", -30),
+        ("USB path is too long", -36),
+    ];
+    ERRORS
+        .iter()
+        .find(|(text, _)| message.bytes().eq(text.bytes()))
+        .map_or(-5, |&(_, code)| code)
 }
 
 impl Files {

@@ -1,6 +1,6 @@
 //! Sparse in-memory FAT32 disk shared by the host and PowerPC guest checks.
 use super::{
-    fat32::{Media, Sector},
+    fat32::{self, Media, Sector},
     Browser,
 };
 use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, vec};

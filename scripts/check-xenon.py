@@ -214,7 +214,7 @@ def run_qemu(elf_path: Path):
 
     out_dir = ROOT / "build/xenon"
     rgb24_to_png(native, REF_W, REF_H, out_dir / "native-terminal.png")
-    print("PASS PPC64 userspace, PTY, protection faults, preemption and Terminal input")
+    print("PASS PPC64 native jobs, pipelines, FAT32 syscalls, PTY, protection faults, preemption and Terminal input")
     for i, label in enumerate(REF_LABELS):
         frame = data[i * REF_FRAME_BYTES:(i + 1) * REF_FRAME_BYTES]
         host = host_paths[i].read_bytes()
@@ -304,11 +304,12 @@ def run_xenon(elf_path: Path, mode: str, lab: Path, capture_png: Path, av_pack: 
             b"Launching ELF...",
             b"KUI-XELL-HANDOFF-PASS",
             b"KUI-SE98-MODULE-PASS",
+            b"KUI-JOBS-PASS",
             b"KUI-USER-PTY-PASS",
             b"[kui-xenon] user decrementer: Preempted",
         ]
     else:
-        stages += [b"KUI-DIRECT-ELF-ONLY", b"KUI-USER-PTY-PASS"]
+        stages += [b"KUI-DIRECT-ELF-ONLY", b"KUI-JOBS-PASS", b"KUI-USER-PTY-PASS"]
     stages += [
         b"KUI-XENOS-FB-PASS",
         b"KUI-DESKTOP-PASS",

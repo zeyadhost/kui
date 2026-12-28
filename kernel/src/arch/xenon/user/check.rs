@@ -1,8 +1,11 @@
+mod disk;
+mod jobs;
+use super::super::fat32;
 use super::*;
 
 fn next_call(p: &mut Process) -> State {
     for _ in 0..32 {
-        let state = p.step();
+        let state = p.step(&mut Browser::new(None));
         if state != State::Preempted {
             return state;
         }
@@ -48,14 +51,15 @@ fn private_stacks() {
 
 pub fn run(hw: bool) {
     private_stacks();
+    jobs::check();
     let mut a = Process::upper().unwrap();
     let mut b = Process::upper().unwrap();
     assert_eq!(until_stop(&mut a), State::Blocked);
     assert_eq!(until_stop(&mut b), State::Blocked);
     assert_eq!(a.master.write(b"one\n"), Ok(4));
     assert_eq!(b.master.write(b"two\n"), Ok(4));
-    assert_eq!(a.step(), State::Ready);
-    assert_eq!(b.step(), State::Ready);
+    assert_eq!(a.step(&mut Browser::new(None)), State::Ready);
+    assert_eq!(b.step(&mut Browser::new(None)), State::Ready);
     // lwz r3,0(r4) with r4 pointing to the real-mode kernel.
     let mut fault = probe(&[0x80640000, 0x44000002]);
     fault.ctx.r[4] = 0x01200000;
@@ -72,7 +76,7 @@ pub fn run(hw: bool) {
     let mut p = Process::upper().unwrap();
     assert_eq!(until_stop(&mut p), State::Blocked);
     assert_eq!(p.master.write(b"partial\x03"), Ok(8));
-    assert_eq!(p.step(), State::Exit(130));
+    assert_eq!(p.step(&mut Browser::new(None)), State::Exit(130));
     drop(p);
     let mut p = Process::upper().unwrap();
     assert_eq!(p.master.write(&[4]), Ok(1));
@@ -117,7 +121,10 @@ pub fn run(hw: bool) {
             &[0x3c600010, 0x7c6903a6, 0x42000000, 0x38000001, 0x44000002][..],
         ]) {
             let mut p = probe(code);
-            crate::xenon_println!("[kui-xenon] user {name}: {:?}", p.step());
+            crate::xenon_println!(
+                "[kui-xenon] user {name}: {:?}",
+                p.step(&mut Browser::new(None))
+            );
         }
     }
     if !hw {
@@ -133,9 +140,9 @@ pub fn run(hw: bool) {
         }
         super::super::write_qemu_status(*b"TIME", 0);
         let mut spin = probe(&[0x48000000]);
-        assert_eq!(spin.step(), State::Preempted);
+        assert_eq!(spin.step(&mut Browser::new(None)), State::Preempted);
         assert_eq!(spin.ctx.pc, image::BASE as u64);
-        assert_eq!(spin.step(), State::Preempted);
+        assert_eq!(spin.step(&mut Browser::new(None)), State::Preempted);
         assert_eq!(spin.ctx.msr & 0xc030, 0xc030);
     }
 }

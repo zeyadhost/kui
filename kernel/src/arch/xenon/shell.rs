@@ -3,7 +3,7 @@
 //! Window policy, frame painting, launcher and built-in views live in ui.
 
 #[cfg(target_arch = "powerpc64")]
-mod foreground;
+mod jobs;
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -590,7 +590,7 @@ pub struct Shell {
     terminal_bar: terminal::Scrollbar,
     terminal: Editor,
     #[cfg(target_arch = "powerpc64")]
-    foreground: foreground::Foreground,
+    jobs: jobs::Jobs,
     clock_offset_secs: i64,
     now_ms: u64,
     pending_power: Option<PowerAction>,
@@ -634,7 +634,7 @@ impl Shell {
             terminal_bar: terminal::Scrollbar::default(),
             terminal: Editor::default(),
             #[cfg(target_arch = "powerpc64")]
-            foreground: foreground::Foreground::default(),
+            jobs: jobs::Jobs::default(),
             clock_offset_secs: 0,
             now_ms: 0,
             pending_power: None,
@@ -768,7 +768,7 @@ impl Shell {
         if self.wm.windows.iter().any(|w| w.id == id && w.kind == WinKind::Terminal) {
             self.usb.cancel();
             #[cfg(target_arch = "powerpc64")]
-            { self.foreground = foreground::Foreground::default(); }
+            { self.jobs = jobs::Jobs::default(); }
         }
         let closing_wifi = self.wm.windows.iter().any(|w| w.id == id && w.kind == WinKind::Wifi);
         self.wm.remove(id);
@@ -1018,7 +1018,7 @@ impl Shell {
 
     pub fn animating(&self) -> bool {
         #[cfg(target_arch = "powerpc64")]
-        if self.foreground.runnable() { return true; }
+        if self.jobs.runnable() { return true; }
         self.oui_ctx.tasks.count() != 0
             || self.wm.windows.iter().any(|w| !w.minimized && w.kind == WinKind::OpenUi)
     }
@@ -1026,8 +1026,8 @@ impl Shell {
     pub fn render_and_interact(&mut self, fb: &mut Framebuffer, input: &ShellInput, hw: ShellHardware) {
         self.now_ms = input.now_ms;
         #[cfg(target_arch = "powerpc64")]
-        if self.foreground.runnable() {
-            self.foreground.poll(&mut self.terminal_lines);
+        if self.jobs.runnable() {
+            self.jobs.poll(&mut self.usb, &mut self.terminal_lines);
         }
         self.area = Rect::new(0, 0, fb.width, (fb.height - self.chrome_style.taskbar_height()).max(1));
         let hw = self.update_telemetry(hw);
@@ -1474,7 +1474,7 @@ impl Shell {
         };
         if win.kind != WinKind::Terminal { return false; }
         #[cfg(target_arch = "powerpc64")]
-        if self.foreground.key(key, &mut self.terminal_lines) {
+        if self.jobs.key(key, &mut self.usb, &mut self.terminal_lines) {
             win.scrollback = 0;
             return true;
         }
@@ -1507,11 +1507,11 @@ impl Shell {
             self.terminal.remember(&line);
         }
         let cmd = line.as_str();
+        #[cfg(target_arch = "powerpc64")]
+        if self.jobs.command(cmd, &mut self.usb, &mut self.terminal_lines) { return; }
         match cmd {
             "" => {}
             "clear" => self.terminal_lines.clear(),
-            #[cfg(target_arch = "powerpc64")]
-            "upper" => self.foreground.launch(&mut self.terminal_lines),
             "help" => {
                 for l in [
                     "help, version, sysinfo, mem, drivers, open <app>",
@@ -1520,7 +1520,9 @@ impl Shell {
                     "create <file>, write <file> <text>, rename <old> <new>",
                     "rm <file>, confirm, cancel. Quote names with spaces.",
                     "plasma, synth, pulse, hardware, theme compact|classic",
-                    "echo <text>, upper, uptime, events, wifi, reboot, poweroff",
+                    "echo <text>, uptime, events, wifi, reboot, poweroff",
+                    "say <text>, count <n>, upper, copy, show <file>, save <file>",
+                    "jobs, fg <id>, wait <id>, kill <id>",
                 ] {
                     self.terminal_lines.line(NORMAL, l);
                 }
@@ -2273,10 +2275,10 @@ impl Shell {
         *scroll = scroll.saturating_add_signed(wheel.saturating_mul(WHEEL_ROWS) as isize);
         let prompt = Prompt { prefix: &self.usb.prompt(), shell: true, editor: Some(&self.terminal) };
         #[cfg(target_arch = "powerpc64")]
-        let prompt = self.foreground.prompt().unwrap_or(prompt);
+        let prompt = self.jobs.prompt().unwrap_or(prompt);
         let _size = terminal::draw(fb, r, style, active, &self.terminal_lines, prompt, scroll, &mut self.terminal_bar, input, None);
         #[cfg(target_arch = "powerpc64")]
-        self.foreground.resize(_size);
+        self.jobs.resize(_size);
     }
 
     fn desktop_icons(&mut self, fb: &mut Framebuffer, mouse: MouseState, click: bool) {
@@ -3106,26 +3108,53 @@ pub fn reference_script(width: i32, height: i32, style: ChromeStyle) -> Vec<Vec<
             keys.push(end);
             step(shell, fb, idle_mouse(800, 360), keys, now_ms);
             for _ in 0..32 {
-                if !shell.foreground.runnable() { return; }
+                if !shell.jobs.runnable() { return; }
                 step(shell, fb, idle_mouse(800, 360), vec![], now_ms);
             }
             panic!("foreground task did not block or exit");
         };
         for end in [KeyEvent::Interrupt, KeyEvent::Eof] {
             submit(&mut shell, &mut fb, "upper", KeyEvent::Enter);
-            assert!(shell.foreground.prompt().is_some());
+            assert!(shell.jobs.prompt().is_some());
             submit(&mut shell, &mut fb, "", end);
-            assert!(shell.foreground.prompt().is_none());
+            assert!(shell.jobs.prompt().is_none());
         }
+        submit(&mut shell, &mut fb, "upper &", KeyEvent::Enter);
+        let id = shell.jobs.scheduler.jobs().next().unwrap().id;
+        submit(&mut shell, &mut fb, "jobs", KeyEvent::Enter);
+        assert!(shell.terminal_lines.contains("waiting  upper"));
+        submit(&mut shell, &mut fb, &format!("fg {id}"), KeyEvent::Enter);
+        submit(&mut shell, &mut fb, "first job", KeyEvent::Enter);
+        assert!(shell.terminal_lines.contains("FIRST JOB"));
+        submit(&mut shell, &mut fb, "copy &", KeyEvent::Enter);
+        let id = shell.jobs.scheduler.jobs().next().unwrap().id;
+        submit(&mut shell, &mut fb, &format!("kill {id}"), KeyEvent::Enter);
+        shell.terminal_lines.clear();
+        submit(&mut shell, &mut fb, &format!("wait {id}"), KeyEvent::Enter);
+        assert!(shell.terminal_lines.contains("exit 143"));
+        submit(&mut shell, &mut fb, "upper &", KeyEvent::Enter);
+        let id = shell.jobs.scheduler.jobs().next().unwrap().id;
+        submit(&mut shell, &mut fb, &format!("wait {id}"), KeyEvent::Enter);
+        submit(&mut shell, &mut fb, "second job", KeyEvent::Enter);
+        assert!(shell.terminal_lines.contains("SECOND JOB"));
+        assert!(shell.terminal_lines.contains("exit 0"));
         submit(&mut shell, &mut fb, "upper", KeyEvent::Enter);
         shell.close(shell.active_id().unwrap());
-        assert!(shell.foreground.prompt().is_none());
+        assert!(shell.jobs.prompt().is_none());
         shell.open_shell(WinKind::Terminal);
         shell.terminal_lines = Transcript::welcome();
         submit(&mut shell, &mut fb, "upper", KeyEvent::Enter);
         submit(&mut shell, &mut fb, "Hello, kui!", KeyEvent::Enter);
         assert!(shell.terminal_lines.contains("HELLO, KUI!"));
-        assert!(shell.foreground.prompt().is_none());
+        submit(&mut shell, &mut fb, "copy &", KeyEvent::Enter);
+        let id = shell.jobs.scheduler.jobs().next().unwrap().id;
+        submit(&mut shell, &mut fb, "jobs", KeyEvent::Enter);
+        submit(&mut shell, &mut fb, "say still running | upper", KeyEvent::Enter);
+        assert!(shell.terminal_lines.contains("STILL RUNNING"));
+        submit(&mut shell, &mut fb, &format!("fg {id}"), KeyEvent::Enter);
+        submit(&mut shell, &mut fb, "", KeyEvent::Eof);
+        assert!(shell.jobs.prompt().is_none());
+        assert!(shell.jobs.scheduler.jobs().next().is_none());
     }
     frames.push(fb.back);
 
