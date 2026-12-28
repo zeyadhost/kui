@@ -3,6 +3,7 @@
 //! Provides Ethernet II, ARP, IPv4, ICMP Echo (ping), UDP, DHCPv4 auto-configuration,
 //! DNS A-record lookup, and RFC-793 TCP / HTTP client APIs for the kernel and OpenUI.
 
+mod arp_cache;
 pub mod eth;
 pub mod ipv4;
 mod segment;
@@ -32,8 +33,9 @@ pub fn gateway_interface() -> &'static str {
 }
 use crate::drivers::pci::PciDevice;
 
+use self::arp_cache::ArpTable;
 use self::eth::{
-    build_arp_reply, build_arp_request, build_eth, parse_arp, parse_eth, ArpTable, ARP_OP_REQUEST,
+    build_arp_reply, build_arp_request, build_eth, parse_arp, parse_eth, ARP_OP_REQUEST,
     BROADCAST_MAC, ETHERTYPE_ARP, ETHERTYPE_IPV4,
 };
 use self::ipv4::{

@@ -8,7 +8,7 @@ use alloc::{collections::VecDeque, string::String, vec::Vec};
 // polling, timers and queue policy, never the byte layout of a packet.
 #[path = "../../net/eth.rs"]
 mod eth;
-#[path = "../../net/ipv4.rs"]
+#[path = "../../net/ipv4_wire.rs"]
 mod ipv4;
 #[path = "../../net/segment.rs"]
 mod segment;
