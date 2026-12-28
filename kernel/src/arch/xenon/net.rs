@@ -2,20 +2,27 @@
 //! Pure, deterministic and non-blocking: callers pass received Ethernet II
 //! frames into `on_ethernet`, call `tick(now_ms)` and transmit frames returned
 //! in `tx` buffers. Time is supplied explicitly so host tests run without clocks.
-use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
+use alloc::{collections::VecDeque, string::String, vec::Vec};
+
+// These freestanding codecs also serve the PCI stack. The platform owns
+// polling, timers and queue policy, never the byte layout of a packet.
+#[path = "../../net/eth.rs"]
+mod eth;
+#[path = "../../net/ipv4.rs"]
+mod ipv4;
+#[path = "../../net/segment.rs"]
+mod segment;
+
+pub use eth::{
+    BROADCAST_MAC as MAC_BROADCAST, ETHERTYPE_ARP as ETHER_ARP, ETHERTYPE_IPV4 as ETHER_IPV4,
+};
+use ipv4::{IP_PROTO_ICMP as IP_ICMP, IP_PROTO_TCP as IP_TCP, IP_PROTO_UDP as IP_UDP};
 
 pub type Ipv4 = [u8; 4];
 pub type Mac = [u8; 6];
 
-pub const MAC_BROADCAST: Mac = [0xff; 6];
 pub const IPV4_BROADCAST: Ipv4 = [255, 255, 255, 255];
-pub const ETHER_IPV4: u16 = 0x0800;
-pub const ETHER_ARP: u16 = 0x0806;
 pub const ETHER_EAPOL: u16 = 0x888e;
-
-const IP_ICMP: u8 = 1;
-const IP_TCP: u8 = 6;
-const IP_UDP: u8 = 17;
 
 const MAX_ARP_ENTRIES: usize = 16;
 const MAX_ARP_WAITERS: usize = 32;
@@ -54,16 +61,8 @@ fn be16(b: &[u8]) -> u16 {
     u16::from_be_bytes([b[0], b[1]])
 }
 
-fn put_be16(b: &mut [u8], at: usize, v: u16) {
-    b[at..at + 2].copy_from_slice(&v.to_be_bytes());
-}
-
 fn be32(b: &[u8]) -> u32 {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
-}
-
-fn put_be32(b: &mut [u8], at: usize, v: u32) {
-    b[at..at + 4].copy_from_slice(&v.to_be_bytes());
 }
 
 fn seq_lt(a: u32, b: u32) -> bool {
@@ -76,57 +75,6 @@ fn seq_gt(a: u32, b: u32) -> bool {
 
 fn seq_le(a: u32, b: u32) -> bool {
     !seq_gt(a, b)
-}
-
-fn fold_sum_words(bytes: &[u8]) -> u32 {
-    let mut sum = 0u32;
-    let mut chunks = bytes.chunks_exact(2);
-    for c in &mut chunks {
-        sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
-    }
-    if let Some(&last) = chunks.remainder().first() {
-        sum += u32::from(last) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    sum
-}
-
-fn checksum_fold(bytes: &[u8]) -> u16 {
-    !(fold_sum_words(bytes) as u16)
-}
-
-fn transport_checksum(src: Ipv4, dst: Ipv4, proto: u8, seg: &[u8]) -> u16 {
-    let mut pseudo = [0u8; 12];
-    pseudo[0..4].copy_from_slice(&src);
-    pseudo[4..8].copy_from_slice(&dst);
-    pseudo[9] = proto;
-    put_be16(&mut pseudo, 10, seg.len() as u16);
-    let sum = fold_sum_words(&pseudo) + fold_sum_words(seg);
-    let mut s = sum;
-    while (s >> 16) != 0 {
-        s = (s & 0xffff) + (s >> 16);
-    }
-    !(s as u16)
-}
-
-fn transport_checksum_valid(src: Ipv4, dst: Ipv4, proto: u8, seg_with_csum: &[u8]) -> bool {
-    // Checksum field included; one's complement sum of the whole must be 0xffff.
-    let mut pseudo = [0u8; 12];
-    pseudo[0..4].copy_from_slice(&src);
-    pseudo[4..8].copy_from_slice(&dst);
-    pseudo[9] = proto;
-    put_be16(&mut pseudo, 10, seg_with_csum.len() as u16);
-    let mut s = fold_sum_words(&pseudo) + fold_sum_words(seg_with_csum);
-    while (s >> 16) != 0 {
-        s = (s & 0xffff) + (s >> 16);
-    }
-    s as u16 == 0xffff
-}
-
-fn same_subnet(a: Ipv4, b: Ipv4, mask: Ipv4) -> bool {
-    (be32_ip(a) & be32_ip(mask)) == (be32_ip(b) & be32_ip(mask))
 }
 
 fn be32_ip(a: Ipv4) -> u32 {
@@ -428,7 +376,7 @@ impl NetworkStack {
         while i < self.arp_waiters.len() {
             if self.arp_waiters[i].0 == ip {
                 let (_, pkt, _) = self.arp_waiters.remove(i);
-                tx.push(self.wrap_eth_frame(mac, ETHER_IPV4, &pkt));
+                tx.push(eth::build_eth(mac, self.mac, ETHER_IPV4, &pkt));
             } else {
                 i += 1;
             }
@@ -461,92 +409,36 @@ impl NetworkStack {
             });
         }
 
-        let mut arp = [0u8; 28];
-        put_be16(&mut arp, 0, 1); // Ethernet
-        put_be16(&mut arp, 2, ETHER_IPV4);
-        arp[4] = 6;
-        arp[5] = 4;
-        put_be16(&mut arp, 6, 1); // ARP request
-        arp[8..14].copy_from_slice(&self.mac);
-        arp[14..18].copy_from_slice(&self.ip);
-        arp[24..28].copy_from_slice(&target_ip);
-        tx.push(self.wrap_eth_frame(MAC_BROADCAST, ETHER_ARP, &arp));
+        tx.push(eth::build_arp_request(self.mac, self.ip, target_ip));
     }
 
-    fn on_arp(&mut self, arp: &[u8], now_ms: u64, tx: &mut Vec<Vec<u8>>) {
-        if arp.len() < 28 {
-            return;
-        }
-        if be16(&arp[0..2]) != 1 || be16(&arp[2..4]) != ETHER_IPV4 || arp[4] != 6 || arp[5] != 4 {
-            return;
-        }
-        let oper = be16(&arp[6..8]);
-        let mut sha = [0u8; 6];
-        sha.copy_from_slice(&arp[8..14]);
-        let spa: Ipv4 = arp[14..18].try_into().unwrap();
-        let tpa: Ipv4 = arp[24..28].try_into().unwrap();
-        self.arp_learn(spa, sha, now_ms, tx);
-        if oper == 1 && self.ip != [0; 4] && tpa == self.ip {
-            let mut reply = [0u8; 28];
-            put_be16(&mut reply, 0, 1);
-            put_be16(&mut reply, 2, ETHER_IPV4);
-            reply[4] = 6;
-            reply[5] = 4;
-            put_be16(&mut reply, 6, 2); // ARP reply
-            reply[8..14].copy_from_slice(&self.mac);
-            reply[14..18].copy_from_slice(&self.ip);
-            reply[18..24].copy_from_slice(&sha);
-            reply[24..28].copy_from_slice(&spa);
-            tx.push(self.wrap_eth_frame(sha, ETHER_ARP, &reply));
+    fn on_arp(&mut self, bytes: &[u8], now_ms: u64, tx: &mut Vec<Vec<u8>>) {
+        let Some(arp) = eth::parse_arp(bytes) else { return };
+        self.arp_learn(arp.spa, arp.sha, now_ms, tx);
+        if arp.oper == eth::ARP_OP_REQUEST && self.ip != [0; 4] && arp.tpa == self.ip {
+            tx.push(eth::build_arp_reply(self.mac, self.ip, arp.sha, arp.spa));
         }
     }
 
     // -------------------------------------------------------------- Framing
 
-    fn wrap_eth_frame(&self, dst_mac: Mac, eth_type: u16, payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(14 + payload.len());
-        out.extend_from_slice(&dst_mac);
-        out.extend_from_slice(&self.mac);
-        out.extend_from_slice(&eth_type.to_be_bytes());
-        out.extend_from_slice(payload);
-        out
-    }
-
-    fn build_ipv4_packet(&mut self, dst_ip: Ipv4, proto: u8, payload: &[u8]) -> Vec<u8> {
-        let total = 20 + payload.len();
-        let mut pkt = vec![0u8; total];
-        pkt[0] = 0x45; // IPv4, IHL 5
-        pkt[1] = 0; // DSCP/ECN
-        put_be16(&mut pkt, 2, total as u16);
-        put_be16(&mut pkt, 4, self.ip_id);
-        self.ip_id = self.ip_id.wrapping_add(1);
-        put_be16(&mut pkt, 6, 0x4000); // Don't fragment
-        pkt[8] = 64; // TTL
-        pkt[9] = proto;
-        pkt[12..16].copy_from_slice(&self.ip);
-        pkt[16..20].copy_from_slice(&dst_ip);
-        let cs = checksum_fold(&pkt[..20]);
-        put_be16(&mut pkt, 10, cs);
-        pkt[20..].copy_from_slice(payload);
-        pkt
-    }
-
     fn send_ipv4(&mut self, dst_ip: Ipv4, proto: u8, payload: &[u8], now_ms: u64, tx: &mut Vec<Vec<u8>>) -> bool {
         if self.ip == [0; 4] {
             return false;
         }
-        let pkt = self.build_ipv4_packet(dst_ip, proto, payload);
+        let pkt = ipv4::build_ipv4(self.ip, dst_ip, proto, self.ip_id, payload);
+        self.ip_id = self.ip_id.wrapping_add(1);
         if is_broadcast_ip(dst_ip, self.ip, self.netmask) {
-            tx.push(self.wrap_eth_frame(MAC_BROADCAST, ETHER_IPV4, &pkt));
+            tx.push(eth::build_eth(MAC_BROADCAST, self.mac, ETHER_IPV4, &pkt));
             return true;
         }
-        let next_hop = if same_subnet(dst_ip, self.ip, self.netmask) || self.gateway == [0; 4] {
+        let next_hop = if ipv4::is_same_subnet(dst_ip, self.ip, self.netmask) || self.gateway == [0; 4] {
             dst_ip
         } else {
             self.gateway
         };
         if let Some(mac) = self.arp_lookup(next_hop, now_ms) {
-            tx.push(self.wrap_eth_frame(mac, ETHER_IPV4, &pkt));
+            tx.push(eth::build_eth(mac, self.mac, ETHER_IPV4, &pkt));
             true
         } else {
             if self.arp_waiters.len() >= MAX_ARP_WAITERS {
@@ -559,26 +451,11 @@ impl NetworkStack {
     }
 
     fn on_ipv4(&mut self, ip: &[u8], now_ms: u64, tx: &mut Vec<Vec<u8>>) {
-        if ip.len() < 20 {
+        let Some((hdr, seg)) = ipv4::parse_ipv4(ip) else { return };
+        if ipv4::checksum(&ip[..usize::from(hdr.ihl) * 4]) != 0 {
             return;
         }
-        if ip[0] >> 4 != 4 {
-            return;
-        }
-        let ihl = ((ip[0] & 0x0f) as usize) * 4;
-        if ihl < 20 || ihl > 60 || ip.len() < ihl {
-            return;
-        }
-        let total_len = be16(&ip[2..4]) as usize;
-        if total_len < ihl || total_len > ip.len() {
-            return;
-        }
-        // Verify header checksum.
-        if checksum_fold(&ip[..ihl]) != 0 {
-            return;
-        }
-        let dst_ip: Ipv4 = ip[16..20].try_into().unwrap();
-        let src_ip: Ipv4 = ip[12..16].try_into().unwrap();
+        let (src_ip, dst_ip) = (hdr.src, hdr.dst);
         // Accept only packets addressed to our IP (or DHCP broadcast offers).
         let for_us = dst_ip == self.ip
             || dst_ip == IPV4_BROADCAST
@@ -586,9 +463,7 @@ impl NetworkStack {
         if !for_us {
             return;
         }
-        let proto = ip[9];
-        let seg = &ip[ihl..total_len];
-        match proto {
+        match hdr.protocol {
             IP_ICMP => self.on_icmp(src_ip, dst_ip, seg, now_ms, tx),
             IP_UDP => self.on_udp(src_ip, dst_ip, seg, now_ms, tx),
             IP_TCP => self.on_tcp(src_ip, dst_ip, seg, now_ms, tx),
@@ -602,21 +477,12 @@ impl NetworkStack {
         if self.ip == [0; 4] {
             return false;
         }
-        let mut body = vec![0u8; 8 + 24];
         self.ping_seq = self.ping_seq.wrapping_add(1);
-        let seq = self.ping_seq;
-        put_be16(&mut body, 4, seq);
-        for i in 0..24 {
-            body[8 + i] = (i as u8).wrapping_add((self.ping_seq & 0xff) as u8);
+        let mut body = [0; 24];
+        for (i, byte) in body.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_add(self.ping_seq as u8);
         }
-        let mut icmp = vec![0u8; body.len()];
-        icmp[0] = 8; // Echo request
-        icmp[1] = 0;
-        put_be16(&mut icmp, 4, self.ping_ident);
-        put_be16(&mut icmp, 6, seq);
-        icmp[8..].copy_from_slice(&body[8..]);
-        let cs = checksum_fold(&icmp);
-        put_be16(&mut icmp, 2, cs);
+        let icmp = ipv4::build_icmp_echo(ipv4::ICMP_ECHO_REQUEST, self.ping_ident, self.ping_seq, &body);
 
         self.ping_active = true;
         self.ping_target = target;
@@ -630,26 +496,20 @@ impl NetworkStack {
     }
 
     fn on_icmp(&mut self, src_ip: Ipv4, dst_ip: Ipv4, seg: &[u8], now_ms: u64, tx: &mut Vec<Vec<u8>>) {
-        if seg.len() < 8 {
+        let Some(echo) = ipv4::parse_icmp(seg) else { return };
+        if echo.code != 0 {
             return;
         }
-        let ctype = seg[0];
-        if ctype == 8 && seg[1] == 0 && dst_ip == self.ip {
-            // Echo request -> echo reply (valid checksum check skipped for request speed; reply fresh).
-            let mut reply = seg.to_vec();
-            reply[0] = 0;
-            put_be16(&mut reply, 2, 0);
-            let cs = checksum_fold(&reply);
-            put_be16(&mut reply, 2, cs);
+        if echo.icmp_type == ipv4::ICMP_ECHO_REQUEST && dst_ip == self.ip {
+            let reply = ipv4::build_icmp_echo(ipv4::ICMP_ECHO_REPLY, echo.id, echo.seq, echo.payload);
             self.send_ipv4(src_ip, IP_ICMP, &reply, now_ms, tx);
-            return;
         }
-        if ctype == 0 && seg[1] == 0 && self.ping_active {
-            if be16(&seg[4..6]) == self.ping_ident && be16(&seg[6..8]) == self.ping_seq {
-                self.ping_active = false;
-                let rtt = now_ms.saturating_sub(self.ping_sent_ms);
-                self.events.push(NetEvent::PingReply { from: src_ip, rtt_ms: rtt });
-            }
+        if echo.icmp_type == ipv4::ICMP_ECHO_REPLY && self.ping_active
+            && echo.id == self.ping_ident && echo.seq == self.ping_seq
+        {
+            self.ping_active = false;
+            let rtt = now_ms.saturating_sub(self.ping_sent_ms);
+            self.events.push(NetEvent::PingReply { from: src_ip, rtt_ms: rtt });
         }
     }
 
@@ -690,16 +550,7 @@ impl NetworkStack {
         if len > 8000 {
             return false;
         }
-        let mut u = vec![0u8; len];
-        put_be16(&mut u, 0, sport);
-        put_be16(&mut u, 2, dport);
-        put_be16(&mut u, 4, len as u16);
-        u[8..].copy_from_slice(data);
-        let mut cs = transport_checksum(self.ip, dst, IP_UDP, &u);
-        if cs == 0 {
-            cs = 0xffff;
-        }
-        put_be16(&mut u, 6, cs);
+        let u = ipv4::build_udp(self.ip, dst, sport, dport, data);
         self.send_ipv4(dst, IP_UDP, &u, now_ms, tx)
     }
 
@@ -711,21 +562,13 @@ impl NetworkStack {
     }
 
     fn on_udp(&mut self, src_ip: Ipv4, dst_ip: Ipv4, seg: &[u8], now_ms: u64, tx: &mut Vec<Vec<u8>>) {
-        if seg.len() < 8 {
+        let Some((hdr, payload)) = ipv4::parse_udp(seg) else { return };
+        let udp = &seg[..usize::from(hdr.length)];
+        if hdr.checksum != 0 && ipv4::transport_checksum(src_ip, dst_ip, IP_UDP, udp) != 0 {
             return;
         }
-        let ulen = be16(&seg[4..6]) as usize;
-        if ulen < 8 || ulen > seg.len() {
-            return;
-        }
-        let udp = &seg[..ulen];
-        if be16(&udp[6..8]) != 0 && !transport_checksum_valid(src_ip, dst_ip, IP_UDP, udp) {
-            return;
-        }
-        let dport = be16(&udp[2..4]);
-        let sport = be16(&udp[0..2]);
-        let payload = &udp[8..];
-        if dport == 68 {
+        let (sport, dport) = (hdr.src_port, hdr.dst_port);
+        if dport == ipv4::DHCP_CLIENT_PORT {
             self.on_dhcp_payload(payload, now_ms, tx);
             return;
         }
@@ -755,17 +598,7 @@ impl NetworkStack {
     }
 
     fn build_dhcp_packet(&self, msg_type: u8, req_ip: Ipv4, ciaddr: Ipv4) -> Vec<u8> {
-        // 236 fixed bytes + 4 magic cookie + options.
-        let mut p = vec![0u8; 236];
-        p[0] = 1; // BOOTREQUEST
-        p[1] = 1; // Ethernet
-        p[2] = 6; // MAC len
-        put_be32(&mut p, 4, self.dhcp_xid);
-        put_be16(&mut p, 10, 0x8000); // Broadcast flag
-        p[12..16].copy_from_slice(&ciaddr);
-        p[28..34].copy_from_slice(&self.mac);
-        let mut out = p;
-        out.extend_from_slice(&[99, 130, 83, 99]); // Magic cookie 63:82:53:63
+        let mut out = ipv4::build_dhcp_base(self.mac, self.dhcp_xid, ciaddr, true);
         out.push(53);
         out.push(1);
         out.push(msg_type);
@@ -793,31 +626,12 @@ impl NetworkStack {
     }
 
     fn send_dhcp_broadcast(&self, payload: &[u8], tx: &mut Vec<Vec<u8>>) {
-        // Build IPv4 header with src 0.0.0.0 or ciaddr, dst 255.255.255.255, UDP 68->67.
-        let sport = 68u16;
-        let dport = 67u16;
-        let ulen = 8 + payload.len();
-        let mut u = vec![0u8; ulen];
-        put_be16(&mut u, 0, sport);
-        put_be16(&mut u, 2, dport);
-        put_be16(&mut u, 4, ulen as u16);
-        u[8..].copy_from_slice(payload);
-        let src_ip: Ipv4 = payload[12..16].try_into().unwrap();
-        let cs = transport_checksum(src_ip, IPV4_BROADCAST, IP_UDP, &u);
-        put_be16(&mut u, 6, if cs == 0 { 0xffff } else { cs });
-
-        let total = 20 + u.len();
-        let mut pkt = vec![0u8; total];
-        pkt[0] = 0x45;
-        put_be16(&mut pkt, 2, total as u16);
-        pkt[8] = 64;
-        pkt[9] = IP_UDP;
-        pkt[12..16].copy_from_slice(&src_ip);
-        pkt[16..20].copy_from_slice(&IPV4_BROADCAST);
-        let cs_ip = checksum_fold(&pkt[..20]);
-        put_be16(&mut pkt, 10, cs_ip);
-        pkt[20..].copy_from_slice(&u);
-        tx.push(self.wrap_eth_frame(MAC_BROADCAST, ETHER_IPV4, &pkt));
+        let src_ip = payload[12..16].try_into().unwrap(); // ciaddr
+        let udp = ipv4::build_udp(
+            src_ip, IPV4_BROADCAST, ipv4::DHCP_CLIENT_PORT, ipv4::DHCP_SERVER_PORT, payload,
+        );
+        let pkt = ipv4::build_ipv4_packet(src_ip, IPV4_BROADCAST, IP_UDP, 0, false, &udp);
+        tx.push(eth::build_eth(MAC_BROADCAST, self.mac, ETHER_IPV4, &pkt));
     }
 
     fn send_dhcp_discover(&mut self, now_ms: u64, tx: &mut Vec<Vec<u8>>) {
@@ -843,7 +657,7 @@ impl NetworkStack {
         if xid != self.dhcp_xid {
             return;
         }
-        if data[236..240] != [99, 130, 83, 99] {
+        if data[236..240] != ipv4::DHCP_MAGIC_COOKIE {
             return;
         }
         // Parse options.
@@ -853,25 +667,8 @@ impl NetworkStack {
         let mut dns = [0u8; 4];
         let mut server_id = [0u8; 4];
         let mut lease_s: u32 = 3600;
-        let mut pos = 240usize;
-        while pos < data.len() {
-            let code = data[pos];
-            pos += 1;
-            if code == 255 {
-                break;
-            }
-            if code == 0 {
-                continue;
-            }
-            if pos >= data.len() {
-                break;
-            }
-            let l = data[pos] as usize;
-            pos += 1;
-            if pos + l > data.len() {
-                break;
-            }
-            let val = &data[pos..pos + l];
+        for (code, val) in ipv4::dhcp_options(&data[240..]) {
+            let l = val.len();
             match code {
                 1 if l == 4 => mask.copy_from_slice(val),
                 3 if l >= 4 => router[..4].copy_from_slice(&val[..4]),
@@ -881,7 +678,6 @@ impl NetworkStack {
                 51 if l == 4 => lease_s = u32::from_be_bytes(val.try_into().unwrap()).max(60),
                 _ => {}
             }
-            pos += l;
         }
 
         let yiaddr: Ipv4 = data[16..20].try_into().unwrap();
@@ -954,18 +750,10 @@ impl NetworkStack {
             }
             DhcpState::Bound => {
                 if now_ms >= self.dhcp_next_ms {
-                    // Renewal via broadcast REQUEST carrying our current IP in ciaddr.
-                    // Renewal REQUEST carries our current IP in ciaddr (no server id needed).
-                    let mut p = vec![0u8; 236];
-                    p[0] = 1;
-                    p[1] = 1;
-                    p[2] = 6;
+                    // Renewal uses ciaddr and clears the BOOTP broadcast flag.
                     self.dhcp_xid = self.dhcp_xid.wrapping_add(1);
-                    put_be32(&mut p, 4, self.dhcp_xid);
-                    p[12..16].copy_from_slice(&self.ip);
-                    p[28..34].copy_from_slice(&self.mac);
-                    let mut req = p;
-                    req.extend_from_slice(&[99, 130, 83, 99, 53, 1, 3, 50, 4]);
+                    let mut req = ipv4::build_dhcp_base(self.mac, self.dhcp_xid, self.ip, false);
+                    req.extend_from_slice(&[53, 1, 3, 50, 4]);
                     req.extend_from_slice(&self.ip);
                     req.push(255);
                     while req.len() < 300 {
@@ -1051,7 +839,7 @@ impl NetworkStack {
         if server == [0; 4] {
             return;
         }
-        let Some(buf) = build_dns_query(q.id, &q.name) else { return };
+        let Some(buf) = ipv4::build_dns_query(q.id, &q.name) else { return };
         if let Some(slot) = self.dns_sock {
             self.udp_send(slot, server, 53, &buf, now_ms, tx);
         }
@@ -1238,19 +1026,9 @@ impl NetworkStack {
         let sport = self.tcp[id].local_port;
         let dport = self.tcp[id].remote_port;
         let rip = self.tcp[id].remote_ip;
-        let mut seg = vec![0u8; 20 + payload.len()];
-        // Reversed ports: reply source port = original destination port (dport arg holds orig local).
-        put_be16(&mut seg, 0, sport);
-        put_be16(&mut seg, 2, dport);
-        put_be32(&mut seg, 4, seq);
-        put_be32(&mut seg, 8, ack);
-        seg[12] = 5 << 4; // data offset 20 bytes
-        seg[13] = flags;
         let wnd = (MAX_TCP_RX.saturating_sub(self.tcp[id].app_rx.len())).min(u16::MAX as usize) as u16;
-        put_be16(&mut seg, 14, wnd);
-        seg[20..].copy_from_slice(payload);
-        let cs = transport_checksum(self.ip, rip, IP_TCP, &seg);
-        put_be16(&mut seg, 16, cs);
+        // The Xenon client sends a plain SYN without the PCI client's MSS option.
+        let seg = segment::build_segment(self.ip, rip, sport, dport, seq, ack, flags, wnd, None, payload);
         self.send_ipv4(rip, IP_TCP, &seg, now_ms, tx);
     }
 
@@ -1323,20 +1101,12 @@ impl NetworkStack {
     }
 
     fn on_tcp(&mut self, src_ip: Ipv4, dst_ip: Ipv4, seg: &[u8], now_ms: u64, tx: &mut Vec<Vec<u8>>) {
-        if seg.len() < 20 || dst_ip != self.ip || !transport_checksum_valid(src_ip, dst_ip, IP_TCP, seg) {
+        let Some((hdr, payload)) = segment::parse_tcp(seg) else { return };
+        if dst_ip != self.ip || ipv4::transport_checksum(src_ip, dst_ip, IP_TCP, seg) != 0 {
             return;
         }
-        let doff = ((seg[12] >> 4) as usize) * 4;
-        if doff < 20 || doff > seg.len() {
-            return;
-        }
-        let sport = be16(&seg[0..2]);
-        let dport = be16(&seg[2..4]);
-        let seq = be32(&seg[4..8]);
-        let ack = be32(&seg[8..12]);
-        let flags = seg[13];
-        let wnd = u32::from(be16(&seg[14..16]));
-        let payload = &seg[doff..];
+        let (sport, dport) = (hdr.src_port, hdr.dst_port);
+        let (seq, ack, flags, wnd) = (hdr.seq, hdr.ack, hdr.flags, u32::from(hdr.window));
 
         let Some(id) = self.tcp.iter().position(|c| {
             c.state != TcpState::Closed && c.local_port == dport && c.remote_port == sport && c.remote_ip == src_ip
@@ -1505,21 +1275,12 @@ impl NetworkStack {
 
     fn send_stray_rst(&mut self, rip: Ipv4, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, plen: usize, now_ms: u64, tx: &mut Vec<Vec<u8>>) {
         // Minimal RST per RFC 793 (not sent in response to RST).
-        let mut seg = [0u8; 20];
-        // Reversed ports: reply source port = original destination port (dport arg holds orig local).
-        put_be16(&mut seg, 0, sport);
-        put_be16(&mut seg, 2, dport);
-        if flags & 0x10 != 0 {
-            put_be32(&mut seg, 4, ack);
-            seg[13] = 0x04; // RST
+        let (seq, ack, flags) = if flags & 0x10 != 0 {
+            (ack, 0, 0x04)
         } else {
-            put_be32(&mut seg, 8, seq.wrapping_add(plen as u32));
-            seg[13] = 0x14; // RST|ACK
-        }
-        seg[12] = 5 << 4;
-        put_be16(&mut seg, 14, 0);
-        let cs = transport_checksum(self.ip, rip, IP_TCP, &seg);
-        put_be16(&mut seg, 16, cs);
+            (0, seq.wrapping_add(plen as u32), 0x14)
+        };
+        let seg = segment::build_segment(self.ip, rip, sport, dport, seq, ack, flags, 0, None, &[]);
         self.send_ipv4(rip, IP_TCP, &seg, now_ms, tx);
     }
 
@@ -1579,24 +1340,19 @@ impl NetworkStack {
     }
 
     pub fn on_ethernet(&mut self, frame: &[u8], now_ms: u64, tx: &mut Vec<Vec<u8>>) {
-        if frame.len() < 14 {
+        let Some((hdr, mut payload)) = eth::parse_eth(frame) else { return };
+        if hdr.dst != self.mac && hdr.dst != MAC_BROADCAST {
             return;
         }
-        // Only accept frames addressed to our MAC or broadcast (ignores stray unicast frames).
-        let dst: Mac = frame[..6].try_into().unwrap();
-        if dst != self.mac && dst != MAC_BROADCAST {
-            return;
-        }
-        let mut et = be16(&frame[12..14]);
-        let mut off = 14;
-        if et == 0x8100 && frame.len() >= 18 {
+        let mut et = hdr.ethertype;
+        if et == 0x8100 && payload.len() >= 4 {
             // 802.1Q VLAN tag: skip TCI, read inner EtherType.
-            et = be16(&frame[16..18]);
-            off = 18;
+            et = be16(&payload[2..4]);
+            payload = &payload[4..];
         }
         match et {
-            ETHER_ARP => self.on_arp(&frame[off..], now_ms, tx),
-            ETHER_IPV4 => self.on_ipv4(&frame[off..], now_ms, tx),
+            ETHER_ARP => self.on_arp(payload, now_ms, tx),
+            ETHER_IPV4 => self.on_ipv4(payload, now_ms, tx),
             _ => {}
         }
     }
@@ -1614,25 +1370,6 @@ fn dns_name_valid(name: &str) -> bool {
         }
     }
     true
-}
-
-fn build_dns_query(id: u16, name: &str) -> Option<Vec<u8>> {
-    if !dns_name_valid(name) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(64);
-    out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(&0x0100u16.to_be_bytes()); // Standard query, RD set
-    out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
-    out.extend_from_slice(&[0u8; 6]); // ANCOUNT, NSCOUNT, ARCOUNT = 0
-    for label in name.trim_end_matches('.').split('.') {
-        out.push(label.len() as u8);
-        out.extend_from_slice(label.as_bytes());
-    }
-    out.push(0);
-    out.extend_from_slice(&1u16.to_be_bytes()); // QTYPE A
-    out.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN
-    Some(out)
 }
 
 fn skip_dns_name(pkt: &[u8], start: usize) -> Option<usize> {
