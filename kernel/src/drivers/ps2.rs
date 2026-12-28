@@ -2,7 +2,7 @@ use spin::Mutex;
 
 use crate::arch::gdt_idt::without_interrupts;
 use crate::arch::port::{inb, outb};
-use crate::input::{KeyEvent, MouseState};
+use crate::input::{HidKeymap, KeyEvent, MouseState};
 
 pub const RAW_EVENT: i32 = 1 << 28;
 pub const RAW_RELEASE: i32 = 1 << 30;
@@ -633,51 +633,9 @@ pub(super) fn usb_modifiers(modifiers: u8) {
 
 pub(super) fn usb_key(usage: u8, modifiers: u8) {
     usb_modifiers(modifiers);
-    use KeyEvent::*;
-    let shift = modifiers & 0x22 != 0;
-    let key = match usage {
-        0x4B => PageUp,
-        0x4E => PageDown,
-        0x07 if modifiers & 0x11 != 0 => Eof,
-        0x06 if modifiers & 0x11 != 0 => Interrupt,
-        0x04 if modifiers & 0x11 != 0 => SelectAll,
-        0x2C if modifiers & 0x11 != 0 => Control(0),
-        0x04..=0x1D if modifiers & 0x11 != 0 => Control((b'a' + usage - 4) & 0x1f),
-        0x04..=0x1D => Char(char::from(if shift { b'A' } else { b'a' } + usage - 4)),
-        0x1E..=0x27 => Char(scancode_to_char(usage - 0x1C, shift).unwrap()),
-        0x28 | 0x58 => Enter,
-        0x29 => Escape,
-        0x2A => Backspace,
-        0x2B => Tab,
-        0x2C => Char(' '),
-        0x2D..=0x31 => Char(
-            scancode_to_char(
-                [0x0C, 0x0D, 0x1A, 0x1B, 0x2B][(usage - 0x2D) as usize],
-                shift,
-            )
-            .unwrap(),
-        ),
-        0x33..=0x38 => Char(
-            scancode_to_char(
-                [0x27, 0x28, 0x29, 0x33, 0x34, 0x35][(usage - 0x33) as usize],
-                shift,
-            )
-            .unwrap(),
-        ),
-        0x3A => F1,
-        0x3B => F2,
-        0x3C => F3,
-        0x3E => F5,
-        0x4A => if shift { SelectHome } else { Home },
-        0x4C => Delete,
-        0x4D => if shift { SelectEnd } else { End },
-        0x4F => if shift { SelectRight } else { Right },
-        0x50 => if shift { SelectLeft } else { Left },
-        0x51 => Down,
-        0x52 => Up,
-        _ => return,
-    };
-    without_interrupts(|| INPUT.lock().push_key(key));
+    if let Some(key) = HidKeymap::Tty.key(usage, modifiers) {
+        without_interrupts(|| INPUT.lock().push_key(key));
+    }
 }
 
 fn scancode_to_char(sc: u8, shift: bool) -> Option<char> {

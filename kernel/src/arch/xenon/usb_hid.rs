@@ -1,8 +1,7 @@
 //! Pure HID boot-protocol and Xbox 360 controller report decoders.
 
+use crate::input::{HidKeymap, KeyEvent};
 use alloc::vec::Vec;
-
-use crate::input::KeyEvent;
 
 #[derive(Default, Debug, Clone)]
 pub struct KeyboardDecoder {
@@ -28,9 +27,6 @@ impl KeyboardDecoder {
         let mut next = [0u8; 8];
         next.copy_from_slice(&report[..8]);
         let mods = next[0];
-        let shift = mods & 0x22 != 0;
-        let ctrl = mods & 0x11 != 0;
-        let alt = mods & 0x44 != 0;
         let gui = mods & 0x88 != 0;
 
         // Pressing and releasing the Windows / GUI key opens Start when pressed alone.
@@ -51,86 +47,14 @@ impl KeyboardDecoder {
                 self.caps_lock = !self.caps_lock;
                 continue;
             }
-            if let Some(key) = map_key(code, shift, ctrl, alt, self.caps_lock) {
+            let keymap = HidKeymap::Shell { caps_lock: self.caps_lock };
+            if let Some(key) = keymap.key(code, mods) {
                 out.push(key);
             }
         }
         self.prev = next;
         out
     }
-}
-
-fn map_key(code: u8, shift: bool, ctrl: bool, alt: bool, caps_lock: bool) -> Option<KeyEvent> {
-    use KeyEvent::*;
-    match code {
-        0x28 => return Some(Enter),
-        0x29 => return Some(Escape),
-        0x2A => return Some(Backspace),
-        0x2B => return Some(Tab),
-        0x4F => return Some(if shift { SelectRight } else { Right }),
-        0x50 => return Some(if shift { SelectLeft } else { Left }),
-        0x51 => return Some(Down),
-        0x52 => return Some(Up),
-        0x4A => return Some(if shift { SelectHome } else { Home }),
-        0x4D => return Some(if shift { SelectEnd } else { End }),
-        0x4C => return Some(Delete),
-        0x4B => return Some(PageUp),
-        0x4E => return Some(PageDown),
-        0x3A => return Some(F1),
-        0x3B => return Some(F2),
-        0x3C => return Some(F3),
-        0x3E => return Some(F5),
-        0xE3 | 0xE7 => return Some(Super),
-        _ => {}
-    }
-    if (0x04..=0x1D).contains(&code) {
-        if ctrl {
-            if code == 0x04 {
-                return Some(SelectAll);
-            }
-            return Some(Control(code - 3));
-        }
-        if alt {
-            return None;
-        }
-        let base = b'a' + (code - 0x04);
-        let ch = if shift ^ caps_lock {
-            base.to_ascii_uppercase() as char
-        } else {
-            base as char
-        };
-        return Some(Char(ch));
-    }
-    let (lo, hi) = match code {
-        0x1E => ('1', '!'),
-        0x1F => ('2', '@'),
-        0x20 => ('3', '#'),
-        0x21 => ('4', '$'),
-        0x22 => ('5', '%'),
-        0x23 => ('6', '^'),
-        0x24 => ('7', '&'),
-        0x25 => ('8', '*'),
-        0x26 => ('9', '('),
-        0x27 => ('0', ')'),
-        0x2C => (' ', ' '),
-        0x2D => ('-', '_'),
-        0x2E => ('=', '+'),
-        0x2F => ('[', '{'),
-        0x30 => (']', '}'),
-        0x31 => ('\\', '|'),
-        0x32 => ('#', '~'),
-        0x33 => (';', ':'),
-        0x34 => ('\'', '"'),
-        0x35 => ('`', '~'),
-        0x36 => (',', '<'),
-        0x37 => ('.', '>'),
-        0x38 => ('/', '?'),
-        _ => return None,
-    };
-    if ctrl {
-        return Some(Control(lo as u8));
-    }
-    Some(Char(if shift { hi } else { lo }))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
