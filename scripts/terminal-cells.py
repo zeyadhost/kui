@@ -19,7 +19,11 @@ def rows(image, width=304, *, shell=None):
     def cell(x, y):
         data = b"".join(pixels[i:i+8] for i in range(y*width+x, (y+16)*width+x, width))
         bits = mask(data, 90)
-        if bits.bit_count() > 64:  # inverse video on the selected row
+        # Compact's 8x15 block cursor leaves the first scanline dark. Its
+        # inverted glyph has a dimmer background than a VT reverse-video row.
+        if max(data[:8]) < 25 and min(data[8:16]) > 150:
+            bits = mask(data[8:], 110) ^ int.from_bytes(bytes([1]) * 120, "big")
+        elif bits.bit_count() > 64:  # inverse video on the selected row
             bits = mask(data, 159) ^ int.from_bytes(bytes([1]) * 128, "big")
         best = min(chars, key=lambda m: (m ^ bits).bit_count())
         return chars[best] if (best ^ bits).bit_count() <= 3 else "?"
