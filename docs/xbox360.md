@@ -24,25 +24,40 @@ The USB and DVD images include `artwork.zip` with the [SE98 licence](../assets/i
 
 ### Native user mode
 
-In Terminal, enter `upper`, type a line and press Enter. The program prints the line with ASCII letters in uppercase and exits. Ctrl-C or Escape cancels it. Ctrl-D sends EOF. Closing Terminal releases the process and both PTY handles. Program input stays out of shell history.
+Try `say hello | upper` in Terminal. It prints `HELLO`. Run `upper` alone to convert one line of input. In a pipeline it converts ASCII letters until EOF. Double quotes keep spaces and operators in a single argument.
 
-The [build](../scripts/build-xenon.sh) links [upper.S](../userspace/xenon/upper.S) as `build/xenon/upper.elf` with its [own linker script](../userspace/xenon/link.ld). The kernel carries the ELF as bytes. On launch, the [loader](../kernel/src/arch/xenon/user/image.rs) validates a static big-endian PPC64 ELFv2 executable, copies its load segments and zeroes the rest. It rejects dynamic linking, shared pages between segments, writable executable pages, and entries outside file-backed code.
+| Program | What it does |
+| --- | --- |
+| `say text` | Writes the text and a newline. |
+| `upper` | Converts lowercase ASCII to uppercase. |
+| `copy` | Copies input to output until EOF. |
+| `count 100` | Prints the numbers 1 through 100. The limit is 10,000. |
+| `show "notes.txt"` | Reads a snapshot from the selected FAT32 volume. |
+| `say hello \| save "notes.txt"` | Creates a new file at the root of the selected KUI_DATA disk. |
+
+Select the writable disk with `use data` first. Both file commands run in the foreground and handle up to 64 KiB per file. Only a successful close commits the buffered output through the FAT32 journal. An existing name, a failed producer or cancellation before close leaves the destination untouched.
+
+Start a background job with `copy &`. Use `jobs` to see its number. Replace `N` in `fg N` to bring it to the foreground, `wait N` to see its exit status or `kill N` to cancel the whole pipeline. The shell remembers the last 32 background completions. Ctrl-D sends EOF. Ctrl-C or Escape cancels the foreground job. Closing Terminal releases all jobs. Program input stays out of shell history.
+
+The [build](../scripts/build-xenon.sh) links the [six programs](../userspace/xenon/) as separate executables with a [common linker script](../userspace/xenon/link.ld). The kernel carries their ELF images. On launch, the [loader](../kernel/src/arch/xenon/user/image.rs) validates a static big-endian PPC64 ELFv2 executable, copies its load segments and zeroes the rest. It rejects dynamic linking, shared pages between segments, writable executable pages, and entries outside file-backed code.
 
 Each process owns a 1 MiB address range starting at `0x10000000`, a 64 KiB stack at the top, an unmapped guard page below it and a 256 KiB hashed page table. [Entry and exception handling](../kernel/src/arch/xenon/user/transition.S) switches between the real-mode kernel and translated problem state on CPU 0. Each address space gets a fresh virtual segment ID. Traps save all integer registers on return to the kernel. Floating point and vector instructions are disabled in user mode.
 
-The [dispatcher](../kernel/src/arch/xenon/user/mod.rs) starts with a 16-byte-aligned stack in r1 and the entry address in r12. Programs use `sc` with the call number in r0 and arguments in r3–r5. The result is in r3. A set CR0.SO indicates a positive errno in r3.
+The [dispatcher](../kernel/src/arch/xenon/user/mod.rs) starts with a 16-byte-aligned stack in r1, the address of a NUL-terminated argument in r3, its byte length in r4 and the entry address in r12. Programs use `sc` with the call number in r0 and arguments in r3–r5. The result is in r3. A set CR0.SO indicates a positive errno in r3.
 
 | Call | Arguments and behavior |
 | --- | --- |
 | 1 exit | Status |
-| 3 read | fd 0, destination, length. A canonical read waits for a line or EOF. |
-| 4 write | fd 1 or 2, source, length. Each read or write transfers at most 4096 bytes. |
+| 3 read | fd 0 or a file descriptor, destination, length. A canonical read waits for a line or EOF. |
+| 4 write | fd 1, 2 or a file descriptor, source, length. Each read or write transfers at most 4096 bytes. |
+| 5 open | NUL-terminated path (up to 1,024 bytes), flags. Use 0 for read or 0xc1 for exclusive creation. Returns fd 3–10. |
+| 6 close | File descriptor. Discards the handle even if committing the file fails. |
 | 20 getpid | Returns the process ID. |
 | 54 ioctl | fd 0–2, `0x40087468`, destination for four big-endian u16 values giving rows, columns, pixel width and pixel height. |
 
-The [foreground session](../kernel/src/arch/xenon/shell/foreground.rs) uses the [same PTY](../kernel/src/pty.rs) as x86. One foreground program can run at a time. The kernel services up to eight calls per poll and returns to the desktop on a blocked read, timer interrupt, exit or fault. The desktop, shell and OpenUI VM still run in supervisor mode. There is no general process scheduler, fork, filesystem ABI or Linux compatibility on Xenon.
+The [scheduler](../kernel/src/arch/xenon/user/scheduler.rs) rotates between runnable jobs and their pipeline stages on CPU 0. Up to six processes can run at once. Each stage yields on a system call, timer tick, exit or fault. The [shell](../kernel/src/arch/xenon/shell/jobs.rs) handles up to eight dispatches per poll. It shares [PTYs](../kernel/src/pty.rs), [pipes](../kernel/src/pipe.rs) and [stream I/O](../userspace/stream.h) with x86. Process launch, wait and cancellation are shell operations. There is no fork or Linux ABI on Xenon.
 
-**Trust boundary.** Only the bundled program is available. The Xenon interpreter used in the lab allows a text-page store and a privileged MSR read. Direct ELF boot also leaves the timebase stopped. XeLL enables the timer. QEMU enforces the tested page and instruction restrictions. Physical console behavior has not been verified. Do not treat this as a sandbox for external binaries.
+**Trust boundary.** Only bundled programs can run. The Xenon interpreter used in the lab allows a text-page store and a privileged MSR read. Direct ELF boot also leaves the timebase stopped. XeLL enables the timer. QEMU enforces the tested page and instruction restrictions. Physical console behavior has not been verified. Do not treat this as a sandbox for external binaries.
 
 ### What does not run natively on PowerPC
 
@@ -148,7 +163,7 @@ make check-xenon-all   # QEMU PowerPC + Xenon direct ELF + XeLL-Reloaded 0.993 i
 make check             # runs all workspace unit tests including openui-core/tests/xenon.rs
 ```
 
-The [guest checks](../kernel/src/arch/xenon/user/check.rs) interleave processes at identical virtual addresses, verify separate PTYs, fault on kernel and guard-page reads, and check bad syscall buffers, EOF, Ctrl-C and window size. QEMU also checks code writes, execution on the stack, privileged instructions and repeated preemption. Direct ELF runs the checks automatically. The XeLL test disc adds `usertest` to the kernel command line and checks preemption. Packaged media omit this argument. Host tests for malformed inputs run with `cargo test --locked -p openui-core --test xenon_user`.
+The [guest checks](../kernel/src/arch/xenon/user/check.rs) interleave processes at identical virtual addresses, verify separate PTYs, fault on kernel and guard-page reads, and check bad syscall buffers, EOF, Ctrl-C and window size. QEMU also checks code writes, execution on the stack, privileged instructions and repeated preemption. Direct ELF runs the checks automatically. The XeLL test disc adds `usertest` to the kernel command line and checks preemption. Packaged media omit this argument. The [job tests](../kernel/src/arch/xenon/user/check/jobs.rs) exercise a 10,000-line pipeline alongside a blocked job, cancellation and file operations on a disposable FAT32 image. Run host tests with `cargo test --locked -p openui-core --test xenon_user --test xenon_files --test xenon_pipeline`.
 
 With the local Xenon/XeLL lab (`~/kui-artifacts/xell-lab`), `python3 scripts/check-xenon.py --mode all` verifies:
 
@@ -158,7 +173,7 @@ With the local Xenon/XeLL lab (`~/kui-artifacts/xell-lab`), `python3 scripts/che
    - Checkpoint 2: menu closed via `Escape`, then Plasma launched by a simulated mouse click on the Run dialog's Plasma quick button (asserts OpenUI Plasma window exists) plus animation ticks.
    - Checkpoint 3: Terminal opened and `help` + `Enter` typed via key events (asserts help output executed).
    - Checkpoints 4 and 5 show 60 lines of Terminal history before and after one wheel-up tick with a stationary pointer. The first visible line moves from 40 to 37.
-   - The additional PowerPC checkpoint types `upper` and verifies its result and prompt return. The capture is `build/xenon/native-terminal.png`.
+   - The additional PowerPC checkpoint checks Terminal input, pipeline output and the `jobs`, `fg`, `wait` and `kill` commands. The capture is `build/xenon/native-terminal.png`.
 
    All six shared 1280x720 RGB24 frames are dumped from guest RAM via QMP and compared **byte-for-byte** against a native x86_64 host build of the same `shell.rs`/`gfx`/`ui` code ([scripts/xenon-host-ref.rs](../scripts/xenon-host-ref.rs)). Expected: `0` differing bytes on all six.
 2. **Xenon direct ELF boot** in the Xbox 360 emulator: FDT/heap/timebase/UART/USB init, live OpenUI runtime, scanout readback + taskbar landmark checks, and Xenos physical scanout dump (untiled BGRA → PNG, asserting rich color diversity and the Compact taskbar rule color).

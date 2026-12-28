@@ -820,9 +820,10 @@ From the same checkout on an x86-64 Linux host, install the [Xenon toolchain and
 | Windows, focus and input | [Window manager](kernel/src/ui/wm.rs), [events and HID keys](kernel/src/input.rs) | Compositing, device queues and client size limits |
 | Desktop and apps | [Taskbar](kernel/src/ui/desktop.rs), [Start](kernel/src/ui/launcher.rs), [Run](kernel/src/ui/run.rs), [built-in views](kernel/src/ui/builtins.rs), [OpenUI renderer](kernel/src/ui/renderer.rs) | Installed commands, services, telemetry and app dispatch |
 | Background work and memory | [VM scheduler](kernel/src/vm_tasks.rs), [heap](kernel/src/heap.rs) | Clock, interrupt masking, memory map and native process support |
+| Terminal I/O | [PTYs](kernel/src/pty.rs), [pipes](kernel/src/pipe.rs), [stream loops](userspace/stream.h) | Executable formats, system call numbers and process scheduling |
 | Media and networking | [FAT32 reader](kernel/src/storage/fat32.rs), [Ethernet](kernel/src/net/eth.rs), [IPv4](kernel/src/net/ipv4_wire.rs), [TCP](kernel/src/net/segment.rs) | Device transport, write permissions, network queues and connection policy |
 
-Both builds compile the common source directly. A change there takes effect after rebuilding each target. The [PC host](kernel/src/os/mod.rs) and [Xbox host](kernel/src/arch/xenon/shell.rs) supply different services. Xbox runs the in-kernel console and OpenUI VM. Native process isolation, Linux executables and PTYs are PC-only.
+Both builds compile the common source directly. A change there takes effect after rebuilding each target. The [PC host](kernel/src/os/mod.rs) and [Xbox host](kernel/src/arch/xenon/shell.rs) supply different services. Xbox runs six [bundled PowerPC programs](docs/xbox360.md#native-user-mode) with private address spaces, pipelines and background jobs. Its shell and OpenUI VM still run in the kernel. Linux executables require the PC build.
 
 ## Run the checks
 
