@@ -81,48 +81,12 @@ def rgb24_to_png(raw_rgb: bytes, width: int, height: int, out_png: Path):
 
 
 def build_host_reference(out_dir: Path) -> list[Path]:
-    crate = ROOT / "build/xenon/host-ref"
-    (crate / "src").mkdir(parents=True, exist_ok=True)
-    template = (ROOT / "scripts/xenon-host-ref.rs").read_text()
-    (crate / "src/main.rs").write_text(template.replace("__KUI_ROOT__", str(ROOT)))
-    kver = None
-    for line in (ROOT / "kernel/Cargo.toml").read_text().splitlines():
-        if line.startswith("version ="):
-            kver = line.split('"')[1]
-            break
-    if not kver:
-        raise SystemExit("Missing kernel package version")
-    (crate / "Cargo.toml").write_text(
-        f"""[package]
-name = "kui-xenon-host-ref"
-version = "{kver}"
-edition = "2021"
-
-[workspace]
-
-[dependencies]
-openui-core = {{ path = "{ROOT / 'openui-core'}" }}
-spin = "0.9"
-vte = {{ version = "0.15.0", default-features = false }}
-libm = "0.2"
-"""
-    )
-    env = dict(os.environ, KUI_ROOT=str(ROOT), CARGO_BUILD_JOBS=os.environ.get("CARGO_BUILD_JOBS", "3"))
-    subprocess.run(
-        ["cargo", "build", "--release", "--offline", "--manifest-path", str(crate / "Cargo.toml")],
-        cwd=crate,
-        env=env,
+    result = subprocess.run(
+        ["cargo", "run", "--locked", "--release", "-p", "openui-core",
+         "--example", "xenon-host-ref", "--", str(out_dir)],
+        cwd=ROOT,
         check=True,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    binary = crate / "target/release/kui-xenon-host-ref"
-    result = subprocess.run(
-        [str(binary), str(out_dir)],
-        env=env,
-        check=True,
-        capture_output=True,
         text=True,
     )
     hashes = {}
