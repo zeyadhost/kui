@@ -1177,20 +1177,20 @@ impl KuiOs {
         match target {
             InspectorTarget::Tab(page) => {
                 inspector.page = page;
-                self.shell.control_focus = Some((id, format!("@system-tab-{page}")));
+                self.shell.wm.control_focus = Some((id, format!("@system-tab-{page}")));
             }
             InspectorTarget::Table => {}
             InspectorTarget::Row(key) => {
                 if let Some(list) = inspector.list() {
                     list.selected = Some(key);
                 }
-                self.shell.control_focus = Some((id, TABLE_KEY.into()));
+                self.shell.wm.control_focus = Some((id, TABLE_KEY.into()));
             }
             InspectorTarget::Page(direction) => {
                 if let Some(list) = inspector.list() {
                     list.scroll(direction);
                 }
-                self.shell.control_focus = Some((id, TABLE_KEY.into()));
+                self.shell.wm.control_focus = Some((id, TABLE_KEY.into()));
             }
             InspectorTarget::PlayChord => {
                 self.state.syscall("audio.play", &Value::object_from(vec![

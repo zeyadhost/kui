@@ -17,7 +17,7 @@ use crate::{
 impl KuiOs {
     pub(super) fn active_power_window(&self) -> Option<(usize, power::Action)> {
         let window = self
-            .shell
+            .shell.wm
             .windows
             .iter()
             .rev()

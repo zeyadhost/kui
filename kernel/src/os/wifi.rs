@@ -46,7 +46,7 @@ pub(super) struct Panel {
 
 impl KuiOs {
     pub(super) fn wifi_active(&self) -> bool {
-        self.shell
+        self.shell.wm
             .windows
             .iter()
             .rev()

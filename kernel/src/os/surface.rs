@@ -11,7 +11,7 @@ impl KuiOs {
             if self.shell.menu.is_some() || self.keys.is_some() || self.boot_console.visible() {
                 None
             } else {
-                self.shell
+                self.shell.wm
                     .windows
                     .iter()
                     .rev()
@@ -38,7 +38,7 @@ impl KuiOs {
         let live = surface::windows();
         let compact = self.chrome_style == ChromeStyle::Compact;
         while let Some(window) =
-            self.shell.windows.iter().find(
+            self.shell.wm.windows.iter().find(
                 |w| matches!(w.kind,WindowKind::Surface(pid) if !live.iter().any(|p|p.0==pid)),
             )
         {
@@ -65,7 +65,7 @@ impl KuiOs {
                     pid.0
                 )
             };
-            if let Some(window) = self.shell.windows.iter_mut().find(|w| w.kind == kind) {
+            if let Some(window) = self.shell.wm.windows.iter_mut().find(|w| w.kind == kind) {
                 if window.title != title {
                     window.title = title.clone();
                 }
@@ -104,8 +104,8 @@ impl KuiOs {
             let mut win = self.create_window(kind, &title, rect);
             win.borderless = borderless;
             win.native_canvas = native_canvas;
-            self.shell.windows.push(win);
-            self.shell.prompt_focused = false;
+            self.shell.wm.windows.push(win);
+            self.shell.wm.prompt_focused = false;
         }
     }
 }

@@ -131,7 +131,7 @@ impl Review {
 
 impl KuiOs {
     pub(super) fn review_call(&mut self, id: usize) {
-        let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == id) else {
+        let Some(win) = self.shell.wm.windows.iter_mut().find(|w| w.id == id) else {
             return;
         };
         let Some(call) = win.runtime.take_review() else {
@@ -161,10 +161,10 @@ impl KuiOs {
         win.fit_content = true;
         win.ensure_review_space(self.area);
         self.shell.control_hits = None;
-        self.shell.control_focus = None;
-        self.shell.pressed = None;
-        self.shell.text_focus = None;
-        self.shell.dragging_slider = None;
+        self.shell.wm.control_focus = None;
+        self.shell.wm.pressed = None;
+        self.shell.wm.text_focus = None;
+        self.shell.wm.dragging_slider = None;
         self.shell.text_drag = None;
     }
 
@@ -173,7 +173,7 @@ impl KuiOs {
             return false;
         };
         if !self
-            .shell
+            .shell.wm
             .windows
             .iter()
             .any(|w| w.id == id && w.review.is_some())
@@ -207,7 +207,7 @@ impl KuiOs {
     }
 
     pub(super) fn review_action(&mut self, id: usize, hit: ReviewHit) {
-        let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == id) else {
+        let Some(win) = self.shell.wm.windows.iter_mut().find(|w| w.id == id) else {
             return;
         };
         let Some(review) = win.review.as_mut() else {
@@ -216,8 +216,8 @@ impl KuiOs {
         if win.stream_error.is_some() || review.id != hit.id || review.page != hit.page {
             return;
         }
-        self.shell.pressed = None;
-        self.shell.control_focus = None;
+        self.shell.wm.pressed = None;
+        self.shell.wm.control_focus = None;
         self.shell.control_hits = None;
         match hit.choice {
             Choice::Back => {

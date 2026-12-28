@@ -84,7 +84,7 @@ impl KuiOs {
     }
 
     pub(super) fn installed_window(&self, id: &str) -> Option<usize> {
-        self.shell.windows
+        self.shell.wm.windows
             .iter()
             .find(|win| win.installed_id.as_deref() == Some(id))
             .map(|win| win.id)
@@ -115,7 +115,7 @@ impl KuiOs {
             win.installed_id = Some(id.into());
             win.pinned_name = Some(id.into());
             let window = win.id;
-            self.shell.windows.push(win);
+            self.shell.wm.windows.push(win);
             window
         };
         if let Err(e) = self.load_app_window(window_id, id, &layout) {
@@ -127,7 +127,7 @@ impl KuiOs {
     }
 
     pub(super) fn load_app_window(&mut self, window_id: usize, app_id: &str, layout: &AppLayout) -> Result<(), String> {
-        let Some(win) = self.shell.windows.iter_mut().find(|win| win.id == window_id) else {
+        let Some(win) = self.shell.wm.windows.iter_mut().find(|win| win.id == window_id) else {
             return Err("App window closed".into());
         };
         win.title = layout.title().into();
@@ -187,7 +187,7 @@ impl KuiOs {
     }
 
     pub(super) fn save_app_settings(&mut self, window: usize) {
-        let Some(win) = self.shell.windows.iter().find(|win| win.id == window) else {
+        let Some(win) = self.shell.wm.windows.iter().find(|win| win.id == window) else {
             return;
         };
         let Some(id) = win.installed_id.clone() else {

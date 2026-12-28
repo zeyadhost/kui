@@ -239,9 +239,9 @@ impl KuiOs {
         pointed: bool,
     ) -> WindowView {
         // Do not let a palette supplied by the same reply hide native consent.
-        let trusted = self.shell.windows[index].review.is_some() || matches!(self.shell.windows[index].kind, WindowKind::Wat | WindowKind::Reddit | WindowKind::Desk(_));
+        let trusted = self.shell.wm.windows[index].review.is_some() || matches!(self.shell.wm.windows[index].kind, WindowKind::Wat | WindowKind::Reddit | WindowKind::Desk(_));
         #[cfg(feature = "lab-https")]
-        let trusted = trusted || self.shell.windows[index].kind == WindowKind::Wifi;
+        let trusted = trusted || self.shell.wm.windows[index].kind == WindowKind::Wifi;
         let base = if trusted {
             Win95Palette::default()
         } else {
@@ -251,9 +251,9 @@ impl KuiOs {
         let controls = ControlStyle::new(style, base);
         let p = controls.palette;
         let chrome_p = style.palette(base);
-        let win = &self.shell.windows[index];
+        let win = &self.shell.wm.windows[index];
         let id = win.id;
-        let press = self.shell.pressed
+        let press = self.shell.wm.pressed
             .filter(|(w, _, _)| *w == id && pointed)
             .map(|(_, x, y)| (x, y));
         let borderless_surface = win.borderless && matches!(win.kind, WindowKind::Surface(_));
@@ -298,7 +298,7 @@ impl KuiOs {
         let status = chrome.statusbar;
         let status_button_h = if controls.is_compact() { 18 } else { 16 };
         let pointer = pointed.then_some((mouse.x, mouse.y));
-        let focus = self.shell.control_focus.as_ref()
+        let focus = self.shell.wm.control_focus.as_ref()
             .filter(|(window, _)| *window == id && active && self.shell.menu.is_none())
             .map(|(_, key)| key.as_str());
         let mut native = NativeControls {
@@ -325,8 +325,8 @@ impl KuiOs {
             WindowKind::Wifi => self.wifi.draw(fb, chrome.body, &mut native, active),
             WindowKind::Desk(tool) => {
                 let app = &mut self.desks[tool.slot()];
-                app.draw(fb, chrome.body, &mut native, active, &mut self.shell.windows[index]);
-                if let Some(review) = &self.shell.windows[index].review {
+                app.draw(fb, chrome.body, &mut native, active, &mut self.shell.wm.windows[index]);
+                if let Some(review) = &self.shell.wm.windows[index].review {
                     native.hits.clear();
                     let h = super::mutations::HEIGHT;
                     let panel = Rect::new(chrome.body.x, chrome.body.y + chrome.body.h - h, chrome.body.w, h);
@@ -348,7 +348,7 @@ impl KuiOs {
                     teal: (controls.is_compact() && base == Win95Palette::default()).then_some(p.face),
                     focused: active && self.shell.menu.is_none(),
                     pointer: pointed.then_some(mouse),
-                    press: self.shell.pressed
+                    press: self.shell.wm.pressed
                         .filter(|(window, _, _)| *window == id && mouse.left)
                         .map(|(_, x, y)| (x, y)),
                     wheel: if active && self.shell.menu.is_none() { wheel } else { 0 },
@@ -520,24 +520,24 @@ impl KuiOs {
                 let result = if partial {
                     Ok(None)
                 } else {
-                    self.shell.windows[index].evaluate(&mut self.state).map(|r| r.root)
+                    self.shell.wm.windows[index].evaluate(&mut self.state).map(|r| r.root)
                 };
                 if let Ok(Some(root)) = &result {
-                    let win = &self.shell.windows[index];
+                    let win = &self.shell.wm.windows[index];
                     if win.fit_content && !streaming && win.restore_rect.is_none() {
                         let height = estimate_height(root, body.w, fb.text_face()) + win.rect.h - body.h + 4;
                         let minimum = if reviewing { super::mutations::MIN_HEIGHT } else { 96 };
                         let fitted = Rect::new(win.rect.x, win.rect.y, win.rect.w, height.max(minimum));
-                        self.shell.windows[index].rect = if win.auto_place {
+                        self.shell.wm.windows[index].rect = if win.auto_place {
                             self.place_app(fitted)
                         } else {
                             self.fit_rect(fitted)
                         };
-                        self.shell.windows[index].fit_content = false;
+                        self.shell.wm.windows[index].fit_content = false;
                     }
                 }
                 let root = if partial {
-                    self.shell.windows[index].stream_root.as_ref()
+                    self.shell.wm.windows[index].stream_root.as_ref()
                 } else {
                     result.as_ref().ok().and_then(Option::as_ref)
                 };
@@ -552,10 +552,10 @@ impl KuiOs {
                         // Never resolve a Canvas by name in a failed preview,
                         // even if another program later replaces the module.
                         modules: (!partial).then_some(&mut self.state.modules),
-                        active_tabs: &self.shell.active_tabs,
+                        active_tabs: &self.shell.wm.active_tabs,
                         ticks: pic_pit::ticks() as u32,
                         window_id: id,
-                        focused_text: self.shell.text_focus.as_ref()
+                        focused_text: self.shell.wm.text_focus.as_ref()
                             .filter(|(window, _)| *window == id && active && self.shell.menu.is_none())
                             .map(|(_, name)| (name.as_str(), &self.shell.text_edit)),
                     };
@@ -576,7 +576,7 @@ impl KuiOs {
                     native.hits.clear();
                 }
                 let mut review_hint = None;
-                if let Some(review) = &self.shell.windows[index].review {
+                if let Some(review) = &self.shell.wm.windows[index].review {
                     // Only native review controls receive input while the tree is a preview.
                     native.hits.clear();
                     fb.set_clip(Some(chrome.body));
@@ -651,7 +651,7 @@ impl KuiOs {
                         (classic_button.x - status.x - 4).max(40)
                     };
                     let pane = Rect::new(status.x, status.y, text_width, status.h);
-                    let notice = self.shell.windows[index].runtime.tool_notice();
+                    let notice = self.shell.wm.windows[index].runtime.tool_notice();
                     let label = if let Some(notice) = notice.as_deref() {
                         notice
                     } else if streaming {
@@ -827,7 +827,7 @@ impl KuiOs {
             Rect::new(x0 + 48, y, w - 48, 25)
         };
         let mut state = controls.input.state(fb, input, "@input", false);
-        let editing = active && self.shell.prompt_focused
+        let editing = active && self.shell.wm.prompt_focused
             && (!style.is_compact() || self.shell.menu.is_none());
         state.focused |= editing;
         style.field(fb, input, state);
@@ -892,9 +892,9 @@ impl KuiOs {
         let open = self.shell.menu.is_some();
         let over_start = start.contains(m.x, m.y);
         if down && compact {
-            self.shell.pressed_start = over_start;
+            self.shell.wm.pressed_start = over_start;
         }
-        let held = compact && self.shell.pressed_start && m.left && over_start;
+        let held = compact && self.shell.wm.pressed_start && m.left && over_start;
         style.draw_task_button(fb, start, &p, open && !compact, !m.left && over_start, held || (compact && open));
         let offset = i32::from(open || held);
         let start_y = start.y + (start.h - CHAR_H) / 2 + offset;
@@ -939,7 +939,7 @@ impl KuiOs {
             style.draw_inset(fb, pane, &p);
             pane_label(fb, pane, &format!("{}: {}", widget.label(), widget.value), &p);
         }
-        let mut ids: Vec<_> = self.shell.windows.iter().map(|w| w.id).collect();
+        let mut ids: Vec<_> = self.shell.wm.windows.iter().map(|w| w.id).collect();
         ids.sort_unstable();
         let active = self.active_id();
         let n = ids.len().max(1) as i64;
@@ -952,12 +952,12 @@ impl KuiOs {
             if r.w == 0 {
                 break;
             }
-            let Some(win) = self.shell.windows.iter().find(|w| w.id == id) else {
+            let Some(win) = self.shell.wm.windows.iter().find(|w| w.id == id) else {
                 continue;
             };
             let selected = active == Some(id);
             let over = r.contains(m.x, m.y);
-            let held = m.left && over && self.shell.pressed_task == Some(id);
+            let held = m.left && over && self.shell.wm.pressed_task == Some(id);
             style.draw_task_button(fb, r, &p, selected, over && !m.left, held);
             if selected && !compact {
                 for yy in (r.y + 3..r.y + r.h - 3).step_by(2) {
@@ -994,11 +994,11 @@ impl KuiOs {
                 );
             }
             if down && over {
-                self.shell.pressed_task = Some(id);
+                self.shell.wm.pressed_task = Some(id);
                 self.shell.menu = None;
-            } else if up && over && self.shell.pressed_task == Some(id) {
+            } else if up && over && self.shell.wm.pressed_task == Some(id) {
                 if selected {
-                    self.minimize(id);
+                    self.shell.wm.minimize(id);
                 } else {
                     self.focus(id);
                 }
@@ -1006,13 +1006,13 @@ impl KuiOs {
             }
         }
         if up {
-            self.shell.pressed_task = None;
+            self.shell.wm.pressed_task = None;
         }
         self.draw_tray(fb, tray, m, down, battery, &p);
         if watch_clicked {
             self.open_installed_app(WATCH_ID);
         }
-        if compact && up && core::mem::take(&mut self.shell.pressed_start) {
+        if compact && up && core::mem::take(&mut self.shell.wm.pressed_start) {
             if over_start {
                 self.toggle_start_pointer();
             }

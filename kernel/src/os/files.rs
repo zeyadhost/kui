@@ -56,13 +56,13 @@ impl KuiOs {
         });
         win.runtime.set_var("@filter", Value::Str(filter));
         let window = win.id;
-        self.shell.windows.push(win);
+        self.shell.wm.windows.push(win);
         self.focus(window);
         self.filter_viewer(window, false);
     }
 
     pub(super) fn filter_viewer(&mut self, window: usize, toggle: bool) {
-        let Some(win) = self.shell.windows.iter_mut().find(|w| w.id == window) else {
+        let Some(win) = self.shell.wm.windows.iter_mut().find(|w| w.id == window) else {
             return;
         };
         let WindowKind::Viewer(id) = win.kind else {
@@ -140,7 +140,7 @@ impl KuiOs {
     }
     pub(super) fn file_action(&mut self, window: usize, target: Target) {
         let Some(kind) = self
-            .shell
+            .shell.wm
             .windows
             .iter()
             .find(|w| w.id == window)
@@ -188,7 +188,7 @@ impl KuiOs {
                 Ok(id) => {
                     self.close(window);
                     if let Some(w) = self
-                        .shell
+                        .shell.wm
                         .windows
                         .iter()
                         .find(|w| w.kind == WindowKind::Viewer(id))
@@ -219,7 +219,7 @@ impl KuiOs {
             (WindowKind::Viewer(_), Target::Toggle) => self.filter_viewer(window, true),
             (WindowKind::Viewer(_), Target::Page(delta)) => {
                 if let Some(v) = self
-                    .shell
+                    .shell.wm
                     .windows
                     .iter_mut()
                     .find(|w| w.id == window)
@@ -467,7 +467,7 @@ impl KuiOs {
         );
         let editing = self.shell.menu.is_none()
             && self
-                .shell
+                .shell.wm
                 .text_focus
                 .as_ref()
                 .is_some_and(|(i, _)| *i == win.id)

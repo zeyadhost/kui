@@ -130,10 +130,7 @@ pub fn drag(mouse: (i32, i32), offset: (i32, i32), min: (i32, i32), max: (i32, i
             return (x, y);
         }
     }
-    (
-        (mouse.0 + offset.0).clamp(min.0, max.0),
-        (mouse.1 + offset.1).clamp(min.1, max.1),
-    )
+    crate::ui::wm::constrain(mouse, offset, min, max)
 }
 
 pub fn compose(screen: Rect, mx: i32, my: i32, windows: &[Rect]) -> Option<Scene> {

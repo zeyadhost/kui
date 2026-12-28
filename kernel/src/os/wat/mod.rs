@@ -298,7 +298,7 @@ impl KuiOs {
                         "Command completed. Could not save the field guide."
                     });
                     // Closing the card does not cancel an already approved command.
-                    if !self.shell.windows.iter().any(|w| w.kind == WindowKind::Wat) {
+                    if !self.shell.wm.windows.iter().any(|w| w.kind == WindowKind::Wat) {
                         self.wat = None;
                     }
                 }
@@ -306,7 +306,7 @@ impl KuiOs {
         }
         if let Some(failure) = self.terminal.take_wat() {
             if let Some(id) = self
-                .shell
+                .shell.wm
                 .windows
                 .iter()
                 .find(|w| w.kind == WindowKind::Wat)
@@ -325,7 +325,7 @@ impl KuiOs {
 
     pub(super) fn wat_key(&mut self, key: KeyEvent) -> bool {
         let Some(id) = self.active_id().filter(|id| {
-            self.shell
+            self.shell.wm
                 .windows
                 .iter()
                 .any(|w| w.id == *id && w.kind == WindowKind::Wat)
@@ -352,7 +352,7 @@ impl KuiOs {
     pub(super) fn wat_action(&mut self, id: usize, a: Action) {
         if self.active_id() != Some(id)
             || !self
-                .shell
+                .shell.wm
                 .windows
                 .iter()
                 .any(|w| w.id == id && w.kind == WindowKind::Wat)

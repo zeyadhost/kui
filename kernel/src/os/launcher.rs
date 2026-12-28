@@ -224,7 +224,7 @@ impl MenuState {
 
 impl KuiOs {
     pub(super) fn toggle_start(&mut self) {
-        self.shell.pressed_start = false;
+        self.shell.wm.pressed_start = false;
         self.shell.menu = self
             .shell
             .menu
