@@ -252,7 +252,7 @@ fn make_live_hw(
     wifi_text: &str,
     wifi_ready: bool,
 ) -> ShellHardware {
-    let (used_bytes, cap_bytes) = mm::heap_stats_bytes();
+    let (used_bytes, cap_bytes) = crate::heap::stats_bytes();
     let secs = now_ms / 1000;
     let clock = format!("{:02}:{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60, secs % 60);
     let mut drivers = vec![

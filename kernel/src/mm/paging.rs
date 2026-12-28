@@ -417,7 +417,7 @@ pub(crate) unsafe fn free_user_space(root: u64) {
 
 #[cfg(feature = "selftest")]
 pub(crate) fn selftest() -> bool {
-    super::allocator::stress();
+    crate::heap::stress();
     let baseline = pmm::stats();
     let root = create_user_address_space().unwrap();
     let va = 1u64 << 32;

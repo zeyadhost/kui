@@ -15,3 +15,8 @@ pub(crate) mod worker;
 
 #[cfg(target_arch = "powerpc64")]
 pub mod xenon;
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) use gdt_idt::without_interrupts;
+#[cfg(target_arch = "powerpc64")]
+pub(crate) use xenon::mm::without_interrupts;

@@ -17,6 +17,7 @@ macro_rules! gpu_trace {
 }
 
 mod arch;
+mod heap;
 mod input;
 #[cfg_attr(target_arch = "powerpc64", allow(dead_code))]
 mod gfx;
