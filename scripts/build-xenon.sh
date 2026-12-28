@@ -20,6 +20,9 @@ done
 
 mkdir -p "$OUT_DIR"
 
+clang --target=powerpc64-unknown-linux-gnu -c userspace/xenon/upper.S -o "$OUT_DIR/upper.o"
+ld.lld -m elf64ppc -z max-page-size=4096 -T userspace/xenon/link.ld "$OUT_DIR/upper.o" -o "$OUT_DIR/upper.elf"
+
 echo "==> Assembling Xenon PowerPC64 entry stub..."
 clang --target=powerpc64-unknown-linux-gnu -c kernel/src/arch/xenon/entry.S -o "$ENTRY_OBJ"
 

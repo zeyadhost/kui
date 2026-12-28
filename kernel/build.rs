@@ -1,5 +1,10 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("powerpc64") {
+        println!("cargo:rerun-if-changed=src/arch/xenon/entry.S");
+        println!("cargo:rerun-if-changed=src/arch/xenon/user/transition.S");
+        println!("cargo:rerun-if-changed=linker-xenon.ld");
+    }
     if std::env::var_os("CARGO_FEATURE_LAB_HTTPS").is_some() {
         let dir = std::path::Path::new("../build/lab-tls")
             .canonicalize()

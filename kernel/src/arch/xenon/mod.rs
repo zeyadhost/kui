@@ -17,6 +17,7 @@ pub mod usb_desc;
 mod usb_browser;
 mod usb_disk;
 pub mod usb_hid;
+mod user;
 mod wifi;
 mod wifi_net;
 mod wpa2;
@@ -352,6 +353,7 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
             }
         }
     }
+    user::init(xenon_hw, !xell_handoff || parsed_fdt.is_some_and(|d| d.has_bootarg("usertest")));
     sound::init(xenon_hw);
     let mut scanout = xenos::XenosScanout::probe(xenon_hw, xell_handoff);
     let fb_mode = scanout.mode();

@@ -18,6 +18,9 @@ macro_rules! gpu_trace {
 
 mod arch;
 mod heap;
+#[cfg(target_arch = "powerpc64")]
+#[allow(dead_code)]
+mod pty;
 mod input;
 #[cfg_attr(target_arch = "powerpc64", allow(dead_code))]
 mod vm_tasks;

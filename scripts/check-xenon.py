@@ -146,9 +146,13 @@ def run_qemu(elf_path: Path):
     qemu_tmp.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="kui-xenon-qemu-", dir=qemu_tmp) as d:
         tmp = Path(d) / "mem"
+        # A board supplies the 970 decrementer. Direct ELF entry bypasses ROM.
+        rom = Path(d) / "blank.bin"
+        rom.write_bytes(bytes(1 << 20))
         cmd = [
             qemu,
-            "-machine", "none",
+            "-machine", "mac99",
+            "-bios", str(rom),
             "-cpu", "970",
             "-m", "256M",
             "-smp", "1",
@@ -293,9 +297,10 @@ def run_xenon(elf_path: Path, mode: str, lab: Path, capture_png: Path, av_pack: 
             b"Launching ELF...",
             b"KUI-XELL-HANDOFF-PASS",
             b"KUI-SE98-MODULE-PASS",
+            b"KUI-USER-PTY-PASS",
         ]
     else:
-        stages += [b"KUI-DIRECT-ELF-ONLY"]
+        stages += [b"KUI-DIRECT-ELF-ONLY", b"KUI-USER-PTY-PASS"]
     stages += [
         b"KUI-XENOS-FB-PASS",
         b"KUI-DESKTOP-PASS",
@@ -322,7 +327,7 @@ def run_xenon(elf_path: Path, mode: str, lab: Path, capture_png: Path, av_pack: 
         if loader:
             with disk.open("wb") as blank:
                 blank.truncate(8 << 20)
-            make_dvd(iso, boot_files(guest))
+            make_dvd(iso, boot_files(guest), user_test=True)
         cfg.write_text(f"""[SMC]
 PowerOnType = 18
 AvPackType = {av_pack}

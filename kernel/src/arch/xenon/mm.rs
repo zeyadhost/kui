@@ -6,8 +6,8 @@
 
 use crate::heap;
 
-// entry.S clears MSR[EE], parks secondary threads and never enables
-// external interrupts. Revisit this boundary before enabling preemption.
+// Only user mode runs with MSR[EE] set. Exceptions restore the kernel
+// with interrupts disabled before any allocator access on CPU 0.
 #[inline(always)]
 pub(crate) fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
     f()

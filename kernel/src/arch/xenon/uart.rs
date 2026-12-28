@@ -11,7 +11,7 @@ const UART_TX_READY: u32 = 0x0200_0000;
 const TX_SPIN_LIMIT: u32 = 2_000_000;
 
 /// Returns `true` when the Xenon SMC UART status register responds as ready.
-/// On QEMU `-machine none` unmapped reads return `0`, so this cleanly returns `false`.
+/// On QEMU mac99 unmapped reads lack the ready bit, so this cleanly returns `false`.
 static AVAILABLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 pub fn present() -> bool {
