@@ -20,6 +20,15 @@ done
 
 mkdir -p "$OUT_DIR"
 
+echo "==> Building bundled Xenon userspace programs..."
+for program in upper say count show save copy; do
+    clang --target=powerpc64-unknown-linux-gnu -mcpu=970 -mabi=elfv2 -msoft-float -mno-altivec -mno-vsx \
+        -ffreestanding -fno-pic -fno-stack-protector -Os -Wall -Werror \
+        -c "userspace/xenon/$program.c" -o "$OUT_DIR/$program.o"
+    ld.lld -m elf64ppc -z max-page-size=4096 -T userspace/xenon/link.ld \
+        "$OUT_DIR/$program.o" -o "$OUT_DIR/$program.elf"
+done
+
 echo "==> Assembling Xenon PowerPC64 entry stub..."
 clang --target=powerpc64-unknown-linux-gnu -c kernel/src/arch/xenon/entry.S -o "$ENTRY_OBJ"
 

@@ -498,7 +498,9 @@ fn ipv4_and_url_parsers_strict() {
     assert_eq!(u.port, 8080);
     assert_eq!(u.path, "/api/openui");
     assert_eq!(u.host_header, "192.168.1.42:8080");
-    assert!(String::from_utf8(http::build_http_get(&u)).unwrap().contains("Host: 192.168.1.42:8080\r\n"));
+    let request = String::from_utf8(http::build_http_get(&u)).unwrap();
+    assert!(request.contains("Host: 192.168.1.42:8080\r\n"));
+    assert!(request.contains(concat!("User-Agent: kui-xbox/", env!("CARGO_PKG_VERSION"), "\r\n")));
 
     let u2 = http::parse_http_url("http://openui.example/hello").unwrap();
     assert_eq!(u2.ip_literal, None);

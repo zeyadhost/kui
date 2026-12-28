@@ -77,8 +77,8 @@ pub fn parse_http_url(url: &str) -> Result<HttpUrl, &'static str> {
 
 pub fn build_http_get(u: &HttpUrl) -> Vec<u8> {
     let req = alloc::format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: kui-xbox/0.4\r\nAccept: */*\r\nAccept-Encoding: identity\r\n\r\n",
-        u.path, u.host_header
+        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: kui-xbox/{}\r\nAccept: */*\r\nAccept-Encoding: identity\r\n\r\n",
+        u.path, u.host_header, env!("CARGO_PKG_VERSION")
     );
     req.into_bytes()
 }

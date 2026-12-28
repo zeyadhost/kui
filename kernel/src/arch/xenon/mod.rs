@@ -17,6 +17,7 @@ pub mod usb_desc;
 mod usb_browser;
 mod usb_disk;
 pub mod usb_hid;
+mod user;
 mod wifi;
 mod wifi_net;
 mod wpa2;
@@ -25,7 +26,6 @@ pub mod xenos;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
-use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use core::ptr;
 use core::sync::atomic::Ordering;
@@ -75,39 +75,26 @@ fn panic(info: &PanicInfo) -> ! {
     park_forever();
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100_0000_01b3);
-    }
-    h
-}
-
-fn write_rgb_bytes(dst: *mut u8, pixels: &[u32]) {
-    for (i, &c) in pixels.iter().enumerate() {
-        unsafe {
-            dst.add(i * 3).write_volatile(((c >> 16) & 0xFF) as u8);
-            dst.add(i * 3 + 1).write_volatile(((c >> 8) & 0xFF) as u8);
-            dst.add(i * 3 + 2).write_volatile((c & 0xFF) as u8);
+fn write_rgb_bytes(dst: *mut u8, pixels: &[u32]) -> u64 {
+    // Hash the same endian-independent RGB24 bytes we export to QMP.
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for (i, &pixel) in pixels.iter().enumerate() {
+        for (j, &byte) in pixel.to_be_bytes()[1..].iter().enumerate() {
+            unsafe { dst.add(i * 3 + j).write_volatile(byte); }
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
         }
     }
+    hash
 }
 
 fn run_qemu_reference(style: ChromeStyle, xenon_hw: bool, scanout: &mut xenos::XenosScanout) {
     let frames = shell::reference_script(REF_W as i32, REF_H as i32, style);
-    assert_eq!(frames.len(), 6);
+    assert_eq!(frames.len(), 7);
     for (i, frame) in frames.iter().enumerate() {
         assert_eq!(frame.len(), REF_W * REF_H);
-        // Hash canonical RGB bytes (endian-independent), not native u32 bytes.
-        let mut rgb_hash_buf = Vec::new();
-        for &c in frame {
-            rgb_hash_buf.extend_from_slice(&[((c >> 16) & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, (c & 0xFF) as u8]);
-        }
-        let hash = fnv1a64(&rgb_hash_buf);
-        crate::xenon_println!("KUI-REF-HASH {i} {hash:016x}");
         let dst = unsafe { QEMU_RGB_ADDR.add(i * REF_W * REF_H * 3) };
-        write_rgb_bytes(dst, frame);
+        let hash = write_rgb_bytes(dst, frame);
+        crate::xenon_println!("KUI-REF-HASH {i} {hash:016x}");
         // Also exercise Xenos scanout tiling + readback on this desktop.
         scanout.present(Some(frame), None);
         let px = scanout.read_pixel(20, 20);
@@ -323,7 +310,7 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
     if !xenon_hw {
         write_qemu_status(*b"BOOT", 0);
     }
-    crate::xenon_println!("\n[kui-xenon] kui 0.4.0 PowerPC64 BE kernel");
+    crate::xenon_println!("\n[kui-xenon] kui {} PowerPC64 BE kernel", env!("CARGO_PKG_VERSION"));
     if xell_handoff {
         crate::xenon_println!("KUI-XELL-HANDOFF-PASS");
     } else if dtb == 0 && entry == 0 {
@@ -352,6 +339,7 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
             }
         }
     }
+    user::init(xenon_hw, !xell_handoff || parsed_fdt.is_some_and(|d| d.has_bootarg("usertest")));
     sound::init(xenon_hw);
     let mut scanout = xenos::XenosScanout::probe(xenon_hw, xell_handoff);
     let fb_mode = scanout.mode();
@@ -400,7 +388,7 @@ pub extern "C" fn xenon_main(dtb: usize, entry: usize) -> ! {
     let mut fb = Framebuffer::offscreen(fb_mode.width, fb_mode.height);
     fb.clear(0);
     let mut console = BootConsole::new(&fb);
-    console.push(&mut fb, "kui 0.4.0 powerpc64-be desktop", None);
+    console.push(&mut fb, concat!("kui ", env!("CARGO_PKG_VERSION"), " powerpc64-be desktop"), None);
     if let Some(regs) = scanout.registers {
         let line = format!(
             "plane: base={:#x} end={}x{} pitch={} viewport={:#x}",

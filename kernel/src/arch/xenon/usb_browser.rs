@@ -35,6 +35,44 @@ impl Browser {
         self.confirmation = None;
     }
 
+    pub(super) fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
+        let path = resolve(&self.cwd, path)?;
+        let media = self
+            .media
+            .as_deref_mut()
+            .ok_or("No USB disk detected at boot")?;
+        if self.data {
+            Volume::mount(&mut Data::open(media, false)?)?.read_file(&path)
+        } else {
+            Volume::mount(media)?.read_file(&path)
+        }
+    }
+
+    fn writable_root(&mut self) -> Result<&mut (dyn Media + 'static)> {
+        if !self.data || self.cwd != "/" {
+            return Err("Read-only disk");
+        }
+        self.media
+            .as_deref_mut()
+            .ok_or("No USB disk detected at boot")
+    }
+
+    pub(super) fn check_create(&mut self, name: &str) -> Result<()> {
+        Data::open(self.writable_root()?, false)?.plan(name, Action::Create)?;
+        Ok(())
+    }
+
+    pub(super) fn create_file(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        let media = self.writable_root()?;
+        let plan = Data::open(media, false)?.plan(name, Action::Write(bytes))?;
+        // Another process or the terminal may have created this name or
+        // its DOS alias since open. Never approve a replacement here.
+        if plan.confirmation.is_some() {
+            return Err("File already exists");
+        }
+        plan.commit(media)
+    }
+
     pub fn command(&mut self, command: &str, cols: usize, output: &mut Vec<String>) -> Result<()> {
         let pending = self.confirmation.take();
         let (op, arg) = command.split_once(' ').unwrap_or((command, ""));

@@ -22,11 +22,47 @@ The USB and DVD images include `artwork.zip` with the [SE98 licence](../assets/i
 - **System inspector tabs:** General (live RAM, CPUs, timer, audio, heap graph), Processes (thread model + open windows), Network (link + USB status), Hardware (Xenos mode, addresses, boot path, on-screen control help), Widgets (quick-launch buttons), Clock (timebase clock + UTC offset buttons).
 - **Power menu:** Start → Power → *Shut down* / *Restart* confirmation dialogs (or `Y` to confirm, matching the dialog hint) send SMC power-off (`0x82, 0x01`) or SMC warm-reset (`0x82, 0x04, 0x30`) commands to the console's System Management Controller. *Restart desktop* restarts the desktop shell without rebooting hardware.
 
-### What does not run natively on PowerPC (by design)
+### Native user mode
+
+Try `say hello | upper` in Terminal. It prints `HELLO`. Run `upper` alone to convert one line of input. In a pipeline it converts ASCII letters until EOF. Double quotes keep spaces and operators in a single argument.
+
+| Program | What it does |
+| --- | --- |
+| `say text` | Writes the text and a newline. |
+| `upper` | Converts lowercase ASCII to uppercase. |
+| `copy` | Copies input to output until EOF. |
+| `count 100` | Prints the numbers 1 through 100. The limit is 10,000. |
+| `show "notes.txt"` | Reads a snapshot from the selected FAT32 volume. |
+| `say hello \| save "notes.txt"` | Creates a new file at the root of the selected KUI_DATA disk. |
+
+Select the writable disk with `use data` first. Both file commands run in the foreground and handle up to 64 KiB per file. Only a successful close commits the buffered output through the FAT32 journal. An existing name, a failed producer or cancellation before close leaves the destination untouched.
+
+Start a background job with `copy &`. Use `jobs` to see its number. Replace `N` in `fg N` to bring it to the foreground, `wait N` to see its exit status or `kill N` to cancel the whole pipeline. The shell remembers the last 32 background completions. Ctrl-D sends EOF. Ctrl-C or Escape cancels the foreground job. Closing Terminal releases all jobs. Program input stays out of shell history.
+
+The [build](../scripts/build-xenon.sh) links the [six programs](../userspace/xenon/) as separate executables with a [common linker script](../userspace/xenon/link.ld). The kernel carries their ELF images. On launch, the [loader](../kernel/src/arch/xenon/user/image.rs) validates a static big-endian PPC64 ELFv2 executable, copies its load segments and zeroes the rest. It rejects dynamic linking, shared pages between segments, writable executable pages, and entries outside file-backed code.
+
+Each process owns a 1 MiB address range starting at `0x10000000`, a 64 KiB stack at the top, an unmapped guard page below it and a 256 KiB hashed page table. [Entry and exception handling](../kernel/src/arch/xenon/user/transition.S) switches between the real-mode kernel and translated problem state on CPU 0. Each address space gets a fresh virtual segment ID. Traps save all integer registers on return to the kernel. Floating point and vector instructions are disabled in user mode.
+
+The [dispatcher](../kernel/src/arch/xenon/user/mod.rs) starts with a 16-byte-aligned stack in r1, the address of a NUL-terminated argument in r3, its byte length in r4 and the entry address in r12. Programs use `sc` with the call number in r0 and arguments in r3–r5. The result is in r3. A set CR0.SO indicates a positive errno in r3.
+
+| Call | Arguments and behavior |
+| --- | --- |
+| 1 exit | Status |
+| 3 read | fd 0 or a file descriptor, destination, length. A canonical read waits for a line or EOF. |
+| 4 write | fd 1, 2 or a file descriptor, source, length. Each read or write transfers at most 4096 bytes. |
+| 5 open | NUL-terminated path (up to 1,024 bytes), flags. Use 0 for read or 0xc1 for exclusive creation. Returns fd 3–10. |
+| 6 close | File descriptor. Discards the handle even if committing the file fails. |
+| 20 getpid | Returns the process ID. |
+| 54 ioctl | fd 0–2, `0x40087468`, destination for four big-endian u16 values giving rows, columns, pixel width and pixel height. |
+
+The [scheduler](../kernel/src/arch/xenon/user/scheduler.rs) rotates between runnable jobs and their pipeline stages on CPU 0. Up to six processes can run at once. Each stage yields on a system call, timer tick, exit or fault. The [shell](../kernel/src/arch/xenon/shell/jobs.rs) handles up to eight dispatches per poll. It shares [PTYs](../kernel/src/pty.rs), [pipes](../kernel/src/pipe.rs) and [stream I/O](../userspace/stream.h) with x86. Process launch, wait and cancellation are shell operations. There is no fork or Linux ABI on Xenon.
+
+**Trust boundary.** Only bundled programs can run. The Xenon interpreter used in the lab allows a text-page store and a privileged MSR read. Direct ELF boot also leaves the timebase stopped. XeLL enables the timer. QEMU enforces the tested page and instruction restrictions. Physical console behavior has not been verified. Do not treat this as a sandbox for external binaries.
+
+### What does not run natively on PowerPC
 
 - **x86-64 Linux ELF userland binaries** (`busybox`, the graphical Files client, X11/Emacs userland, `linux-demo.elf`) cannot execute natively on a PowerPC CPU. Those desktop icons/menu entries exist to preserve 1:1 desktop parity, and open an honest native information window when clicked. Native OpenUI apps and the PowerPC terminal do not depend on them.
 - **x86 PC hardware drivers** (PCIe xHCI on PC, PS/2, SATA/AHCI PC, Wi-Fi 8260, AC'97/HDA) are gated to `x86_64`. PowerPC uses its own Xenon-specific modules under `kernel/src/arch/xenon/`.
-- **Ring-3 multitasking on PowerPC** is not in this milestone; the desktop shell and OpenUI VM run in Ring 0 on hardware thread 0 with external interrupts disabled (`MSR[EE] = 0`) and polled USB I/O.
 
 ## Hardware support on PowerPC64 Xenon
 
@@ -101,8 +137,8 @@ The USB and DVD images include `artwork.zip` with the [SE98 licence](../assets/i
     - `A` = left click, `X` = right click, `B` or `Back` = `Esc`, `Y` = Run dialog
     - D-pad = arrow keys, `Start` = Start menu
 - **Sound (`sound.rs`):** non-blocking square-wave synthesizer on Xbox 360's 48 kHz s16 stereo audio DMA ring (`0xEA001600`, 64 KiB PCM ring and 32 descriptors placed in `.bss` below the 32 MiB audio DMA limit). Plays `Synth` piano keys, `audio.play` syscalls, and `Play Chord` (3-voice triad) with four voice mixing, and never blocks the UI waiting for ring space. Speaker mute toggle in the taskbar tray works.
-- **SMC UART (`uart.rs`):** bounded-timeout serial logging at `0xEA001014`/`0xEA001018` with `eieio`/`sync` barriers and full per-character budget so real 115200-baud timing never drops characters; cleanly disabled when UART status is absent (e.g. QEMU `-machine none`).
-- **Diagnostics & verification signals:** prints stage markers on SMC UART (`KUI-XELL-HANDOFF-PASS`, `KUI-XENOS-FB-PASS`, `KUI-DESKTOP-PASS`, `KUI-TEST-PASS`) after verifying scanout readback and the taskbar landmark pixel. On QEMU `-machine none` it runs a deterministic 6-checkpoint interactive script and writes RGB24 frames + `PASS` mailbox status for external verification.
+- **SMC UART (`uart.rs`):** bounded-timeout serial logging at `0xEA001014`/`0xEA001018` with `eieio`/`sync` barriers and full per-character budget so real 115200-baud timing never drops characters; cleanly disabled when UART status is absent (e.g. QEMU `-machine mac99`).
+- **Diagnostics & verification signals:** prints stage markers on SMC UART (`KUI-XELL-HANDOFF-PASS`, `KUI-XENOS-FB-PASS`, `KUI-DESKTOP-PASS`, `KUI-TEST-PASS`) after verifying scanout readback and the taskbar landmark pixel. On QEMU `-machine mac99` it runs six shared desktop checkpoints and one native Terminal checkpoint and writes RGB24 frames + `PASS` mailbox status for external verification.
 
 ## Build
 
@@ -127,15 +163,19 @@ make check-xenon-all   # QEMU PowerPC + Xenon direct ELF + XeLL-Reloaded 0.993 i
 make check             # runs all workspace unit tests including openui-core/tests/xenon.rs
 ```
 
+The [guest checks](../kernel/src/arch/xenon/user/check.rs) interleave processes at identical virtual addresses, verify separate PTYs, fault on kernel and guard-page reads, and check bad syscall buffers, EOF, Ctrl-C and window size. QEMU also checks code writes, execution on the stack, privileged instructions and repeated preemption. Direct ELF runs the checks automatically. The XeLL test disc adds `usertest` to the kernel command line and checks preemption. Packaged media omit this argument. The [job tests](../kernel/src/arch/xenon/user/check/jobs.rs) exercise a 10,000-line pipeline alongside a blocked job, cancellation and file operations on a disposable FAT32 image. Run host tests with `cargo test --locked -p openui-core --test xenon_user --test xenon_files --test xenon_pipeline`.
+
 With the local Xenon/XeLL lab (`~/kui-artifacts/xell-lab`), `python3 scripts/check-xenon.py --mode all` verifies:
 
-1. **QEMU PowerPC 970 (`-machine none`, 970 CPU)** runs the shared `shell::reference_script`:
+1. **QEMU PowerPC 970 (`-machine mac99`, direct ELF entry with a blank ROM and a working decrementer)** runs the shared `shell::reference_script`:
    - Checkpoint 0: default desktop settle.
    - Checkpoint 1: Start menu opened via a simulated mouse click on the Start button (asserts menu open).
    - Checkpoint 2: menu closed via `Escape`, then Plasma launched by a simulated mouse click on the Run dialog's Plasma quick button (asserts OpenUI Plasma window exists) plus animation ticks.
    - Checkpoint 3: Terminal opened and `help` + `Enter` typed via key events (asserts help output executed).
    - Checkpoints 4 and 5 show 60 lines of Terminal history before and after one wheel-up tick with a stationary pointer. The first visible line moves from 40 to 37.
-   All six 1280x720 RGB24 frames are dumped from guest RAM via QMP and compared **byte-for-byte** against a native x86_64 host build of the same `shell.rs`/`gfx`/`ui` code ([scripts/xenon-host-ref.rs](../scripts/xenon-host-ref.rs)). Expected: `0` differing bytes on all six.
+   - The additional PowerPC checkpoint checks Terminal input, pipeline output and the `jobs`, `fg`, `wait` and `kill` commands. The capture is `build/xenon/native-terminal.png`.
+
+   All six shared 1280x720 RGB24 frames are dumped from guest RAM via QMP and compared **byte-for-byte** against a native x86_64 host build of the same `shell.rs`/`gfx`/`ui` code ([scripts/xenon-host-ref.rs](../scripts/xenon-host-ref.rs)). Expected: `0` differing bytes on all six.
 2. **Xenon direct ELF boot** in the Xbox 360 emulator: FDT/heap/timebase/UART/USB init, live OpenUI runtime, scanout readback + taskbar landmark checks, and Xenos physical scanout dump (untiled BGRA → PNG, asserting rich color diversity and the Compact taskbar rule color).
 3. **XeLL-Reloaded 0.993 → `dvd0:/xenon.elf`** in Xenon: official XeLL second stage boots, mounts virtual optical media, loads the separate icon pack and ELF, hands off the FDT, and kui's interactive desktop runs onto Xenos scanout (`KUI-XELL-HANDOFF-PASS` through `KUI-TEST-PASS` + Xenos scanout PNG capture).
 
@@ -154,7 +194,7 @@ You need a console that already boots **XeLL** (e.g. XeLL-Reloaded on a JTAG/RGH
 3. Display & controls:
    - On HDMI or component-HD cables, XeLL typically selects **1280x720**, giving the exact ISO desktop geometry. On VGA it selects **1024x768**, and on composite/SD **640x480** (windows clamp via `fit_rect` just like `KuiOs`). The driver never changes XeLL's negotiated display mode — it draws directly into XeLL's active Xenos framebuffer.
    - Plug a USB keyboard/mouse and/or connect a wired Xbox 360 controller (or power on a wireless controller paired with the console's internal receiver). Input is polled immediately once the desktop appears.
-   - SMC UART logs (`115200` or SMC debug UART) print `kui 0.4.0 PowerPC64 BE kernel` and `KUI-DESKTOP-PASS` on successful desktop start.
+   - SMC UART logs (`115200` or SMC debug UART) print `kui 0.5.0 PowerPC64 BE kernel` and `KUI-DESKTOP-PASS` on successful desktop start.
    - If hardware ever needs a reset, power-cycle the console normally; nothing persistent is modified.
 
 ## Source layout

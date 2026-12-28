@@ -2,6 +2,9 @@
 //! Boot, media, telemetry and the offline command set are platform-specific.
 //! Window policy, frame painting, launcher and built-in views live in ui.
 
+#[cfg(target_arch = "powerpc64")]
+mod jobs;
+
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -586,6 +589,8 @@ pub struct Shell {
     terminal_lines: Transcript,
     terminal_bar: terminal::Scrollbar,
     terminal: Editor,
+    #[cfg(target_arch = "powerpc64")]
+    jobs: jobs::Jobs,
     clock_offset_secs: i64,
     now_ms: u64,
     pending_power: Option<PowerAction>,
@@ -628,6 +633,8 @@ impl Shell {
             terminal_lines: Transcript::welcome(),
             terminal_bar: terminal::Scrollbar::default(),
             terminal: Editor::default(),
+            #[cfg(target_arch = "powerpc64")]
+            jobs: jobs::Jobs::default(),
             clock_offset_secs: 0,
             now_ms: 0,
             pending_power: None,
@@ -760,6 +767,8 @@ impl Shell {
     fn close(&mut self, id: usize) {
         if self.wm.windows.iter().any(|w| w.id == id && w.kind == WinKind::Terminal) {
             self.usb.cancel();
+            #[cfg(target_arch = "powerpc64")]
+            { self.jobs = jobs::Jobs::default(); }
         }
         let closing_wifi = self.wm.windows.iter().any(|w| w.id == id && w.kind == WinKind::Wifi);
         self.wm.remove(id);
@@ -1008,12 +1017,18 @@ impl Shell {
     }
 
     pub fn animating(&self) -> bool {
+        #[cfg(target_arch = "powerpc64")]
+        if self.jobs.runnable() { return true; }
         self.oui_ctx.tasks.count() != 0
             || self.wm.windows.iter().any(|w| !w.minimized && w.kind == WinKind::OpenUi)
     }
 
     pub fn render_and_interact(&mut self, fb: &mut Framebuffer, input: &ShellInput, hw: ShellHardware) {
         self.now_ms = input.now_ms;
+        #[cfg(target_arch = "powerpc64")]
+        if self.jobs.runnable() {
+            self.jobs.poll(&mut self.usb, &mut self.terminal_lines);
+        }
         self.area = Rect::new(0, 0, fb.width, (fb.height - self.chrome_style.taskbar_height()).max(1));
         let hw = self.update_telemetry(hw);
         fb.set_text_face(match self.chrome_style {
@@ -1458,6 +1473,11 @@ impl Shell {
             return false;
         };
         if win.kind != WinKind::Terminal { return false; }
+        #[cfg(target_arch = "powerpc64")]
+        if self.jobs.key(key, &mut self.usb, &mut self.terminal_lines) {
+            win.scrollback = 0;
+            return true;
+        }
         match key {
             KeyEvent::PageUp => win.scrollback = win.scrollback.saturating_add(10),
             KeyEvent::PageDown => win.scrollback = win.scrollback.saturating_sub(10),
@@ -1487,6 +1507,8 @@ impl Shell {
             self.terminal.remember(&line);
         }
         let cmd = line.as_str();
+        #[cfg(target_arch = "powerpc64")]
+        if self.jobs.command(cmd, &mut self.usb, &mut self.terminal_lines) { return; }
         match cmd {
             "" => {}
             "clear" => self.terminal_lines.clear(),
@@ -1499,6 +1521,8 @@ impl Shell {
                     "rm <file>, confirm, cancel. Quote names with spaces.",
                     "plasma, synth, pulse, hardware, theme compact|classic",
                     "echo <text>, uptime, events, wifi, reboot, poweroff",
+                    "say <text>, count <n>, upper, copy, show <file>, save <file>",
+                    "jobs, fg <id>, wait <id>, kill <id>",
                 ] {
                     self.terminal_lines.line(NORMAL, l);
                 }
@@ -2250,7 +2274,11 @@ impl Shell {
         let scroll = &mut self.wm.windows[index].scrollback;
         *scroll = scroll.saturating_add_signed(wheel.saturating_mul(WHEEL_ROWS) as isize);
         let prompt = Prompt { prefix: &self.usb.prompt(), shell: true, editor: Some(&self.terminal) };
-        terminal::draw(fb, r, style, active, &self.terminal_lines, prompt, scroll, &mut self.terminal_bar, input, None);
+        #[cfg(target_arch = "powerpc64")]
+        let prompt = self.jobs.prompt().unwrap_or(prompt);
+        let _size = terminal::draw(fb, r, style, active, &self.terminal_lines, prompt, scroll, &mut self.terminal_bar, input, None);
+        #[cfg(target_arch = "powerpc64")]
+        self.jobs.resize(_size);
     }
 
     fn desktop_icons(&mut self, fb: &mut Framebuffer, mouse: MouseState, click: bool) {
@@ -3068,8 +3096,66 @@ pub fn reference_script(width: i32, height: i32, style: ChromeStyle) -> Vec<Vec<
     shell.render_and_interact(&mut fb, &tick, hw.clone());
     frames.push(fb.back.clone());
     tick.wheel = 1;
-    shell.render_and_interact(&mut fb, &tick, hw);
+    shell.render_and_interact(&mut fb, &tick, hw.clone());
     assert_eq!(shell.wm.windows.last().unwrap().scrollback, 3);
+    // Only the PowerPC guest can run the native Terminal checkpoint.
+    #[cfg(target_arch = "powerpc64")]
+    {
+        frames.push(fb.back.clone());
+        shell.terminal_lines = Transcript::welcome();
+        let submit = |shell: &mut Shell, fb: &mut Framebuffer, text: &str, end: KeyEvent| {
+            let mut keys: Vec<_> = text.chars().map(KeyEvent::Char).collect();
+            keys.push(end);
+            step(shell, fb, idle_mouse(800, 360), keys, now_ms);
+            for _ in 0..32 {
+                if !shell.jobs.runnable() { return; }
+                step(shell, fb, idle_mouse(800, 360), vec![], now_ms);
+            }
+            panic!("foreground task did not block or exit");
+        };
+        for end in [KeyEvent::Interrupt, KeyEvent::Eof] {
+            submit(&mut shell, &mut fb, "upper", KeyEvent::Enter);
+            assert!(shell.jobs.prompt().is_some());
+            submit(&mut shell, &mut fb, "", end);
+            assert!(shell.jobs.prompt().is_none());
+        }
+        submit(&mut shell, &mut fb, "upper &", KeyEvent::Enter);
+        let id = shell.jobs.scheduler.jobs().next().unwrap().id;
+        submit(&mut shell, &mut fb, "jobs", KeyEvent::Enter);
+        assert!(shell.terminal_lines.contains("waiting  upper"));
+        submit(&mut shell, &mut fb, &format!("fg {id}"), KeyEvent::Enter);
+        submit(&mut shell, &mut fb, "first job", KeyEvent::Enter);
+        assert!(shell.terminal_lines.contains("FIRST JOB"));
+        submit(&mut shell, &mut fb, "copy &", KeyEvent::Enter);
+        let id = shell.jobs.scheduler.jobs().next().unwrap().id;
+        submit(&mut shell, &mut fb, &format!("kill {id}"), KeyEvent::Enter);
+        shell.terminal_lines.clear();
+        submit(&mut shell, &mut fb, &format!("wait {id}"), KeyEvent::Enter);
+        assert!(shell.terminal_lines.contains("exit 143"));
+        submit(&mut shell, &mut fb, "upper &", KeyEvent::Enter);
+        let id = shell.jobs.scheduler.jobs().next().unwrap().id;
+        submit(&mut shell, &mut fb, &format!("wait {id}"), KeyEvent::Enter);
+        submit(&mut shell, &mut fb, "second job", KeyEvent::Enter);
+        assert!(shell.terminal_lines.contains("SECOND JOB"));
+        assert!(shell.terminal_lines.contains("exit 0"));
+        submit(&mut shell, &mut fb, "upper", KeyEvent::Enter);
+        shell.close(shell.active_id().unwrap());
+        assert!(shell.jobs.prompt().is_none());
+        shell.open_shell(WinKind::Terminal);
+        shell.terminal_lines = Transcript::welcome();
+        submit(&mut shell, &mut fb, "upper", KeyEvent::Enter);
+        submit(&mut shell, &mut fb, "Hello, kui!", KeyEvent::Enter);
+        assert!(shell.terminal_lines.contains("HELLO, KUI!"));
+        submit(&mut shell, &mut fb, "copy &", KeyEvent::Enter);
+        let id = shell.jobs.scheduler.jobs().next().unwrap().id;
+        submit(&mut shell, &mut fb, "jobs", KeyEvent::Enter);
+        submit(&mut shell, &mut fb, "say still running | upper", KeyEvent::Enter);
+        assert!(shell.terminal_lines.contains("STILL RUNNING"));
+        submit(&mut shell, &mut fb, &format!("fg {id}"), KeyEvent::Enter);
+        submit(&mut shell, &mut fb, "", KeyEvent::Eof);
+        assert!(shell.jobs.prompt().is_none());
+        assert!(shell.jobs.scheduler.jobs().next().is_none());
+    }
     frames.push(fb.back);
 
     frames

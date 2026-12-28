@@ -8,9 +8,10 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def kboot(mount):
+def kboot(mount, *, user_test=False):
     # XeLL 0.993 tries TFTP for unqualified names, even from a local disc.
-    return f'#KBOOTCONFIG\ntimeout=0\nkui="{mount}:/xenon.elf initrd={mount}:/se98.bin"\n'
+    args = " usertest" if user_test else ""
+    return f'#KBOOTCONFIG\ntimeout=0\nkui="{mount}:/xenon.elf initrd={mount}:/se98.bin{args}"\n'
 
 
 def boot_files(elf):
@@ -30,10 +31,10 @@ def boot_files(elf):
     return (elf, config, pack, sources)
 
 
-def make_dvd(iso, files):
+def make_dvd(iso, files, *, user_test=False):
     with tempfile.TemporaryDirectory() as temp:
         config = Path(temp) / "kboot.conf"
-        config.write_text(kboot("dvd0"))
+        config.write_text(kboot("dvd0", user_test=user_test))
         grafts = [f"{file.name}={config if file.name == config.name else file}" for file in files]
         subprocess.run([
             "xorriso", "-as", "mkisofs", "-quiet", "-R", "-J", "-V", "KUI_XENON",

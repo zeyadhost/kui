@@ -60,3 +60,5 @@ primary:
     addi 12, 12, xenon_main@l
     mtctr 12
     bctr
+
+#include "user/transition.S"

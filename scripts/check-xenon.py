@@ -112,9 +112,13 @@ def run_qemu(elf_path: Path):
     qemu_tmp.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="kui-xenon-qemu-", dir=qemu_tmp) as d:
         tmp = Path(d) / "mem"
+        # A board supplies the 970 decrementer. Direct ELF entry bypasses ROM.
+        rom = Path(d) / "blank.bin"
+        rom.write_bytes(bytes(1 << 20))
         cmd = [
             qemu,
-            "-machine", "none",
+            "-machine", "mac99",
+            "-bios", str(rom),
             "-cpu", "970",
             "-m", "256M",
             "-smp", "1",
@@ -165,11 +169,16 @@ def run_qemu(elf_path: Path):
                     print(regs)
                     raise SystemExit(f"QEMU PowerPC 970 guest failed: mark={mark!r} detail={int.from_bytes(mark[4:], 'big')}")
                 data = mem(QEMU_RGB_BASE, len(REF_LABELS) * REF_FRAME_BYTES)
+                native = mem(QEMU_RGB_BASE + len(data), REF_FRAME_BYTES)
+                if not any(native) or native == data[3 * REF_FRAME_BYTES:4 * REF_FRAME_BYTES]:
+                    raise SystemExit("Missing native Terminal checkpoint")
             finally:
                 if p.poll() is None:
                     rpc("quit")
 
     out_dir = ROOT / "build/xenon"
+    rgb24_to_png(native, REF_W, REF_H, out_dir / "native-terminal.png")
+    print("PASS PPC64 native jobs, pipelines, FAT32 syscalls, PTY, protection faults, preemption and Terminal input")
     for i, label in enumerate(REF_LABELS):
         frame = data[i * REF_FRAME_BYTES:(i + 1) * REF_FRAME_BYTES]
         host = host_paths[i].read_bytes()
@@ -259,9 +268,12 @@ def run_xenon(elf_path: Path, mode: str, lab: Path, capture_png: Path, av_pack: 
             b"Launching ELF...",
             b"KUI-XELL-HANDOFF-PASS",
             b"KUI-SE98-MODULE-PASS",
+            b"KUI-JOBS-PASS",
+            b"KUI-USER-PTY-PASS",
+            b"[kui-xenon] user decrementer: Preempted",
         ]
     else:
-        stages += [b"KUI-DIRECT-ELF-ONLY"]
+        stages += [b"KUI-DIRECT-ELF-ONLY", b"KUI-JOBS-PASS", b"KUI-USER-PTY-PASS"]
     stages += [
         b"KUI-XENOS-FB-PASS",
         b"KUI-DESKTOP-PASS",
@@ -288,7 +300,7 @@ def run_xenon(elf_path: Path, mode: str, lab: Path, capture_png: Path, av_pack: 
         if loader:
             with disk.open("wb") as blank:
                 blank.truncate(8 << 20)
-            make_dvd(iso, boot_files(guest))
+            make_dvd(iso, boot_files(guest), user_test=True)
         cfg.write_text(f"""[SMC]
 PowerOnType = 18
 AvPackType = {av_pack}
